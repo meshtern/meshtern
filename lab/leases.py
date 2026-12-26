@@ -2,13 +2,12 @@
 
 import argparse
 import errno
-from contextlib import ExitStack
 import os
 import socket
 import time
+from contextlib import ExitStack
 
 from mesh import Center, check, emit, listen, ms, resource, rule, stop, wait_for
-
 
 CASES = {
     "L01": ("ordinary", 300, 0, "blackhole"),
@@ -33,7 +32,9 @@ def probe(client, server, i):
     return True
 
 
-def scenario(exe, case, relay):
+def scenario(exe, case, relay, fault_ms, heartbeat_only):
+    if fault_ms or heartbeat_only:
+        os.environ["MESHTERN_LAB_HOLD_RENEWAL"] = "100.72.0.2"
     grade, hard, grace, fault = CASES[case]
     with ExitStack() as stack:
         center = Center(stack, exe)
@@ -54,10 +55,21 @@ def scenario(exe, case, relay):
             time.sleep(0.08)
             check(probe(client, server, i), "baseline")
         snapshot = b.local()["networks"][0]
+        if fault_ms:
+            while True:
+                remaining = fault_ms - (time.time_ns() // 1_000_000 - snapshot["issued_ms"])
+                if remaining <= 0:
+                    break
+                time.sleep(min(.25, remaining / 1000))
+            check(b.local()["networks"][0]["issued_ms"] == snapshot["issued_ms"],
+                  "periodic reissue still enabled, build with --features lab")
+            check(probe(client, server, 11), "disconnected before the selected age")
+        if heartbeat_only:
+            fault = "heartbeats"
         start = ms()
         if fault == "authority":
             (center.home / "authority").rename(center.home / "authority.offline")
-        if fault != "authority":
+        if fault not in ("authority", "heartbeats"):
             b.freeze()
         if fault == "explicit":
             b.command("ss", "-Knt", "dport = :8444")
@@ -70,7 +82,7 @@ def scenario(exe, case, relay):
             return
 
         after = wait_for(lambda: b.local()["networks"][0] if not b.local()["control_online"] else None,
-                         "control disconnection") if fault != "blackhole" else b.local()["networks"][0]
+                         "control disconnection") if fault not in ("blackhole", "heartbeats") else b.local()["networks"][0]
         measured = ms()
         check(snapshot["issued_ms"] == after["issued_ms"], "renewal overlapped fault")
         last_probe = measured - after["confirmation_age_ms"]
@@ -78,7 +90,7 @@ def scenario(exe, case, relay):
         if after["disconnected_for_ms"] is not None:
             lost = min(lost, measured - after["disconnected_for_ms"])
         expires = measured - after["snapshot_age_ms"] + hard * 1000
-        cutoff = min(expires, lost + grace * 1000) if grade == "critical" else expires
+        cutoff = min(expires, lost + grace * 1000) if grade == "critical" and not heartbeat_only else expires
         last, first, attempts, blocked, no_route = start, None, 0, 0, 0
         last_age, first_age = None, None
         while ms() < cutoff + 1500:
@@ -104,7 +116,7 @@ def scenario(exe, case, relay):
             attempts += 1
             time.sleep(max(0, (t + 100 - ms()) / 1000))
         final = b.local()["networks"][0]
-        check(final["issued_ms"] == after["issued_ms"] and not final["online"], "renewal survived fault")
+        check(final["issued_ms"] == after["issued_ms"] and final["online"] == heartbeat_only, "unexpected reissue or probe state")
         check(blocked > 5 and last <= cutoff + 5, "service delivered above local deadline")
         check(fault != "authority" or center.server.poll() is None, "authority process stopped")
         emit("lease", case=case, grade=grade, relay=relay, result="ok", fault=fault,
@@ -120,8 +132,10 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("exe")
     p.add_argument("--relay", action="store_true")
+    p.add_argument("--at-ms", type=int, default=0)
+    p.add_argument("--heartbeat-only", action="store_true")
     p.add_argument("cases", nargs="*", default=list(CASES))
     args = p.parse_args()
     for test in args.cases:
         os.unshare(os.CLONE_NEWNET)
-        scenario(args.exe, test, args.relay)
+        scenario(args.exe, test, args.relay, args.at_ms, args.heartbeat_only)

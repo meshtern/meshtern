@@ -7,6 +7,7 @@ publish = false
 [features]
 default = ["engine"]
 console = []
+lab = []
 engine = ["dep:easytier-core", "dep:async-trait", "dep:etherparse", "dep:tun-rs", "dep:socket2", "dep:hyper-util", "dep:tower", "dep:futures", "dep:hickory-proto", "dep:windows-service"]
 
 [dependencies]

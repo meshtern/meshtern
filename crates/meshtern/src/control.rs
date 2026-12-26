@@ -471,6 +471,12 @@ impl Center {
                     .fold(0u64, |sum, b| sum.wrapping_mul(31).wrapping_add(b as u64))
                     % 20;
                 sub.renew = at + view.renew_in_ms() * (100 - spread as i64) / 100;
+                #[cfg(all(feature = "lab", debug_assertions))]
+                if std::env::var("MESHTERN_LAB_HOLD_RENEWAL")
+                    .is_ok_and(|value| value == "*" || value == view.local.address.to_string())
+                {
+                    sub.renew = i64::MAX;
+                }
                 send(tx, &scope, CenterEvent::Update(update)).await?;
             }
             if let Some((scope, nonce)) = probe
