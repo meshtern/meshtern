@@ -1,12 +1,14 @@
 """Split DNS via the local TCP/UDP resolver and two controlled upstream servers."""
 
 import argparse
+from pathlib import Path
 import socket
 import struct
+import subprocess
 import threading
 from contextlib import ExitStack
 
-from mesh import Center, check, denied, emit, exchange, listen, ms, remove, resource, rule, wait_for
+from mesh import Center, check, denied, emit, exchange, listen, ms, remove, resource, rule, stop, wait_for
 from sites import NAS, Site, WEB, publication
 
 LISTENER = ("127.77.0.53", 53)
@@ -59,9 +61,22 @@ class Upstream:
             self.received.append(peer[0])
             if not self.enabled:
                 continue
-            response = data[:2] + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0) + data[12:]
+            question = data[12:data.index(0, 12) + 5]
+            response = data[:2] + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0) + question
             record = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 3600, 4)
             self.socket.sendto(response + record + socket.inet_aton(self.address), peer)
+
+
+def system_lookup(client, name):
+    # Bind only within the lookup process. The user's resolver stays unchanged.
+    with client.net.enter():
+        result = subprocess.run([
+            "unshare", "--mount", "--propagation", "private", "sh", "-ec",
+            'mount --bind "$1" /etc/resolv.conf && exec getent ahostsv4 "$2"',
+            "lookup", client.home / "resolv.conf", name,
+        ], text=True, stdout=subprocess.PIPE, timeout=6)
+    check(result.returncode in (0, 2), "system resolver failed")
+    return {line.split()[0] for line in result.stdout.splitlines()}
 
 
 def names(exe, hops):
@@ -99,6 +114,19 @@ def names(exe, hops):
         check(not query(client, "nas." + ZONE, kind=28), "unmanaged AAAA")
         check(not query(client, "public.example"), "unexpected forwarding")
         check(not first.received and not second.received, "private aliases forwarded")
+        public = Upstream(stack, client, "127.0.0.54")
+        public.address = "203.0.113.71"
+        (client.home / "resolv.conf").write_text("nameserver 127.0.0.1\noptions timeout:2 attempts:1\n")
+        config = Path(__file__).resolve().parents[1] / "deploy" / "dnsmasq.conf.example"
+        with client.net.enter():
+            proxy = subprocess.Popen([
+                "dnsmasq", "--no-daemon", "--no-resolv", "--no-hosts", "--bind-interfaces",
+                "--listen-address=127.0.0.1", "--server=127.0.0.54", f"--conf-file={config}",
+            ])
+        stack.callback(stop, proxy)
+        wait_for(lambda: system_lookup(client, "public.example") == {public.address}, "public DNS")
+        public.received.clear()
+        check(system_lookup(client, "nas." + ZONE) == {addr}, "system alias missing")
         check(query(client, DYNAMIC) == addr, "primary lookup")
         check(first.received == ["192.168.1.2"] and not second.received, "wrong resolver")
         first.enabled = False
@@ -116,6 +144,7 @@ def names(exe, hops):
                  "new mapping")
         current = query(client, DYNAMIC, tcp=True)
         check(current == "10.211.1.10", "stale mapping")
+        check(system_lookup(client, "nas." + ZONE) == {current}, "system cache kept the old mapping")
         check(exchange(client, site, current) == "192.168.1.2", "new mapping unreachable")
         with listen(site.net, WEB):
             denied(client, addr, WEB)
@@ -129,10 +158,15 @@ def names(exe, hops):
         op = center.confirm(center.policy(remove("primary"), remove("spare")))
         wait_for(lambda: client.local()["networks"][0]["revision"] >= op["policy_rev"], "resolver withdrawal")
         check(not query(client, DYNAMIC), "stale resolver")
+        check(not system_lookup(client, "nas." + ZONE), "system cache kept a revoked alias")
+        check(not system_lookup(client, DYNAMIC), "system retained a revoked resolver")
+        check(system_lookup(client, "nas.sh.corp.example") == {shanghai}, "system lost another site")
+        check(not public.received, "private name leaked to the default resolver")
         check(len(first.received) + len(second.received) == count, "queries sent to revoked resolver")
         check(query(client, "nas.sh.corp.example") == shanghai, "unrelated namespace lost")
         emit("dns", case="T46", result="ok", hops=hops, failover_ms=switch, aliases=[addr,shanghai],
              ttl=0, remapped=current, unauthorized=False, stale_address=False, unauthorized_queries=0,
+             system_lookup=True, private_queries_to_public=len(public.received),
              primary_queries=len(first.received), backup_queries=len(second.received))
 
 

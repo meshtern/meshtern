@@ -1,0 +1,3 @@
+# Replace corp.example with the organization's approved private suffix.
+server=/mesh/corp.example/127.77.0.53
+rebind-domain-ok=/mesh/corp.example/
