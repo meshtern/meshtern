@@ -5,7 +5,10 @@ use crate::{
     wire::{Confirmation, Probe, Scope, ViewUpdate, applied::Result as Outcome},
 };
 use anyhow::{Result, ensure};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicI64, Ordering},
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Time {
@@ -42,12 +45,14 @@ pub struct Live {
     pub disconnected: Option<i64>,
     pub suspended: bool,
     signature: String,
+    latest_offset: AtomicI64,
 }
 
 impl Live {
     fn time_stable(&self, time: Time) -> bool {
-        time.tick >= self.received.tick
-            && (time.wall - self.received.wall - (time.tick - self.received.tick)).abs() <= 500
+        let offset = time.wall - time.tick;
+        let prior = self.latest_offset.fetch_max(offset, Ordering::Relaxed);
+        time.tick >= self.received.tick && offset >= prior - 500
     }
 
     pub fn online(&self, at: Time) -> bool {
@@ -63,9 +68,7 @@ impl Live {
         if self.suspended || !self.time_stable(at) {
             return false;
         }
-        let wall = at
-            .wall
-            .max(self.received.wall + at.tick - self.received.tick);
+        let wall = self.latest_offset.load(Ordering::Relaxed) + at.tick;
         if wall >= self.issued + i64::from(limit.seconds) * 1000
             || limit.end.is_some_and(|end| wall >= end)
         {
@@ -191,6 +194,7 @@ impl Network {
             disconnected: None,
             suspended: false,
             signature,
+            latest_offset: AtomicI64::new(at.wall.max(s.issued) - at.tick),
         });
         Outcome::Applied
     }

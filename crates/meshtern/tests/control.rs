@@ -259,6 +259,13 @@ async fn signatures_heartbeats_and_hard_deadlines_survive_replay() -> Result<()>
         grace: 0,
         end: None,
     };
+    assert!(live.valid(
+        &l,
+        Time {
+            wall: at.wall + 25_072,
+            tick: at.tick + 23_814
+        }
+    ));
     assert!(!live.valid(
         &l,
         Time {

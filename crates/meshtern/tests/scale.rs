@@ -184,7 +184,7 @@ async fn steady_sessions() -> Result<()> {
             let state = c.state.read();
             let n = &state.by_id[network];
             let live = n.current.as_ref().unwrap();
-            if live.online(at) && !c.task.is_finished() {
+            if live.online(Time::sample()) && !c.task.is_finished() {
                 active += 1;
             }
             if at.wall - live.issued >= 300_000 {
