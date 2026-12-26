@@ -163,6 +163,7 @@ CREATE TABLE rule (
     tenant TEXT NOT NULL REFERENCES tenant(id),
     id TEXT NOT NULL,
     spec TEXT NOT NULL,
+    generation TEXT NOT NULL,
     PRIMARY KEY(tenant,id)
 );
 CREATE TABLE operation (
@@ -186,6 +187,7 @@ CREATE TABLE delivery (
     session INTEGER,
     seq INTEGER,
     applied INTEGER,
+    reason TEXT,
     PRIMARY KEY(tenant,operation,device,network),
     FOREIGN KEY(tenant,operation) REFERENCES operation(tenant,id),
     FOREIGN KEY(tenant,device) REFERENCES device(tenant,id)
