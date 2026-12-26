@@ -210,19 +210,39 @@ pub async fn stream(
     install: impl Fn(&Networks) -> Result<()>,
 ) -> Result<()> {
     let (tx, rx) = mpsc::channel(64);
-    let mut stream = rpc.sync(ReceiverStream::new(rx)).await?.into_inner();
+    let mut stream =
+        tokio::time::timeout(Duration::from_secs(5), rpc.sync(ReceiverStream::new(rx)))
+            .await
+            .context("Control handshake timed out")??
+            .into_inner();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let reg = &profile.registration;
     let mut session = None;
+    let mut joined = Time::sample().tick;
     loop {
         let frame = tokio::select! {
             frame=stream.message()=>frame?.context("Control stream closed")?,
             _=tick.tick()=>{
-                let probes=state.write().by_id.values_mut()
-                    .filter(|net|Some(net.scope.session_epoch)==session && net.current.as_ref().is_some_and(|v| !v.suspended))
-                    .map(|net|(net.scope.clone(),net.probe(Time::sample()))).collect::<Vec<_>>();
-                for (scope,probe) in probes {send(&tx,&scope,Event::Probe(probe)).await?;}
+                let probes = {
+                    let mut guard = state.write();
+                    let at = Time::sample();
+                    // One healthy membership keeps the multiplexed control stream alive.
+                    let empty = session.is_some() && guard.by_id.is_empty();
+                    let online = guard.by_id.values().any(|net| {
+                        Some(net.scope.session_epoch) == session
+                            && net.current.as_ref().is_some_and(|view| view.online(at))
+                    });
+                    ensure!(empty || online || at.tick - joined < 3000, "All control probes timed out");
+                    guard.by_id.values_mut()
+                        .filter(|net| Some(net.scope.session_epoch) == session
+                            && net.current.as_ref().is_some_and(|view| !view.suspended))
+                        .map(|net| (net.scope.clone(), net.probe(at)))
+                        .collect::<Vec<_>>()
+                };
+                for (scope, probe) in probes {
+                    send(&tx, &scope, Event::Probe(probe)).await?;
+                }
                 continue
             }
         };
@@ -238,6 +258,7 @@ pub async fn stream(
         let event = frame.event.context("Missing event")?;
         if let Received::Welcome(w) = event {
             session = Some(scope.session_epoch);
+            joined = Time::sample().tick;
             let joins = state.write().welcome(&scope, &w.networks)?;
             install(&state.read())?;
             for s in joins {

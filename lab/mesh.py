@@ -252,7 +252,41 @@ def denied(src, ip, port):
         pass
 
 
-def smoke(exe, hops=0, nat=False):
+def recover_service(center, source, target):
+    snapshot = center.root / "granted.db"
+    run(*center.cmd, "backup", snapshot)
+    center.confirm(center.policy(remove("files")))
+    wait_for(lambda: not source.ready("nas"), "service withdrawal before restore")
+    with listen(target.net, 18443):
+        denied(source, target.address, 18443)
+    stop(center.server)
+    recovered = json.loads(run(*center.cmd, "recover", snapshot))
+    check(recovered["epoch"] == 2, "recovery epoch")
+    password = secrets.token_urlsafe(24)
+    subprocess.run([*center.cmd, "recover-admin", center.tenant, "owner"], check=True,
+                   env={**os.environ, "MESHTERN_PASSWORD": password}, stdout=subprocess.DEVNULL)
+    center.start()
+    center.api("GET", "inventory", expected=(401,))
+    center.token = center.login("owner", password)
+    inventory = center.api("GET", "inventory")
+    check(not inventory["rules"], "restored an old rule")
+    check(all(d["status"] == "revoked" for d in inventory["devices"]), "old device active")
+    for node in (source, target):
+        stop(node.proc)
+        with node.net.enter():
+            attempt = subprocess.run([*node.cmd, "announce", node.endpoint], capture_output=True)
+        check(attempt.returncode != 0, "pre-recovery certificate accepted")
+        node.start()
+    with listen(target.net, 18443):
+        for _ in range(8):
+            denied(source, target.address, 18443)
+            check(not source.local()["networks"] and not target.local()["networks"], "old view restored")
+            time.sleep(0.25)
+    emit("recovery", case="L08", epoch=recovered["epoch"], rules=len(inventory["rules"]),
+         revoked=len(inventory["devices"]), fresh_sessions=0, result="ok")
+
+
+def smoke(exe, hops=0, nat=False, recovery=False):
     with ExitStack() as stack:
         center = Center(stack, exe, 3 + hops, nat)
         other = center.network("research", "100.75.1.0/24")
@@ -281,10 +315,23 @@ def smoke(exe, hops=0, nat=False):
         a.local("connect")
         wait_for(lambda: a.ready("nas"), "reconnect")
         check(exchange(a, b, b.address) == a.address, "reconnected source")
-        emit("smoke", result="ok", networks=2, path=route["path"], hops=hops, nat=nat,
+        seq = a.local()["networks"][0]["sequence"]
+        a.freeze()
+        wait_for(lambda: not a.local()["control_online"], "control deadline", 5)
+        check(exchange(a, b, b.address) == a.address, "ordinary lease interrupted")
+        start = ms()
+        a.freeze(False)
+        wait_for(lambda: a.ready("nas") and a.local()["networks"][0]["sequence"] > seq,
+                 "fresh snapshot after a silent control link", 10)
+        resumed = ms() - start
+        check(exchange(a, b, b.address) == a.address, "data path after control resume")
+        emit("smoke", resume_ms=resumed, fresh_snapshot=True, result="ok", networks=2, path=route["path"], hops=hops, nat=nat,
              source=source, target=b.address, reverse=False, other_service=False, unrelated=False,
              relay_counters=[r.local("diagnose")["relay_forwarded"] for r in relays])
+        if recovery:
+            recover_service(center, a, b)
 
 
 if __name__ == "__main__":
-    smoke(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 0, "--nat" in sys.argv)
+    smoke(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 0,
+          "--nat" in sys.argv, "--recovery" in sys.argv)
