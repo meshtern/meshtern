@@ -147,9 +147,9 @@ async fn steady_sessions() -> Result<()> {
             json!({"event":"compile","usec":micros,"all_view_bytes":bytes,"executors":op.required_executors,
             "txn_and_preview_ms":started.elapsed().as_millis(),"subjects":compiled.reasons.len()})
         );
-        Ok(compiled)
+        Ok((compiled, op))
     };
-    let sparse = submit(actions)?;
+    let (sparse, _) = submit(actions)?;
     ensure!(
         sparse.views[&(device(5).clone(), network.clone())]
             .outgoing
@@ -270,6 +270,11 @@ async fn steady_sessions() -> Result<()> {
         }
         sleep(Duration::from_millis(250)).await;
     }
+    println!(
+        "{}",
+        json!({"event":"steady","duration_s":duration,"min_online":minimum,"unavailable_observations":failures,
+            "expired_snapshot_observations":stale,"unanswered":missed}),
+    );
     let reconnect = count.min(100);
     for c in clients.iter_mut().take(reconnect) {
         c.task.abort();
@@ -280,19 +285,57 @@ async fn steady_sessions() -> Result<()> {
         *c = connect(c.profile.clone(), c.state.clone());
     }
     let resume = ready(&clients[..reconnect], 2, network).await?;
-    let dense = submit(vec![
+    println!(
+        "{}",
+        json!({"event":"reconnect","count":reconnect,"resume_ms":resume})
+    );
+    let (dense, change) = submit(vec![
         json!({"action":"put_rule","rule":{"id":"peer-0","network":network,"resource":"peer-0",
         "subjects":{},"services":[{"protocol":"tcp","port":18443}]}}),
     ])?;
     let fanout = Instant::now();
+    ensure!(change.required_executors == 1);
+    let mut report_at = 0;
     loop {
-        let done = clients.iter().all(|c| {
+        let mut matched = 0;
+        let mut stopped = 0;
+        for c in &clients {
             let state = c.state.read();
-            let v = &state.by_id[network].current.as_ref().unwrap().view;
-            v == &dense.views[&(v.local.device.clone(), network.clone())]
-        });
-        if done {
-            break;
+            let live = state.by_id[network].current.as_ref().unwrap();
+            let v = &live.view;
+            if live.online(Time::sample())
+                && v == &dense.views[&(v.local.device.clone(), network.clone())]
+            {
+                matched += 1;
+            }
+            if c.task.is_finished() {
+                stopped += 1;
+            }
+        }
+        let elapsed = fanout.elapsed().as_millis();
+        if elapsed >= report_at || stopped > 0 {
+            println!(
+                "{}",
+                json!({"event":"fanout","elapsed_ms":elapsed,"matched":matched,"stopped":stopped})
+            );
+            report_at = elapsed + 1000;
+        }
+        if let Some(client) = clients.iter_mut().find(|c| c.task.is_finished()) {
+            (&mut client.task).await??;
+            bail!("Stream ended during fan-out");
+        }
+        if matched == count {
+            let progress = lab
+                .store
+                .read(|db| changes::status(db, &lab.admin, &change.operation_id))?;
+            if progress.applied_executors == change.required_executors {
+                println!(
+                    "{}",
+                    json!({"event":"receipt","required":change.required_executors,
+                    "applied":progress.applied_executors,"matched":matched,"ack_ms":progress.targets[0].applied_at.unwrap()-change.accepted_at})
+                );
+                break;
+            }
         }
         ensure!(
             fanout.elapsed() < Duration::from_secs(45),
