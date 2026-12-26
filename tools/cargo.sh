@@ -43,12 +43,14 @@ if [[ ! -x "$cache/protoc/bin/protoc" ]]; then
     tar xzf "$cache/protoc.tgz" --strip-components=1 -C "$cache/protoc"
 fi
 export PROTOC="$cache/protoc/bin/protoc" PROTOC_INCLUDE="$cache/protoc/include"
-if ! { sha256sum "$cache/et.tgz" p0/managed-udp.patch | cmp -s - .local/pinned.sha256 &&
+if ! { sha256sum "$cache/et.tgz" p0/managed-udp.patch tools/cargo.sh | cmp -s - .local/pinned.sha256 &&
        sha256sum --status -c .local/upstream.sha256 2>/dev/null; }; then
     mkdir -p .local/upstream
     tar xzf "$cache/et.tgz" --strip-components=1 -C .local/upstream
     patch -s -d .local/upstream -p1 < p0/managed-udp.patch
-    sha256sum .local/upstream/easytier-core/src/socket/udp/{virtual_socket,layer}.rs > .local/upstream.sha256
-    sha256sum "$cache/et.tgz" p0/managed-udp.patch > .local/pinned.sha256
+    # The embedded agent uses the Rust library only. Skip the standalone DLL and its PE export limit.
+    sed -i 's/^crate-type = \["rlib", "cdylib"\]$/crate-type = ["rlib"]/' .local/upstream/easytier-core/Cargo.toml
+    sha256sum .local/upstream/easytier-core/{Cargo.toml,src/socket/udp/{virtual_socket,layer}.rs} > .local/upstream.sha256
+    sha256sum "$cache/et.tgz" p0/managed-udp.patch tools/cargo.sh > .local/pinned.sha256
 fi
 exec cargo "$@"
