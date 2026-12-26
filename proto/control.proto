@@ -1,0 +1,76 @@
+syntax = "proto3";
+package meshtern.control.v1;
+
+service Control {
+  rpc Sync(stream AgentFrame) returns (stream CenterFrame);
+}
+
+message Scope {
+  string tenant_id = 1;
+  string network_id = 2;
+  string device_id = 3;
+  uint64 binding_ver = 4;
+  uint64 recovery_epoch = 5;
+  uint64 session_epoch = 6;
+}
+
+message AgentFrame {
+  Scope scope = 1;
+  oneof event {
+    Resume resume = 2;
+    Applied applied = 3;
+    Probe probe = 4;
+  }
+}
+
+message CenterFrame {
+  Scope scope = 1;
+  oneof event {
+    ViewUpdate update = 2;
+    Confirmation confirmation = 3;
+    Welcome welcome = 4;
+  }
+}
+
+message Welcome {
+  repeated string networks = 1;
+}
+
+message Resume {
+  uint64 last_applied_seq = 1;
+  repeated string capabilities = 2;
+  bool require_snapshot = 3;
+}
+
+message ViewUpdate {
+  uint64 base_seq = 1;
+  uint64 view_seq = 2;
+  uint64 policy_rev = 3;
+  bool full_snapshot = 4;
+  repeated string operation_ids = 5;
+  bytes signed_view = 6;
+}
+
+message Applied {
+  uint64 view_seq = 1;
+  string operation_id = 2;
+  enum Result {
+    RESULT_UNSPECIFIED = 0;
+    APPLIED = 1;
+    RESYNC_REQUIRED = 2;
+    FAILED = 3;
+  }
+  Result result = 3;
+  string reason_code = 4;
+}
+
+message Probe {
+  bytes nonce = 1;
+  uint64 last_applied_seq = 2;
+}
+
+message Confirmation {
+  bytes nonce = 1;
+  uint64 required_seq = 2;
+  int64 server_time_ms = 3;
+}

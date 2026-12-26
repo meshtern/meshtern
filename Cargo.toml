@@ -1,0 +1,10 @@
+[workspace]
+resolver = "3"
+members = ["crates/meshtern"]
+exclude = ["p0", ".local/upstream"]
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "debuginfo"
