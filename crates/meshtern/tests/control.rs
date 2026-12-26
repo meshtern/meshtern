@@ -247,7 +247,25 @@ async fn signatures_heartbeats_and_hard_deadlines_survive_replay() -> Result<()>
     assert!(!allow(&net, Grade::Critical, 0, 10000));
     net.disconnect(clock(22_000));
     assert_eq!(net.install(&u, key, clock(29_000)), Outcome::Applied);
-    for grade in [Grade::Ordinary, Grade::Sensitive] {
+    for (grade, cut, remaining) in [
+        (Grade::Ordinary, 280_000, 20_000),
+        (Grade::Sensitive, 22_000, 8_000),
+    ] {
+        net.current.as_mut().unwrap().disconnected = None;
+        net.disconnect(clock(cut));
+        let limit = Limit {
+            grade,
+            grace: 0,
+            seconds: grade.lifetime(),
+            end: None,
+        };
+        let deadline = net
+            .current
+            .as_ref()
+            .unwrap()
+            .deadline(&limit, clock(cut))
+            .unwrap();
+        assert_eq!(deadline - clock(cut).tick, remaining);
         let end = i64::from(grade.lifetime()) * 1000;
         assert!(allow(&net, grade, 0, end - 1));
         assert!(!allow(&net, grade, 0, end));

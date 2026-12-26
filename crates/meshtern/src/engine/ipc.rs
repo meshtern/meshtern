@@ -101,7 +101,9 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
         let view = &live.view;
         networks.push(json!({"id":view.local.network,"address":view.local.address,
             "online":live.online(at),"revision":live.rev,"sequence":live.seq,
-            "confirmation_age_ms":live.last_confirmed.map(|tick|at.tick-tick)}));
+            "issued_ms":live.issued,"snapshot_age_ms":at.wall-live.issued,
+            "confirmation_age_ms":live.last_confirmed.map(|tick|at.tick-tick),
+            "disconnected_for_ms":live.disconnected.map(|tick|at.tick-tick)}));
         for target in &view.outgoing {
             let g = &target.grant;
             if !live.valid(&g.limit, at) || (g.kind == Kind::Exit && control == ExitControl::Hidden)
