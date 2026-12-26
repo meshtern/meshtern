@@ -4,6 +4,8 @@ mod flows;
 #[cfg(target_os = "linux")]
 mod gateway;
 mod ipc;
+#[cfg(all(feature = "lab", debug_assertions))]
+mod lab;
 mod node;
 mod packet;
 mod relay;
@@ -15,6 +17,7 @@ pub use ipc::{Action, call};
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ExitPref {
     pub selected: Option<String>,
+    pub range: Option<ipnet::IpNet>,
 }
 
 use crate::{
@@ -86,12 +89,19 @@ struct Instance {
 }
 
 async fn start(
-    profile: Profile,
+    home: &Path,
     name: &str,
     listen: SocketAddr,
     advertise: Option<SocketAddr>,
     connected: bool,
 ) -> Result<Instance> {
+    let profile = Profile::load(home)?;
+    let preference_file = home.join("exit.json");
+    let preferences = match std::fs::read(&preference_file) {
+        Ok(data) => serde_json::from_slice(&data)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ExitPref::default(),
+        Err(e) => return Err(e.into()),
+    };
     let url = reqwest::Url::parse(&profile.remote.grpc)?;
     let host = url
         .host_str()
@@ -143,6 +153,8 @@ async fn start(
         layer: UdpSessionLayer::new(socket.clone()),
         socket,
         state: state.clone(),
+        #[cfg(all(feature = "lab", debug_assertions))]
+        observer: Default::default(),
     });
     let tun = routes::Interface::new(name)?;
     let dev = tun.dev.clone();
@@ -165,7 +177,10 @@ async fn start(
         checked: 0,
         serial: 0,
         stats: Default::default(),
-        preferences: Default::default(),
+        preference_file,
+        preferences,
+        exit_status: "local",
+        managed_down: false,
         last_attempt: 0,
         last_error: None,
         connected,
@@ -223,7 +238,7 @@ pub async fn run(
     listen: SocketAddr,
     advertise: Option<SocketAddr>,
 ) -> Result<()> {
-    let mut agent = start(Profile::load(home)?, name, listen, advertise, true).await?;
+    let mut agent = start(home, name, listen, advertise, true).await?;
     let (server, router) = ipc::open(home, ipc::agent(agent.shared.clone())).await?;
     let result = tokio::select! {
         r=tokio::signal::ctrl_c()=>r.map_err(Into::into),

@@ -153,7 +153,7 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
     json!({"connected":node.connected,"control_online":online,"tenant":node.local.tenant,
         "device":node.local.device,"networks":networks,"services":services.into_values().collect::<Vec<_>>(),
         "exit_control":control,"selected_exit":node.preferences.selected.as_ref().filter(|_|control==ExitControl::Choose),
-        "error":node.last_error})
+        "exit_status":node.exit_status,"managed_unavailable":node.managed_down,"error":node.last_error})
 }
 
 fn diagnostics(
@@ -169,6 +169,10 @@ fn diagnostics(
         "queue_drops":stats.queue_drops,"links":node.links.values().filter(|l|l.available(at)).count(),
         "session_count":node.flows.outgoing.len()+node.flows.replies.len(),
         "error":node.last_error,"status":"no_target"});
+    #[cfg(all(feature = "lab", debug_assertions))]
+    {
+        summary["lab"] = node.local.observer.report(node.relay.len());
+    }
     let Some(requested) = resource else {
         return (summary, None);
     };
@@ -271,20 +275,39 @@ pub(super) async fn execute(shared: &Shared, action: Action) -> LocalResult {
             {
                 return Err(StatusCode::FORBIDDEN);
             }
-            if let Some(selected) = &resource
-                && !live_views(&nets).any(|v| {
+            let range = match &resource {
+                Some(selected) => Some(
+                    live_views(&nets)
+                        .find_map(|v| {
+                            v.view
+                                .outgoing
+                                .iter()
+                                .find(|r| {
+                                    r.grant.kind == Kind::Exit
+                                        && !r.mandatory
+                                        && r.grant.resource == *selected
+                                        && v.valid(&r.grant.limit, at)
+                                })
+                                .map(|r| r.grant.destination)
+                        })
+                        .ok_or(StatusCode::FORBIDDEN)?,
+                ),
+                None => None,
+            };
+            let pref = super::ExitPref {
+                selected: resource,
+                range,
+            };
+            write_file(&node.preference_file, serde_json::to_vec(&pref).unwrap())
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            node.preferences = pref;
+            node.flows.outgoing.retain(|_, s| {
+                !live_views(&nets).any(|v| {
                     v.view.outgoing.iter().any(|r| {
-                        r.grant.kind == Kind::Exit
-                            && !r.mandatory
-                            && r.grant.resource == *selected
-                            && v.valid(&r.grant.limit, at)
+                        !r.mandatory && r.grant.kind == Kind::Exit && s.path.matches(&r.grant)
                     })
                 })
-            {
-                return Err(StatusCode::FORBIDDEN);
-            }
-            node.preferences.selected = resource;
-            node.flows.outgoing.clear();
+            });
         }
         Action::Diagnose { .. } => unreachable!(),
     }

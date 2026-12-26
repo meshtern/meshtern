@@ -221,10 +221,9 @@ impl Desktop {
 
     async fn start(&mut self, selected: &Selection, connected: bool) -> Result<()> {
         let config = &self.config;
-        let profile = Profile::load(&selected.folder(config))?;
         self.agent = Some(
             super::start(
-                profile,
+                &selected.folder(config),
                 &config.tun,
                 config.listen,
                 config.advertise,

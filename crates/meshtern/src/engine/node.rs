@@ -48,6 +48,9 @@ pub struct Node {
     pub serial: u64,
     pub stats: Counters,
     pub preferences: ExitPref,
+    pub preference_file: std::path::PathBuf,
+    pub exit_status: &'static str,
+    pub managed_down: bool,
     pub last_attempt: i64,
     pub last_error: Option<String>,
     pub connected: bool,
@@ -121,6 +124,83 @@ impl Node {
     }
 
     pub fn reconcile(&mut self, nets: &Networks, at: Time) -> Result<()> {
+        let mut desired = Desired::default();
+        let waiting = nets.by_id.is_empty()
+            || nets
+                .by_id
+                .values()
+                .any(|n| n.current.as_ref().is_none_or(|v| v.suspended));
+        if waiting {
+            desired.protected = self.tun.applied.protected.clone();
+        }
+        let mut managed_down = false;
+        let mut forced = false;
+        let mut selected_ready = false;
+        let mut selected_allowed = false;
+        let mut selected_range = self.preferences.range;
+        let mut allow_fallback = !waiting;
+        for live in live_views(nets) {
+            let v = &live.view;
+            let r = &v.restrictions;
+            desired.protected.extend(&v.enforced);
+            allow_fallback &= r.allow_fallback && live.online(at);
+            forced |= r.conflict || r.force_exit.is_some();
+            let ready = |o: &Outbound| {
+                self.connected
+                    && live.valid(&o.grant.limit, at)
+                    && self.choose(&o.grant, at).is_some()
+            };
+            if r.conflict
+                || r.force_exit.as_ref().is_some_and(|id| {
+                    !v.outgoing
+                        .iter()
+                        .any(|o| o.grant.kind == Kind::Exit && o.grant.resource == *id && ready(o))
+                })
+            {
+                managed_down = true;
+            }
+            for net in &v.enforced {
+                if !v
+                    .outgoing
+                    .iter()
+                    .any(|o| o.mandatory && o.grant.destination == *net && ready(o))
+                {
+                    managed_down = true;
+                }
+            }
+            for o in v
+                .outgoing
+                .iter()
+                .filter(|o| o.grant.kind == Kind::Exit && !o.mandatory && self.exit_active(live, o))
+            {
+                if r.force_exit.is_some() {
+                    continue;
+                }
+                selected_allowed |= live.valid(&o.grant.limit, at);
+                selected_range = Some(o.grant.destination);
+                selected_ready |= ready(o);
+            }
+        }
+        let fallback = !forced && selected_allowed && !selected_ready && allow_fallback;
+        if let Some(net) = selected_range
+            && !fallback
+        {
+            desired.protected.insert(net);
+        }
+        if forced || desired.protected.iter().any(|net| net.prefix_len() == 0) {
+            desired.protected.insert("0.0.0.0/0".parse()?);
+            desired.protected.insert("::/0".parse()?);
+        }
+        self.managed_down = managed_down;
+        self.exit_status = match () {
+            _ if forced && managed_down => "managed_unavailable",
+            _ if forced => "managed",
+            _ if fallback => "fallback",
+            _ if selected_ready => "selected",
+            _ if selected_range.is_some() => "blocked",
+            _ if !desired.protected.is_empty() => "managed",
+            _ => "local",
+        };
         if !self.connected {
             self.links.clear();
             self.permits.clear();
@@ -130,38 +210,19 @@ impl Node {
             self.requests.clear();
             self.local.socket.candidates.write().clear();
             self.flows = Flows::default();
-            let mut desired = Desired::default();
-            desired.protected = self.tun.applied.protected.clone();
             return self.tun.apply(desired);
         }
         let mut peers = HashMap::<String, Peer>::new();
         let mut permits = HashSet::new();
-        let mut desired = Desired::default();
-        if nets.by_id.is_empty()
-            || nets
-                .by_id
-                .values()
-                .any(|n| n.current.as_ref().is_none_or(|v| v.suspended))
-        {
-            desired.protected = self.tun.applied.protected.clone();
-        }
         let mut add_peer = |p: &Peer| {
             if p.endpoint.is_some() {
                 peers.insert(p.device.clone(), p.clone());
             }
         };
-        let mut secure_global = false;
         for live in live_views(nets) {
             let view = &live.view;
             let local = &view.local;
             desired.addresses.extend([local.ip(false), local.ip(true)]);
-            desired.protected.extend(&view.enforced);
-            if view.enforced.iter().any(|n| n.prefix_len() == 0)
-                || view.restrictions.conflict
-                || view.restrictions.force_exit.is_some()
-            {
-                secure_global = true;
-            }
             for r in &view.transit {
                 if !live.valid(&r.limit, at) {
                     continue;
@@ -206,22 +267,10 @@ impl Node {
                     continue;
                 }
                 let g = &o.grant;
-                if g.kind == Kind::Exit {
-                    let fallback = !o.mandatory
-                        && view.restrictions.allow_fallback
-                        && view.restrictions.force_exit.is_none()
-                        && !view.outgoing.iter().any(|other| {
-                            other.grant.resource == g.resource
-                                && live.valid(&other.grant.limit, at)
-                                && self.choose(&other.grant, at).is_some()
-                        });
-                    if fallback {
-                        continue;
-                    }
-                    if g.destination.prefix_len() == 0 {
-                        secure_global = true
-                    }
-                    desired.protected.insert(g.destination);
+                if g.kind == Kind::Exit
+                    && (fallback && !o.mandatory || g.excluded.contains(&g.destination))
+                {
+                    continue;
                 }
                 if !live.valid(&g.limit, at) {
                     continue;
@@ -230,10 +279,6 @@ impl Node {
                     .routes
                     .insert(g.destination, local.ip(g.destination.addr().is_ipv6()));
             }
-        }
-        if secure_global {
-            desired.protected.insert("0.0.0.0/0".parse()?);
-            desired.protected.insert("::/0".parse()?);
         }
         let allowed = peers
             .values()
@@ -464,6 +509,8 @@ impl Node {
         end: i64,
         at: Time,
     ) -> Option<()> {
+        #[cfg(all(feature = "lab", debug_assertions))]
+        self.local.observer.outbound.inspect(&packet.bytes);
         let business = Business {
             generation: g.generation.clone(),
             packet: packet.bytes,
@@ -684,6 +731,8 @@ impl Node {
             }
             self.flows.replies.get_mut(&reverse)?.used = at.tick;
         }
+        #[cfg(all(feature = "lab", debug_assertions))]
+        self.local.observer.inbound.inspect(&packet.bytes);
         let sent = self.tun.dev.try_send(&packet.bytes).ok()?;
         if sent != packet.bytes.len() {
             self.stats.queue_drops += 1;
@@ -735,6 +784,8 @@ impl Node {
                     self.stats.rejected_hops += 1;
                     return None;
                 }
+                #[cfg(all(feature = "lab", debug_assertions))]
+                self.local.observer.transit.inspect(&hop.payload);
                 self.send_hop(&next.device, hop, end);
                 self.stats.relayed += 1;
                 return Some(());

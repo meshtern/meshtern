@@ -54,10 +54,17 @@ impl Interface {
                 .build_async()
                 .context("Create the managed TUN interface")?,
         );
+        #[cfg(target_os = "linux")]
+        let applied = Desired {
+            protected: Self::installed_guards(name)?,
+            ..Desired::default()
+        };
+        #[cfg(windows)]
+        let applied = Desired::default();
         Ok(Self {
             dev,
             name: name.into(),
-            applied: Desired::default(),
+            applied,
         })
     }
 
@@ -65,14 +72,21 @@ impl Interface {
         if self.applied == desired {
             return Ok(());
         }
+
+        let protected = self
+            .applied
+            .protected
+            .union(&desired.protected)
+            .copied()
+            .collect();
+        if self.applied.protected != protected {
+            self.protect(&protected)?;
+            self.applied.protected = protected;
+        }
         for &addr in desired.addresses.difference(&self.applied.addresses) {
             self.address(addr, true)?;
         }
         self.applied.addresses.extend(&desired.addresses);
-        for &net in desired.protected.difference(&self.applied.protected) {
-            self.guard(net, true)?;
-        }
-        self.applied.protected.extend(&desired.protected);
         let obsolete = self
             .applied
             .routes
@@ -91,8 +105,8 @@ impl Interface {
             self.route(net, source, true)?;
             self.applied.routes.insert(net, source);
         }
-        for &net in self.applied.protected.difference(&desired.protected) {
-            self.guard(net, false)?;
+        if self.applied.protected != desired.protected {
+            self.protect(&desired.protected)?;
         }
         for &addr in self.applied.addresses.difference(&desired.addresses) {
             self.address(addr, false)?;
@@ -114,6 +128,52 @@ fn run(mut command: Command) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 impl Interface {
+    fn installed_guards(name: &str) -> Result<BTreeSet<IpNet>> {
+        let output = Command::new("nft")
+            .args(["-j", "list", "tables"])
+            .output()
+            .context("Start nft to inspect exit guards")?;
+        ensure!(
+            output.status.success(),
+            "Cannot enumerate network filter tables"
+        );
+        let meta: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let table = format!("meshtern_{name}");
+        if !meta["nftables"]
+            .as_array()
+            .context("Missing nftables list")?
+            .iter()
+            .any(|v| v["table"]["family"] == "inet" && v["table"]["name"] == table)
+        {
+            return Ok(BTreeSet::new());
+        }
+        let output = Command::new("nft")
+            .args(["-j", "list", "table", "inet", &table])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "Cannot inspect managed exit filter"
+        );
+        let meta: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let mut result = BTreeSet::new();
+        for item in meta["nftables"]
+            .as_array()
+            .context("Missing nftables rules")?
+        {
+            if let Some(net) = item["rule"]["comment"]
+                .as_str()
+                .and_then(|v| v.strip_prefix("MeshTern "))
+            {
+                result.insert(net.parse()?);
+            }
+        }
+        ensure!(
+            !result.is_empty(),
+            "Network filter table {table} is already in use"
+        );
+        Ok(result)
+    }
+
     fn ip(&self, ipv6: bool) -> Command {
         let mut cmd = Command::new("ip");
         cmd.arg(match ipv6 {
@@ -189,27 +249,48 @@ impl Interface {
         run(cmd)
     }
 
-    fn guard(&self, net: IpNet, add: bool) -> Result<()> {
-        if add {
-            self.table(net.addr().is_ipv6())?
+    // Replace all affected prefixes in one transaction, independently of the tunnel lifetime.
+    fn protect(&self, ranges: &BTreeSet<IpNet>) -> Result<()> {
+        use std::{io::Write, process::Stdio};
+        let table = format!("meshtern_{}", self.name);
+        let mut batch = String::new();
+        if !self.applied.protected.is_empty() {
+            batch.push_str(&format!("delete table inet {table}\n"));
         }
-        let mut cmd = self.ip(net.addr().is_ipv6());
-        cmd.args([
-            "route",
-            match add {
-                true => "replace",
-                false => "del",
-            },
-            "blackhole",
-            &net.to_string(),
-            "table",
-            "53191",
-            "proto",
-            "186",
-            "metric",
-            "32760",
-        ]);
-        run(cmd)
+        if !ranges.is_empty() {
+            batch.push_str(&format!(
+                r#"table inet {table} {{
+    chain output {{
+        type filter hook output priority filter; policy accept;
+        meta mark {MARK} accept
+        oifname {{ "lo", "{}" }} accept
+"#,
+                self.name
+            ));
+            for net in ranges {
+                let family = match net {
+                    IpNet::V4(_) => "ip",
+                    IpNet::V6(_) => "ip6",
+                };
+                batch.push_str(&format!(
+                    "        {family} daddr {net} drop comment \"MeshTern {net}\"\n"
+                ));
+            }
+            batch.push_str("    }\n}\n");
+        }
+        let mut child = Command::new("nft")
+            .args(["-f", "-"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(batch.as_bytes())?;
+        let result = child.wait_with_output()?;
+        ensure!(
+            result.status.success(),
+            "Cannot apply exit guards: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        );
+        Ok(())
     }
 }
 
@@ -217,14 +298,6 @@ impl Interface {
 impl Drop for Interface {
     fn drop(&mut self) {
         for v6 in [false, true] {
-            if self
-                .applied
-                .protected
-                .iter()
-                .any(|n| n.addr().is_ipv6() == v6)
-            {
-                continue;
-            }
             if !self.applied.routes.keys().any(|n| n.addr().is_ipv6() == v6) {
                 continue;
             }
@@ -273,7 +346,7 @@ impl Interface {
         run(cmd)
     }
 
-    fn guard(&self, _net: IpNet, _add: bool) -> Result<()> {
+    fn protect(&self, _ranges: &BTreeSet<IpNet>) -> Result<()> {
         anyhow::bail!("Managed exit requires a persistent route guard on this platform")
     }
 }

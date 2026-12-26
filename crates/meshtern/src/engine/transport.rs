@@ -57,6 +57,8 @@ pub struct Local {
     pub socket: Arc<Socket>,
     pub layer: UdpSessionLayer<Socket>,
     pub state: State,
+    #[cfg(all(feature = "lab", debug_assertions))]
+    pub observer: super::lab::Observer,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -262,6 +264,8 @@ impl Worker {
             let hop = tokio::select! {
                 queued=self.rx.recv()=>{
                     let q=queued.context("Link removed")?;
+                    #[cfg(all(feature = "lab", debug_assertions))]
+                    self.local.observer.hold(&q).await;
                     let _barrier=self.local.state.read();
                     if q.permit.upgrade().is_none() || Time::sample().tick>=q.until{continue}
                     q.hop
