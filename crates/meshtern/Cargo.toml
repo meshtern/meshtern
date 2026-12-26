@@ -18,7 +18,6 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 data-encoding = "2"
 easytier-core = { path = "../../.local/upstream/easytier-core", default-features = false, features = ["chacha20"], optional = true }
-ed25519-dalek = { version = "2", features = ["pkcs8", "pem"] }
 etherparse = { version = "0.19", optional = true }
 futures = "0.3"
 hmac = "0.12"
