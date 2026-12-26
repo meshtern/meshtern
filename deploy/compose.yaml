@@ -1,0 +1,17 @@
+services:
+  center:
+    build:
+      context: ../out/container
+      dockerfile: ../../deploy/Dockerfile
+    image: meshtern:local
+    volumes:
+      - center:/var/lib/meshtern
+    ports:
+      - "${MESHTERN_LISTEN:-127.0.0.1}:8443:8443"
+      - "${MESHTERN_LISTEN:-127.0.0.1}:8444:8444"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    restart: unless-stopped
+volumes:
+  center:
