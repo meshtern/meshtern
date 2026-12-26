@@ -229,7 +229,17 @@ def direct(exe, nodes, singles, batches, hops):
                 status = sender.local()
                 return status["control_online"] and len([s for s in status["services"] if s["reachable"]]) == nodes + len(subset) and (
                     status["networks"][0]["revision"] >= op["policy_rev"])
-            wait_for(fresh, "authorized at sender", 40)
+            try:
+                wait_for(fresh, "authorized at sender", 40)
+            except TimeoutError:
+                status = sender.local()
+                emit("precondition_timeout", round=n+1, control_online=status["control_online"],
+                     problem=status["error"], expected_rev=op["policy_rev"],
+                     current_rev=[network["revision"] for network in status["networks"]],
+                     heartbeat_ms=[network["confirmation_age_ms"] for network in status["networks"]],
+                     authorized=len(status["services"]), expected=nodes+len(subset),
+                     unreachable=[service["id"] for service in status["services"] if not service["reachable"]])
+                raise
             label = "relay" if relays else "single" if n < singles else "batch"
             run_round(center, sender, subset, [remove(f"revoke-{t.index}") for t in subset], label, n + 1)
         emit("withdrawal_complete", targets=nodes, singles=singles, batches=batches, hops=hops)
