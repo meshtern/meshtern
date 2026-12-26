@@ -103,7 +103,16 @@ def sites(exe):
         center.api("POST", "policy/preview", {"changes": [to("192.168.2.10")]}, expected=[400])
         duplicate = publication("sh", center.net, [c], mapped="10.201.1.0/24")
         center.api("POST", "policy/preview", {"changes": [duplicate]}, expected=[409])
-        emit("sites", case="T42", result="ok", mapped=[address,other], lan=NAS, original=NAS,
+        client.command("ip", "addr", "add", "10.201.1.77/24", "dev", "lan")
+        wait_for(lambda: client.local("diagnose", resource="bj")["status"] == "address_conflict",
+                 "physical interface overlap")
+        with listen(bj.net, WEB, host=NAS):
+            denied(client, address, WEB)
+        check(exchange(client, sh, other) == "192.168.1.4", "unrelated mapping was interrupted")
+        client.command("ip", "addr", "del", "10.201.1.77/24", "dev", "lan")
+        wait_for(lambda: client.ready("bj"), "mapping conflict cleared")
+        check(exchange(client, bj, address) == "192.168.1.2", "mapping not restored")
+        emit("sites", conflict_detected=True, conflict_cleared=True, case="T42", result="ok", mapped=[address,other], lan=NAS, original=NAS,
              nat_sources=["192.168.1.2", "192.168.1.4"], other_host=False, other_service=False)
 
         check(client.local("diagnose", resource="sh")["status"] == "resource_unavailable", "NAS outage")

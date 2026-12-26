@@ -71,6 +71,29 @@ impl Interface {
         })
     }
 
+    pub fn local_subnets(&self) -> Result<Vec<IpNet>> {
+        use getifaddrs::{InterfaceFlags, getifaddrs};
+        let mut ranges = Vec::new();
+        for interface in getifaddrs()? {
+            #[cfg(windows)]
+            let name = &interface.description;
+            #[cfg(target_os = "linux")]
+            let name = &interface.name;
+            if *name == self.name
+                || !interface.flags.contains(InterfaceFlags::UP)
+                || interface.flags.contains(InterfaceFlags::LOOPBACK)
+            {
+                continue;
+            }
+            if let (Some(ip), Some(mask)) =
+                (interface.address.ip_addr(), interface.address.netmask())
+            {
+                ranges.push(IpNet::with_netmask(ip, mask)?.trunc());
+            }
+        }
+        Ok(ranges)
+    }
+
     pub fn apply(&mut self, desired: Desired) -> Result<()> {
         #[cfg(windows)]
         let desired = {

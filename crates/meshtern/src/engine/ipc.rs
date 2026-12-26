@@ -187,6 +187,10 @@ fn diagnostics(
             {
                 continue;
             }
+            if node.conflicts.contains(&g.generation) {
+                summary["status"] = json!("address_conflict");
+                continue;
+            }
             if node.choose(g, at).is_none() {
                 if node.path(g, at).is_some() {
                     summary["status"] = json!("subnet_unavailable");

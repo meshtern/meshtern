@@ -174,6 +174,7 @@ async fn start(
         permits: Default::default(),
         flows: Default::default(),
         forwarding: Default::default(),
+        conflicts: Default::default(),
         reports: Default::default(),
         checked: 0,
         serial: 0,

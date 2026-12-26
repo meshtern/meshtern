@@ -8,7 +8,7 @@ publish = false
 default = ["engine"]
 console = []
 lab = []
-engine = ["dep:easytier-core", "dep:async-trait", "dep:etherparse", "dep:tun-rs", "dep:socket2", "dep:hyper-util", "dep:tower", "dep:futures", "dep:hickory-proto", "dep:windows-service", "dep:windows-sys"]
+engine = ["dep:easytier-core", "dep:async-trait", "dep:etherparse", "dep:tun-rs", "dep:socket2", "dep:hyper-util", "dep:tower", "dep:futures", "dep:hickory-proto", "dep:windows-service", "dep:windows-sys", "dep:getifaddrs"]
 
 [dependencies]
 anyhow = "1"
@@ -24,6 +24,7 @@ data-encoding = "2"
 easytier-core = { path = "../../.local/upstream/easytier-core", default-features = false, features = ["chacha20"], optional = true }
 etherparse = { version = "0.19", optional = true }
 futures = { version = "0.3", optional = true }
+getifaddrs = { version = "0.6", optional = true }
 hickory-proto = { version = "0.25", default-features = false, features = ["std"], optional = true }
 hmac = "0.12"
 ipnet = { version = "2", features = ["serde"] }

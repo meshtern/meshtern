@@ -12,6 +12,7 @@ function description(status: Diagnostic["status"]) {
   switch (status) {
     case "resource_unavailable": return t("路径可用，目标服务未响应", "Path ready, service unreachable");
     case "resource_reachable": return t("已连接到目标服务", "Target service reached");
+    case "address_conflict": return t("与本地网段重叠，请联系管理员更改映射", "Local subnet overlap. Ask your admin to change the mapping.");
     case "not_authorized": return t("未获授权", "Access denied");
     case "path_ready": return t("路径可用，未探测应用端口", "Path ready, application untested");
     case "subnet_unavailable": return t("网关在线，转发网络不可用", "Gateway online, forwarding unavailable");

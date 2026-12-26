@@ -216,6 +216,7 @@ fn plan(shared: &Shared, name: &str) -> Plan {
                 continue;
             }
             if let Some(ip) = service.alias
+                && !node.conflicts.contains(&g.generation)
                 && service.names.iter().any(|s| s == name)
             {
                 plan.local.insert(ip);
@@ -324,11 +325,13 @@ async fn resolve(shared: &Shared, raw: &[u8]) -> Result<Vec<u8>> {
         }
         let state = shared.state.read();
         let at = Time::sample();
+        let node = shared.node.lock();
         let allowed = addresses(&message, &q).filter(|ip| {
             live_views(&state).any(|v| {
                 v.view.outgoing.iter().any(|o| {
                     let g = &o.grant;
                     g.kind == Kind::Subnet
+                        && !node.conflicts.contains(&g.generation)
                         && g.peer.device == server.peer
                         && g.destination.contains(ip)
                         && v.valid(&g.limit, at)

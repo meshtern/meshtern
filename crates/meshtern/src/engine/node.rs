@@ -43,6 +43,7 @@ pub struct Node {
     pub permits: HashMap<String, Arc<()>>,
     pub flows: Flows,
     pub forwarding: HashSet<String>,
+    pub conflicts: HashSet<String>,
     pub reports: HashMap<String, HashMap<String, (bool, i64)>>,
     pub checked: i64,
     pub serial: u64,
@@ -74,6 +75,9 @@ impl Node {
     }
 
     fn ready(&self, g: &Grant, at: Time) -> bool {
+        if self.conflicts.contains(&g.generation) {
+            return false;
+        }
         g.kind == Kind::Device
             || self
                 .reports
@@ -125,6 +129,26 @@ impl Node {
 
     pub fn reconcile(&mut self, nets: &Networks, at: Time) -> Result<()> {
         let mut desired = Desired::default();
+        let mut subnets = live_views(nets)
+            .flat_map(|l| &l.view.outgoing)
+            .map(|o| &o.grant)
+            .filter(|g| g.kind == Kind::Subnet)
+            .peekable();
+        self.conflicts.clear();
+        if self.connected && subnets.peek().is_some() {
+            let connected = self.tun.local_subnets();
+            for grant in subnets {
+                if connected.as_ref().map_or(true, |nets| {
+                    nets.iter()
+                        .any(|&net| crate::mapping::overlaps(net, grant.destination))
+                }) {
+                    self.conflicts.insert(grant.generation.clone());
+                }
+            }
+            self.flows
+                .outgoing
+                .retain(|_, s| !self.conflicts.contains(&s.path.generation));
+        }
         let waiting = nets.by_id.is_empty()
             || nets
                 .by_id
