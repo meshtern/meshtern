@@ -19,7 +19,7 @@ const resources: Service[] = items.map(([name, dns, port, latency], i) => ({
 const active: Active = {
   state: "active", tenant: "a", organization: "星云科技", login: "林晨", owner: "lin", device: "desktop",
   connected: true, control_online: true, auto_connect: true, network_name: "研发网络",
-  exit_control: "choose", selected_exit: null, error: null, services: resources,
+  exit_control: "choose", selected_exit: null, exit_status: "local", managed_unavailable: false, error: null, services: resources,
   networks: [{ id: "network", address: "100.78.4.12", online: true, revision: 2, sequence: 1, confirmation_age_ms: 1000 }],
 };
 

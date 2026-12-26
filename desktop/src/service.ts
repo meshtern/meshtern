@@ -27,6 +27,8 @@ export type Active = {
   control_online: boolean;
   exit_control: "choose" | "locked" | "hidden";
   selected_exit: string | null;
+  managed_unavailable: boolean;
+  exit_status: "local" | "managed" | "selected" | "managed_unavailable" | "fallback" | "blocked";
   error: string | null;
   networks: {
     id: string;

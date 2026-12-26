@@ -29,6 +29,7 @@ function Connection(props: Props) {
     if (!props.account.connected) return t("未连接", "Disconnected");
     if (props.account.error) return t("连接异常", "Service error");
     if (!ready()) return t("等待同步", "Sync pending");
+    if (props.account.managed_unavailable) return t("部分访问受限", "Limited access");
     return t("已连接", "Connected");
   };
   const address = () => props.account.networks[0]?.address;
@@ -79,7 +80,12 @@ function Exit(props: Props) {
   const options = computed(() => Array.from(new Map(exits().filter(item => !item.mandatory)
     .map(entry => [entry.id, { value: entry.id, title: entry.name }])).values()));
   const current = () => exits().find(entry => entry.active && !entry.mandatory);
-  const label = () => current()?.name ?? t("本地网络", "Local network");
+  const selectable = () => options().length > 0 || !!props.account.selected_exit;
+  const label = () => {
+    if (props.account.exit_status === "fallback") return t("已回退到本地", "Local fallback");
+    if (props.account.exit_status === "blocked") return t("出口已阻断", "Exit blocked");
+    return current()?.name ?? t("本地网络", "Local network");
+  };
   return (
     <View class={compact() ? "flex-row justify-between items-center" : "flex-1 border-l border-border pl-6"}>
       <Text class="text-sm text-muted-foreground">{t("互联网出口", "Internet exit")}</Text>
@@ -97,12 +103,12 @@ function Exit(props: Props) {
           class="h-10 max-w-[65%] self-start rounded-(--radius) hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
           popupClass="p-1 bg-background border border-border rounded-(--radius) shadow-md min-w-48"
           itemClass="px-3 h-9 text-foreground text-[15px] hover:bg-accent rounded-(--radius)"
-          value={current()?.id ?? ""}
-          disabled={props.model.busy() || !props.account.control_online || !options().length}
+          value={props.account.selected_exit ?? ""}
+          disabled={props.model.busy() || !props.account.control_online || !selectable()}
           trigger={
             <View class="flex-row gap-2 items-center h-10">
               <Text class={compact() ? "text-foreground text-[15px] font-medium truncate" : "text-foreground text-[18px] font-medium truncate"}>{label()}</Text>
-              <If when={options().length}><Icon name="down" size={17} /></If>
+              <If when={selectable()}><Icon name="down" size={17} /></If>
             </View>
           }
           accessibilityLabel={t("切换出口", "Change exit")}
