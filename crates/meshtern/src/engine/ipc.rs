@@ -123,7 +123,7 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
                 Some(None) => "direct",
                 Some(Some(_)) => "relay",
             };
-            let key = (&g.resource, &g.services);
+            let key = (&g.resource, g.destination, &g.services);
             if services
                 .get(&key)
                 .is_some_and(|s: &Value| s["reachable"] == true)
@@ -135,7 +135,16 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
                 .get(&g.peer.device)
                 .filter(|l| l.available(at))
                 .map(|l| l.latency.load(Ordering::Relaxed));
+            let healthy = view
+                .outgoing
+                .iter()
+                .filter(|candidate| {
+                    candidate.grant.generation == g.generation
+                        && node.choose(&candidate.grant, at).is_some()
+                })
+                .count();
             services.insert(key,json!({"id":g.resource,"name":target.name,"kind":g.kind,
+                "healthy_executors":healthy,
                 "names":target.names,"address":g.destination,"services":g.services,"reachable":choice.is_some(),
                 "path":path,"latency_ms":latency,"active":node.exit_active(live,target),"mandatory":target.mandatory}));
         }
@@ -174,12 +183,20 @@ fn diagnostics(
             {
                 continue;
             }
-            summary["status"] = json!("path_unavailable");
             if node.choose(g, at).is_none() {
+                if node.path(g, at).is_some() {
+                    summary["status"] = json!("subnet_unavailable");
+                }
+                if summary["status"] == "not_authorized" {
+                    summary["status"] = json!("path_unavailable");
+                }
                 continue;
             }
             summary["status"] = json!("path_ready");
-            let addr = g.destination;
+            let addr = target
+                .alias
+                .map(ipnet::IpNet::from)
+                .unwrap_or(g.destination);
             if g.kind == Kind::Exit
                 || !matches!(
                     (addr.addr().is_ipv4(), addr.prefix_len()),

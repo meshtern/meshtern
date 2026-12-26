@@ -52,6 +52,19 @@ pub fn pool(db: &Connection, actor: &Actor, network: &str, p: PoolInput) -> Resu
     {
         return Err(invalid("INVALID_PREFIX"));
     }
+    let mappings = db
+        .prepare_cached(
+            "SELECT json_extract(spec,'$.mapped') FROM resource WHERE tenant=?
+        AND json_extract(spec,'$.kind')!='exit' AND json_extract(spec,'$.mapped') IS NOT NULL",
+        )?
+        .query_map([t], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if mappings
+        .iter()
+        .any(|net| crate::mapping::overlaps(net.parse().unwrap(), p.cidr.into()))
+    {
+        return Err(conflict("MAPPING_CONFLICT"));
+    }
     if let Some(old) = p.expand {
         if !p.cidr.contains(&old) || p.cidr == old {
             return Err(conflict("POOL_CAN_ONLY_EXPAND"));

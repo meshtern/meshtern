@@ -123,7 +123,7 @@ export function Policies() {
   }).filter(row => {
     if (network && row.rule.network !== network) return false;
     if (state && state !== (row.active ? "active" : row.rule.disabled ? "paused" : "outside")) return false;
-    return [row.rule.id, row.source, row.target.name, row.service]
+    return [row.rule.id, row.source, row.target.name, row.rule.host, row.service]
       .join(" ").toLowerCase().includes(query.trim().toLowerCase());
   });
   const expandedId = expanded ?? rows[0]?.rule.id;
@@ -252,6 +252,7 @@ export function Policies() {
               <dt>{t("访问方向", "Direction")}</dt><dd>{t("单向", "One way")}</dd>
               <dt>{t("授权租约", "Lease")}</dt><dd>{seconds % 60 === 0
                 ? seconds / 60 + t(" 分钟", " min") : seconds + t(" 秒", " s")}</dd>
+              {rule.host && <><dt>{t("指定主机", "Host")}</dt><dd>{rule.host}</dd></>}
               {rule.via && <><dt>{t("中继", "Relay")}</dt>
                 <dd>{rule.via.hops.length} {t("跳", "hop(s)")}</dd></>}
             </dl>

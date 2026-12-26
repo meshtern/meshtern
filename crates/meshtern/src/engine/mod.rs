@@ -1,5 +1,8 @@
 pub mod desktop;
+mod dns;
 mod flows;
+#[cfg(target_os = "linux")]
+mod gateway;
 mod ipc;
 mod node;
 mod packet;
@@ -144,7 +147,10 @@ async fn start(
     let tun = routes::Interface::new(name)?;
     let dev = tun.dev.clone();
     let (incoming, mut rx) = mpsc::channel(1024);
+    let (resolver, upstream) = mpsc::channel(128);
     let node = Arc::new(Mutex::new(Node {
+        resolver,
+        requests: Default::default(),
         local: local.clone(),
         tun,
         incoming,
@@ -154,6 +160,9 @@ async fn start(
         meters: Default::default(),
         permits: Default::default(),
         flows: Default::default(),
+        forwarding: Default::default(),
+        reports: Default::default(),
+        checked: 0,
         serial: 0,
         stats: Default::default(),
         preferences: Default::default(),
@@ -166,6 +175,10 @@ async fn start(
         node: node.clone(),
     };
     let mut workers = JoinSet::new();
+    #[cfg(target_os = "linux")]
+    workers.spawn(gateway::monitor(shared.clone(), name.into()));
+    let dns = dns::Server::bind().await?;
+    workers.spawn(dns.serve(shared.clone(), upstream));
     let controller = shared.clone();
     workers.spawn(async move {
         control(controller, profile, grpc, endpoint).await;

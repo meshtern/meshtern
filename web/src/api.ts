@@ -76,6 +76,8 @@ export interface Resource {
   kind: "device" | "subnet" | "dns" | "exit";
   mapped: string | null;
   backend: string | null;
+  alias_host: string | null;
+  dns_priority: number;
   names: string[];
   balance: "primary" | "client_target" | "connection";
   mandatory: boolean;
@@ -90,6 +92,7 @@ export interface Service {
 export interface Rule {
   id: string;
   disabled: boolean;
+  host: string | null;
   network: string;
   resource: string;
   subjects: {
@@ -159,6 +162,7 @@ interface Access {
   network: string;
   resource: string;
   service: Service;
+  destination: string;
 }
 
 export interface Preview {

@@ -25,7 +25,7 @@ export function ReviewDialog({ review, close }: { review: Review; close: () => v
     if (change.action === "put_resource") resources.set(change.resource.id, change.resource.name);
   }
   const visible = result[tab].filter(row =>
-    [devices.get(row.source), row.source, resources.get(row.resource), serviceText(row.service)]
+    [devices.get(row.source), row.source, resources.get(row.resource), row.destination, serviceText(row.service)]
       .join(" ").toLowerCase().includes(query.toLowerCase()));
   const categories = {
     gained: t("新增", "Granted"), lost: t("收回", "Removed"), retained: t("保留", "Retained"),
@@ -56,7 +56,7 @@ export function ReviewDialog({ review, close }: { review: Review; close: () => v
     <div className="records compact">
       {visible.map(row => <article key={JSON.stringify(row)}>
         <div className="grow">{devices.get(row.source) ?? row.source}<small>{networks.get(row.network)}</small></div>
-        <div className="grow">{resources.get(row.resource) ?? row.resource}</div>
+        <div className="grow">{resources.get(row.resource) ?? row.resource}<small>{row.destination}</small></div>
         <span>{serviceText(row.service)}</span>
       </article>)}
       {!visible.length && <Empty title={t("没有符合条件的授权", "No matching grants")} />}

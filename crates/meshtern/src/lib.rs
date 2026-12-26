@@ -9,6 +9,7 @@ pub mod enroll;
 pub mod error;
 pub mod identity;
 pub mod lease;
+mod mapping;
 pub mod network;
 pub mod oidc;
 pub mod policy;

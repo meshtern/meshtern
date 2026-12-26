@@ -34,15 +34,7 @@ impl Flow {
         let Some(range) = range else {
             return Some(self);
         };
-        let dst = match (self.dst, range) {
-            (IpAddr::V4(ip), IpNet::V4(net)) => IpAddr::V4(
-                (u32::from(net.network()) | (u32::from(ip) & u32::from(net.hostmask()))).into(),
-            ),
-            (IpAddr::V6(ip), IpNet::V6(net)) => IpAddr::V6(
-                (u128::from(net.network()) | (u128::from(ip) & u128::from(net.hostmask()))).into(),
-            ),
-            _ => return None,
-        };
+        let dst = crate::mapping::translate(self.dst, range)?;
         Some(Flow { dst, ..self })
     }
 }

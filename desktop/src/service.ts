@@ -56,7 +56,7 @@ export type Diagnostic = {
   queue_drops: number;
   session_count: number;
   links: number;
-  status: "no_target" | "resource_unavailable" | "resource_reachable" | "not_authorized" | "path_ready" | "path_unavailable";
+  status: "no_target" | "resource_unavailable" | "resource_reachable" | "not_authorized" | "path_ready" | "path_unavailable" | "subnet_unavailable";
 };
 
 export type Command =

@@ -32,6 +32,8 @@ pub struct Counters {
 
 pub struct Node {
     pub local: Arc<Local>,
+    pub resolver: mpsc::Sender<super::dns::Forward>,
+    pub requests: HashMap<u64, super::dns::Pending>,
     pub tun: Interface,
     pub incoming: mpsc::Sender<Incoming>,
     pub peers: HashMap<String, Peer>,
@@ -40,6 +42,9 @@ pub struct Node {
     pub meters: HashMap<String, Meter>,
     pub permits: HashMap<String, Arc<()>>,
     pub flows: Flows,
+    pub forwarding: HashSet<String>,
+    pub reports: HashMap<String, HashMap<String, (bool, i64)>>,
+    pub checked: i64,
     pub serial: u64,
     pub stats: Counters,
     pub preferences: ExitPref,
@@ -60,7 +65,28 @@ impl Node {
         self.links.get(device).is_some_and(|l| l.available(at))
     }
 
+    pub(super) fn forwarding(&self, g: &Grant, at: Time) -> bool {
+        g.kind == Kind::Device
+            || at.tick - self.checked < 2400 && self.forwarding.contains(&g.generation)
+    }
+
+    fn ready(&self, g: &Grant, at: Time) -> bool {
+        g.kind == Kind::Device
+            || self
+                .reports
+                .get(&g.generation)
+                .and_then(|reports| reports.get(&g.peer.device))
+                .is_some_and(|&(up, seen)| up && at.tick - seen < 2400)
+    }
+
     pub fn choose(&self, g: &Grant, at: Time) -> Option<Option<String>> {
+        if !self.ready(g, at) {
+            return None;
+        }
+        self.path(g, at)
+    }
+
+    pub fn path(&self, g: &Grant, at: Time) -> Option<Option<String>> {
         if g.path.as_ref().is_none_or(|p| !p.required) && self.healthy(&g.peer.device, at) {
             return Some(None);
         }
@@ -100,6 +126,8 @@ impl Node {
             self.permits.clear();
             self.relay.clear();
             self.peers.clear();
+            self.reports.clear();
+            self.requests.clear();
             self.local.socket.candidates.write().clear();
             self.flows = Flows::default();
             let mut desired = Desired::default();
@@ -109,10 +137,11 @@ impl Node {
         let mut peers = HashMap::<String, Peer>::new();
         let mut permits = HashSet::new();
         let mut desired = Desired::default();
-        if nets
-            .by_id
-            .values()
-            .any(|n| n.current.as_ref().is_none_or(|v| v.suspended))
+        if nets.by_id.is_empty()
+            || nets
+                .by_id
+                .values()
+                .any(|n| n.current.as_ref().is_none_or(|v| v.suspended))
         {
             desired.protected = self.tun.applied.protected.clone();
         }
@@ -126,7 +155,11 @@ impl Node {
             let view = &live.view;
             let local = &view.local;
             desired.addresses.extend([local.ip(false), local.ip(true)]);
-            if view.restrictions.conflict || view.restrictions.force_exit.is_some() {
+            desired.protected.extend(&view.enforced);
+            if view.enforced.iter().any(|n| n.prefix_len() == 0)
+                || view.restrictions.conflict
+                || view.restrictions.force_exit.is_some()
+            {
                 secure_global = true;
             }
             for r in &view.transit {
@@ -146,6 +179,9 @@ impl Node {
                 if !live.valid(&g.limit, at) {
                     continue;
                 }
+                if g.kind != Kind::Device {
+                    permits.insert(g.generation.clone());
+                }
                 if g.path.as_ref().is_none_or(|path| !path.required) {
                     add_peer(&g.peer);
                 }
@@ -158,12 +194,15 @@ impl Node {
                 if !live.valid(&i.grant.limit, at) {
                     continue;
                 }
+                if i.grant.kind == Kind::Dns {
+                    continue;
+                }
                 let v6 = i.grant.destination.addr().is_ipv6();
                 let ip = i.grant.peer.ip(v6);
                 desired.routes.insert(ip.into(), local.ip(v6));
             }
             for o in &view.outgoing {
-                if !self.exit_active(live, o) {
+                if o.grant.kind == Kind::Dns || !self.exit_active(live, o) {
                     continue;
                 }
                 let g = &o.grant;
@@ -211,7 +250,14 @@ impl Node {
         });
         self.peers = peers;
         *self.local.socket.candidates.write() = allowed;
+        self.requests.retain(|_, pending| {
+            !pending.answer.is_closed() && permits.contains(&pending.generation)
+        });
         self.relay.retain(|key, _| permits.contains(key));
+        self.reports.retain(|k, reports| {
+            reports.retain(|_, (_, seen)| at.tick - *seen < 2400);
+            permits.contains(k) && !reports.is_empty()
+        });
         self.permits.retain(|key, _| permits.contains(key));
         for k in permits {
             self.permits.entry(k).or_default();
@@ -299,6 +345,26 @@ impl Node {
             }
         }
         for live in live_views(nets) {
+            for entry in &live.view.incoming {
+                let g = &entry.grant;
+                if g.kind == Kind::Device {
+                    continue;
+                }
+                let Some(end) = live.deadline(&g.limit, at) else {
+                    continue;
+                };
+                let Some(route) = self.path(g, at) else {
+                    continue;
+                };
+                let body = Business {
+                    generation: g.generation.clone(),
+                    reply: true,
+                    forwarding: Some(self.forwarding(g, at)),
+                    ..Default::default()
+                };
+                let permit = self.permits[&g.generation].clone();
+                self.send_business(g, route.as_deref(), body, &permit, end, at);
+            }
             for o in &live.view.outgoing {
                 let g = &o.grant;
                 let Some(path) = &g.path else { continue };
@@ -331,12 +397,12 @@ impl Node {
         let mut priority = 0;
         for live in live_views(nets) {
             let view = &live.view;
-            if flow.src != view.local.ip(flow.dst.is_ipv6()) {
-                continue;
-            }
             for o in &view.outgoing {
                 let g = &o.grant;
-                if !g.destination.contains(&flow.dst) || !self.exit_active(live, o) {
+                if g.kind == Kind::Dns
+                    || !g.destination.contains(&flow.dst)
+                    || !self.exit_active(live, o)
+                {
                     continue;
                 }
                 let rank = match g.kind {
@@ -352,7 +418,7 @@ impl Node {
                     options.clear();
                     priority = rank;
                 }
-                if !covers(g, flow) {
+                if flow.src != view.local.ip(flow.dst.is_ipv6()) || !covers(g, flow) {
                     continue;
                 }
                 let Some(end) =
@@ -367,6 +433,8 @@ impl Node {
                     network: view.local.network.clone(),
                     generation: g.generation.clone(),
                     peer: g.peer.device.clone(),
+                    binding: g.peer.binding,
+                    membership: g.peer.membership.clone(),
                     route,
                 };
                 options.push((live, o, path, end));
@@ -401,22 +469,42 @@ impl Node {
             packet: packet.bytes,
             reply,
             flow: session.id,
+            ..Default::default()
         };
-        if let Some(route) = &session.path.route {
+        self.send_business(
+            g,
+            session.path.route.as_deref(),
+            business,
+            &session.permit,
+            end,
+            at,
+        )
+    }
+
+    pub(super) fn send_business(
+        &mut self,
+        g: &Grant,
+        route: Option<&str>,
+        business: Business,
+        permit: &Arc<()>,
+        end: i64,
+        at: Time,
+    ) -> Option<()> {
+        if let Some(route) = route {
             let path = g.path.as_ref()?;
             let hop = self
                 .relay
                 .get_mut(route)?
                 .seal(route, &business, at.tick)
                 .ok()?;
-            self.queue(&path.adjacent.device, hop, &session.permit, end);
+            self.queue(&path.adjacent.device, hop, permit, end);
             return Some(());
         }
         let hop = Hop {
             payload: business.encode_to_vec(),
             ..Default::default()
         };
-        self.queue(&g.peer.device, hop, &session.permit, end);
+        self.queue(&g.peer.device, hop, permit, end);
         Some(())
     }
 
@@ -455,7 +543,7 @@ impl Node {
                         None => self.healthy(&s.path.peer, at),
                         Some(r) => self.relay.get(r).is_some_and(|e| e.available(at.tick)),
                     };
-                    up.then_some((g, end))
+                    (up && self.ready(g, at)).then_some((g, end))
                 });
             if let Some((g, end)) = existing {
                 s.used = at.tick;
@@ -482,6 +570,35 @@ impl Node {
         body: Business,
         at: Time,
     ) -> Option<()> {
+        if !body.dns.is_empty() {
+            return self.receive_dns(nets, remote, route, body, at);
+        }
+        if let Some(ready) = body.forwarding {
+            if !body.reply || !body.packet.is_empty() {
+                return None;
+            }
+            let valid = live_views(nets).any(|live| {
+                live.view.outgoing.iter().any(|entry| {
+                    let g = &entry.grant;
+                    g.kind != Kind::Device
+                        && g.generation == body.generation
+                        && g.peer.device == remote
+                        && live.valid(&g.limit, at)
+                        && match route {
+                            Some(r) => g.path.as_ref().is_some_and(|p| p.route == r),
+                            None => g.path.as_ref().is_none_or(|p| !p.required),
+                        }
+                })
+            });
+            if !valid {
+                return None;
+            }
+            self.reports
+                .entry(body.generation)
+                .or_default()
+                .insert(remote.to_string(), (ready, at.tick));
+            return Some(());
+        }
         let mut packet = Packet::parse(body.packet)?;
         let f = packet.flow;
         if body.reply {
@@ -525,11 +642,14 @@ impl Node {
                 f,
                 at,
             )?;
+            if !self.forwarding(grant, at) {
+                return None;
+            }
             let mut target = f.mapped(entry.backend)?;
             if grant.kind == Kind::Device {
                 target.dst = live.view.local.ip(f.dst.is_ipv6())
             }
-            if grant.kind == Kind::Dns && f.port != 53 {
+            if grant.kind == Kind::Dns {
                 return None;
             }
             packet.translate(target.src, target.dst)?;
@@ -548,6 +668,8 @@ impl Node {
                     network: live.view.local.network.clone(),
                     generation: body.generation,
                     peer: remote.into(),
+                    membership: grant.peer.membership.clone(),
+                    binding: grant.peer.binding,
                     route: route.map(str::to_owned),
                 };
                 self.flows
@@ -643,7 +765,10 @@ impl Node {
                 Frame::Accept if hop.reverse => e.finish(&hop, at.tick).ok()?,
                 Frame::Sealed => {
                     let business = e.open(&hop, at.tick).ok()?;
-                    if !business.packet.is_empty() {
+                    if !business.packet.is_empty()
+                        || business.forwarding.is_some()
+                        || !business.dns.is_empty()
+                    {
                         if business.generation != g.generation {
                             return None;
                         }

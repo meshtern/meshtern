@@ -2,7 +2,7 @@ use crate::{
     auth::{Actor, Role, label},
     enroll,
     error::{DENIED, MISSING, Result, conflict, invalid},
-    policy::{Access, Compiled, Policy, Resource, Rule, Target},
+    policy::{Access, Compiled, Kind, Policy, Resource, Rule, Target},
     store::{Store, advance, audit, digest, id, now},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -81,11 +81,21 @@ impl Batch {
             match change {
                 Change::PutResource { resource: r } => {
                     actor.ensure_admin()?;
-                    p.check_resource(r)?;
-                    p.resources.insert(r.id.clone(), r.clone());
+                    let mut resource = r.clone();
+                    if matches!(r.kind, Kind::Subnet | Kind::Dns) {
+                        crate::mapping::assign(
+                            db,
+                            &actor.tenant,
+                            &mut resource,
+                            p.resources.values(),
+                        )?;
+                    }
+                    p.check_resource(&resource)?;
                     for rule in p.rules.values().filter(|rule| rule.resource == r.id) {
+                        rule.check_target(&resource)?;
                         p.generations.insert(rule.id.clone(), id());
                     }
+                    p.resources.insert(r.id.clone(), resource);
                 }
                 Change::RemoveResource { resource_id } => {
                     actor.ensure_admin()?;
@@ -101,6 +111,7 @@ impl Batch {
                     let resource = p.resources.get(&rule.resource).ok_or(MISSING)?;
                     rule.check_access(actor, resource)?;
                     rule.validate()?;
+                    rule.check_target(resource)?;
                     db.query_row(
                         "SELECT 1 FROM network WHERE tenant=? AND id=?",
                         params![actor.tenant, rule.network],
@@ -168,6 +179,9 @@ impl Batch {
                     )?;
                 }
                 Change::PutResource { resource: r } => {
+                    let Some(r) = p.resources.get(&r.id) else {
+                        continue;
+                    };
                     db.execute("INSERT INTO resource VALUES(?,?,?,?,?) ON CONFLICT(tenant,id) DO UPDATE SET
                         network=excluded.network,name=excluded.name,spec=excluded.spec",params![t,r.id,r.network,r.name,serde_json::to_string(r)?])?;
                     for rule in p.rules.values().filter(|rule| rule.resource == r.id) {

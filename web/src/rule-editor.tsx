@@ -21,6 +21,8 @@ export function RuleEditor({ existing, close, readOnly }: {
   const t = useText();
   const admin = data.actor.role === "admin";
   const match = existing?.subjects;
+  const [resource, setResource] = useState(existing?.resource ?? "");
+  const destination = data.resources.find(item => item.id === resource);
   const [network, selectNetwork] = useState(existing?.network ?? data.networks[0]?.id);
   const [services, setServices] = useState(() =>
     (existing?.services ?? [{ protocol: "tcp", port: 443, last: null }]).map(item => ({ ...item, key: crypto.randomUUID() })));
@@ -49,7 +51,8 @@ export function RuleEditor({ existing, close, readOnly }: {
     const rule: Rule = {
       id: value(form, "id"),
       network,
-      resource: value(form, "resource"),
+      resource,
+      host: value(form, "host") || null,
       disabled: !form.has("enabled"),
       subjects: {
         all_groups: requiredGroups,
@@ -105,13 +108,17 @@ export function RuleEditor({ existing, close, readOnly }: {
           </label>
         </div>
         <label>{t("目标资源", "Destination")}
-          <select required name="resource" defaultValue={existing?.resource ?? ""}>
+          <select required name="resource" value={resource} onChange={event => setResource(event.target.value)}>
             <option value="" disabled>{t("选择目标资源", "Choose a resource")}</option>
             {data.resources.map(item => <option key={item.id} value={item.id}>
               {item.name} · {data.networks.find(n => n.id === item.network)?.name}
             </option>)}
           </select>
         </label>
+        {destination?.kind === "subnet" && <label>{t("限制到单台主机", "Limit to one LAN host")}
+          <input key={resource} name="host" defaultValue={existing?.resource === resource ? existing.host ?? "" : ""}
+            placeholder={t(`留空允许整个 ${destination.backend}`, `Leave blank for all of ${destination.backend}`)} />
+        </label>}
         <fieldset className="source-group">
           {(admin || readOnly) && <label className="check">
             <input type="checkbox" checked={all} onChange={event => setAll(event.target.checked)} />

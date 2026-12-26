@@ -11,7 +11,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,9 +27,9 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Balance {
-    #[default]
     Primary,
     Connection,
+    #[default]
     ClientTarget,
 }
 
@@ -44,6 +44,9 @@ pub struct Resource {
     pub kind: Kind,
     pub mapped: Option<IpNet>,
     pub backend: Option<IpNet>,
+    pub alias_host: Option<IpAddr>,
+    #[serde(default)]
+    pub dns_priority: u16,
     #[serde(default)]
     pub names: Vec<String>,
     #[serde(default)]
@@ -147,6 +150,7 @@ pub struct Rule {
     pub disabled: bool,
     pub network: String,
     pub resource: String,
+    pub host: Option<IpAddr>,
     pub subjects: Selector,
     pub services: BTreeSet<Service>,
     pub starts: Option<i64>,
@@ -190,6 +194,24 @@ impl Rule {
             if actor.groups.contains(group) {
                 return Err(DENIED);
             }
+        }
+        Ok(())
+    }
+
+    pub fn check_target(&self, r: &Resource) -> Result<()> {
+        if let Some(host) = self.host
+            && (r.kind != Kind::Subnet || !r.backend.is_some_and(|net| net.contains(&host)))
+        {
+            return Err(invalid("HOST_OUTSIDE_SUBNET"));
+        }
+        if r.kind == Kind::Dns
+            && self.services.iter().any(|s| {
+                !matches!(s.protocol, Protocol::Tcp | Protocol::Udp)
+                    || s.port != 53
+                    || s.last.is_some_and(|last| last != 53)
+            })
+        {
+            return Err(invalid("INVALID_DNS_SERVICE"));
         }
         Ok(())
     }
@@ -300,6 +322,8 @@ pub struct Grant {
     pub limit: Limit,
     pub peer: Peer,
     pub path: Option<RelayPath>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub excluded: BTreeSet<IpNet>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,6 +338,9 @@ pub struct Outbound {
     pub grant: Grant,
     pub name: String,
     pub names: Vec<String>,
+    pub alias: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_priority: Option<u16>,
     pub balance: Balance,
     pub mandatory: bool,
 }
@@ -322,6 +349,8 @@ pub struct Outbound {
 pub struct Inbound {
     pub grant: Grant,
     pub backend: Option<IpNet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zones: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,6 +367,8 @@ pub struct Transit {
 pub struct View {
     pub local: Peer,
     pub restrictions: Restrictions,
+    pub enforced: BTreeSet<IpNet>,
+    pub internal: BTreeSet<IpNet>,
     pub outgoing: Vec<Outbound>,
     pub incoming: Vec<Inbound>,
     pub transit: Vec<Transit>,
@@ -363,6 +394,7 @@ pub struct Access {
     pub network: String,
     pub resource: String,
     pub service: Service,
+    pub destination: IpNet,
 }
 
 #[derive(Default)]
@@ -385,6 +417,7 @@ pub struct Policy {
     pub resources: BTreeMap<String, Resource>,
     members: BTreeMap<Target, Member>,
     groups: BTreeMap<String, Group>,
+    reserved: BTreeSet<IpNet>,
 }
 
 impl Policy {
@@ -443,8 +476,17 @@ impl Policy {
             .prepare_cached("SELECT id,spec FROM resource WHERE tenant=?")?
             .query_map([t], |r| Ok((r.get(0)?, json_column(r, 1)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        let reserved = db
+            .prepare_cached("SELECT cidr FROM pool WHERE tenant=?")?
+            .query_map([t], |row| {
+                row.get::<_, String>(0)?
+                    .parse::<IpNet>()
+                    .map_err(|_| rusqlite::Error::InvalidQuery)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
             rev,
+            reserved,
             rules,
             generations,
             resources,
@@ -462,6 +504,20 @@ impl Policy {
             || (r.kind != Kind::Device && r.mapped.is_none())
             || (matches!(r.kind, Kind::Subnet | Kind::Dns) && r.backend.is_none())
             || r.names.iter().any(|name| !valid_domain(name))
+            || r.alias_host.is_some_and(|host| {
+                r.kind != Kind::Subnet || !r.backend.is_some_and(|net| net.contains(&host))
+            })
+            || r.kind == Kind::Dns
+                && (r.names.is_empty()
+                    || !r
+                        .backend
+                        .is_some_and(|net| net.prefix_len() == net.max_prefix_len()))
+            || r.kind == Kind::Subnet
+                && !r.names.is_empty()
+                && r.alias_host.is_none()
+                && r.backend
+                    .is_some_and(|net| net.prefix_len() != net.max_prefix_len())
+            || r.kind != Kind::Exit && r.mandatory
         {
             return Err(invalid("INVALID_RESOURCE"));
         }
@@ -475,7 +531,9 @@ impl Policy {
             }
         }
         if r.mapped.is_some_and(|ip| {
-            ip.addr() != ip.network() || (r.kind == Kind::Device && ip.prefix_len() != 32)
+            ip.addr() != ip.network()
+                || r.kind != Kind::Exit && ip.prefix_len() == 0
+                || r.kind == Kind::Device && ip.prefix_len() != ip.max_prefix_len()
         }) {
             return Err(invalid("INVALID_PREFIX"));
         }
@@ -531,6 +589,8 @@ impl Policy {
                 View {
                     local: m.peer.clone(),
                     restrictions,
+                    internal: BTreeSet::new(),
+                    enforced: BTreeSet::new(),
                     outgoing: Vec::new(),
                     incoming: Vec::new(),
                     transit: Vec::new(),
@@ -573,6 +633,15 @@ impl Policy {
                 if !out.views.contains_key(src) || !rule.matches(d) {
                     continue;
                 }
+                let source = out.views.get_mut(src).unwrap();
+                if let Some(net) = r.mapped {
+                    if r.kind != Kind::Exit {
+                        source.internal.insert(net);
+                    }
+                    if r.mandatory {
+                        source.enforced.insert(net);
+                    }
+                }
                 for executor in &r.executors {
                     if &src.0 == executor {
                         continue;
@@ -588,16 +657,70 @@ impl Policy {
                 }
             }
         }
-        let mut visible: BTreeMap<&str, Vec<(&str, IpNet, &[String])>> = BTreeMap::new();
+        let mut reserved = self.reserved.clone();
+        reserved.extend(
+            self.resources
+                .values()
+                .filter(|r| r.kind != Kind::Exit)
+                .filter_map(|r| r.mapped),
+        );
+        let mut enforced = BTreeMap::<String, BTreeSet<IpNet>>::new();
+        for v in out.views.values() {
+            if !v.enforced.is_empty() {
+                enforced
+                    .entry(v.local.device.clone())
+                    .or_default()
+                    .extend(&v.enforced);
+            }
+        }
+        let mut excluded = BTreeMap::new();
+        for v in out.views.values_mut() {
+            for a in v.outgoing.iter_mut().filter(|a| a.grant.kind == Kind::Exit) {
+                let g = &mut a.grant;
+                g.excluded.extend(
+                    reserved
+                        .iter()
+                        .copied()
+                        .filter(|n| crate::mapping::overlaps(*n, g.destination)),
+                );
+                if let Some(required) = enforced.get(&v.local.device) {
+                    g.excluded.extend(required.iter().copied().filter(|n| {
+                        crate::mapping::overlaps(*n, g.destination)
+                            && (!a.mandatory || n.prefix_len() > g.destination.prefix_len())
+                    }));
+                }
+                if v.restrictions.conflict
+                    || !a.mandatory
+                        && match &v.restrictions.force_exit {
+                            Some(id) => id != &g.resource,
+                            None => v.restrictions.exit != ExitControl::Choose,
+                        }
+                {
+                    g.excluded.insert(g.destination);
+                }
+                excluded.insert(
+                    (v.local.device.clone(), g.generation.clone()),
+                    g.excluded.clone(),
+                );
+            }
+        }
+        for v in out.views.values_mut() {
+            for entry in v.incoming.iter_mut().filter(|i| i.grant.kind == Kind::Exit) {
+                let g = &mut entry.grant;
+                g.excluded = excluded[&(g.peer.device.clone(), g.generation.clone())].clone();
+            }
+        }
+        let mut visible: BTreeMap<&str, Vec<(&str, IpNet, &[String], Kind)>> = BTreeMap::new();
         for v in out.views.values() {
             let ranges = visible.entry(&v.local.device).or_default();
             for a in v.outgoing.iter().filter(|a| a.grant.kind != Kind::Exit) {
                 let g = &a.grant;
-                if ranges.iter().any(|(key, net, names)| {
+                if ranges.iter().any(|(key, net, names, kind)| {
                     *key != g.resource
                         && (net.contains(&g.destination)
                             || g.destination.contains(net)
-                            || a.names.iter().any(|s| names.contains(s)))
+                            || !(*kind == Kind::Dns && g.kind == Kind::Dns)
+                                && a.names.iter().any(|s| names.contains(s)))
                 }) {
                     return Err(conflict("AMBIGUOUS_DESTINATION"));
                 }
@@ -606,7 +729,7 @@ impl Policy {
                 {
                     return Err(conflict("LOCAL_ADDRESS_CONFLICT"));
                 }
-                ranges.push((&g.resource, g.destination, &a.names));
+                ranges.push((&g.resource, g.destination, &a.names, g.kind));
             }
         }
         Ok(out)
@@ -657,7 +780,9 @@ impl Policy {
                     source.binding,
                     &target.membership,
                     target.binding,
-                    &v.hops,
+                    hops.iter()
+                        .map(|p| (&p.membership, p.binding))
+                        .collect::<Vec<_>>(),
                 ))?);
                 for (idx, h) in hops.iter().enumerate() {
                     let key = (h.device.clone(), h.network.clone());
@@ -676,6 +801,13 @@ impl Policy {
                 return Ok(());
             }
         }
+        let range = r
+            .mapped
+            .unwrap_or_else(|| IpNet::from(IpAddr::V4(target.address)));
+        let destination = match rule.host {
+            Some(addr) => IpNet::from(crate::mapping::translate(addr, range).unwrap()),
+            None => range,
+        };
         let grant = |peer: &Peer, from_source: bool| {
             let path = via.as_ref().map(|(route, hops, required)| RelayPath {
                 route: route.clone(),
@@ -689,9 +821,8 @@ impl Policy {
                 generation: self.generations[&rule.id].clone(),
                 resource: r.id.clone(),
                 kind: r.kind,
-                destination: r
-                    .mapped
-                    .unwrap_or_else(|| IpNet::from(std::net::IpAddr::V4(target.address))),
+                destination,
+                excluded: BTreeSet::new(),
                 services: rule.services.clone(),
                 peer: peer.clone(),
                 path,
@@ -702,16 +833,40 @@ impl Policy {
         if r.kind == Kind::Device {
             names.push(format!("{}.{}.mesh", target.device, target.network));
         }
-        out.views.get_mut(src).unwrap().outgoing.push(Outbound {
+        let alias = match r.kind {
+            Kind::Device => Some(destination.addr()),
+            Kind::Subnet => {
+                crate::mapping::translate(r.alias_host.unwrap_or(r.backend.unwrap().addr()), range)
+                    .filter(|addr| destination.contains(addr))
+            }
+            _ => None,
+        };
+        if r.kind == Kind::Subnet && alias.is_none() {
+            names.clear();
+        }
+        let outgoing = out.views.get_mut(src).unwrap();
+        if r.kind == Kind::Device {
+            outgoing.internal.insert(range);
+        }
+        outgoing.outgoing.push(Outbound {
             grant: grant(target, true),
             name: r.name.clone(),
             names,
-            balance: r.balance,
+            alias,
+            dns_priority: (r.kind == Kind::Dns).then_some(r.dns_priority),
+            balance: match r.kind {
+                Kind::Subnet => r.balance,
+                _ => Balance::Primary,
+            },
             mandatory: r.mandatory,
         });
         out.views.get_mut(dst).unwrap().incoming.push(Inbound {
             grant: grant(source, false),
             backend: r.backend,
+            zones: match r.kind {
+                Kind::Dns => r.names.clone(),
+                _ => Vec::new(),
+            },
         });
         for &service in &rule.services {
             let access = Access {
@@ -719,6 +874,7 @@ impl Policy {
                 network: src.1.clone(),
                 resource: r.id.clone(),
                 service,
+                destination,
             };
             out.reasons
                 .entry(access)

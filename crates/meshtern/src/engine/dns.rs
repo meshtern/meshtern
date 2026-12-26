@@ -1,0 +1,540 @@
+use super::{
+    Shared,
+    node::{Node, live_views},
+    transport::Business,
+};
+use crate::{
+    lease::{Networks, Time},
+    mapping,
+    policy::{Grant, Kind, Protocol},
+};
+use anyhow::{Result, ensure};
+use hickory_proto::{
+    op::{Message, MessageType, OpCode, Query, ResponseCode},
+    rr::{
+        DNSClass, RData, Record, RecordType,
+        rdata::{A, AAAA},
+    },
+};
+use std::{
+    collections::BTreeSet,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+    time::timeout,
+};
+
+pub struct Server {
+    udp: Arc<UdpSocket>,
+    tcp: TcpListener,
+}
+
+pub struct Pending {
+    pub generation: String,
+    peer: String,
+    pub answer: oneshot::Sender<Vec<u8>>,
+}
+
+pub struct Forward {
+    generation: String,
+    peer: String,
+    route: Option<String>,
+    id: u64,
+    dns_id: u16,
+    query: Query,
+}
+
+fn query(raw: &[u8]) -> Option<(u16, Query)> {
+    let mut request = Message::from_vec(raw).ok()?;
+    if request.message_type() != MessageType::Query
+        || request.op_code() != OpCode::Query
+        || request.queries().len() != 1
+    {
+        return None;
+    }
+    let q = request.take_queries().pop()?;
+    if q.query_class() != DNSClass::IN
+        || !matches!(q.query_type(), RecordType::A | RecordType::AAAA)
+    {
+        return None;
+    }
+    Some((request.id(), q))
+}
+
+fn zone(name: &str, zones: &[String]) -> Option<usize> {
+    zones
+        .iter()
+        .filter(|s| {
+            name == s.as_str()
+                || name
+                    .strip_suffix(s.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+        .map(String::len)
+        .max()
+}
+
+fn question(q: &Query) -> String {
+    q.name()
+        .to_lowercase()
+        .to_ascii()
+        .trim_end_matches('.')
+        .to_owned()
+}
+
+fn reply(
+    id: u16,
+    q: &Query,
+    code: ResponseCode,
+    ips: impl IntoIterator<Item = IpAddr>,
+) -> Result<Vec<u8>> {
+    let mut response = Message::new();
+    response
+        .set_id(id)
+        .set_message_type(MessageType::Response)
+        .set_recursion_desired(true)
+        .set_recursion_available(true)
+        .set_response_code(code)
+        .add_query(q.clone());
+    for ip in ips.into_iter().take(8) {
+        let data = match (ip, q.query_type()) {
+            (IpAddr::V4(v), RecordType::A) => RData::A(A(v)),
+            (IpAddr::V6(v), RecordType::AAAA) => RData::AAAA(AAAA(v)),
+            _ => continue,
+        };
+        response.add_answer(Record::from_rdata(q.name().clone(), 0, data));
+    }
+    Ok(response.to_vec()?)
+}
+
+fn addresses<'a>(answer: &'a Message, q: &'a Query) -> impl Iterator<Item = IpAddr> + 'a {
+    answer
+        .answers()
+        .iter()
+        .filter(move |r| r.name() == q.name() && r.dns_class() == DNSClass::IN)
+        .filter_map(move |r| match (r.data(), q.query_type()) {
+            (RData::A(v), RecordType::A) => Some(IpAddr::V4(v.0)),
+            (RData::AAAA(v), RecordType::AAAA) => Some(IpAddr::V6(v.0)),
+            _ => None,
+        })
+}
+
+fn authenticated(g: &Grant, peer: &str, generation: &str, route: Option<&str>) -> bool {
+    g.kind == Kind::Dns
+        && g.generation == generation
+        && g.peer.device == peer
+        && match route {
+            Some(r) => g.path.as_ref().is_some_and(|p| p.route == r),
+            None => g.path.as_ref().is_none_or(|p| !p.required),
+        }
+}
+
+impl Node {
+    pub(super) fn receive_dns(
+        &mut self,
+        nets: &Networks,
+        remote: &str,
+        route: Option<&str>,
+        body: Business,
+        at: Time,
+    ) -> Option<()> {
+        if body.reply {
+            let pending = self.requests.get(&body.flow)?;
+            if pending.peer != remote || pending.generation != body.generation {
+                return None;
+            }
+            let valid = live_views(nets).any(|live| {
+                live.view.outgoing.iter().any(|a| {
+                    authenticated(&a.grant, remote, &body.generation, route)
+                        && live.valid(&a.grant.limit, at)
+                })
+            });
+            if !valid {
+                return None;
+            }
+            return self.requests.remove(&body.flow)?.answer.send(body.dns).ok();
+        }
+        let (dns_id, query) = query(&body.dns)?;
+        let name = question(&query);
+        let authorized = live_views(nets).any(|l| {
+            l.view.incoming.iter().any(|entry| {
+                let g = &entry.grant;
+                authenticated(g, remote, &body.generation, route)
+                    && l.valid(&g.limit, at)
+                    && zone(&name, &entry.zones).is_some()
+                    && self.forwarding(g, at)
+            })
+        });
+        if !authorized {
+            return None;
+        }
+        self.resolver
+            .try_send(Forward {
+                generation: body.generation,
+                peer: remote.to_string(),
+                route: route.map(str::to_owned),
+                id: body.flow,
+                dns_id,
+                query,
+            })
+            .ok()
+    }
+}
+
+struct Resolver {
+    priority: u16,
+    resource: String,
+    generation: String,
+    peer: String,
+}
+
+#[derive(Default)]
+struct Plan {
+    local: BTreeSet<IpAddr>,
+    servers: Vec<Resolver>,
+}
+
+fn plan(shared: &Shared, name: &str) -> Plan {
+    let mut plan = Plan::default();
+    let state = shared.state.read();
+    let node = shared.node.lock();
+    if !node.connected {
+        return plan;
+    }
+    let at = Time::sample();
+    let mut specific = 0;
+    for live in live_views(&state) {
+        for service in &live.view.outgoing {
+            let g = &service.grant;
+            if !live.valid(&g.limit, at) {
+                continue;
+            }
+            if let Some(ip) = service.alias
+                && service.names.iter().any(|s| s == name)
+            {
+                plan.local.insert(ip);
+            }
+            let Some(priority) = service.dns_priority else {
+                continue;
+            };
+            let Some(length) = zone(name, &service.names) else {
+                continue;
+            };
+            if length > specific {
+                specific = length;
+                plan.servers.clear();
+            }
+            if length == specific && node.choose(g, at).is_some() {
+                plan.servers.push(Resolver {
+                    priority,
+                    resource: g.resource.clone(),
+                    generation: g.generation.clone(),
+                    peer: g.peer.device.clone(),
+                });
+            }
+        }
+    }
+    plan.servers
+        .sort_by(|a, b| (a.priority, &a.resource).cmp(&(b.priority, &b.resource)));
+    plan
+}
+
+fn send_query(
+    shared: &Shared,
+    server: &Resolver,
+    raw: &[u8],
+) -> Option<oneshot::Receiver<Vec<u8>>> {
+    let nets = shared.state.read();
+    let mut node = shared.node.lock();
+    let at = Time::sample();
+    let (grant, until) = live_views(&nets).find_map(|l| {
+        let g = &l
+            .view
+            .outgoing
+            .iter()
+            .find(|o| {
+                o.grant.generation == server.generation && o.grant.peer.device == server.peer
+            })?
+            .grant;
+        Some((g, l.deadline(&g.limit, at)?))
+    })?;
+    let route = node.choose(grant, at)?;
+    let permit = node.permits.get(&grant.generation)?.clone();
+    let (answer, rx) = oneshot::channel();
+    let id = rand::random();
+    let body = Business {
+        generation: grant.generation.clone(),
+        dns: raw.into(),
+        flow: id,
+        ..Default::default()
+    };
+    node.send_business(grant, route.as_deref(), body, &permit, until, at)?;
+    node.requests.insert(
+        id,
+        Pending {
+            generation: grant.generation.clone(),
+            peer: server.peer.clone(),
+            answer,
+        },
+    );
+    Some(rx)
+}
+
+async fn resolve(shared: &Shared, raw: &[u8]) -> Result<Vec<u8>> {
+    let Some((id, q)) = query(raw) else {
+        let input = Message::from_vec(raw)?;
+        return Ok(Message::new()
+            .set_id(input.id())
+            .set_message_type(MessageType::Response)
+            .set_response_code(ResponseCode::Refused)
+            .to_vec()?);
+    };
+    let name = question(&q);
+    let plan = plan(shared, &name);
+    if !plan.local.is_empty() {
+        return reply(id, &q, ResponseCode::NoError, plan.local);
+    }
+    if plan.servers.is_empty() {
+        return reply(id, &q, ResponseCode::NXDomain, []);
+    }
+    let request = Message::new().set_id(id).add_query(q.clone()).to_vec()?;
+    for server in plan.servers {
+        let Some(answer) = send_query(shared, &server, &request) else {
+            continue;
+        };
+        let Ok(Ok(data)) = timeout(Duration::from_millis(1700), answer).await else {
+            continue;
+        };
+        let message = Message::from_vec(&data)?;
+        if message.id() != id
+            || message.message_type() != MessageType::Response
+            || message.query() != Some(&q)
+        {
+            continue;
+        }
+        let rc = message.response_code();
+        if !matches!(rc, ResponseCode::NoError | ResponseCode::NXDomain) {
+            continue;
+        }
+        let state = shared.state.read();
+        let at = Time::sample();
+        let allowed = addresses(&message, &q).filter(|ip| {
+            live_views(&state).any(|v| {
+                v.view.outgoing.iter().any(|o| {
+                    let g = &o.grant;
+                    g.kind == Kind::Subnet
+                        && g.peer.device == server.peer
+                        && g.destination.contains(ip)
+                        && v.valid(&g.limit, at)
+                })
+            })
+        });
+        return reply(id, &q, rc, allowed);
+    }
+    reply(id, &q, ResponseCode::ServFail, [])
+}
+
+async fn read_frame(socket: &mut TcpStream) -> Result<Vec<u8>> {
+    let size = socket.read_u16().await?;
+    let mut bytes = vec![0; usize::from(size)];
+    socket.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+
+async fn write_frame(socket: &mut TcpStream, raw: &[u8]) -> Result<()> {
+    socket.write_u16(raw.len().try_into()?).await?;
+    socket.write_all(raw).await?;
+    Ok(())
+}
+
+async fn lookup(address: SocketAddr, q: &Query, tcp: bool) -> Result<Message> {
+    let id = rand::random();
+    let bytes = Message::new()
+        .set_id(id)
+        .set_recursion_desired(true)
+        .add_query(q.clone())
+        .to_vec()?;
+    let data = match tcp {
+        true => {
+            let mut socket = TcpStream::connect(address).await?;
+            write_frame(&mut socket, &bytes).await?;
+            read_frame(&mut socket).await?
+        }
+        false => {
+            let bind = match address.is_ipv4() {
+                true => "0.0.0.0:0",
+                false => "[::]:0",
+            };
+            let socket = UdpSocket::bind(bind).await?;
+            socket.connect(address).await?;
+            socket.send(&bytes).await?;
+            let mut data = vec![0; 4096];
+            let n = socket.recv(&mut data).await?;
+            data.truncate(n);
+            data
+        }
+    };
+    let response = Message::from_vec(&data)?;
+    ensure!(
+        response.message_type() == MessageType::Response
+            && response.id() == id
+            && response.queries() == std::slice::from_ref(q)
+            && !response.truncated(),
+        "Mismatched DNS response"
+    );
+    Ok(response)
+}
+
+async fn forward(shared: Shared, request: Forward) -> Option<()> {
+    let (upstream, udp, tcp) = {
+        let nets = shared.state.read();
+        let at = Time::sample();
+        live_views(&nets).find_map(|live| {
+            let entry = live.view.incoming.iter().find(|i| {
+                authenticated(
+                    &i.grant,
+                    &request.peer,
+                    &request.generation,
+                    request.route.as_deref(),
+                ) && live.valid(&i.grant.limit, at)
+            })?;
+            let permits = |protocol| {
+                entry
+                    .grant
+                    .services
+                    .iter()
+                    .any(|s| s.includes(protocol, 53))
+            };
+            Some((
+                SocketAddr::new(entry.backend?.addr(), 53),
+                permits(Protocol::Udp),
+                permits(Protocol::Tcp),
+            ))
+        })?
+    };
+    let mut result = None;
+    for over_tcp in [false, true] {
+        if over_tcp && !tcp || !over_tcp && !udp {
+            continue;
+        }
+        if let Ok(Ok(response)) = timeout(
+            Duration::from_millis(650),
+            lookup(upstream, &request.query, over_tcp),
+        )
+        .await
+        {
+            result = Some(response);
+            break;
+        }
+    }
+    let state = shared.state.read();
+    let at = Time::sample();
+    let (live, grant, until) = live_views(&state).find_map(|live| {
+        let g = &live
+            .view
+            .incoming
+            .iter()
+            .find(|i| {
+                authenticated(
+                    &i.grant,
+                    &request.peer,
+                    &request.generation,
+                    request.route.as_deref(),
+                )
+            })?
+            .grant;
+        Some((live, g, live.deadline(&g.limit, at)?))
+    })?;
+    let mut allowed = BTreeSet::new();
+    let mut code = ResponseCode::ServFail;
+    if let Some(answer) = result {
+        code = answer.response_code();
+        for raw in addresses(&answer, &request.query) {
+            for entry in &live.view.incoming {
+                let g = &entry.grant;
+                if g.kind != Kind::Subnet
+                    || g.peer.membership != grant.peer.membership
+                    || !live.valid(&g.limit, at)
+                {
+                    continue;
+                }
+                let backend = entry.backend?;
+                if !backend.contains(&raw) {
+                    continue;
+                }
+                let ip = mapping::translate(raw, g.destination)?;
+                if mapping::translate(ip, backend) == Some(raw) {
+                    allowed.insert(ip);
+                }
+            }
+        }
+    }
+    let bytes = reply(request.dns_id, &request.query, code, allowed).ok()?;
+    let body = Business {
+        generation: grant.generation.clone(),
+        dns: bytes,
+        reply: true,
+        flow: request.id,
+        ..Default::default()
+    };
+    let mut node = shared.node.lock();
+    let permit = node.permits.get(&grant.generation)?.clone();
+    node.send_business(grant, request.route.as_deref(), body, &permit, until, at)
+}
+
+impl Server {
+    pub async fn bind() -> Result<Self> {
+        let address = std::env::var("MESHTERN_DNS")
+            .unwrap_or_else(|_| "127.77.0.53:53".into())
+            .parse::<SocketAddr>()?;
+        ensure!(
+            address.ip().is_loopback() && address.port() != 0,
+            "DNS requires a loopback address and port"
+        );
+        let udp = Arc::new(UdpSocket::bind(address).await?);
+        let tcp = TcpListener::bind(address).await?;
+        Ok(Self { udp, tcp })
+    }
+
+    pub async fn serve(self, shared: Shared, mut upstream: mpsc::Receiver<Forward>) -> Result<()> {
+        let mut jobs = JoinSet::new();
+        let mut buf = [0; 4096];
+        loop {
+            tokio::select! {
+                result=self.udp.recv_from(&mut buf), if jobs.len()<128 => {
+                    let (n,addr)=result?;
+                    let socket=self.udp.clone();
+                    let raw=buf[..n].to_vec();
+                    let state=shared.clone();
+                    jobs.spawn(async move {
+                        if let Ok(answer)=resolve(&state,&raw).await {
+                            let _=socket.send_to(&answer,addr).await;
+                        }
+                    });
+                }
+                result=self.tcp.accept(), if jobs.len()<128 => {
+                    let (mut socket,_)=result?;
+                    let state=shared.clone();
+                    jobs.spawn(async move {
+                        let _=timeout(Duration::from_secs(8),async move {
+                            let input=read_frame(&mut socket).await?;
+                            let raw=resolve(&state,&input).await?;
+                            write_frame(&mut socket,&raw).await
+                        }).await;
+                    });
+                }
+                Some(request)=upstream.recv(), if jobs.len()<128 =>{
+                    let state=shared.clone();
+                    jobs.spawn(async move {forward(state,request).await;});
+                }
+                Some(done)=jobs.join_next(), if !jobs.is_empty()=>{done?;}
+            }
+        }
+    }
+}

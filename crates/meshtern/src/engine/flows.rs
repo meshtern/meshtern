@@ -11,6 +11,7 @@ use std::{
 
 pub fn covers(g: &Grant, flow: Flow) -> bool {
     g.destination.contains(&flow.dst)
+        && !g.excluded.iter().any(|n| n.contains(&flow.dst))
         && g.services
             .iter()
             .any(|s| s.includes(flow.protocol, flow.port))
@@ -24,6 +25,9 @@ pub fn service_deadline<'a>(
     at: Time,
 ) -> Option<i64> {
     // A broader or duplicate grant cannot downgrade the deadline of a stricter service.
+    if !covers(grant, f) {
+        return None;
+    }
     let mut deadline = live.deadline(&grant.limit, at)?;
     for g in grants.filter(|g| {
         g.resource == grant.resource && g.peer.device == grant.peer.device && covers(g, f)
@@ -41,6 +45,8 @@ pub struct Path {
     pub network: String,
     pub generation: String,
     pub peer: String,
+    pub membership: String,
+    pub binding: u64,
     pub route: Option<String>,
 }
 
@@ -48,6 +54,8 @@ impl Path {
     pub fn matches(&self, g: &Grant) -> bool {
         g.generation == self.generation
             && g.peer.device == self.peer
+            && g.peer.membership == self.membership
+            && g.peer.binding == self.binding
             && match &self.route {
                 Some(route) => g.path.as_ref().is_some_and(|p| p.route == *route),
                 None => g.path.as_ref().is_none_or(|p| !p.required),

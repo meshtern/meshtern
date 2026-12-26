@@ -69,6 +69,10 @@ pub struct Business {
     pub reply: bool,
     #[prost(fixed64, tag = "4")]
     pub flow: u64,
+    #[prost(bool, optional, tag = "5")]
+    pub forwarding: Option<bool>,
+    #[prost(bytes = "vec", tag = "6")]
+    pub dns: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Message)]

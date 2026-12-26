@@ -30,8 +30,10 @@ function ResourceEditor({ item, close }: { item?: Resource; close: () => void })
       name: value(form, "name"),
       executors: kind === "device" ? [value(form, "device")] : executors,
       mapped: value(form, "mapped") || null, backend: value(form, "backend") || null,
-      names: list(form, "names"),
-      balance: gateway ? value(form, "mode") as Resource["balance"] : "primary",
+      names: list(form, "names").map(name => name.toLowerCase()),
+      alias_host: value(form, "alias_host") || null,
+      dns_priority: Number(form.get("priority")),
+      balance: kind === "subnet" ? value(form, "mode") as Resource["balance"] : "primary",
       mandatory: form.has("mandatory"),
     };
     await preview([{ action: "put_resource", resource }], t("预览资源变更", "Preview resource changes"));
@@ -65,21 +67,27 @@ function ResourceEditor({ item, close }: { item?: Resource; close: () => void })
         <label>{kind === "dns" ? t("解析器地址", "Resolver address") : t("实际网段", "LAN prefix")}
           <input required name="backend" defaultValue={item?.backend ?? ""} placeholder={kind === "dns" ? "192.168.1.53/32" : "192.168.1.0/24"} />
         </label>
-        <label>{t("网关选择", "Gateway selection")}
+        {kind === "subnet" && <label>{t("网关选择", "Gateway selection")}
           <select name="mode" defaultValue={item?.balance ?? "client_target"}>
             <option value="client_target">{t("按客户端与目标", "Client and destination")}</option>
             <option value="primary">{t("主备", "Active / standby")}</option>
             <option value="connection">{t("按连接", "Per connection")}</option>
           </select>
-        </label>
+        </label>}
       </>}
       <label>{kind === "exit" ? t("目标网段", "Destination prefix") : t("映射网段", "Mapped prefix")}
         <input name="mapped" key={kind} defaultValue={kind === item?.kind ? item.mapped ?? "" : ""}
-          required={kind !== "device"} placeholder={kind === "exit" ? "0.0.0.0/0"
-            : kind === "device" ? t("默认使用虚拟地址", "Device address by default") : "10.201.1.0/24"} />
+          required={kind === "exit"} placeholder={kind === "exit" ? "0.0.0.0/0"
+            : kind === "device" ? t("默认使用虚拟地址", "Device address by default") : t("留空自动分配", "Automatic if left blank")} />
       </label>
       {kind !== "exit" && <label>{kind === "dns" ? t("分流域", "Split DNS zones") : t("内部名称", "Aliases")}
-        <input name="names" defaultValue={item?.names.join(", ")} placeholder={kind === "dns" ? "corp.example" : "nas.bj.mesh"} />
+        <input name="names" key={kind} required={kind === "dns"} defaultValue={kind === item?.kind ? item.names.join(", ") : ""} placeholder={kind === "dns" ? "corp.example" : "nas.bj.mesh"} />
+      </label>}
+      {kind === "dns" && <label>{t("优先级（小值优先）", "Priority (lowest first)")}
+        <input type="number" name="priority" min="0" max="65535" defaultValue={item?.dns_priority ?? 0} />
+      </label>}
+      {kind === "subnet" && <label>{t("别名对应的内网地址", "LAN address for aliases")}
+        <input name="alias_host" defaultValue={item?.alias_host ?? ""} placeholder="192.168.1.10" />
       </label>}
       {kind === "exit" && <label className="check">
         <input type="checkbox" name="mandatory" defaultChecked={item?.mandatory} />

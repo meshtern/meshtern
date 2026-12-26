@@ -2328,6 +2328,7 @@ dependencies = [
  "easytier-core",
  "etherparse",
  "futures",
+ "hickory-proto",
  "hmac 0.12.1",
  "hyper-util",
  "ipnet",

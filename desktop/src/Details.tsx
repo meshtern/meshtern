@@ -14,6 +14,7 @@ function description(status: Diagnostic["status"]) {
     case "resource_reachable": return t("已连接到目标服务", "Target service reached");
     case "not_authorized": return t("未获授权", "Access denied");
     case "path_ready": return t("路径可用，未探测应用端口", "Path ready, application untested");
+    case "subnet_unavailable": return t("网关在线，转发网络不可用", "Gateway online, forwarding unavailable");
     case "path_unavailable": return t("已获授权，暂无可用路径", "Authorized, no available path");
     case "no_target": return t("未选择资源", "No resource selected");
   }
