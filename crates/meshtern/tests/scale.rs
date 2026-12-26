@@ -1,0 +1,273 @@
+//! Live single-tenant control-plane lab. Run explicitly with --ignored --nocapture.
+mod common;
+#[path = "common/rpc.rs"]
+mod rpc;
+
+use anyhow::{Result, bail, ensure};
+use common::Lab;
+use meshtern::{
+    changes::{self, Batch, Mutation},
+    client::{self, Profile, State},
+    lease::Time,
+    policy::Policy,
+    store::{id, now},
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{task::JoinHandle, time::sleep};
+
+struct Subscriber {
+    profile: Arc<Profile>,
+    state: State,
+    task: JoinHandle<Result<()>>,
+}
+
+fn connect(profile: Arc<Profile>, state: State) -> Subscriber {
+    let p = profile.clone();
+    let s = state.clone();
+    let task = tokio::spawn(async move { client::sync(&p, &s, |_| Ok(())).await });
+    Subscriber {
+        profile,
+        state,
+        task,
+    }
+}
+
+async fn ready(clients: &[Subscriber], session: u64, network: &str) -> Result<u128> {
+    let start = Instant::now();
+    loop {
+        let at = Time::sample();
+        let mut count = 0;
+        for c in clients {
+            ensure!(!c.task.is_finished(), "Stream ended during connection");
+            let s = c.state.read();
+            if s.session >= session
+                && s.by_id
+                    .get(network)
+                    .and_then(|n| n.current.as_ref())
+                    .is_some_and(|v| v.online(at))
+            {
+                count += 1
+            }
+        }
+        if count == clients.len() {
+            return Ok(start.elapsed().as_millis());
+        }
+        if start.elapsed() > Duration::from_secs(90) {
+            bail!("Ready timeout: {count} online")
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn metrics() -> Result<Value> {
+    let stat = fs::read_to_string("/proc/self/stat")?;
+    let cols: Vec<_> = stat.split_whitespace().collect();
+    let writes = fs::read_to_string("/proc/self/io")?
+        .lines()
+        .find_map(|l| l.strip_prefix("write_bytes: ")?.parse::<u64>().ok());
+    Ok(
+        json!({"cpu_ticks":cols[13].parse::<u64>()?+cols[14].parse::<u64>()?,"rss_pages":cols[23].parse::<u64>()?,"write_bytes":writes}),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn metrics() -> Result<Value> {
+    Ok(Value::Null)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "Runs a wall-clock mTLS control load with live renewals"]
+async fn steady_sessions() -> Result<()> {
+    let count: usize = std::env::var("MESHTERN_NODES")
+        .unwrap_or("1000".into())
+        .parse()?;
+    let duration: u64 = std::env::var("MESHTERN_SECONDS")
+        .unwrap_or("1800".into())
+        .parse()?;
+    ensure!(count >= 10);
+    let lab = Lab::new("100.72.0.0/16")?;
+    let remote = lab.start().await?;
+    let key = lab.key(count as u32, "setup")?;
+    let network = &lab.network;
+    let profiles = (0..count)
+        .map(|idx| {
+            lab.profile(&remote, &key, &format!("client-{idx}"))
+                .map(Arc::new)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let device = |idx: usize| profiles[idx].registration.device.as_ref().unwrap();
+    let mut actions = Vec::new();
+    for i in 0..5 {
+        let name = format!("peer-{i}");
+        actions.push(json!({"action":"put_resource","resource":{"id":name,"name":name,"network":network,"executors":[device(i)]}}));
+        actions.push(
+            json!({"action":"put_rule","rule":{"id":name,"network":network,"resource":name,
+            "subjects":{"devices":[device(5)]},"services":[{"protocol":"tcp","port":18443}]}}),
+        );
+    }
+    let submit = |changes: Vec<Value>| -> Result<_> {
+        let b: Batch = serde_json::from_value(json!({"changes":changes}))?;
+        let started = Instant::now();
+        let preview = lab.store.read(|db| changes::preview(db, &lab.admin, &b))?;
+        let op = changes::submit(
+            &lab.store,
+            &lab.admin,
+            &id(),
+            Mutation::Policy(b, preview.base_policy_rev),
+            now(),
+        )?;
+        let compiled = lab
+            .store
+            .read(|db| Policy::load(db, &lab.admin.tenant)?.compile(now()))?;
+        let start = Instant::now();
+        let views = lab
+            .store
+            .read(|db| Policy::load(db, &lab.admin.tenant)?.compile(now()))?;
+        let micros = start.elapsed().as_micros();
+        let bytes = views
+            .views
+            .values()
+            .map(|v| serde_json::to_vec(v).unwrap().len())
+            .sum::<usize>();
+        println!(
+            "{}",
+            json!({"event":"compile","usec":micros,"all_view_bytes":bytes,"executors":op.required_executors,
+            "txn_and_preview_ms":started.elapsed().as_millis(),"subjects":compiled.reasons.len()})
+        );
+        Ok(compiled)
+    };
+    let sparse = submit(actions)?;
+    ensure!(
+        sparse.views[&(device(5).clone(), network.clone())]
+            .outgoing
+            .len()
+            == 5
+    );
+    ensure!(
+        sparse.views[&(device(6).clone(), network.clone())]
+            .outgoing
+            .is_empty()
+    );
+    drop(sparse);
+    let mut clients = Vec::new();
+    for p in &profiles {
+        clients.push(connect(p.clone(), State::default()));
+        if clients.len() % 20 == 0 {
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let elapsed = ready(&clients, 1, network).await?;
+    let start = Instant::now();
+    let mut next = 0;
+    let mut failures = 0;
+    let mut minimum = count;
+    let mut stale = 0;
+    let mut missed = 0;
+    println!(
+        "{}",
+        json!({"event":"ready","count":count,"ready_tail_ms":elapsed,"time_ms":now()})
+    );
+    loop {
+        let mut active = 0;
+        let mut probes = 0;
+        let mut confirmations = 0;
+        let mut views = 0;
+        let mut expired = 0;
+        let at = Time::sample();
+        for c in &clients {
+            let state = c.state.read();
+            let n = &state.by_id[network];
+            let live = n.current.as_ref().unwrap();
+            if live.online(at) && !c.task.is_finished() {
+                active += 1;
+            }
+            if at.wall - live.issued >= 300_000 {
+                expired += 1;
+            }
+            probes += n.probes;
+            confirmations += n.confirmations;
+            views += n.last_seq;
+        }
+        minimum = minimum.min(active);
+        if active < count && failures == 0 {
+            let state = clients[0].state.read();
+            let live = state.by_id[network].current.as_ref().unwrap();
+            println!(
+                "{}",
+                json!({"event":"gap","tick_delta":at.tick-live.received.tick,"wall_delta":at.wall-live.received.wall,
+                "confirmed_age":live.last_confirmed.map(|v|at.tick-v),"suspended":live.suspended,
+                "disconnected":live.disconnected,"stopped":clients[0].task.is_finished()})
+            );
+        }
+        failures += count - active;
+        stale += expired;
+        let elapsed = start.elapsed().as_secs();
+        if elapsed >= next || elapsed >= duration {
+            println!(
+                "{}",
+                json!({"event":"sample","elapsed_s":elapsed,"active":active,"probes":probes,
+                "confirmations":confirmations,"snapshots":views,"expired":expired,"process":metrics()?})
+            );
+            next += 10;
+        }
+        if elapsed >= duration {
+            for c in &clients {
+                let state = c.state.read();
+                let n = &state.by_id[network];
+                missed += n.probes - n.confirmations - n.probe_times.len() as u64;
+            }
+            break;
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    let reconnect = count.min(100);
+    for c in clients.iter_mut().take(reconnect) {
+        c.task.abort();
+    }
+    for c in clients.iter_mut().take(reconnect) {
+        let _ = (&mut c.task).await;
+        c.state.write().disconnect(Time::sample());
+        *c = connect(c.profile.clone(), c.state.clone());
+    }
+    let resume = ready(&clients[..reconnect], 2, network).await?;
+    let dense = submit(vec![
+        json!({"action":"put_rule","rule":{"id":"peer-0","network":network,"resource":"peer-0",
+        "subjects":{},"services":[{"protocol":"tcp","port":18443}]}}),
+    ])?;
+    let fanout = Instant::now();
+    loop {
+        let done = clients.iter().all(|c| {
+            let state = c.state.read();
+            let v = &state.by_id[network].current.as_ref().unwrap().view;
+            v == &dense.views[&(v.local.device.clone(), network.clone())]
+        });
+        if done {
+            break;
+        }
+        ensure!(
+            fanout.elapsed() < Duration::from_secs(45),
+            "Dense view timeout"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    println!(
+        "{}",
+        json!({"event":"result","duration_s":duration,"min_online":minimum,"unavailable_observations":failures,
+        "expired_snapshot_observations":stale,"unanswered":missed,"reconnected":reconnect,
+        "resume_ms":resume,"fanout_ms":fanout.elapsed().as_millis(),"end_ms":now()})
+    );
+    for c in clients {
+        c.task.abort();
+    }
+    ensure!(
+        failures == 0 && stale == 0 && missed == 0,
+        "Control stability counterexample"
+    );
+    Ok(())
+}

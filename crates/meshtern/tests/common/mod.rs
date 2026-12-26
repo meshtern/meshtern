@@ -13,7 +13,7 @@ pub struct Lab {
     pub ca: Issuer,
     pub admin: Actor,
     pub network: String,
-    _dir: TempDir,
+    pub _dir: TempDir,
 }
 
 impl Lab {

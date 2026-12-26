@@ -3,7 +3,14 @@ package meshtern.control.v1;
 
 service Control {
   rpc Sync(stream AgentFrame) returns (stream CenterFrame);
+  rpc Rotate(Rotation) returns (Registration);
+  rpc Announce(Endpoint) returns (Accepted);
 }
+
+message Rotation { bytes proof_json = 1; }
+message Registration { bytes registration_json = 1; }
+message Endpoint { string socket = 1; }
+message Accepted { uint64 policy_rev = 1; }
 
 message Scope {
   string tenant_id = 1;

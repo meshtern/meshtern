@@ -15,7 +15,7 @@ fn reloading_an_old_database_fails_and_recovery_invalidates_access() -> anyhow::
         c.execute("INSERT INTO account(tenant,id,login,role,groups_json,scope_json) VALUES ('t','a','owner','admin','[]','[]')",[])?;
         c.execute("INSERT INTO device(tenant,id,owner,name,os,version,data_key,csr,cert,fingerprint)
                    VALUES ('t','device','a','node','linux','1','k','csr','crt','f')",[])?;
-        c.execute("INSERT INTO rule VALUES ('t','access','{}')",[])?;
+        c.execute("INSERT INTO rule VALUES ('t','access','{}','g1')",[])?;
         Ok(())
     })?;
     let backup = home.path().join("backup.sqlite");

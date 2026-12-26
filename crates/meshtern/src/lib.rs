@@ -1,8 +1,11 @@
 pub mod auth;
 pub mod changes;
+pub mod client;
+pub mod control;
 pub mod enroll;
 pub mod error;
 pub mod identity;
+pub mod lease;
 pub mod network;
 pub mod policy;
 pub mod store;

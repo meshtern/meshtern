@@ -1,0 +1,294 @@
+use crate::{
+    enroll::Registration,
+    identity::{Challenge, Intent, Keys, Proof},
+    lease::{Networks, Time},
+    store::{directory, id, write_file},
+    wire::{
+        self, AgentFrame, Applied, Resume, Scope, agent_frame::Event, applied::Result as Outcome,
+        center_frame::Event as Received, control_client::ControlClient,
+    },
+};
+use anyhow::{Context, Result, bail, ensure};
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{fs, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Remote {
+    pub https: String,
+    pub grpc: String,
+    pub ca: String,
+}
+
+impl Remote {
+    pub fn http(&self) -> Result<reqwest::Client> {
+        Ok(reqwest::Client::builder()
+            .https_only(true)
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(reqwest::Certificate::from_pem(self.ca.as_bytes())?)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()?)
+    }
+
+    pub async fn post<T: DeserializeOwned>(&self, path: &str, input: impl Serialize) -> Result<T> {
+        let response = self
+            .http()?
+            .post(format!("{}/api/v1/{path}", self.https))
+            .json(&input)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            bail!("{} {}", response.status(), response.text().await?)
+        }
+        Ok(response.json().await?)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Profile {
+    pub remote: Remote,
+    pub intent: Intent,
+    pub keys: Keys,
+    pub registration: Registration,
+}
+
+impl Profile {
+    pub fn load(home: &Path) -> Result<Self> {
+        let profile: Self = serde_json::from_slice(&fs::read(home.join("device.json"))?)?;
+        ensure!(
+            profile.registration.status == "active",
+            "Enrollment pending approval"
+        );
+        Ok(profile)
+    }
+
+    pub fn save(&self, home: &Path) -> Result<()> {
+        write_file(&home.join("device.json"), serde_json::to_vec(self)?)
+    }
+
+    pub async fn enroll(
+        home: &Path,
+        remote: Remote,
+        tenant: String,
+        name: String,
+        endpoint: Option<SocketAddr>,
+        credential: String,
+    ) -> Result<Registration> {
+        directory(home)?;
+        ensure!(
+            !home.join("device.json").exists(),
+            "Already registered. Rotate or use a new device directory"
+        );
+        let pending = home.join("pending.json");
+        let (intent, keys) = match pending.is_file() {
+            true => {
+                let (intent, keys): (Intent, Keys) = serde_json::from_slice(&fs::read(&pending)?)?;
+                ensure!(
+                    intent.tenant == tenant && intent.name == name && intent.endpoint == endpoint,
+                    "Pending registration differs"
+                );
+                (intent, keys)
+            }
+            false => {
+                let keys = Keys::generate()?;
+                let intent = Intent {
+                    tenant,
+                    name,
+                    request: id(),
+                    os: std::env::consts::OS.into(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    endpoint,
+                    csr: keys.csr.clone(),
+                    data_key: keys.public.clone(),
+                    rotation: None,
+                };
+                write_file(&pending, serde_json::to_vec(&(&intent, &keys))?)?;
+                (intent, keys)
+            }
+        };
+        let challenge: Challenge = remote.post("challenge", ()).await?;
+        let proof = Proof::create(intent.clone(), credential, challenge, &keys, None)?;
+        let registration: Registration = remote.post("enroll", proof).await?;
+        if registration.device.is_some() {
+            Self {
+                remote,
+                intent,
+                keys,
+                registration: registration.clone(),
+            }
+            .save(home)?;
+            fs::remove_file(pending)?;
+        }
+        Ok(registration)
+    }
+
+    pub async fn channel(&self) -> Result<ControlClient<Channel>> {
+        let cert = self
+            .registration
+            .certificate
+            .as_deref()
+            .context("Missing device certificate")?;
+        let tls = ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(&self.remote.ca))
+            .identity(Identity::from_pem(cert, &self.keys.control));
+        let endpoint = Endpoint::from_shared(self.remote.grpc.clone())?
+            .tls_config(tls)?
+            .connect_timeout(Duration::from_secs(5))
+            .tcp_nodelay(true);
+        Ok(ControlClient::new(endpoint.connect().await?)
+            .max_decoding_message_size(16 * 1024 * 1024))
+    }
+
+    pub async fn rotate(&self, home: &Path) -> Result<Registration> {
+        let keys = Keys::generate()?;
+        let intent = Intent {
+            data_key: keys.public.clone(),
+            csr: keys.csr.clone(),
+            request: id(),
+            rotation: self.registration.device.clone(),
+            ..self.intent.clone()
+        };
+        let challenge = self.remote.post("challenge", ()).await?;
+        let proof = Proof::create(
+            intent.clone(),
+            String::new(),
+            challenge,
+            &keys,
+            Some(&self.keys),
+        )?;
+        let mut rpc = self.channel().await?;
+        let message = rpc
+            .rotate(wire::Rotation {
+                proof_json: serde_json::to_vec(&proof)?,
+            })
+            .await?
+            .into_inner();
+        let registration: Registration = serde_json::from_slice(&message.registration_json)?;
+        Self {
+            remote: self.remote.clone(),
+            intent,
+            keys,
+            registration: registration.clone(),
+        }
+        .save(home)?;
+        Ok(registration)
+    }
+}
+
+pub type State = Arc<RwLock<Networks>>;
+
+async fn send(tx: &mpsc::Sender<AgentFrame>, scope: &Scope, event: Event) -> Result<()> {
+    tx.send(AgentFrame {
+        scope: Some(scope.clone()),
+        event: Some(event),
+    })
+    .await?;
+    Ok(())
+}
+
+pub async fn sync(
+    profile: &Profile,
+    state: &State,
+    install: impl Fn(&Networks) -> Result<()>,
+) -> Result<()> {
+    let mut rpc = profile.channel().await?;
+    let (tx, rx) = mpsc::channel(64);
+    let mut stream = rpc.sync(ReceiverStream::new(rx)).await?.into_inner();
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let reg = &profile.registration;
+    let mut session = None;
+    loop {
+        let frame = tokio::select! {
+            frame=stream.message()=>frame?.context("Control stream closed")?,
+            _=tick.tick()=>{
+                let probes=state.write().by_id.values_mut()
+                    .filter(|net|Some(net.scope.session_epoch)==session && net.current.as_ref().is_some_and(|v| !v.suspended))
+                    .map(|net|(net.scope.clone(),net.probe(Time::sample()))).collect::<Vec<_>>();
+                for (scope,probe) in probes {send(&tx,&scope,Event::Probe(probe)).await?;}
+                continue
+            }
+        };
+        let scope = frame.scope.context("Missing scope")?;
+        ensure!(
+            scope.tenant_id == profile.intent.tenant
+                && reg.device.as_ref() == Some(&scope.device_id)
+                && reg.binding == scope.binding_ver
+                && reg.epoch == scope.recovery_epoch
+                && session.is_none_or(|s| s == scope.session_epoch),
+            "Invalid scope"
+        );
+        let event = frame.event.context("Missing event")?;
+        if let Received::Welcome(w) = event {
+            session = Some(scope.session_epoch);
+            let joins = state.write().welcome(&scope, &w.networks)?;
+            install(&state.read())?;
+            for s in joins {
+                let last_applied_seq = state.read().by_id[&s.network_id].last_seq;
+                send(
+                    &tx,
+                    &s,
+                    Event::Resume(Resume {
+                        last_applied_seq,
+                        require_snapshot: true,
+                        capabilities: vec!["signed-view-v1".into()],
+                    }),
+                )
+                .await?;
+            }
+            continue;
+        }
+        let (result, update) = {
+            let mut guard = state.write();
+            let net = guard
+                .by_id
+                .get_mut(&scope.network_id)
+                .context("Unknown membership")?;
+            ensure!(scope == net.scope, "Stale scope");
+            match event {
+                Received::Confirmation(c) => {
+                    net.confirm(&c, Time::sample());
+                    continue;
+                }
+                Received::Update(u) => {
+                    let result = net.install(&u, &reg.verify_key, Time::sample());
+                    let mut outcome = result;
+                    if result == Outcome::Applied
+                        && let Err(err) = install(&guard)
+                    {
+                        eprintln!("Network installation failed: {err:#}");
+                        guard
+                            .by_id
+                            .get_mut(&scope.network_id)
+                            .unwrap()
+                            .current
+                            .as_mut()
+                            .unwrap()
+                            .suspended = true;
+                        outcome = Outcome::Failed;
+                    }
+                    (outcome, u)
+                }
+                Received::Welcome(_) => unreachable!(),
+            }
+        };
+        let mut operations = update.operation_ids;
+        if result != Outcome::Applied || operations.is_empty() {
+            operations = vec![String::new()];
+        }
+        for operation_id in operations {
+            let ack = Applied {
+                view_seq: update.view_seq,
+                operation_id,
+                result: result as i32,
+                reason_code: result.as_str_name().into(),
+            };
+            send(&tx, &scope, Event::Applied(ack)).await?;
+        }
+    }
+}
