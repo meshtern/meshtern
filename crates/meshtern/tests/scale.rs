@@ -179,13 +179,18 @@ async fn steady_sessions() -> Result<()> {
         let mut confirmations = 0;
         let mut views = 0;
         let mut expired = 0;
+        let mut first_gap = None;
         let at = Time::sample();
         for c in &clients {
             let state = c.state.read();
             let n = &state.by_id[network];
             let live = n.current.as_ref().unwrap();
-            if live.online(Time::sample()) && !c.task.is_finished() {
+            let available = live.online(Time::sample()) && !c.task.is_finished();
+            if available {
                 active += 1;
+            }
+            if !available && first_gap.is_none() {
+                first_gap = Some(c);
             }
             if at.wall - live.issued >= 300_000 {
                 expired += 1;
@@ -195,14 +200,17 @@ async fn steady_sessions() -> Result<()> {
             views += n.last_seq;
         }
         minimum = minimum.min(active);
-        if active < count && failures == 0 {
-            let state = clients[0].state.read();
+        if let Some(gap) = first_gap
+            && failures == 0
+        {
+            let state = gap.state.read();
             let live = state.by_id[network].current.as_ref().unwrap();
             println!(
                 "{}",
                 json!({"event":"gap","tick_delta":at.tick-live.received.tick,"wall_delta":at.wall-live.received.wall,
                 "confirmed_age":live.last_confirmed.map(|v|at.tick-v),"suspended":live.suspended,
-                "disconnected":live.disconnected,"stopped":clients[0].task.is_finished()})
+                "disconnected":live.disconnected,"stopped":gap.task.is_finished(),"active":active,
+                "seq":live.seq,"elapsed_s":start.elapsed().as_secs()})
             );
         }
         failures += count - active;

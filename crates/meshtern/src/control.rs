@@ -123,20 +123,23 @@ pub struct Center {
 }
 
 fn check(db: &Connection, scope: &Scope) -> Result<u64> {
-    Ok(db.query_row(
-        "SELECT t.rev FROM device d JOIN tenant t ON t.id=d.tenant
+    Ok(db
+        .prepare_cached(
+            "SELECT t.rev FROM device d JOIN tenant t ON t.id=d.tenant
         JOIN account a ON a.tenant=t.id AND a.id=d.owner WHERE t.id=? AND d.id=?
         AND d.binding=? AND d.session=? AND d.status='active' AND t.status='active' AND a.active=1
         AND (a.expires IS NULL OR a.expires>?)",
-        params![
-            scope.tenant_id,
-            scope.device_id,
-            scope.binding_ver,
-            scope.session_epoch,
-            now()
-        ],
-        |r| r.get(0),
-    )?)
+        )?
+        .query_row(
+            params![
+                scope.tenant_id,
+                scope.device_id,
+                scope.binding_ver,
+                scope.session_epoch,
+                now()
+            ],
+            |r| r.get(0),
+        )?)
 }
 
 fn certificate<T>(request: &Request<T>) -> std::result::Result<String, Status> {

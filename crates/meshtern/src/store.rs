@@ -85,11 +85,8 @@ fn path(home: &Path) -> PathBuf {
 }
 
 fn metadata(db: &Connection) -> rusqlite::Result<(u64, String)> {
-    db.query_row(
-        "SELECT epoch,fence FROM authority WHERE singleton=1",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
+    db.prepare_cached("SELECT epoch,fence FROM authority WHERE singleton=1")?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
 }
 
 impl Store {
