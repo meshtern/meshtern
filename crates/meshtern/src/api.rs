@@ -29,15 +29,71 @@ pub async fn listen(
     center: Center,
     home: std::path::PathBuf,
     listener: tokio::net::TcpListener,
+    web: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
     use axum_server::tls_rustls::{RustlsConfig, from_tcp_rustls};
     let config =
         RustlsConfig::from_pem_file(home.join("server.pem"), home.join("server.key")).await?;
-    let service = router(center);
+    let service = router(center).merge(console(web.as_deref())?);
     from_tcp_rustls(listener.into_std()?, config)?
         .serve(service.into_make_service())
         .await?;
     Ok(())
+}
+
+fn console(directory: Option<&std::path::Path>) -> anyhow::Result<Router> {
+    use axum::{body::Bytes, http::header};
+    let mut routes = Router::new();
+    macro_rules! asset {
+        ($file:literal) => {
+            match directory {
+                Some(dir) => Bytes::from(std::fs::read(dir.join($file))?),
+                #[cfg(feature = "console")]
+                None => Bytes::from_static(include_bytes!(concat!("../../../web/dist/", $file))),
+                #[cfg(not(feature = "console"))]
+                None => return Ok(routes),
+            }
+        };
+    }
+    for (paths, content_type, data) in [
+        (
+            &["/", "/oidc/callback"][..],
+            "text/html; charset=utf-8",
+            asset!("index.html"),
+        ),
+        (
+            &["/console.js"][..],
+            "text/javascript; charset=utf-8",
+            asset!("console.js"),
+        ),
+        (
+            &["/console.css"][..],
+            "text/css; charset=utf-8",
+            asset!("console.css"),
+        ),
+        (&["/team.png"][..], "image/png", asset!("team.png")),
+        (&["/tern.svg"][..], "image/svg+xml", asset!("tern.svg")),
+    ] {
+        let handler = get(move || async move {
+            (
+                [
+                    (header::CONTENT_TYPE, content_type),
+                    (header::CACHE_CONTROL, "no-cache"),
+                    (header::REFERRER_POLICY, "no-referrer"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (
+                        header::CONTENT_SECURITY_POLICY,
+                        "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'; img-src 'self' data:",
+                    ),
+                ],
+                data,
+            )
+        });
+        for path in paths {
+            routes = routes.route(path, handler.clone());
+        }
+    }
+    Ok(routes)
 }
 
 fn bearer(h: &HeaderMap) -> Result<&str> {
@@ -198,6 +254,22 @@ async fn approve(
     ))
 }
 
+async fn reject(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((t, request)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    a.ensure_admin()?;
+    c.store.change(|db| {
+        changed(db.execute(
+            "UPDATE enrollment SET status='cancelled' WHERE tenant=? AND request=? AND status='pending'",
+            params![t, request],
+        )?)?;
+        audit(db, &t, &a.id, "enrollment.rejected", &request)
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn user(
     State(c): State<Center>,
     Tenant(a): Tenant,
@@ -252,6 +324,10 @@ async fn group(
     a.ensure_admin()?;
     auth::label(&g)?;
     c.store.change(|db|{
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM network WHERE tenant=? AND id=?)",
+            params![t, g], |r|r.get::<_,bool>(0))? {
+            return Err(invalid("INVALID_NAME"));
+        }
         for n in &input.networks {
             db.query_row("SELECT 1 FROM network WHERE tenant=? AND id=?",params![t,n],|_|Ok(()))?;
         }
@@ -460,6 +536,32 @@ async fn progress(
     )))
 }
 
+async fn recent(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
+    if a.role == Role::Member {
+        return Err(DENIED);
+    }
+    c.store.read(|db| {
+        let mut query = db.prepare_cached(
+            "SELECT id,rev,accepted FROM operation WHERE tenant=? AND (actor=? OR ?)
+             ORDER BY accepted DESC LIMIT 30",
+        )?;
+        let entries = query
+            .query_map(
+                params![
+                    a.tenant,
+                    a.id,
+                    matches!(a.role, Role::Admin | Role::Auditor)
+                ],
+                |r| {
+                    Ok(json!({"id":r.get::<_, String>(0)?,"rev":r.get::<_,u64>(1)?,
+                          "accepted":r.get::<_,i64>(2)?}))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Json(json!(entries)))
+    })
+}
+
 #[derive(Deserialize)]
 struct Explain {
     device: String,
@@ -516,14 +618,7 @@ async fn delegate(
     }
     let k = id();
     c.store.change(|db| {
-        for object in &input.scopes {
-            db.query_row(
-                "SELECT 1 FROM network WHERE tenant=?1 AND id=?2 UNION ALL
-                SELECT 1 FROM group_policy WHERE tenant=?1 AND name=?2",
-                params![a.tenant, object],
-                |_| Ok(()),
-            )?;
-        }
+        auth::check_scope(db, &a.tenant, &input.scopes)?;
         db.execute(
             "INSERT INTO delegation(tenant,id,operator,scopes,expires) VALUES(?,?,?,?,?)",
             params![
@@ -614,8 +709,20 @@ async fn inventory(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
         }
         let mut groups=rows(db,t,"SELECT json_object('name',name,'policy',json(policy)) FROM group_policy WHERE tenant=? ORDER BY name")?;
         groups.retain(|v|a.can_read(v["name"].as_str().unwrap()));
-        let mut devices=rows(db,t,"SELECT json_object('id',id,'name',name,'owner',owner,'version',version,'os',os,'status',status,
-            'tags',json(tags),'compliant',compliant,'binding',binding,'session',session) FROM device WHERE tenant=? AND status!='deleted' ORDER BY name")?;
+        for group in &mut groups {
+            let policy = &mut group["policy"];
+            policy["networks"].as_array_mut().unwrap().retain(|id|a.can_read(id.as_str().unwrap()));
+            if let Some(exit) = policy["force_exit"].as_str()
+                && !matches!(a.role, Role::Admin | Role::Auditor)
+                && !p.resources.get(exit).is_some_and(|r| a.can_read(&r.network))
+            {
+                policy["force_exit"] = Value::Null;
+            }
+        }
+        let mut devices=rows(db,t,"SELECT json_object('id',d.id,'name',name,'owner',owner,'version',version,'os',os,'status',status,
+            'tags',json(tags),'compliant',compliant,'binding',binding,'session',session,'approver',log.actor)
+            FROM device d LEFT JOIN audit log ON log.tenant=d.tenant AND log.action='enrollment.approved' AND log.object=d.id
+            WHERE d.tenant=? AND status!='deleted' ORDER BY name")?;
         for d in &mut devices{
             let key=d["id"].as_str().unwrap();
             let mut members=network::memberships(db,t,key)?;
@@ -630,17 +737,33 @@ async fn inventory(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
         }
         let mut accounts=rows(db,t,"SELECT json_object('id',id,'login',login,'role',role,'groups',json(groups_json),'active',active,
             'expires',expires,'mfa',totp IS NOT NULL,'oidc',issuer IS NOT NULL) FROM account WHERE tenant=? ORDER BY login")?;
-        accounts.retain(|u|matches!(a.role,Role::Admin|Role::Auditor) ||
-            u["groups"].as_array().unwrap().iter().any(|g|a.can_read(g.as_str().unwrap())));
+        if !matches!(a.role,Role::Admin|Role::Auditor) {
+            accounts.retain_mut(|u|{
+                let groups = u["groups"].as_array_mut().unwrap();
+                groups.retain(|g|a.can_read(g.as_str().unwrap()));
+                !groups.is_empty()
+            });
+        }
         let mut pending=rows(db,t,"SELECT json_object('id',e.request,'name',e.intent->>'name','os',e.intent->>'os','owner',k.owner,
-            'networks',json(k.networks)) FROM enrollment e JOIN enrollment_key k ON e.tenant=k.tenant AND e.credential=k.digest
+            'networks',json(k.networks),'kind',k.kind,'fingerprint',e.intent->>'data_key')
+            FROM enrollment e JOIN enrollment_key k ON e.tenant=k.tenant AND e.credential=k.digest
             WHERE e.tenant=? AND e.status='pending' AND k.disabled=0 AND k.remaining>0
             AND k.expires>CAST(unixepoch('subsec')*1000 AS INTEGER)")?;
         pending.retain(|u|u["networks"].as_array().unwrap().iter().all(|n|a.can_read(n.as_str().unwrap()))
             && accounts.iter().any(|acc|acc["id"]==u["owner"]));
+        for item in &mut pending {
+            item["fingerprint"]=json!(digest(item["fingerprint"].as_str().unwrap()));
+        }
         let resources=p.resources.values().filter(|r|a.can_read(&r.network)).collect::<Vec<_>>();
-        let rules=p.rules.values().filter(|r|a.can_read(&r.network) && a.can_read(&p.resources[&r.resource].network)).collect::<Vec<_>>();
-        let mut response=json!({"actor":a,"policy_rev":p.rev,"networks":networks,"accounts":accounts,
+        let rules=db.prepare_cached("SELECT id FROM rule WHERE tenant=? ORDER BY rowid DESC")?
+            .query_map([t],|r|r.get::<_,String>(0))?
+            .map(|id|id.map(|key|&p.rules[&key]))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let rules=rules.into_iter().filter(|r|a.can_read(&r.network) && a.can_read(&p.resources[&r.resource].network)).collect::<Vec<_>>();
+        let organization: String = db.query_row("SELECT name FROM tenant WHERE id=?", [t], |r| r.get(0))?;
+        let timestamp = now();
+        let active = rules.iter().filter(|r| r.scheduled(timestamp)).map(|r| &r.id).collect::<Vec<_>>();
+        let mut response=json!({"actor":a,"organization":organization,"scheduled_rules":active,"policy_rev":p.rev,"networks":networks,"accounts":accounts,
             "groups":groups,"devices":devices,"pending":pending,"rules":rules,"resources":resources,"edition":"community","tenant_limit":3});
         if matches!(a.role,Role::Admin|Role::Auditor){
             response["delegations"]=json!(rows(db,t,"SELECT json_object('id',id,'operator',operator,'scopes',json(scopes),
@@ -660,6 +783,7 @@ pub fn router(c: Center) -> Router {
         .route("/enrollment-keys", post(key))
         .route("/enrollment-keys/{id}", delete(disable_key))
         .route("/enrollments/{e}/approve", post(approve))
+        .route("/enrollments/{e}", delete(reject))
         .route("/provider", put(provider))
         .route("/accounts", post(user))
         .route("/accounts/{u}", put(update_user))
@@ -674,6 +798,7 @@ pub fn router(c: Center) -> Router {
         .route("/policy/preview", post(preview))
         .route("/policy/changes", post(submit))
         .route("/access/explain", get(explain))
+        .route("/operations", get(recent))
         .route("/operations/{op}", get(progress))
         .route("/delegations", post(delegate))
         .route("/delegations/{k}", delete(undelegate));

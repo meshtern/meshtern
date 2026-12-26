@@ -143,6 +143,8 @@ pub struct Via {
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     pub id: String,
+    #[serde(default)]
+    pub disabled: bool,
     pub network: String,
     pub resource: String,
     pub subjects: Selector,
@@ -159,6 +161,16 @@ pub struct Rule {
 }
 
 impl Rule {
+    pub fn scheduled(&self, at: i64) -> bool {
+        !self.disabled
+            && self.starts.is_none_or(|start| start <= at)
+            && self.expires.is_none_or(|end| at < end)
+            && self
+                .schedule
+                .as_ref()
+                .is_none_or(|window| window.active(at))
+    }
+
     pub fn check_access(&self, actor: &Actor, r: &Resource) -> Result<()> {
         actor.manage(&self.network)?;
         actor.manage(&r.network)?;
@@ -526,7 +538,7 @@ impl Policy {
             );
         }
         for rule in self.rules.values() {
-            if rule.expires.is_some_and(|end| end <= at) {
+            if rule.disabled || rule.expires.is_some_and(|end| end <= at) {
                 continue;
             }
             if let Some(start) = rule.starts

@@ -114,6 +114,9 @@ enum Command {
         https: SocketAddr,
         #[arg(long, default_value = "127.0.0.1:8444")]
         grpc: SocketAddr,
+        /// Serve the built admin console on the HTTPS listener.
+        #[arg(long, env = "MESHTERN_WEB")]
+        web: Option<PathBuf>,
     },
     /// Use a consistent SQLite backup for offline recovery.
     Backup { destination: PathBuf },
@@ -253,7 +256,7 @@ async fn main() -> Result<()> {
                 json!({"ca":home.join("ca.pem"),"operator_token_file":home.join("operator.token")}),
             )
         }
-        Command::Serve { https, grpc } => {
+        Command::Serve { https, grpc, web } => {
             let _guard = lock(&home)?;
             let c = Center::new(Store::open(&home)?, Issuer::load(&home)?);
             let http = TcpListener::bind(https).await?;
@@ -264,7 +267,7 @@ async fn main() -> Result<()> {
                 rpc.local_addr()?
             );
             tokio::select! {
-                r=api::listen(c.clone(),home.clone(),http)=>r,
+                r=api::listen(c.clone(),home.clone(),http,web)=>r,
                 r=control::listen(c,home.clone(),rpc)=>r,
                 r=tokio::signal::ctrl_c()=>Ok(r?),
             }

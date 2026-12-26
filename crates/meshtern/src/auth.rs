@@ -179,6 +179,18 @@ pub fn group_policies(db: &Connection, actor: &Actor) -> Result<Vec<Group>> {
         .collect()
 }
 
+pub fn check_scope(db: &Connection, tenant: &str, scopes: &[String]) -> Result<()> {
+    for object in scopes {
+        db.query_row(
+            "SELECT 1 FROM network WHERE tenant=?1 AND id=?2 UNION ALL
+             SELECT 1 FROM group_policy WHERE tenant=?1 AND name=?2",
+            params![tenant, object],
+            |_| Ok(()),
+        )?;
+    }
+    Ok(())
+}
+
 pub fn create_account(
     db: &Connection,
     tenant: &str,
@@ -200,6 +212,7 @@ pub fn create_account(
     {
         return Err(invalid("INVALID_TOTP_SECRET"));
     }
+    check_scope(db, tenant, &input.scope)?;
     let uid = id();
     db.execute("INSERT INTO account(tenant,id,login,password,role,groups_json,scope_json,totp,issuer,subject)
         VALUES(?,?,?,?,?,?,?,?,?,?)",

@@ -6,7 +6,8 @@ publish = false
 
 [features]
 default = ["engine"]
-engine = ["dep:easytier-core", "dep:async-trait", "dep:etherparse", "dep:tun-rs", "dep:socket2", "dep:hyper-util", "dep:tower", "dep:futures"]
+console = []
+engine = ["dep:easytier-core", "dep:async-trait", "dep:etherparse", "dep:tun-rs", "dep:socket2", "dep:hyper-util", "dep:tower", "dep:futures", "dep:windows-service"]
 
 [dependencies]
 anyhow = "1"
@@ -55,7 +56,7 @@ hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-service = "0.8.1"
+windows-service = { version = "0.8.1", optional = true }
 
 [build-dependencies]
 tonic-prost-build = "0.14"

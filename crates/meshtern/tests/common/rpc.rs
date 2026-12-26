@@ -17,7 +17,12 @@ impl Lab {
         let http = TcpListener::bind("127.0.0.1:0").await?;
         let https = format!("https://localhost:{}", http.local_addr()?.port());
         let center = Center::new(self.store.clone(), issuer);
-        tokio::spawn(meshtern::api::listen(center.clone(), home.into(), http));
+        tokio::spawn(meshtern::api::listen(
+            center.clone(),
+            home.into(),
+            http,
+            None,
+        ));
         tokio::spawn(control::listen(center, home.into(), listener));
         Ok(Remote {
             https,
