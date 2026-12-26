@@ -5,13 +5,14 @@ mod rpc;
 use anyhow::{Context, Result, ensure};
 use common::Lab;
 use meshtern::{
+    changes::{self, Batch, Mutation},
     client::Profile,
     lease::{Network, Time},
     network,
     policy::{Grade, Limit},
     store::{id, now},
     wire::{
-        AgentFrame, Applied, CenterFrame, Confirmation, Resume, Scope, ViewUpdate,
+        AgentFrame, Applied, CenterFrame, Confirmation, Probe, Resume, Scope, ViewUpdate,
         agent_frame::Event, applied::Result as Outcome, center_frame::Event as Received,
     },
 };
@@ -213,6 +214,72 @@ async fn unchanged_views_renew_without_writes_and_reconnect_skips_reserved_seque
         .get(&BTreeMap::new())
         .await?;
     assert!(replacement[n].view_seq > persisted.0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn source_changes_use_reserved_sequences_and_keep_executor_receipts() -> Result<()> {
+    let lab = Lab::new("10.0.0.0/24")?;
+    let remote = lab.start().await?;
+    let key = lab.key(2, "setup")?;
+    let source = lab.profile(&remote, &key, "laptop")?;
+    let target = lab.profile(&remote, &key, "storage")?;
+    let network = &lab.network;
+    let mut stream = Stream::connect(&source).await?;
+    let first = stream.get(&BTreeMap::new()).await?.remove(network).unwrap();
+    stream.applied(network, &first, "").await?;
+    stream
+        .event(
+            network,
+            Event::Probe(Probe {
+                nonce: vec![1; 16],
+                last_applied_seq: first.view_seq,
+            }),
+        )
+        .await?;
+    let confirmation = timeout(Duration::from_secs(3), stream.rx.message())
+        .await??
+        .unwrap();
+    assert!(matches!(
+        confirmation.event,
+        Some(Received::Confirmation(_))
+    ));
+
+    let batch: Batch = serde_json::from_value(json!({"changes":[
+        {"action":"put_resource","resource":{"id":"nas","name":"NAS","network":network,
+            "executors":[target.registration.device]}},
+        {"action":"put_rule","rule":{"id":"read","network":network,"resource":"nas",
+            "subjects":{"devices":[source.registration.device]},"services":[{"protocol":"tcp","port":443}]}}
+    ]}))?;
+    let preview = lab
+        .store
+        .read(|db| changes::preview(db, &lab.admin, &batch))?;
+    let op = changes::submit(
+        &lab.store,
+        &lab.admin,
+        &id(),
+        Mutation::Policy(batch, preview.base_policy_rev),
+        now(),
+    )?;
+    let frame = timeout(Duration::from_secs(3), stream.rx.message())
+        .await??
+        .unwrap();
+    let update = match frame.event {
+        Some(Received::Update(update)) => update,
+        _ => anyhow::bail!("Expected the source policy update"),
+    };
+    assert_eq!(op.required_executors, 1);
+    assert_eq!(update.view_seq, first.view_seq + 1);
+    assert!(update.operation_ids.is_empty());
+    stream.applied(network, &update, "").await?;
+
+    let mut executor = Stream::connect(&target).await?;
+    let pending = executor
+        .get(&BTreeMap::new())
+        .await?
+        .remove(network)
+        .unwrap();
+    assert_eq!(pending.operation_ids, [op.operation_id]);
     Ok(())
 }
 

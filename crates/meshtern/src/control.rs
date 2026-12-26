@@ -233,14 +233,19 @@ impl Center {
         view: &View,
         at: i64,
         sub: &mut Subscription,
+        pending: bool,
     ) -> Result<ViewUpdate> {
         let s = scope;
-        // Only an acknowledged, unchanged full view can renew without a delivery transaction.
-        sub.lease_only = sub.rev == catalog.rev
+        // Source-only changes can use the session's durable reservation. Executor
+        // changes and pending deliveries must still bind receipts in SQLite.
+        sub.use_reserved = !pending
             && sub.acknowledged
             && sub.seq < sub.reserved
-            && sub.view.as_ref() == Some(view);
-        let (seq, operations) = match sub.lease_only {
+            && sub
+                .view
+                .as_ref()
+                .is_some_and(|old| old.incoming == view.incoming && old.transit == view.transit);
+        let (seq, operations) = match sub.use_reserved {
             true => (sub.seq+1,Vec::new()),
             false => self.store.write(|db| {
             if check(db, s)? != catalog.rev {
@@ -316,7 +321,7 @@ struct Subscription {
     view: Option<View>,
     reserved: u64,
     acknowledged: bool,
-    lease_only: bool,
+    use_reserved: bool,
     seq: u64,
     resumed: bool,
     renew: i64,
@@ -411,7 +416,7 @@ impl Center {
                         {
                             continue;
                         }
-                        if !sub.lease_only {
+                        if !sub.use_reserved {
                             self.applied(&scope, &ack)?;
                         }
                         if ack.result() == Outcome::Applied {
@@ -444,14 +449,19 @@ impl Center {
                     ..s.clone()
                 };
                 let view = &catalog.compiled.views[&(s.device_id.clone(), network.clone())];
-                let pending=sub.rev!=catalog.rev && self.store.read(|db|Ok(db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM delivery WHERE tenant=? AND device=? AND network=? AND applied IS NULL)",
-                    params![s.tenant_id,s.device_id,network],|r|r.get::<_,bool>(0))?))?;
+                let pending = sub.rev != catalog.rev && self.store.read(|db| {
+                    if check(db, &scope)? != catalog.rev {
+                        return Ok(true);
+                    }
+                    Ok(db.prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM delivery WHERE tenant=? AND device=? AND network=? AND applied IS NULL)"
+                    )?.query_row(params![s.tenant_id, s.device_id, network], |r| r.get::<_, bool>(0))?)
+                })?;
                 if !pending && sub.renew > at && sub.view.as_ref() == Some(view) {
                     sub.rev = catalog.rev;
                     continue;
                 }
-                let update = match self.snapshot(&scope, &catalog, view, at, sub) {
+                let update = match self.snapshot(&scope, &catalog, view, at, sub, pending) {
                     Ok(u) => u,
                     Err(e) if e.1 == "STALE_COMPILE" => {
                         refresh = true;
