@@ -1,0 +1,25 @@
+--- a/easytier-core/src/socket/udp/virtual_socket.rs
++++ b/easytier-core/src/socket/udp/virtual_socket.rs
+@@ -43,6 +43,10 @@
+ #[async_trait]
+ pub trait VirtualUdpSocket: Send + Sync + 'static {
+     fn local_addr(&self) -> std::io::Result<SocketAddr>;
++
++    fn allows_session_source(&self, _remote: SocketAddr) -> bool {
++        true
++    }
+ 
+     fn socket_context(&self) -> SocketContext {
+         SocketContext::default()
+--- a/easytier-core/src/socket/udp/layer.rs
++++ b/easytier-core/src/socket/udp/layer.rs
+@@ -485,6 +485,9 @@
+         };
+         let payload = datagram.payload;
+         let remote_addr = datagram.remote_addr;
++        if !socket.allows_session_source(remote_addr) {
++            continue;
++        }
+         let recv_meta = datagram.meta;
+         if payload.len() > MAX_UDP_SESSION_DATAGRAM_SIZE {
+             tracing::debug!(
