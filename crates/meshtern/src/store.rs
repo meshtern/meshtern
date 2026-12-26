@@ -179,6 +179,11 @@ impl Store {
         let inner = self.inner.lock();
         self.available(&inner)?;
         inner.db.backup(rusqlite::MAIN_DB, destination, None)?;
+        #[cfg(unix)]
+        fs::set_permissions(
+            destination,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )?;
         Ok(())
     }
 

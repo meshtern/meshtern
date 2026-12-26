@@ -1,0 +1,221 @@
+use crate::{
+    auth::{Actor, account, label},
+    error::{DENIED, MISSING, Result, conflict, invalid},
+    store::{advance, audit, id, now},
+};
+use ipnet::Ipv4Net;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, net::Ipv4Addr};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolInput {
+    pub cidr: Ipv4Net,
+    #[serde(default)]
+    pub group: String,
+    pub expand: Option<Ipv4Net>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkInput {
+    pub name: String,
+    pub pool: PoolInput,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Membership {
+    pub id: String,
+    pub network: String,
+    pub address: Ipv4Addr,
+}
+
+pub fn create(db: &Connection, actor: &Actor, input: NetworkInput) -> Result<String> {
+    actor.ensure_admin()?;
+    label(&input.name)?;
+    let network = id();
+    db.execute(
+        "INSERT INTO network VALUES(?,?,?)",
+        params![actor.tenant, network, input.name],
+    )?;
+    pool(db, actor, &network, input.pool)?;
+    Ok(network)
+}
+
+pub fn pool(db: &Connection, actor: &Actor, network: &str, p: PoolInput) -> Result<()> {
+    actor.manage(network)?;
+    let t = &actor.tenant;
+    if p.cidr.network() != p.cidr.addr()
+        || p.cidr.addr().is_multicast()
+        || p.cidr.addr().is_unspecified()
+    {
+        return Err(invalid("INVALID_PREFIX"));
+    }
+    if let Some(old) = p.expand {
+        if !p.cidr.contains(&old) || p.cidr == old {
+            return Err(conflict("POOL_CAN_ONLY_EXPAND"));
+        }
+        if db.execute(
+            "DELETE FROM pool WHERE tenant=? AND network=? AND cidr=? AND team=?",
+            params![t, network, old.to_string(), p.group],
+        )? != 1
+        {
+            return Err(MISSING);
+        }
+    }
+    for prior in pools(db, t, network)? {
+        if p.cidr.contains(&prior.cidr) || prior.cidr.contains(&p.cidr) {
+            return Err(conflict("OVERLAPPING_POOL"));
+        }
+    }
+    db.execute(
+        "INSERT INTO pool VALUES(?,?,?,?)",
+        params![t, network, p.cidr.to_string(), p.group],
+    )?;
+    advance(db, t)?;
+    audit(db, t, &actor.id, "pool.changed", network)
+}
+
+pub fn pools(db: &Connection, t: &str, network: &str) -> Result<Vec<PoolInput>> {
+    let mut q = db.prepare_cached(
+        "SELECT cidr,team FROM pool WHERE tenant=? AND network=? ORDER BY team='' ASC, cidr",
+    )?;
+    Ok(q.query_map(params![t, network], |r| {
+        let cidr = r
+            .get::<_, String>(0)?
+            .parse()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        Ok(PoolInput {
+            cidr,
+            group: r.get(1)?,
+            expand: None,
+        })
+    })?
+    .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn memberships(db: &Connection, t: &str, d: &str) -> Result<Vec<Membership>> {
+    let mut q = db.prepare_cached(
+        "SELECT id,network,address FROM member WHERE tenant=? AND device=? ORDER BY network",
+    )?;
+    Ok(q.query_map(params![t, d], |r| {
+        Ok(Membership {
+            id: r.get(0)?,
+            network: r.get(1)?,
+            address: Ipv4Addr::from(r.get::<_, u32>(2)?),
+        })
+    })?
+    .collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn join(
+    db: &Connection,
+    t: &str,
+    n: &str,
+    d: &str,
+    requested: Option<Ipv4Addr>,
+) -> Result<Membership> {
+    let owner: String = db.query_row(
+        "SELECT owner FROM device WHERE tenant=? AND id=? AND status='active'",
+        params![t, d],
+        |r| r.get(0),
+    )?;
+    let actor = account(db, t, &owner)?;
+    let existing = memberships(db, t, d)?;
+    if let Some(current) = existing.iter().find(|m| m.network == n) {
+        if requested.is_some_and(|ip| ip != current.address) {
+            return Err(conflict("MEMBERSHIP_EXISTS"));
+        }
+        return Ok(current.clone());
+    }
+    let mut q = db.prepare_cached(
+        "SELECT address FROM member WHERE tenant=?1 AND network=?2
+        UNION ALL SELECT address FROM reservation WHERE tenant=?1 AND network=?2 AND until_ms>?3",
+    )?;
+    let busy = q
+        .query_map(params![t, n, now()], |r| r.get::<_, u32>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    let mut selected = None;
+    for pool in pools(db, t, n)? {
+        if !pool.group.is_empty() && !actor.groups.contains(&pool.group) {
+            continue;
+        }
+        let mut hosts = pool.cidr.hosts();
+        let pick = match requested {
+            Some(ip) => Some(ip).filter(|ip| {
+                pool.cidr.contains(ip)
+                    && (pool.cidr.prefix_len() >= 31
+                        || (*ip != pool.cidr.network() && *ip != pool.cidr.broadcast()))
+                    && !busy.contains(&u32::from(*ip))
+            }),
+            None => hosts.find(|ip| !busy.contains(&u32::from(*ip))),
+        };
+        if pick.is_some() {
+            selected = pick;
+            break;
+        }
+    }
+    let address = selected.ok_or(conflict("POOL_EXHAUSTED_OR_RESERVED"))?;
+    if existing.iter().any(|m| m.address == address) {
+        return Err(conflict("AMBIGUOUS_ADDRESS"));
+    }
+    let member = Membership {
+        id: id(),
+        network: n.into(),
+        address,
+    };
+    db.execute(
+        "INSERT INTO member VALUES(?,?,?,?,?)",
+        params![t, n, d, member.id, u32::from(address)],
+    )?;
+    db.execute(
+        "DELETE FROM reservation WHERE tenant=? AND network=? AND address=?",
+        params![t, n, u32::from(address)],
+    )?;
+    Ok(member)
+}
+
+pub fn leave(db: &Connection, t: &str, n: &str, d: &str) -> Result<()> {
+    let ip: u32 = db.query_row(
+        "DELETE FROM member WHERE tenant=? AND network=? AND device=? RETURNING address",
+        params![t, n, d],
+        |r| r.get(0),
+    )?;
+    db.execute(
+        "INSERT INTO reservation VALUES(?,?,?,?,?)",
+        params![t, n, ip, d, now() + 300_000],
+    )?;
+    Ok(())
+}
+
+pub fn migrate(
+    db: &Connection,
+    admin: &Actor,
+    n: &str,
+    address: Ipv4Addr,
+    previous: &str,
+    next: &str,
+) -> Result<Membership> {
+    admin.ensure_admin()?;
+    let t = &admin.tenant;
+    let release:i64=db.query_row("SELECT r.until_ms FROM reservation r JOIN device d ON d.tenant=r.tenant AND d.id=r.device
+        WHERE r.tenant=? AND r.network=? AND r.address=? AND r.device=? AND d.status IN ('deleted','revoked')",
+        params![t,n,u32::from(address),previous],|r|r.get(0)).optional()?.ok_or(DENIED)?;
+    if release > now() {
+        return Err(conflict("ADDRESS_COOLING"));
+    }
+    if memberships(db, t, next)?.iter().any(|m| m.network == n) {
+        leave(db, t, n, next)?
+    }
+    let member = join(db, t, n, next, Some(address))?;
+    audit(
+        db,
+        t,
+        &admin.id,
+        "address.migrated",
+        &format!("{n}/{address}/{previous}/{next}"),
+    )?;
+    advance(db, t)?;
+    Ok(member)
+}
