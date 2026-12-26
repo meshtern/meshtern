@@ -11,6 +11,8 @@ mod packet;
 mod relay;
 mod routes;
 mod transport;
+#[cfg(windows)]
+mod windows;
 
 pub use ipc::{Action, call};
 
@@ -49,13 +51,13 @@ struct Shared {
 async fn control(
     shared: Shared,
     profile: Profile,
-    grpc: SocketAddr,
+    uplink: routes::Uplink,
     advertise: Option<SocketAddr>,
 ) {
     let mut announced = advertise.is_none();
     loop {
         let attempt = async {
-            let mut rpc = routes::channel(&profile, grpc).await?;
+            let mut rpc = routes::channel(&profile, uplink).await?;
             if !announced && let Some(addr) = advertise {
                 rpc.announce(wire::Endpoint {
                     socket: addr.to_string(),
@@ -120,9 +122,9 @@ async fn start(
         .or(addresses.first())
         .copied()
         .context("Cannot resolve the control host")?;
+    let uplink = routes::Uplink::new(grpc)?;
     let udp = UdpSocket::bind(listen).await?;
-    #[cfg(target_os = "linux")]
-    socket2::SockRef::from(&udp).set_mark(routes::MARK)?;
+    uplink.pin(&udp, listen.is_ipv6())?;
     let address = udp.local_addr()?;
     let endpoint = match (advertise, profile.intent.endpoint) {
         (Some(a), _) => Some(a),
@@ -130,8 +132,7 @@ async fn start(
         (None, None) if !address.ip().is_unspecified() => Some(address),
         (None, None) => {
             let probe = UdpSocket::bind(SocketAddr::new(address.ip(), 0)).await?;
-            #[cfg(target_os = "linux")]
-            socket2::SockRef::from(&probe).set_mark(routes::MARK)?;
+            uplink.pin(&probe, address.is_ipv6())?;
             probe.connect(grpc).await?;
             Some(SocketAddr::new(probe.local_addr()?.ip(), address.port()))
         }
@@ -196,7 +197,7 @@ async fn start(
     workers.spawn(dns.serve(shared.clone(), upstream));
     let controller = shared.clone();
     workers.spawn(async move {
-        control(controller, profile, grpc, endpoint).await;
+        control(controller, profile, uplink, endpoint).await;
         Ok(())
     });
     eprintln!("MeshTern agent {name} UDP {address}");

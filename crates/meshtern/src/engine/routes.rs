@@ -60,7 +60,10 @@ impl Interface {
             ..Desired::default()
         };
         #[cfg(windows)]
-        let applied = Desired::default();
+        let applied = Desired {
+            protected: super::windows::restore(name)?,
+            ..Desired::default()
+        };
         Ok(Self {
             dev,
             name: name.into(),
@@ -69,6 +72,19 @@ impl Interface {
     }
 
     pub fn apply(&mut self, desired: Desired) -> Result<()> {
+        #[cfg(windows)]
+        let desired = {
+            let mut routes = desired.routes;
+            for default in ["0.0.0.0/0", "::/0"] {
+                let prefix: IpNet = default.parse()?;
+                if let Some(source) = routes.remove(&prefix) {
+                    for half in prefix.subnets(1)? {
+                        routes.entry(half).or_insert(source);
+                    }
+                }
+            }
+            Desired { routes, ..desired }
+        };
         if self.applied == desired {
             return Ok(());
         }
@@ -346,13 +362,44 @@ impl Interface {
         run(cmd)
     }
 
-    fn protect(&self, _ranges: &BTreeSet<IpNet>) -> Result<()> {
-        anyhow::bail!("Managed exit requires a persistent route guard on this platform")
+    fn protect(&self, ranges: &BTreeSet<IpNet>) -> Result<()> {
+        super::windows::apply(&self.name, ranges)
     }
 }
 
-#[cfg(target_os = "linux")]
-pub async fn channel(p: &Profile, addr: SocketAddr) -> Result<ControlClient<Channel>> {
+#[derive(Clone, Copy)]
+pub struct Uplink {
+    addr: SocketAddr,
+    #[cfg(windows)]
+    index: u32,
+}
+
+impl Uplink {
+    pub fn new(addr: SocketAddr) -> Result<Self> {
+        Ok(Self {
+            addr,
+            #[cfg(windows)]
+            index: super::windows::physical_interface(addr)?,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn pin(self, socket: &impl std::os::fd::AsFd, _v6: bool) -> std::io::Result<()> {
+        socket2::SockRef::from(socket).set_mark(MARK)
+    }
+
+    #[cfg(windows)]
+    pub fn pin(
+        self,
+        socket: &impl std::os::windows::io::AsRawSocket,
+        v6: bool,
+    ) -> std::io::Result<()> {
+        super::windows::pin(socket, self.index, v6)
+    }
+}
+
+pub async fn channel(p: &Profile, uplink: Uplink) -> Result<ControlClient<Channel>> {
+    let addr = uplink.addr;
     let transport = p
         .endpoint()?
         .connect_with_connector(tower::service_fn(move |_| async move {
@@ -360,16 +407,11 @@ pub async fn channel(p: &Profile, addr: SocketAddr) -> Result<ControlClient<Chan
                 true => tokio::net::TcpSocket::new_v4()?,
                 false => tokio::net::TcpSocket::new_v6()?,
             };
-            socket2::SockRef::from(&socket).set_mark(MARK)?;
+            uplink.pin(&socket, addr.is_ipv6())?;
             let stream = socket.connect(addr).await?;
             stream.set_nodelay(true)?;
             std::io::Result::Ok(hyper_util::rt::TokioIo::new(stream))
         }))
         .await?;
     Ok(ControlClient::new(transport).max_decoding_message_size(16 * 1024 * 1024))
-}
-
-#[cfg(windows)]
-pub async fn channel(p: &Profile, _addr: SocketAddr) -> Result<ControlClient<Channel>> {
-    p.channel().await
 }
