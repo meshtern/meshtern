@@ -20,3 +20,8 @@
 *.log
 /.local/
 /out/
+.meshtern/
+issuer.json
+device.json
+pending.json
+*.token

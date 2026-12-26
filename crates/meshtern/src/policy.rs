@@ -259,6 +259,7 @@ struct Member {
     compliant: bool,
     os: String,
     version: Option<Version>,
+    expires: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -383,7 +384,7 @@ impl Policy {
         )?;
         let mut q = db.prepare_cached(
             "SELECT m.device,m.network,m.id,m.address,d.binding,d.data_key,d.endpoint,
-            d.owner,a.groups_json,d.tags,d.compliant,d.os,d.version FROM member m
+            d.owner,a.groups_json,d.tags,d.compliant,d.os,d.version,a.expires FROM member m
             JOIN device d ON m.tenant=d.tenant AND m.device=d.id
             JOIN account a ON d.tenant=a.tenant AND d.owner=a.id
             WHERE d.tenant=? AND d.status='active' AND a.active=1 AND a.role!='auditor'",
@@ -409,6 +410,7 @@ impl Policy {
                         compliant: r.get(10)?,
                         os: r.get(11)?,
                         version: r.get::<_, String>(12)?.parse().ok(),
+                        expires: r.get(13)?,
                     },
                 ))
             })?
@@ -483,6 +485,12 @@ impl Policy {
     pub fn compile(&self, at: i64) -> Result<Compiled> {
         let mut out = Compiled::default();
         for (key, m) in &self.members {
+            if let Some(expiry) = m.expires {
+                if expiry <= at {
+                    continue;
+                }
+                out.wake(expiry);
+            }
             let policies = m
                 .groups
                 .iter()
@@ -550,7 +558,7 @@ impl Policy {
                 .get(&rule.resource)
                 .ok_or(invalid("RESOURCE_IN_USE"))?;
             for (src, d) in &self.members {
-                if !rule.matches(d) {
+                if !out.views.contains_key(src) || !rule.matches(d) {
                     continue;
                 }
                 for executor in &r.executors {
@@ -558,6 +566,9 @@ impl Policy {
                         continue;
                     }
                     let dst = (executor.clone(), r.network.clone());
+                    if !out.views.contains_key(&dst) {
+                        continue;
+                    }
                     let Some(m) = self.members.get(&dst).filter(|m| capable(m, r.kind)) else {
                         continue;
                     };
@@ -601,6 +612,10 @@ impl Policy {
     ) -> Result<()> {
         let source = &self.members[src].peer;
         let target = &m.peer;
+        let end = [end, self.members[src].expires, m.expires]
+            .into_iter()
+            .flatten()
+            .min();
         let limit = Limit {
             grade: rule.grade,
             seconds: rule.lease_seconds.unwrap_or(rule.grade.lifetime()),
@@ -614,7 +629,12 @@ impl Policy {
                 .iter()
                 .filter_map(|hop| self.members.get(&(hop.clone(), rule.network.clone())))
                 .filter(|m| {
-                    m.tags.contains("relay") && m.peer.device != src.0 && m.peer.device != dst.0
+                    m.tags.contains("relay")
+                        && m.peer.device != src.0
+                        && m.peer.device != dst.0
+                        && out
+                            .views
+                            .contains_key(&(m.peer.device.clone(), m.peer.network.clone()))
                 })
                 .map(|m| &m.peer)
                 .collect();

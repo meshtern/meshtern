@@ -1,0 +1,286 @@
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Parser, Subcommand};
+use meshtern::{
+    api, auth,
+    client::{Profile, Remote},
+    control::{self, Center},
+    identity::Issuer,
+    store::{Store, id, write_file},
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Read,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
+use tokio::net::TcpListener;
+
+#[derive(Parser)]
+#[command(
+    name = "meshtern",
+    version,
+    about = "MeshTern community control center and agent"
+)]
+struct Options {
+    /// State directory. Keep control and device directories separate.
+    #[arg(
+        long,
+        env = "MESHTERN_HOME",
+        default_value = ".meshtern",
+        global = true
+    )]
+    home: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct Connection {
+    #[arg(long, env = "MESHTERN_URL", default_value = "https://localhost:8443")]
+    server: String,
+    #[arg(long, env = "MESHTERN_GRPC", default_value = "https://localhost:8444")]
+    grpc: String,
+    #[arg(long, env = "MESHTERN_CA")]
+    ca: Option<PathBuf>,
+}
+
+impl Connection {
+    fn load(self, home: &Path) -> Result<Remote> {
+        let ca = fs::read_to_string(self.ca.unwrap_or_else(|| home.join("ca.pem")))
+            .context("Supply the deployment CA using --ca")?;
+        Ok(Remote {
+            ca,
+            https: self.server.trim_end_matches('/').to_string(),
+            grpc: self.grpc,
+        })
+    }
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Create a single-server deployment, CA, and local operator token.
+    Init {
+        #[arg(long, value_delimiter = ',', default_value = "localhost,127.0.0.1")]
+        hosts: Vec<String>,
+    },
+    /// Start the HTTPS management service and the mTLS device stream.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:8443")]
+        https: SocketAddr,
+        #[arg(long, default_value = "127.0.0.1:8444")]
+        grpc: SocketAddr,
+    },
+    /// Use a consistent SQLite backup for offline recovery.
+    Backup { destination: PathBuf },
+    /// Restore offline, invalidating all previously issued permissions.
+    Recover { backup: PathBuf },
+    /// Reactivate the first verified administrator after offline recovery.
+    RecoverAdmin { tenant: String, login: String },
+    /// Call a path relative to /api/v1 with JSON supplied by file or standard input.
+    Api {
+        #[command(flatten)]
+        connection: Connection,
+        method: reqwest::Method,
+        path: String,
+        #[arg(long)]
+        input: Option<PathBuf>,
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+        #[arg(long)]
+        if_match: Option<u64>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        #[arg(long)]
+        delegation: Option<String>,
+    },
+    /// Sign in locally using MESHTERN_PASSWORD and optionally MESHTERN_OTP.
+    Login {
+        #[command(flatten)]
+        connection: Connection,
+        tenant: String,
+        login: String,
+    },
+    /// Redeem MESHTERN_ENROLLMENT_KEY, retrying the same request after approval.
+    Enroll {
+        #[command(flatten)]
+        connection: Connection,
+        #[arg(long)]
+        tenant: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        endpoint: Option<SocketAddr>,
+    },
+    /// Rotate the control and data keys together over mutual TLS.
+    Rotate,
+    /// Announce a new reachable UDP endpoint.
+    Announce { endpoint: SocketAddr },
+}
+
+fn lock(home: &Path) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(home.join("server.lock"))?;
+    file.try_lock().context("Stop the running service first")?;
+    Ok(file)
+}
+
+fn password() -> Result<String> {
+    std::env::var("MESHTERN_PASSWORD").context("Set MESHTERN_PASSWORD")
+}
+
+fn print_json(value: impl serde::Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+#[tokio::main(worker_threads = 4)]
+async fn main() -> Result<()> {
+    control::configure_tls();
+    let Options { home, command } = Options::parse();
+    match command {
+        Command::Init { hosts } => {
+            Store::create(&home)?;
+            Issuer::init(&home, hosts)?;
+            print_json(
+                json!({"ca":home.join("ca.pem"),"operator_token_file":home.join("operator.token")}),
+            )
+        }
+        Command::Serve { https, grpc } => {
+            let _guard = lock(&home)?;
+            let c = Center::new(Store::open(&home)?, Issuer::load(&home)?);
+            let http = TcpListener::bind(https).await?;
+            let rpc = TcpListener::bind(grpc).await?;
+            eprintln!(
+                "MeshTern HTTPS {} / gRPC {}",
+                http.local_addr()?,
+                rpc.local_addr()?
+            );
+            tokio::select! {
+                r=api::listen(c.clone(),home.clone(),http)=>r,
+                r=control::listen(c,home.clone(),rpc)=>r,
+                r=tokio::signal::ctrl_c()=>Ok(r?),
+            }
+        }
+        Command::Backup { destination } => Store::open(&home)?.backup(&destination),
+        Command::Recover { backup } => {
+            let _guard = lock(&home)?;
+            Store::recover(&home, &backup)?;
+            print_json(json!({"epoch":Store::open(&home)?.epoch,"approval_required":true}))
+        }
+        Command::RecoverAdmin { tenant, login } => {
+            let _guard = lock(&home)?;
+            Ok(auth::recovery_admin(
+                &Store::open(&home)?,
+                &tenant,
+                &login,
+                &password()?,
+            )?)
+        }
+        Command::Api {
+            connection,
+            method,
+            path,
+            input,
+            token_file,
+            if_match,
+            idempotency_key,
+            delegation,
+        } => {
+            let remote = connection.load(&home)?;
+            let uri = format!("{}/api/v1/{}", remote.https, path.trim_start_matches('/'));
+            let mut req = remote
+                .http()?
+                .request(method, uri)
+                .header("idempotency-key", idempotency_key.unwrap_or_else(id));
+            if let Some(rev) = if_match {
+                req = req.header("if-match", rev);
+            }
+            if let Some(grant) = delegation {
+                req = req.header("x-meshtern-delegation", grant);
+            }
+            let token = match token_file {
+                Some(path) => Some(fs::read_to_string(path)?),
+                None => std::env::var("MESHTERN_TOKEN")
+                    .ok()
+                    .or_else(|| fs::read_to_string(home.join("session.token")).ok()),
+            };
+            if let Some(token) = token {
+                req = req.bearer_auth(token.trim());
+            }
+            if let Some(path) = input {
+                let body = match path == Path::new("-") {
+                    true => {
+                        let mut content = String::new();
+                        std::io::stdin().read_to_string(&mut content)?;
+                        content
+                    }
+                    false => fs::read_to_string(path)?,
+                };
+                req = req.json(&serde_json::from_str::<Value>(&body)?);
+            }
+            let response = req.send().await?;
+            let status = response.status();
+            let body = response.text().await?;
+            if !status.is_success() {
+                bail!("{status} {body}")
+            }
+            if !body.is_empty() {
+                print_json(serde_json::from_str::<Value>(&body)?)?;
+            }
+            Ok(())
+        }
+        Command::Login {
+            connection,
+            tenant,
+            login,
+        } => {
+            let remote = connection.load(&home)?;
+            let session: auth::Session = remote
+                .post(
+                    "login",
+                    json!({"tenant":tenant,"login":login,"password":password()?,
+                "code":std::env::var("MESHTERN_OTP").ok()}),
+                )
+                .await?;
+            meshtern::store::directory(&home)?;
+            write_file(&home.join("session.token"), session.token)?;
+            print_json(session.actor)
+        }
+        Command::Enroll {
+            connection,
+            tenant,
+            name,
+            endpoint,
+        } => {
+            let key =
+                std::env::var("MESHTERN_ENROLLMENT_KEY").context("Set MESHTERN_ENROLLMENT_KEY")?;
+            ensure!(
+                !home.join("issuer.json").exists(),
+                "Use a separate device home"
+            );
+            let r = Profile::enroll(&home, connection.load(&home)?, tenant, name, endpoint, key)
+                .await?;
+            print_json(
+                json!({"status":r.status,"device":r.device,"request":r.request,"memberships":r.memberships}),
+            )
+        }
+        Command::Rotate => {
+            let r = Profile::load(&home)?.rotate(&home).await?;
+            print_json(json!({"device":r.device,"binding":r.binding,"memberships":r.memberships}))
+        }
+        Command::Announce { endpoint } => {
+            let mut rpc = Profile::load(&home)?.channel().await?;
+            let r = rpc
+                .announce(meshtern::wire::Endpoint {
+                    socket: endpoint.to_string(),
+                })
+                .await?;
+            print_json(json!({"policy_rev":r.into_inner().policy_rev}))
+        }
+    }
+}

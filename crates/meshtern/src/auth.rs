@@ -157,8 +157,8 @@ fn password_hash(password: &str) -> Result<String> {
 
 pub fn account(db: &Connection, t: &str, owner: &str) -> Result<Actor> {
     Ok(db.query_row(
-        "SELECT login,role,groups_json,scope_json FROM account WHERE tenant=? AND id=? AND active=1",
-        params![t,owner],|r|{
+        "SELECT login,role,groups_json,scope_json FROM account WHERE tenant=? AND id=? AND active=1 AND (expires IS NULL OR expires>?)",
+        params![t,owner,now()],|r|{
             let role=match r.get::<_,String>(1)?.as_str() {
                 "admin"=>Role::Admin,
                 "group_admin"=>Role::GroupAdmin,
@@ -278,22 +278,45 @@ pub fn add_user(store: &Store, admin: &Actor, input: AccountInput) -> Result<Act
     })
 }
 
+pub fn recovery_admin(store: &Store, t: &str, login: &str, password: &str) -> Result<()> {
+    let hash = password_hash(password)?;
+    store.change(|db|{
+        if store.epoch<2 || db.execute("UPDATE account SET password=?,active=1,expires=NULL,groups_json='[]',
+            issuer=NULL,subject=NULL,totp=NULL,totp_step=-1 WHERE tenant=?2 AND login=?3 AND role='admin'
+            AND NOT EXISTS(SELECT 1 FROM account WHERE tenant=?2 AND active=1)",
+            rusqlite::params![hash,t,login])?!=1{return Err(DENIED)}
+        advance(db,t)?;
+        audit(db,t,"local-recovery","admin.restored",login)
+    })
+}
+
 fn verify_mfa(db: &Connection, actor: &Actor, key: &str, code: &str) -> Result<()> {
-    let step = now() / 30_000;
+    let at = now();
+    let current = at / 30_000;
     let bytes = BASE32_NOPAD
         .decode(key.as_bytes())
         .map_err(|_| UNAUTHENTICATED)?;
-    let mut mac = Hmac::<Sha1>::new_from_slice(&bytes).map_err(|_| UNAUTHENTICATED)?;
-    mac.update(&step.to_be_bytes());
-    let value = mac.finalize().into_bytes();
-    let offset = (value[19] & 15) as usize;
-    let digits = u32::from_be_bytes(value[offset..offset + 4].try_into().unwrap()) & 0x7fff_ffff;
-    let expected = format!("{:06}", digits % 1_000_000);
-    if !bool::from(expected.as_bytes().ct_eq(code.as_bytes()))
-        || db.execute(
-            "UPDATE account SET totp_step=? WHERE tenant=? AND id=? AND totp_step<?",
-            params![step, actor.tenant, actor.id, step],
-        )? != 1
+    let key = Hmac::<Sha1>::new_from_slice(&bytes).map_err(|_| UNAUTHENTICATED)?;
+    let step = [current, current - 1]
+        .into_iter()
+        .find(|candidate| {
+            if *candidate < current && at % 30_000 >= 5000 {
+                return false;
+            }
+            let mut mac = key.clone();
+            mac.update(&candidate.to_be_bytes());
+            let value = mac.finalize().into_bytes();
+            let offset = (value[19] & 15) as usize;
+            let digits =
+                u32::from_be_bytes(value[offset..offset + 4].try_into().unwrap()) & 0x7fff_ffff;
+            let expected = format!("{:06}", digits % 1_000_000);
+            bool::from(expected.as_bytes().ct_eq(code.as_bytes()))
+        })
+        .ok_or(UNAUTHENTICATED)?;
+    if db.execute(
+        "UPDATE account SET totp_step=? WHERE tenant=? AND id=? AND totp_step<?",
+        params![step, actor.tenant, actor.id, step],
+    )? != 1
     {
         return Err(UNAUTHENTICATED);
     }

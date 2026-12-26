@@ -1,3 +1,4 @@
+pub mod api;
 pub mod auth;
 pub mod changes;
 pub mod client;
@@ -7,6 +8,7 @@ pub mod error;
 pub mod identity;
 pub mod lease;
 pub mod network;
+pub mod oidc;
 pub mod policy;
 pub mod store;
 

@@ -27,6 +27,7 @@ CREATE TABLE account (
     totp TEXT,
     totp_step INTEGER NOT NULL DEFAULT -1,
     active INTEGER NOT NULL DEFAULT 1,
+    expires INTEGER,
     PRIMARY KEY(tenant,id),
     UNIQUE(tenant,login),
     UNIQUE(tenant,issuer,subject)

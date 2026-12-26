@@ -50,15 +50,23 @@ pub fn issue_key(db: &Connection, actor: &Actor, k: &KeyInput) -> Result<String>
     if owner.role == Role::Auditor {
         return Err(DENIED);
     }
+    let self_service = k.kind == "employee" && actor.id == k.owner;
+    let allowed = group_policies(db, &owner)?
+        .into_iter()
+        .flat_map(|p| p.networks)
+        .collect::<BTreeSet<_>>();
     for n in &k.networks {
-        actor.manage(n)?;
+        if !self_service || !allowed.contains(n) {
+            actor.manage(n)?;
+        }
         db.query_row(
             "SELECT 1 FROM network WHERE tenant=? AND id=?",
             params![t, n],
             |_| Ok(()),
         )?;
     }
-    if actor.role != Role::Admin
+    if !self_service
+        && actor.role != Role::Admin
         && (actor.id == k.owner || !owner.groups.iter().any(|g| actor.can_read(g)))
     {
         return Err(DENIED);
@@ -142,18 +150,28 @@ fn result(
 }
 
 struct Credential {
+    kind: String,
     owner: String,
     networks: Vec<String>,
     manual: bool,
 }
 
 fn eligible(db: &Connection, i: &Intent, hash: &str) -> Result<Credential> {
-    let mut k=db.query_row("SELECT k.owner,k.networks,k.manual FROM enrollment_key k
+    let mut k=db.query_row("SELECT k.owner,k.networks,k.manual,k.kind FROM enrollment_key k
         JOIN tenant t ON t.id=k.tenant WHERE t.id=? AND t.status='active' AND k.digest=? AND k.expires>?
         AND k.remaining>0 AND k.disabled=0",params![i.tenant,hash,now()],|r| Ok(Credential {
-            owner:r.get(0)?,networks:json_column(r,1)?,manual:r.get(2)?
+            owner:r.get(0)?,networks:json_column(r,1)?,manual:r.get(2)?,kind:r.get(3)?
         })).optional()?.ok_or(UNAUTHENTICATED)?;
     let actor = account(db, &i.tenant, &k.owner)?;
+    if k.kind == "employee" && actor.role != Role::Admin {
+        let allowed = group_policies(db, &actor)?
+            .into_iter()
+            .flat_map(|p| p.networks)
+            .collect::<BTreeSet<_>>();
+        if k.networks.iter().any(|n| !allowed.contains(n)) {
+            return Err(DENIED);
+        }
+    }
     let count:u32=db.query_row("SELECT count(*) FROM device WHERE tenant=? AND owner=? AND status IN ('active','disabled')",
         params![i.tenant,k.owner],|r|r.get(0))?;
     for (name, p) in actor.groups.iter().zip(group_policies(db, &actor)?) {

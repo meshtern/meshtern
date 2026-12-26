@@ -126,12 +126,14 @@ fn check(db: &Connection, scope: &Scope) -> Result<u64> {
     Ok(db.query_row(
         "SELECT t.rev FROM device d JOIN tenant t ON t.id=d.tenant
         JOIN account a ON a.tenant=t.id AND a.id=d.owner WHERE t.id=? AND d.id=?
-        AND d.binding=? AND d.session=? AND d.status='active' AND t.status='active' AND a.active=1",
+        AND d.binding=? AND d.session=? AND d.status='active' AND t.status='active' AND a.active=1
+        AND (a.expires IS NULL OR a.expires>?)",
         params![
             scope.tenant_id,
             scope.device_id,
             scope.binding_ver,
-            scope.session_epoch
+            scope.session_epoch,
+            now()
         ],
         |r| r.get(0),
     )?)
@@ -300,6 +302,7 @@ struct Subscription {
     seq: u64,
     resumed: bool,
     renew: i64,
+    sent_at: i64,
     operations: Vec<String>,
     rev: u64,
 }
@@ -399,7 +402,7 @@ impl Center {
                         if !sub.resumed || p.nonce.len() != 16 {
                             continue;
                         }
-                        if p.last_applied_seq != sub.seq {
+                        if p.last_applied_seq != sub.seq && at - sub.sent_at >= 2_000 {
                             sub.renew = 0
                         }
                         self.probes.lock().insert(
@@ -433,9 +436,15 @@ impl Center {
                     Err(e) => return Err(e),
                 };
                 sub.seq = update.view_seq;
+                sub.sent_at = at;
                 sub.operations = update.operation_ids.clone();
                 sub.view = Some(view.clone());
-                sub.renew = at + view.renew_in_ms();
+                let spread = scope
+                    .device_id
+                    .bytes()
+                    .fold(0u64, |sum, b| sum.wrapping_mul(31).wrapping_add(b as u64))
+                    % 20;
+                sub.renew = at + view.renew_in_ms() * (100 - spread as i64) / 100;
                 send(tx, &scope, CenterEvent::Update(update)).await?;
             }
             if let Some((scope, nonce)) = probe
