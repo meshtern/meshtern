@@ -1,0 +1,18 @@
+{
+  "name": "MeshTern",
+  "id": "org.meshtern.employee",
+  "version": "0.2.0",
+  "build": 1,
+  "singleInstance": true,
+  "theme": "theme.json",
+  "capabilities": {
+    "fs": { "read": ["C:/ProgramData/MeshTern/ipc"] },
+    "network": {
+      "http": [{ "host": "127.0.0.1", "methods": ["POST"], "paths": ["/local/v1"] }]
+    },
+    "application": true,
+    "clipboard": true,
+    "openUrl": { "schemes": ["https"] },
+    "windows": { "kinds": ["normal"], "max": 1 }
+  }
+}

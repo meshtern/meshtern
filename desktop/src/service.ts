@@ -1,0 +1,129 @@
+import { readFile } from "fs/promises";
+
+export type Service = {
+  id: string;
+  name: string;
+  kind: "device" | "subnet" | "dns" | "exit";
+  names: string[];
+  address: string;
+  services: { protocol: string; port: number; last: number | null }[];
+  path: "direct" | "relay" | "unavailable";
+  latency_ms: number | null;
+  reachable: boolean;
+  active: boolean;
+  mandatory: boolean;
+};
+
+export type Active = {
+  state: "active";
+  tenant: string;
+  organization: string;
+  login: string;
+  owner: string;
+  device: string;
+  network_name: string;
+  connected: boolean;
+  auto_connect: boolean;
+  control_online: boolean;
+  exit_control: "choose" | "locked" | "hidden";
+  selected_exit: string | null;
+  error: string | null;
+  networks: {
+    id: string;
+    address: string;
+    online: boolean;
+    revision: number;
+    sequence: number;
+    confirmation_age_ms: number | null;
+  }[];
+  services: Service[];
+};
+
+export type Choosing = {
+  state: "choose";
+  organization: string;
+  login: string;
+  networks: { id: string; name: string }[];
+};
+
+export type Status = { state: "signed_out" } | Choosing | Active;
+export type Diagnostic = {
+  control_online: boolean;
+  connected: boolean;
+  delivered: number;
+  denied: number;
+  retired: number;
+  queue_drops: number;
+  session_count: number;
+  links: number;
+  status: "no_target" | "resource_unavailable" | "resource_reachable" | "not_authorized" | "path_ready" | "path_unavailable";
+};
+
+export type Command =
+  | { action: "status" | "connect" | "disconnect" | "sign_out" }
+  | { action: "sign_in"; tenant: string; login: string; password: string; code?: string }
+  | { action: "start_sso"; tenant: string }
+  | { action: "finish_sso"; code: string; mfa?: string }
+  | { action: "join"; network: string }
+  | { action: "auto_connect"; enabled: boolean }
+  | { action: "exit"; resource: string | null }
+  | { action: "diagnose"; resource?: string };
+
+export type Reply = Status | Diagnostic | { state: "pending"; request: string } | { state: "sso"; url: string };
+
+export class Rejection extends Error {
+  constructor(public status: number) {
+    super(String(status));
+  }
+}
+
+export async function call(command: Command) {
+  const descriptor = await readFile("C:/ProgramData/MeshTern/ipc/service.json", "utf8");
+  return post(command, JSON.parse(descriptor));
+}
+
+export async function post(command: Command, endpoint: { port: number; token: string }): Promise<Reply> {
+  const response = await fetch(`http://127.0.0.1:${endpoint.port}/local/v1`, {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + endpoint.token,
+      "Content-Type": "application/json",
+    },
+    signal: AbortSignal.timeout(command.action === "status" ? 5000 : 60000),
+    credentials: "omit",
+    redirect: "error",
+    body: JSON.stringify(command),
+  });
+  if (!response.ok) throw new Rejection(response.status);
+  return (await response.json()) as Reply;
+}
+
+export function serviceLabels(item: Service) {
+  return item.services.map(({ protocol, port, last }) => {
+    const kind = protocol.toUpperCase();
+    if (!port) return kind;
+    return kind + " " + port + (last && last !== port ? "–" + last : "");
+  }).join(", ");
+}
+
+export function serviceKey(item: Service) {
+  return item.id + "/" + serviceLabels(item);
+}
+
+export function host(item: Service) {
+  return item.names[0] ?? item.address.replace(/\/(32|128)$/, "");
+}
+
+export function report(value: Diagnostic) {
+  return JSON.stringify({
+    status: value.status,
+    control_online: value.control_online,
+    connected: value.connected,
+    links: value.links,
+    sessions: value.session_count,
+    delivered: value.delivered,
+    denied: value.denied,
+    retired: value.retired,
+    queue_drops: value.queue_drops,
+  }, null, 2);
+}

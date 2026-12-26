@@ -1,0 +1,38 @@
+{
+  "cssVars": {
+    "light": {
+      "background": "#FFFFFF",
+      "foreground": "#101B1D",
+      "primary": "#006D63",
+      "primary-foreground": "#FFFFFF",
+      "muted": "#F3F8F8",
+      "muted-foreground": "#526164",
+      "accent": "#E6F7F2",
+      "accent-foreground": "#00675E",
+      "border": "#DCE4E4",
+      "input": "#A5B5B5",
+      "ring": "#00857A",
+      "destructive": "#AF303A",
+      "positive": "#078441",
+      "connected": "#D3F8E6",
+      "radius": 7
+    },
+    "dark": {
+      "background": "#111B1E",
+      "foreground": "#F1F8F8",
+      "primary": "#65E1C7",
+      "primary-foreground": "#003B32",
+      "muted": "#1A282C",
+      "muted-foreground": "#B2C3C6",
+      "accent": "#163B35",
+      "accent-foreground": "#7BEBCE",
+      "border": "#304248",
+      "input": "#658183",
+      "ring": "#74EAD7",
+      "destructive": "#FF9999",
+      "positive": "#64DF96",
+      "connected": "#164638",
+      "radius": 7
+    }
+  }
+}
