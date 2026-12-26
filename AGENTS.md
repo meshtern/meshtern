@@ -26,5 +26,5 @@ Managed by Trellis. Edits outside this block are preserved; edits inside may be 
 - 涉及多文件或架构的大改动先读代码，列出目标、文件、预计行数和验证方法。只确认这一次，获批后再建任务、记录方案并实施。续接时沿用已确认的范围，只有实质变更才重新确认。
 - 默认由当前会话完成开发和检查。用户明确指定 Orca、Alma 或其他协作工具时只使用指定工具。仅在明确要求 Trellis Channel 时启用它。
 - 本项目 Rust 构建和检查使用 [huacnlee/cargo](https://github.com/huacnlee/cargo)。P0 在 WSL2 内运行 `bash p0/run.sh`，脚本将指定版本放在 `${MESHTERN_CACHE:-$HOME/.cache/meshtern-p0}/huacnlee/cargo`。
-- Git commit 标题和正文使用英文。按功能保留独立提交，禁止压缩历史。
+- Git commit 标题和正文使用英文，遵循 Conventional Commits。标题采用 `type(scope): imperative summary`，例如 `fix(relay): pace handshakes on busy links`。范围清晰时可省略 scope。标题简短，复杂改动在正文说明原因和验证结果。按功能保留独立提交，禁止压缩历史。
 - 验证完成后报告结果。仅按用户明确要求提交、推送、归档或记录日志。以上规则适用于所有项目技能及钩子。
