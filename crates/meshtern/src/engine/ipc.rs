@@ -11,8 +11,10 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, StatusCode},
+    extract::{DefaultBodyLimit, Request, State},
+    http::StatusCode,
+    middleware::{self, Next},
+    response::Response,
     routing::post,
 };
 use serde::{Deserialize, Serialize};
@@ -64,21 +66,26 @@ pub async fn call(home: &Path, action: Action) -> Result<Value> {
     Ok(response.json().await?)
 }
 
-pub async fn open(home: &Path, shared: Shared) -> Result<(TcpListener, Router)> {
+pub(super) fn agent(shared: Shared) -> Router {
+    Router::new()
+        .route("/local/v1", post(invoke))
+        .with_state(shared)
+}
+
+pub(super) async fn open(home: &Path, router: Router) -> Result<(TcpListener, Router)> {
     let socket = TcpListener::bind("127.0.0.1:0").await?;
     let connection = Connection {
         port: socket.local_addr()?.port(),
         token: secret(),
     };
     write_file(&home.join("service.json"), serde_json::to_vec(&connection)?)?;
-    let app = Router::new()
-        .route("/local/v1", post(invoke))
+    let app = router
         .layer(DefaultBodyLimit::max(4096))
-        .with_state((shared, connection));
+        .layer(middleware::from_fn_with_state(connection, authorize));
     Ok((socket, app))
 }
 
-type LocalResult = Result<Json<Value>, StatusCode>;
+pub(super) type LocalResult = Result<Json<Value>, StatusCode>;
 
 fn exit_control(nets: &Networks) -> ExitControl {
     live_views(nets)
@@ -191,11 +198,12 @@ fn diagnostics(
     (summary, None)
 }
 
-async fn invoke(
-    State((shared, connection)): State<(Shared, Connection)>,
-    headers: HeaderMap,
-    Json(action): Json<Action>,
-) -> LocalResult {
+async fn authorize(
+    State(connection): State<Connection>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let headers = request.headers();
     let auth = headers
         .get("authorization")
         .ok_or(StatusCode::UNAUTHORIZED)?;
@@ -207,6 +215,14 @@ async fn invoke(
     {
         return Err(StatusCode::FORBIDDEN);
     }
+    Ok(next.run(request).await)
+}
+
+async fn invoke(State(shared): State<Shared>, Json(action): Json<Action>) -> LocalResult {
+    execute(&shared, action).await
+}
+
+pub(super) async fn execute(shared: &Shared, action: Action) -> LocalResult {
     if let Action::Diagnose { resource } = action {
         let (mut response, probe) = {
             let nets = shared.state.read();

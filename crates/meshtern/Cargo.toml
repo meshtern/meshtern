@@ -54,6 +54,9 @@ socket2 = { version = "0.6", features = ["all"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8.1"
+
 [build-dependencies]
 tonic-prost-build = "0.14"
 protoc-bin-vendored = "3"

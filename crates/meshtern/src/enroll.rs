@@ -277,6 +277,7 @@ pub fn register(store: &Store, ca: &Issuer, proof: Proof) -> Result<Registration
         if let Some((key,intent,device,status))=original {
             if key!=hash || intent!=*i {return Err(conflict("IDEMPOTENCY_CONFLICT"))}
             if status=="cancelled" {return Err(DENIED)}
+            if status=="pending" { eligible(db,i,&hash)?; }
             return result(db,ca,store.epoch,i,device)
         }
         let k=eligible(db,i,&hash)?;

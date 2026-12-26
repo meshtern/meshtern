@@ -18,6 +18,9 @@ use std::{
 };
 use tokio::net::TcpListener;
 
+#[cfg(all(windows, feature = "engine"))]
+mod windows;
+
 #[derive(Parser)]
 #[command(
     name = "meshtern",
@@ -56,6 +59,45 @@ impl Connection {
             https: self.server.trim_end_matches('/').to_string(),
             grpc: self.grpc,
         })
+    }
+}
+
+#[cfg(feature = "engine")]
+#[derive(Args)]
+struct Desktop {
+    #[command(flatten)]
+    connection: Connection,
+    #[arg(long, env = "COMPUTERNAME", default_value = "workstation")]
+    name: String,
+    #[arg(long, default_value = "MeshTern")]
+    tun: String,
+    #[arg(long, default_value = "0.0.0.0:31000")]
+    listen: SocketAddr,
+    #[arg(long)]
+    advertise: Option<SocketAddr>,
+    /// User-readable IPC directory. Keep device profiles in the private service home.
+    #[arg(long)]
+    ipc: Option<PathBuf>,
+    #[cfg(windows)]
+    #[arg(long)]
+    windows_service: bool,
+}
+
+#[cfg(feature = "engine")]
+impl Desktop {
+    async fn run(self, home: PathBuf, stop: impl Future<Output = ()>) -> Result<()> {
+        meshtern::store::directory(&home)?;
+        let _guard = lock(&home)?;
+        let config = engine::desktop::Config {
+            remote: self.connection.load(&home)?,
+            ipc: self.ipc.unwrap_or_else(|| home.join("ipc")),
+            home,
+            name: self.name,
+            tun: self.tun,
+            listen: self.listen,
+            advertise: self.advertise,
+        };
+        engine::desktop::serve(config, stop).await
     }
 }
 
@@ -118,6 +160,9 @@ enum Command {
     Rotate,
     /// Announce a new reachable UDP endpoint.
     Announce { endpoint: SocketAddr },
+    /// Employee sign-in, device enrollment and background connectivity.
+    #[cfg(feature = "engine")]
+    Desktop(Desktop),
     /// Run the foreground tunnel service for a registered device.
     #[cfg(feature = "engine")]
     Agent {
@@ -168,6 +213,16 @@ async fn main() -> Result<()> {
     control::configure_tls();
     let Options { home, command } = Options::parse();
     match command {
+        #[cfg(all(windows, feature = "engine"))]
+        Command::Desktop(options) if options.windows_service => windows::dispatch(),
+        #[cfg(feature = "engine")]
+        Command::Desktop(options) => {
+            options
+                .run(home, async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await
+        }
         #[cfg(feature = "engine")]
         Command::Agent {
             tun,

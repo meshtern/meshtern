@@ -1,3 +1,4 @@
+pub mod desktop;
 mod flows;
 mod ipc;
 mod node;
@@ -28,6 +29,7 @@ use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use tokio::{
     net::{UdpSocket, lookup_host},
     sync::mpsc,
+    task::JoinSet,
     time::{MissedTickBehavior, interval, sleep},
 };
 use transport::{Local, Socket};
@@ -75,13 +77,18 @@ async fn control(
     }
 }
 
-pub async fn run(
-    home: &Path,
+struct Instance {
+    shared: Shared,
+    workers: JoinSet<Result<()>>,
+}
+
+async fn start(
+    profile: Profile,
     name: &str,
     listen: SocketAddr,
     advertise: Option<SocketAddr>,
-) -> Result<()> {
-    let profile = Profile::load(home)?;
+    connected: bool,
+) -> Result<Instance> {
     let url = reqwest::Url::parse(&profile.remote.grpc)?;
     let host = url
         .host_str()
@@ -152,25 +159,25 @@ pub async fn run(
         preferences: Default::default(),
         last_attempt: 0,
         last_error: None,
-        connected: true,
+        connected,
     }));
     let shared = Shared {
         state: state.clone(),
         node: node.clone(),
     };
-    let (server, router) = ipc::open(home, shared.clone()).await?;
-    let api = axum::serve(server, router).into_future();
-    tokio::pin!(api);
-    let mut worker = tokio::spawn(control(shared, profile, grpc, endpoint));
+    let mut workers = JoinSet::new();
+    let controller = shared.clone();
+    workers.spawn(async move {
+        control(controller, profile, grpc, endpoint).await;
+        Ok(())
+    });
+    eprintln!("MeshTern agent {name} UDP {address}");
+    workers.spawn(async move {
     let mut tick = interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut buf = [0; 4096];
-    eprintln!("MeshTern agent {name} UDP {address}");
     loop {
         tokio::select! {
-            r=tokio::signal::ctrl_c()=>{r?;break}
-            r=&mut api=>{r?;break}
-            r=&mut worker=>{r?;break}
             _=tick.tick()=>{
                 let nets=state.read();
                 let mut node=node.lock();
@@ -193,7 +200,24 @@ pub async fn run(
             }
         }
     }
-    worker.abort();
+    });
+    Ok(Instance { shared, workers })
+}
+
+pub async fn run(
+    home: &Path,
+    name: &str,
+    listen: SocketAddr,
+    advertise: Option<SocketAddr>,
+) -> Result<()> {
+    let mut agent = start(Profile::load(home)?, name, listen, advertise, true).await?;
+    let (server, router) = ipc::open(home, ipc::agent(agent.shared.clone())).await?;
+    let result = tokio::select! {
+        r=tokio::signal::ctrl_c()=>r.map_err(Into::into),
+        r=axum::serve(server, router).into_future()=>r.map_err(Into::into),
+        r=agent.workers.join_next()=>r.context("No agent workers")?.context("Agent worker stopped")?,
+    };
+    agent.workers.shutdown().await;
     std::fs::remove_file(home.join("service.json"))?;
-    Ok(())
+    result
 }

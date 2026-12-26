@@ -8,7 +8,7 @@ use crate::{
         center_frame::Event as Received, control_client::ControlClient,
     },
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{fs, net::SocketAddr, path::Path, sync::Arc, time::Duration};
@@ -42,9 +42,10 @@ impl Remote {
             .json(&input)
             .send()
             .await?;
-        if !response.status().is_success() {
-            bail!("{} {}", response.status(), response.text().await?)
+        if let Err(error) = response.error_for_status_ref() {
+            return Err(error).context(format!("{} {}", response.status(), response.text().await?));
         }
+        ensure!(response.status().is_success(), "Unexpected HTTP redirect");
         Ok(response.json().await?)
     }
 }

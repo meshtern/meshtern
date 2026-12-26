@@ -590,7 +590,13 @@ async fn me(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
         .into_iter()
         .filter(|v| a.role == Role::Admin || allowed.iter().any(|n| n == &v["id"]))
         .collect::<Vec<_>>();
-        Ok(Json(json!({"actor":a,"networks":networks})))
+        let organization: String =
+            db.query_row("SELECT name FROM tenant WHERE id=?", [&a.tenant], |r| {
+                r.get(0)
+            })?;
+        Ok(Json(
+            json!({"actor":a,"organization":organization,"networks":networks}),
+        ))
     })
 }
 
@@ -628,7 +634,8 @@ async fn inventory(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
             u["groups"].as_array().unwrap().iter().any(|g|a.can_read(g.as_str().unwrap())));
         let mut pending=rows(db,t,"SELECT json_object('id',e.request,'name',e.intent->>'name','os',e.intent->>'os','owner',k.owner,
             'networks',json(k.networks)) FROM enrollment e JOIN enrollment_key k ON e.tenant=k.tenant AND e.credential=k.digest
-            WHERE e.tenant=? AND e.status='pending' AND k.disabled=0")?;
+            WHERE e.tenant=? AND e.status='pending' AND k.disabled=0 AND k.remaining>0
+            AND k.expires>CAST(unixepoch('subsec')*1000 AS INTEGER)")?;
         pending.retain(|u|u["networks"].as_array().unwrap().iter().all(|n|a.can_read(n.as_str().unwrap()))
             && accounts.iter().any(|acc|acc["id"]==u["owner"]));
         let resources=p.resources.values().filter(|r|a.can_read(&r.network)).collect::<Vec<_>>();

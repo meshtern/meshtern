@@ -25,4 +25,5 @@ issuer.json
 device.json
 pending.json
 service.json
+active.json
 *.token
