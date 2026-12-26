@@ -1,0 +1,22 @@
+# Per-user state and generated project artifacts
+.trellis/workspace/
+.trellis/tasks/
+**/__pycache__/
+*.pyc
+**/target/
+**/node_modules/
+**/dist/
+**/.cache/
+**/test-results/
+.env
+.env.local
+*.key
+*.pem
+*.p12
+*.sqlite*
+*.db
+*.db-shm
+*.db-wal
+*.log
+/.local/
+/out/
