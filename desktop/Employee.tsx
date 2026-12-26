@@ -1,5 +1,5 @@
 import { cleanup, effect, Image, Text, View } from "nsh";
-import { Application, Menu, Tray, Window } from "nsh/desktop";
+import { Application, displays, Menu, Tray, Window } from "nsh/desktop";
 import { createModel, type Model } from "./src/model";
 import { restoreAppearance, t } from "./src/language";
 import { ChooseNetwork, SignIn } from "./src/SignIn";
@@ -92,12 +92,16 @@ export function Employee(props: { model: Model }) {
       ] },
     ]);
   });
+  const workArea = displays().find(display => display.primary)?.visibleBounds.size;
   return (
     <Window
       id="main"
       title="MeshTern"
-      defaultSize={{ width: 600, height: 660 }}
-      minSize={{ width: 510, height: 550 }}
+      defaultSize={{
+        width: Math.min(600, workArea?.width ?? 600),
+        height: Math.min(660, workArea?.height ?? 660),
+      }}
+      minSize={{ width: 360, height: 330 }}
       defaultPosition="center"
       restoreBounds
       titleBar={{ style: "hidden", controls: "system", height: 40 }}

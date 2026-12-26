@@ -94,6 +94,26 @@ test("locked exits cannot be changed and hidden controls are absent", async () =
   }
 });
 
+test("zoom keeps actions separate and the resource list scrollable", async () => {
+  for (const uiScale of [1, 1.25, 1.5, 2]) {
+    const app = await open("./tests/Client.tsx", {
+      ...screen, uiScale, storage: { language: "en" },
+      network: { [endpoint]: { body: active } },
+    });
+    await app.waitFor("Connected");
+    const state = app.layout("Connected")!;
+    const address = app.layout("100.78.4.12")!;
+    const first = app.layout("北京 NAS")!;
+    expect(state.x + state.width).toBeLessThan(app.layout("Disconnect")!.x);
+    expect(address.x + address.width).toBeLessThanOrEqual(app.layout("label:Copy address")!.x);
+    expect(first.y + first.height).toBeLessThanOrEqual(app.layout("label:Settings")!.y);
+    if (uiScale >= 1.5) await app.scroll("id:resources", 540);
+    await app.press("报销系统");
+    await app.waitFor("Run diagnostics");
+    app.dispose();
+  }
+});
+
 test("closing the window preserves live service state", async () => {
   const app = await open("./tests/Client.tsx", {
     ...screen, network: { [endpoint]: { body: active } },

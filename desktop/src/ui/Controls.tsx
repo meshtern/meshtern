@@ -1,7 +1,11 @@
-import { Text, View, type JSX, type Signal } from "nsh";
+import { fontScale, Text, View, windowSize, type JSX, type Signal } from "nsh";
 import { Button, Input, Switch } from "nsh/base";
 import { Icon, type SymbolName } from "./Icon";
 import { t } from "../language";
+
+export function compact() {
+  return windowSize().width < 505 * fontScale() || windowSize().height < 515;
+}
 
 export const interactive = "flex-row items-center justify-center rounded-(--radius) gap-2 " +
   "focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 " +
@@ -24,7 +28,7 @@ export function Action(props: {
   };
   return (
     <Button
-      class={interactive + " h-10 " + surface()}
+      class={interactive + " min-h-10 " + surface()}
       accessibilityLabel={props.label}
       disabled={props.disabled || props.busy}
       busy={props.busy}
@@ -69,9 +73,9 @@ export function Field(props: {
 
 export function Pair(props: { label: string; value: string | number }) {
   return (
-    <View class="min-h-10 flex-row items-center justify-between gap-4 border-b border-border py-2">
+    <View class={compact() ? "gap-1 border-b border-border py-2" : "min-h-10 flex-row items-center justify-between gap-4 border-b border-border py-2"}>
       <Text class="text-sm text-muted-foreground">{props.label}</Text>
-      <Text class="flex-1 text-right text-sm font-medium text-foreground">
+      <Text class={compact() ? "text-sm font-medium text-foreground" : "flex-1 text-right text-sm font-medium text-foreground"}>
         {props.value}
       </Text>
     </View>

@@ -4,7 +4,7 @@ import { changeLanguage, changeTheme, t, theme } from "./language";
 import { pathName } from "./Home";
 import { host, report, serviceKey, serviceLabels, type Active, type Diagnostic } from "./service";
 import type { Model } from "./model";
-import { Action, Pair, Title, Toggle } from "./ui/Controls";
+import { Action, compact, Pair, Title, Toggle } from "./ui/Controls";
 
 type Props = { model: Model; account: Active };
 
@@ -118,8 +118,8 @@ export function Settings(props: Props) {
             value={props.account.auto_connect} disabled={model.busy()}
             change={enabled => model.send({ action: "auto_connect", enabled })} />
         </View>
-        <View class="flex-row gap-2 items-center">
-          <Text class="flex-1 text-[15px] text-foreground">{t("外观", "Appearance")}</Text>
+        <View class={compact() ? "gap-1" : "flex-row gap-2 items-center"}>
+          <Text class={compact() ? "text-[15px] text-foreground" : "flex-1 text-[15px] text-foreground"}>{t("外观", "Appearance")}</Text>
           <Each of={["system", "light", "dark"] as const}>{mode =>
             <Action variant={theme() === mode() ? "primary" : "quiet"} onPress={() => changeTheme(mode())}
               label={mode() === "system" ? t("跟随系统", "System") : mode() === "dark" ? t("深色", "Dark") : t("浅色", "Light")} />
