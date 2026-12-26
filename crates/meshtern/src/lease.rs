@@ -65,25 +65,22 @@ impl Live {
     }
 
     pub fn valid(&self, limit: &Limit, at: Time) -> bool {
+        self.deadline(limit, at).is_some()
+    }
+
+    pub fn deadline(&self, limit: &Limit, at: Time) -> Option<i64> {
         if self.suspended || !self.time_stable(at) {
-            return false;
+            return None;
         }
-        let wall = self.latest_offset.load(Ordering::Relaxed) + at.tick;
-        if wall >= self.issued + i64::from(limit.seconds) * 1000
-            || limit.end.is_some_and(|end| wall >= end)
-        {
-            return false;
+        let hard = self.issued + i64::from(limit.seconds) * 1000;
+        let mut cutoff = limit.end.map_or(hard, |end| end.min(hard))
+            - self.latest_offset.load(Ordering::Relaxed);
+        if limit.grade == Grade::Critical {
+            let lost = self.last_confirmed? + 3000;
+            let stop = self.disconnected.map_or(lost, |t| t.min(lost));
+            cutoff = cutoff.min(stop + 1000 * i64::from(limit.grace));
         }
-        if limit.grade != Grade::Critical {
-            return true;
-        }
-        let Some(last) = self.last_confirmed else {
-            return false;
-        };
-        let lost = self
-            .disconnected
-            .map_or(last + 3000, |t| t.min(last + 3000));
-        at.tick < lost + i64::from(limit.grace) * 1000
+        (at.tick < cutoff).then_some(cutoff)
     }
 }
 

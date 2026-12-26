@@ -6,7 +6,7 @@ publish = false
 
 [features]
 default = ["engine"]
-engine = ["dep:easytier-core", "dep:async-trait", "dep:etherparse", "dep:tun-rs"]
+engine = ["dep:easytier-core", "dep:async-trait", "dep:etherparse", "dep:tun-rs", "dep:socket2", "dep:hyper-util", "dep:tower", "dep:futures"]
 
 [dependencies]
 anyhow = "1"
@@ -21,7 +21,7 @@ clap = { version = "4", features = ["derive", "env"] }
 data-encoding = "2"
 easytier-core = { path = "../../.local/upstream/easytier-core", default-features = false, features = ["chacha20"], optional = true }
 etherparse = { version = "0.19", optional = true }
-futures = "0.3"
+futures = { version = "0.3", optional = true }
 hmac = "0.12"
 ipnet = { version = "2", features = ["serde"] }
 jsonwebtoken = "9"
@@ -50,6 +50,9 @@ uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["time", "process"] }
+socket2 = { version = "0.6", features = ["all"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
 
 [build-dependencies]
 tonic-prost-build = "0.14"

@@ -2329,6 +2329,7 @@ dependencies = [
  "etherparse",
  "futures",
  "hmac 0.12.1",
+ "hyper-util",
  "ipnet",
  "jsonwebtoken",
  "parking_lot 0.12.5",
@@ -2347,6 +2348,7 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "snow",
+ "socket2",
  "subtle",
  "tempfile",
  "time",
@@ -2355,6 +2357,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tower",
  "tun-rs",
  "uuid",
 ]

@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
+#[cfg(feature = "engine")]
+use meshtern::engine::{self, Action};
 use meshtern::{
     api, auth,
     client::{Profile, Remote},
@@ -116,6 +118,29 @@ enum Command {
     Rotate,
     /// Announce a new reachable UDP endpoint.
     Announce { endpoint: SocketAddr },
+    /// Run the foreground tunnel service for a registered device.
+    #[cfg(feature = "engine")]
+    Agent {
+        #[arg(long, default_value = "mt0")]
+        tun: String,
+        #[arg(long, default_value = "0.0.0.0:31000")]
+        listen: SocketAddr,
+        #[arg(long)]
+        advertise: Option<SocketAddr>,
+    },
+    /// Show local network and service status.
+    #[cfg(feature = "engine")]
+    Status,
+    #[cfg(feature = "engine")]
+    Connect,
+    #[cfg(feature = "engine")]
+    Disconnect,
+    /// Select an authorized exit. Omit the ID to clear the personal choice.
+    #[cfg(feature = "engine")]
+    Exit { resource: Option<String> },
+    /// Print redacted diagnostics. Optionally check one authorized resource.
+    #[cfg(feature = "engine")]
+    Diagnose { resource: Option<String> },
 }
 
 fn lock(home: &Path) -> Result<fs::File> {
@@ -143,6 +168,29 @@ async fn main() -> Result<()> {
     control::configure_tls();
     let Options { home, command } = Options::parse();
     match command {
+        #[cfg(feature = "engine")]
+        Command::Agent {
+            tun,
+            listen,
+            advertise,
+        } => {
+            let _guard = lock(&home)?;
+            engine::run(&home, &tun, listen, advertise).await
+        }
+        #[cfg(feature = "engine")]
+        Command::Status => print_json(engine::call(&home, Action::Status).await?),
+        #[cfg(feature = "engine")]
+        Command::Connect => print_json(engine::call(&home, Action::Connect).await?),
+        #[cfg(feature = "engine")]
+        Command::Disconnect => print_json(engine::call(&home, Action::Disconnect).await?),
+        #[cfg(feature = "engine")]
+        Command::Exit { resource } => {
+            print_json(engine::call(&home, Action::Exit { resource }).await?)
+        }
+        #[cfg(feature = "engine")]
+        Command::Diagnose { resource } => {
+            print_json(engine::call(&home, Action::Diagnose { resource }).await?)
+        }
         Command::Init { hosts } => {
             Store::create(&home)?;
             Issuer::init(&home, hosts)?;

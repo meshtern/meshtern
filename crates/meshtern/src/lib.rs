@@ -3,6 +3,8 @@ pub mod auth;
 pub mod changes;
 pub mod client;
 pub mod control;
+#[cfg(feature = "engine")]
+pub mod engine;
 pub mod enroll;
 pub mod error;
 pub mod identity;

@@ -127,7 +127,7 @@ impl Profile {
         Ok(registration)
     }
 
-    pub async fn channel(&self) -> Result<ControlClient<Channel>> {
+    pub fn endpoint(&self) -> Result<Endpoint> {
         let cert = self
             .registration
             .certificate
@@ -136,11 +136,14 @@ impl Profile {
         let tls = ClientTlsConfig::new()
             .ca_certificate(Certificate::from_pem(&self.remote.ca))
             .identity(Identity::from_pem(cert, &self.keys.control));
-        let endpoint = Endpoint::from_shared(self.remote.grpc.clone())?
+        Ok(Endpoint::from_shared(self.remote.grpc.clone())?
             .tls_config(tls)?
             .connect_timeout(Duration::from_secs(5))
-            .tcp_nodelay(true);
-        Ok(ControlClient::new(endpoint.connect().await?)
+            .tcp_nodelay(true))
+    }
+
+    pub async fn channel(&self) -> Result<ControlClient<Channel>> {
+        Ok(ControlClient::new(self.endpoint()?.connect().await?)
             .max_decoding_message_size(16 * 1024 * 1024))
     }
 
@@ -196,7 +199,15 @@ pub async fn sync(
     state: &State,
     install: impl Fn(&Networks) -> Result<()>,
 ) -> Result<()> {
-    let mut rpc = profile.channel().await?;
+    stream(profile.channel().await?, profile, state, install).await
+}
+
+pub async fn stream(
+    mut rpc: ControlClient<Channel>,
+    profile: &Profile,
+    state: &State,
+    install: impl Fn(&Networks) -> Result<()>,
+) -> Result<()> {
     let (tx, rx) = mpsc::channel(64);
     let mut stream = rpc.sync(ReceiverStream::new(rx)).await?.into_inner();
     let mut tick = tokio::time::interval(Duration::from_secs(1));

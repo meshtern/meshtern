@@ -1,0 +1,199 @@
+mod flows;
+mod ipc;
+mod node;
+mod packet;
+mod relay;
+mod routes;
+mod transport;
+
+pub use ipc::{Action, call};
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ExitPref {
+    pub selected: Option<String>,
+}
+
+use crate::{
+    client::{self, Profile, State},
+    lease::Time,
+    wire,
+};
+use anyhow::{Context, Result};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use easytier_core::socket::udp::UdpSessionLayer;
+use node::Node;
+use packet::Packet;
+use parking_lot::Mutex;
+use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use tokio::{
+    net::{UdpSocket, lookup_host},
+    sync::mpsc,
+    time::{MissedTickBehavior, interval, sleep},
+};
+use transport::{Local, Socket};
+
+#[derive(Clone)]
+struct Shared {
+    state: State,
+    node: Arc<Mutex<Node>>,
+}
+
+async fn control(
+    shared: Shared,
+    profile: Profile,
+    grpc: SocketAddr,
+    advertise: Option<SocketAddr>,
+) {
+    let mut announced = advertise.is_none();
+    loop {
+        let attempt = async {
+            let mut rpc = routes::channel(&profile, grpc).await?;
+            if !announced && let Some(addr) = advertise {
+                rpc.announce(wire::Endpoint {
+                    socket: addr.to_string(),
+                })
+                .await?;
+                announced = true;
+            }
+            client::stream(rpc, &profile, &shared.state, |nets| {
+                let mut node = shared.node.lock();
+                node.reconcile(nets, Time::sample())?;
+                node.last_error = None;
+                Ok(())
+            })
+            .await
+        }
+        .await;
+        shared.state.write().disconnect(Time::sample());
+        shared.node.lock().last_error = Some("control_unavailable".into());
+        if let Err(err) = attempt
+            && std::env::var_os("MESHTERN_TRACE").is_some()
+        {
+            eprintln!("Control connection ended: {err:#}")
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+}
+
+pub async fn run(
+    home: &Path,
+    name: &str,
+    listen: SocketAddr,
+    advertise: Option<SocketAddr>,
+) -> Result<()> {
+    let profile = Profile::load(home)?;
+    let url = reqwest::Url::parse(&profile.remote.grpc)?;
+    let host = url
+        .host_str()
+        .context("Missing control host")?
+        .trim_matches(['[', ']']);
+    let addresses = lookup_host((
+        host,
+        url.port_or_known_default()
+            .context("Missing control port")?,
+    ))
+    .await?
+    .collect::<Vec<_>>();
+    let grpc = addresses
+        .iter()
+        .find(|a| a.is_ipv4() == listen.is_ipv4())
+        .or(addresses.first())
+        .copied()
+        .context("Cannot resolve the control host")?;
+    let udp = UdpSocket::bind(listen).await?;
+    #[cfg(target_os = "linux")]
+    socket2::SockRef::from(&udp).set_mark(routes::MARK)?;
+    let address = udp.local_addr()?;
+    let endpoint = match (advertise, profile.intent.endpoint) {
+        (Some(a), _) => Some(a),
+        (None, Some(_)) => None,
+        (None, None) if !address.ip().is_unspecified() => Some(address),
+        (None, None) => {
+            let probe = UdpSocket::bind(SocketAddr::new(address.ip(), 0)).await?;
+            #[cfg(target_os = "linux")]
+            socket2::SockRef::from(&probe).set_mark(routes::MARK)?;
+            probe.connect(grpc).await?;
+            Some(SocketAddr::new(probe.local_addr()?.ip(), address.port()))
+        }
+    };
+    let socket = Arc::new(Socket {
+        udp,
+        candidates: Default::default(),
+    });
+    let state = State::default();
+    let local = Arc::new(Local {
+        tenant: profile.intent.tenant.clone(),
+        device: profile
+            .registration
+            .device
+            .clone()
+            .context("Device missing")?,
+        binding: profile.registration.binding,
+        private: URL_SAFE_NO_PAD.decode(&profile.keys.data)?,
+        layer: UdpSessionLayer::new(socket.clone()),
+        socket,
+        state: state.clone(),
+    });
+    let tun = routes::Interface::new(name)?;
+    let dev = tun.dev.clone();
+    let (incoming, mut rx) = mpsc::channel(1024);
+    let node = Arc::new(Mutex::new(Node {
+        local: local.clone(),
+        tun,
+        incoming,
+        peers: Default::default(),
+        links: Default::default(),
+        relay: Default::default(),
+        meters: Default::default(),
+        permits: Default::default(),
+        flows: Default::default(),
+        serial: 0,
+        stats: Default::default(),
+        preferences: Default::default(),
+        last_attempt: 0,
+        last_error: None,
+        connected: true,
+    }));
+    let shared = Shared {
+        state: state.clone(),
+        node: node.clone(),
+    };
+    let (server, router) = ipc::open(home, shared.clone()).await?;
+    let api = axum::serve(server, router).into_future();
+    tokio::pin!(api);
+    let mut worker = tokio::spawn(control(shared, profile, grpc, endpoint));
+    let mut tick = interval(Duration::from_millis(200));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut buf = [0; 4096];
+    eprintln!("MeshTern agent {name} UDP {address}");
+    loop {
+        tokio::select! {
+            r=tokio::signal::ctrl_c()=>{r?;break}
+            r=&mut api=>{r?;break}
+            r=&mut worker=>{r?;break}
+            _=tick.tick()=>{
+                let nets=state.read();
+                let mut node=node.lock();
+                if let Err(e)=node.tick(&nets,Time::sample()){
+                    if node.last_error.as_deref()!=Some("network_installation_failed"){eprintln!("Network installation failed: {e:#}");}
+                    node.last_error=Some("network_installation_failed".into());
+                }
+            }
+            session=local.layer.accept()=>{node.lock().accept(session?)}
+            Some(msg)=rx.recv()=>{
+                let nets=state.read();
+                let mut node=node.lock();
+                if node.incoming(&nets,msg,Time::sample()).is_none(){node.stats.denied+=1}
+            }
+            size=dev.recv(&mut buf)=>{
+                let bytes=buf[..size?].to_vec();
+                let nets=state.read();
+                let mut node=node.lock();
+                if Packet::parse(bytes).and_then(|p|node.outbound(&nets,p,Time::sample())).is_none(){node.stats.denied+=1}
+            }
+        }
+    }
+    worker.abort();
+    std::fs::remove_file(home.join("service.json"))?;
+    Ok(())
+}

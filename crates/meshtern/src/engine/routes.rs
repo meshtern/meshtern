@@ -1,0 +1,302 @@
+use crate::{client::Profile, wire::control_client::ControlClient};
+use anyhow::{Context, Result, ensure};
+use ipnet::IpNet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::{IpAddr, SocketAddr},
+    process::Command,
+    sync::Arc,
+};
+use tonic::transport::Channel;
+use tun_rs::{AsyncDevice, DeviceBuilder};
+
+#[cfg(target_os = "linux")]
+pub const MARK: u32 = 0x4d54;
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct Desired {
+    pub addresses: BTreeSet<IpAddr>,
+    pub routes: BTreeMap<IpNet, IpAddr>,
+    pub protected: BTreeSet<IpNet>,
+}
+
+pub struct Interface {
+    pub dev: Arc<AsyncDevice>,
+    name: String,
+    pub(super) applied: Desired,
+}
+
+impl Interface {
+    pub fn new(name: &str) -> Result<Self> {
+        ensure!(
+            !name.is_empty()
+                && name.len() <= 15
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "Invalid interface name"
+        );
+        #[cfg(target_os = "linux")]
+        ensure!(
+            !std::path::Path::new("/sys/class/net").join(name).exists(),
+            "Interface already exists"
+        );
+        let builder = DeviceBuilder::new().name(name).mtu(1280);
+        #[cfg(windows)]
+        let builder = builder.wintun_file(
+            std::env::current_exe()?
+                .parent()
+                .unwrap()
+                .join("wintun.dll")
+                .to_string_lossy()
+                .to_string(),
+        );
+        let dev = Arc::new(
+            builder
+                .build_async()
+                .context("Create the managed TUN interface")?,
+        );
+        Ok(Self {
+            dev,
+            name: name.into(),
+            applied: Desired::default(),
+        })
+    }
+
+    pub fn apply(&mut self, desired: Desired) -> Result<()> {
+        if self.applied == desired {
+            return Ok(());
+        }
+        for &addr in desired.addresses.difference(&self.applied.addresses) {
+            self.address(addr, true)?;
+        }
+        self.applied.addresses.extend(&desired.addresses);
+        for &net in desired.protected.difference(&self.applied.protected) {
+            self.guard(net, true)?;
+        }
+        self.applied.protected.extend(&desired.protected);
+        let obsolete = self
+            .applied
+            .routes
+            .iter()
+            .filter(|(net, source)| desired.routes.get(net) != Some(*source))
+            .map(|(&net, &source)| (net, source))
+            .collect::<Vec<_>>();
+        for (net, source) in obsolete {
+            self.route(net, source, false)?;
+            self.applied.routes.remove(&net);
+        }
+        for (&net, &source) in &desired.routes {
+            if self.applied.routes.contains_key(&net) {
+                continue;
+            }
+            self.route(net, source, true)?;
+            self.applied.routes.insert(net, source);
+        }
+        for &net in self.applied.protected.difference(&desired.protected) {
+            self.guard(net, false)?;
+        }
+        for &addr in self.applied.addresses.difference(&desired.addresses) {
+            self.address(addr, false)?;
+        }
+        self.applied = desired;
+        Ok(())
+    }
+}
+
+fn run(mut command: Command) -> Result<()> {
+    let output = command.output()?;
+    ensure!(
+        output.status.success(),
+        "Route operation failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+impl Interface {
+    fn ip(&self, ipv6: bool) -> Command {
+        let mut cmd = Command::new("ip");
+        cmd.arg(match ipv6 {
+            true => "-6",
+            false => "-4",
+        });
+        cmd
+    }
+
+    fn address(&self, addr: IpAddr, add: bool) -> Result<()> {
+        let mut cmd = self.ip(addr.is_ipv6());
+        cmd.args([
+            "addr",
+            match add {
+                true => "add",
+                false => "del",
+            },
+            &IpNet::from(addr).to_string(),
+            "dev",
+            &self.name,
+        ]);
+        if add && addr.is_ipv6() {
+            cmd.arg("nodad");
+        }
+        run(cmd)
+    }
+
+    fn table(&self, v6: bool) -> Result<()> {
+        let rules = self
+            .ip(v6)
+            .args(["rule", "show", "pref", "12432"])
+            .output()?;
+        let current = String::from_utf8(rules.stdout)?;
+        if !current.is_empty() {
+            ensure!(
+                current.contains("not ")
+                    && current.contains("fwmark 0x4d54")
+                    && current.contains("lookup 53191"),
+                "Routing policy priority 12432 is in use"
+            );
+            return Ok(());
+        }
+        let mut command = self.ip(v6);
+        command.args([
+            "rule", "add", "pref", "12432", "not", "fwmark", "0x4d54", "table", "53191",
+        ]);
+        run(command)
+    }
+
+    fn route(&self, net: IpNet, addr: IpAddr, add: bool) -> Result<()> {
+        if add {
+            self.table(net.addr().is_ipv6())?
+        }
+        let mut cmd = self.ip(net.addr().is_ipv6());
+        cmd.args([
+            "route",
+            match add {
+                true => "add",
+                false => "del",
+            },
+            &net.to_string(),
+            "table",
+            "53191",
+            "proto",
+            "186",
+            "metric",
+            "50",
+            "dev",
+            &self.name,
+            "src",
+            &addr.to_string(),
+        ]);
+        run(cmd)
+    }
+
+    fn guard(&self, net: IpNet, add: bool) -> Result<()> {
+        if add {
+            self.table(net.addr().is_ipv6())?
+        }
+        let mut cmd = self.ip(net.addr().is_ipv6());
+        cmd.args([
+            "route",
+            match add {
+                true => "replace",
+                false => "del",
+            },
+            "blackhole",
+            &net.to_string(),
+            "table",
+            "53191",
+            "proto",
+            "186",
+            "metric",
+            "32760",
+        ]);
+        run(cmd)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Interface {
+    fn drop(&mut self) {
+        for v6 in [false, true] {
+            if self
+                .applied
+                .protected
+                .iter()
+                .any(|n| n.addr().is_ipv6() == v6)
+            {
+                continue;
+            }
+            if !self.applied.routes.keys().any(|n| n.addr().is_ipv6() == v6) {
+                continue;
+            }
+            let _ = self
+                .ip(v6)
+                .args([
+                    "rule", "del", "pref", "12432", "not", "fwmark", "0x4d54", "table", "53191",
+                ])
+                .output();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Interface {
+    fn address(&self, addr: IpAddr, add: bool) -> Result<()> {
+        if !add {
+            return Ok(self.dev.remove_address(addr)?);
+        }
+        match addr {
+            IpAddr::V4(ip) => self.dev.add_address_v4(ip, 32)?,
+            IpAddr::V6(ip) => self.dev.add_address_v6(ip, 128)?,
+        }
+        Ok(())
+    }
+
+    fn route(&self, net: IpNet, _addr: IpAddr, add: bool) -> Result<()> {
+        use std::os::windows::process::CommandExt;
+        let family = match net.addr().is_ipv4() {
+            true => "ipv4",
+            false => "ipv6",
+        };
+        let mut cmd = Command::new("netsh.exe");
+        cmd.creation_flags(0x08000000).args([
+            "interface",
+            family,
+            match add {
+                true => "add",
+                false => "delete",
+            },
+            "route",
+            &net.to_string(),
+            &self.name,
+            "store=active",
+        ]);
+        run(cmd)
+    }
+
+    fn guard(&self, _net: IpNet, _add: bool) -> Result<()> {
+        anyhow::bail!("Managed exit requires a persistent route guard on this platform")
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub async fn channel(p: &Profile, addr: SocketAddr) -> Result<ControlClient<Channel>> {
+    let transport = p
+        .endpoint()?
+        .connect_with_connector(tower::service_fn(move |_| async move {
+            let socket = match addr.is_ipv4() {
+                true => tokio::net::TcpSocket::new_v4()?,
+                false => tokio::net::TcpSocket::new_v6()?,
+            };
+            socket2::SockRef::from(&socket).set_mark(MARK)?;
+            let stream = socket.connect(addr).await?;
+            stream.set_nodelay(true)?;
+            std::io::Result::Ok(hyper_util::rt::TokioIo::new(stream))
+        }))
+        .await?;
+    Ok(ControlClient::new(transport).max_decoding_message_size(16 * 1024 * 1024))
+}
+
+#[cfg(windows)]
+pub async fn channel(p: &Profile, _addr: SocketAddr) -> Result<ControlClient<Channel>> {
+    p.channel().await
+}
