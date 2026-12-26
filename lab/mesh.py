@@ -252,6 +252,67 @@ def denied(src, ip, port):
         pass
 
 
+def replay_gap(center, source, target, relays):
+    ports = [18444, 18445]
+    grants = [rule(f"service-{port}", center.net, "nas", [source], [("tcp", port)], relays)
+              for port in ports]
+    added = center.confirm(center.policy(*grants))
+    wait_for(lambda: source.local()["networks"][0]["revision"] >= added["policy_rev"], "initial grants")
+    for port in ports:
+        check(exchange(source, target, target.address, port) == source.address, "baseline missing")
+    previous = target.local()["networks"][0]["sequence"]
+    isolated = [source, target, *relays]
+    for node in isolated:
+        node.freeze()
+    wait_for(lambda: all(not node.local()["control_online"] for node in isolated), "isolated control")
+    operations = [center.policy(remove(f"service-{port}")) for port in ports]
+    for operation in operations:
+        check(operation["applied_executors"] == 0, "missing receipt counted")
+    for port in ports:
+        check(exchange(source, target, target.address, port) == source.address, "ordinary lease lost")
+    target.freeze(False)
+    wait_for(lambda: target.ready() and
+             target.local()["networks"][0]["revision"] >= operations[-1]["policy_rev"], "target resync")
+
+    def target_receipt(operation):
+        progress = center.api("GET", "operations/" + operation["operation_id"])
+        return next((entry for entry in progress["targets"]
+                     if entry["device_id"] == target.id and entry["applied_at"] is not None), None)
+
+    receipts = [wait_for(lambda: target_receipt(op), "target receipt") for op in operations]
+    seq = receipts[0]["view_seq"]
+    check(seq > previous and receipts[1]["view_seq"] == seq, "two withdrawals need one new snapshot")
+    restored = ms()
+
+    def retained_ready():
+        if not target.local("diagnose")["links"]:
+            return False
+        services = source.local()["services"]
+        active = {service["services"][0]["port"] for service in services if service["reachable"]}
+        return 18443 in active and (not relays or active == {18443})
+
+    wait_for(retained_ready, "retained service after target resync")
+    data_ready_ms = ms() - restored
+    check(exchange(source, target, target.address) == source.address, "retained path missing")
+    before = target.local("diagnose")["denied"]
+    with listen(target.net, ports[0]), listen(target.net, ports[1]):
+        for port in ports:
+            denied(source, target.address, port)
+    refused = target.local("diagnose")["denied"] - before
+    check(refused >= len(ports), "no denials at the receiving endpoint")
+    check(not source.local()["control_online"], "sender updated during recovery")
+    for node in relays:
+        node.freeze(False)
+    completed = [center.confirm(op) for op in operations]
+    source.freeze(False)
+    wait_for(lambda: source.ready("nas") and len(source.local()["services"]) == 1, "retained path")
+    check(exchange(source, target, target.address) == source.address, "unrelated service lost")
+    emit("snapshot_gap", case="T07", result="ok", hops=len(relays), old_seq=previous, new_seq=seq,
+         withdrawn=ports, rejected=refused, data_ready_ms=data_ready_ms,
+         required=[op["required_executors"] for op in completed],
+         confirmed=[op["applied_executors"] for op in completed], retained=True)
+
+
 def recover_service(center, source, target):
     snapshot = center.root / "granted.db"
     run(*center.cmd, "backup", snapshot)
@@ -286,7 +347,7 @@ def recover_service(center, source, target):
          revoked=len(inventory["devices"]), fresh_sessions=0, result="ok")
 
 
-def smoke(exe, hops=0, nat=False, recovery=False):
+def smoke(exe, hops=0, nat=False, recovery=False, gap=False):
     with ExitStack() as stack:
         center = Center(stack, exe, 3 + hops, nat)
         other = center.network("research", "100.75.1.0/24")
@@ -328,10 +389,12 @@ def smoke(exe, hops=0, nat=False, recovery=False):
         emit("smoke", resume_ms=resumed, fresh_snapshot=True, result="ok", networks=2, path=route["path"], hops=hops, nat=nat,
              source=source, target=b.address, reverse=False, other_service=False, unrelated=False,
              relay_counters=[r.local("diagnose")["relay_forwarded"] for r in relays])
+        if gap:
+            replay_gap(center, a, b, relays)
         if recovery:
             recover_service(center, a, b)
 
 
 if __name__ == "__main__":
     smoke(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 0,
-          "--nat" in sys.argv, "--recovery" in sys.argv)
+          "--nat" in sys.argv, "--recovery" in sys.argv, "--gap" in sys.argv)
