@@ -6,6 +6,7 @@ use meshtern::{
     network::{self, NetworkInput, PoolInput},
     store::{Store, id, now},
 };
+use std::sync::Arc;
 use tempfile::TempDir;
 
 pub struct Lab {
@@ -13,7 +14,7 @@ pub struct Lab {
     pub ca: Issuer,
     pub admin: Actor,
     pub network: String,
-    pub _dir: TempDir,
+    pub _dir: Arc<TempDir>,
 }
 
 impl Lab {
@@ -21,15 +22,19 @@ impl Lab {
         let dir = tempfile::tempdir()?;
         let store = Store::create(dir.path())?;
         Issuer::init(dir.path(), vec!["localhost".into()])?;
+        Self::organization(store, Arc::new(dir), "Acme", cidr)
+    }
+
+    pub fn organization(store: Store, dir: Arc<TempDir>, name: &str, cidr: &str) -> Result<Self> {
         let ca = Issuer::load(dir.path())?;
         let admin = create_tenant(
             &store,
             TenantInput {
-                name: "Acme".into(),
+                name: name.into(),
                 login: "owner".into(),
                 password: id(),
             },
-            "initial",
+            name,
         )?;
         let network = store.change(|db| {
             network::create(

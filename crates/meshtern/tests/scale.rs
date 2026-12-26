@@ -93,6 +93,13 @@ async fn steady_sessions() -> Result<()> {
     ensure!(count >= 10);
     let lab = Lab::new("100.72.0.0/16")?;
     let remote = lab.start().await?;
+    let separate = Lab::organization(
+        lab.store.clone(),
+        lab._dir.clone(),
+        "Other",
+        "100.72.0.0/16",
+    )?;
+    let isolated = separate.profile(&remote, &separate.key(1, "setup")?, "client-0")?;
     let key = lab.key(count as u32, "setup")?;
     let network = &lab.network;
     let profiles = (0..count)
@@ -155,6 +162,24 @@ async fn steady_sessions() -> Result<()> {
             .is_empty()
     );
     drop(sparse);
+    let control = connect(Arc::new(isolated), State::default());
+    ready(std::slice::from_ref(&control), 1, &separate.network).await?;
+    let isolated_view = || {
+        let state = control.state.read();
+        let net = &state.by_id[&separate.network];
+        let view = net.current.as_ref().unwrap();
+        ensure!(net.scope.tenant_id == separate.admin.tenant && state.by_id.len() == 1);
+        ensure!(
+            view.view.outgoing.is_empty()
+                && view.view.incoming.is_empty()
+                && view.view.transit.is_empty()
+        );
+        ensure!(
+            !control.task.is_finished() && view.online(Time::sample()),
+            "Comparison tenant offline"
+        );
+        Ok::<_, anyhow::Error>(view.view.local.address)
+    };
     let mut clients = Vec::new();
     for p in &profiles {
         clients.push(connect(p.clone(), State::default()));
@@ -163,6 +188,16 @@ async fn steady_sessions() -> Result<()> {
         }
     }
     let elapsed = ready(&clients, 1, network).await?;
+    ensure!(
+        isolated_view()?
+            == clients[0].state.read().by_id[network]
+                .current
+                .as_ref()
+                .unwrap()
+                .view
+                .local
+                .address
+    );
     let start = Instant::now();
     let mut next = 0;
     let mut failures = 0;
@@ -171,7 +206,7 @@ async fn steady_sessions() -> Result<()> {
     let mut missed = 0;
     println!(
         "{}",
-        json!({"event":"ready","count":count,"ready_tail_ms":elapsed,"time_ms":now()})
+        json!({"event":"ready","count":count,"comparison_clients":1,"same_address":true,"ready_tail_ms":elapsed,"time_ms":now()})
     );
     loop {
         let mut active = 0;
@@ -199,6 +234,7 @@ async fn steady_sessions() -> Result<()> {
             confirmations += n.confirmations;
             views += n.last_seq;
         }
+        isolated_view()?;
         minimum = minimum.min(active);
         if let Some(gap) = first_gap
             && failures == 0
@@ -264,9 +300,11 @@ async fn steady_sessions() -> Result<()> {
         );
         sleep(Duration::from_millis(20)).await;
     }
+    isolated_view()?;
+    control.task.abort();
     println!(
         "{}",
-        json!({"event":"result","duration_s":duration,"min_online":minimum,"unavailable_observations":failures,
+        json!({"event":"result","comparison_clients":1,"comparison_grants":0,"duration_s":duration,"min_online":minimum,"unavailable_observations":failures,
         "expired_snapshot_observations":stale,"unanswered":missed,"reconnected":reconnect,
         "resume_ms":resume,"fanout_ms":fanout.elapsed().as_millis(),"end_ms":now()})
     );
