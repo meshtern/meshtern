@@ -16,7 +16,7 @@ pub struct EndToEnd {
     sent: u64,
     received: u64,
     last_rx: i64,
-    last_tx: i64,
+    pub(super) last_tx: i64,
 }
 
 impl EndToEnd {

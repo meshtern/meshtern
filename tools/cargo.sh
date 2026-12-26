@@ -50,7 +50,10 @@ if ! { sha256sum "$cache/et.tgz" p0/managed-udp.patch tools/cargo.sh | cmp -s - 
     patch -s -d .local/upstream -p1 < p0/managed-udp.patch
     # The embedded agent uses the Rust library only. Skip the standalone DLL and its PE export limit.
     sed -i 's/^crate-type = \["rlib", "cdylib"\]$/crate-type = ["rlib"]/' .local/upstream/easytier-core/Cargo.toml
-    sha256sum .local/upstream/easytier-core/{Cargo.toml,src/socket/udp/{virtual_socket,layer}.rs} > .local/upstream.sha256
+    # A relay multiplexes many services onto one UDP session. Enlarge only its data receive ring.
+    sed -i '/let (session_recv_rx_socket, session_recv_tx_socket) =$/ { n; s/RingSocket::pair(UDP_SESSION_QUEUE_CAPACITY)/RingSocket::pair(1024)/; }' \
+        .local/upstream/easytier-core/src/socket/udp/session.rs
+    sha256sum .local/upstream/easytier-core/{Cargo.toml,src/socket/udp/{virtual_socket,layer,session}.rs} > .local/upstream.sha256
     sha256sum "$cache/et.tgz" p0/managed-udp.patch tools/cargo.sh > .local/pinned.sha256
 fi
 exec cargo "$@"

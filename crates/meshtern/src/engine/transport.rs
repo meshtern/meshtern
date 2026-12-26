@@ -137,7 +137,7 @@ impl Link {
         serial: u64,
         inbound: mpsc::Sender<Incoming>,
     ) -> Self {
-        let (tx, rx) = mpsc::channel(128);
+        let (tx, rx) = mpsc::channel(1024);
         let last = Arc::new(AtomicI64::new(0));
         let latency = Arc::new(AtomicI64::new(0));
         let worker = Worker {

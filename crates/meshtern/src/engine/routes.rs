@@ -55,9 +55,14 @@ impl Interface {
                 .context("Create the managed TUN interface")?,
         );
         #[cfg(target_os = "linux")]
-        let applied = Desired {
-            protected: Self::installed_guards(name)?,
-            ..Desired::default()
+        let applied = {
+            let mut link = Command::new("ip");
+            link.args(["link", "set", "dev", name, "txqueuelen", "2048"]);
+            run(link)?;
+            Desired {
+                protected: Self::installed_guards(name)?,
+                ..Desired::default()
+            }
         };
         #[cfg(windows)]
         let applied = Desired {

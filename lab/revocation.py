@@ -107,7 +107,7 @@ class Streams:
         latest = {}
         for port in (TCP, UDP):
             delivered = self.delivered[port]
-            check(delivered and len(delivered) > 85, f"missing {port} baseline")
+            check(delivered and len(delivered) > 85, f"target {self.target.index} received {len(delivered)} messages on {port} during baseline")
             number, last = delivered[-1]
             check(last >= t0 - 500, "premature traffic loss")
             first = max(number + 1, next(i for i, t in enumerate(self.sent) if t >= t0))
@@ -182,6 +182,24 @@ def run_round(center, sender, targets, changes, label, number, paths=None, befor
         while ms() < end + 500:
             pump(monitor, 0.02)
         op = submit.result()
+        if label == "relay" and len(streams) > 1:
+            counters = {}
+            for agent in center.devices.values():
+                if agent in targets:
+                    continue
+                state = agent.local("diagnose")
+                fields = ("queue_drops", "relay_forwarded", "relay_rejected", "denied", "links")
+                counts = {key: state[key] for key in fields}
+                with agent.net.enter(), open("/proc/net/snmp") as snmp, open("/proc/net/dev") as interfaces:
+                    udp = [line.split() for line in snmp if line.startswith("Udp:")]
+                    tun = next(line.split() for line in interfaces if line.strip().startswith("mt0:"))
+                counts["udp_overflow"] = int(udp[1][udp[0].index("RcvbufErrors")])
+                counts["tun_drops"] = int(tun[12])
+                counters[agent.index] = counts
+            emit("relay_load", round=number, nodes=counters,
+                 min_tcp=min(len(s.delivered[TCP]) for s in streams),
+                 min_udp=min(len(s.delivered[UDP]) for s in streams),
+                 min_kept=min(len(s.replied[KEEP]) for s in streams))
         rows = [{**d, "applied_ms": d["applied_at"] - op["accepted_at"]} for d in op["targets"]]
         check(len(rows) == op["required_executors"] > 0, "missing barrier")
         results = [s.result(t0, end, rows) for s in streams]
@@ -217,8 +235,10 @@ def direct(exe, nodes, singles, batches, hops):
             static.append(resource(name, center.net, [t]))
             static.append(rule(f"keep-{t.index}", center.net, name, [sender], [("tcp", KEEP)], relays))
         center.confirm(center.policy(*static), 45)
+        ready_start = ms()
         wait_for(lambda: len([s for s in sender.local()["services"] if s["reachable"]]) == nodes,
                  "all tunnels authenticated", 60)
+        emit("paths_ready", targets=nodes, hops=hops, after_confirmation_ms=ms() - ready_start)
         for n in range(singles + batches):
             subset = [targets[n % nodes]] if n < singles else targets
             activate = [rule(f"revoke-{t.index}", center.net, f"nas-{t.index}", [sender],

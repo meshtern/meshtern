@@ -413,6 +413,8 @@ impl Node {
                 self.link(p, None);
             }
         }
+        let mut probes = Vec::new();
+        let mut handshakes = Vec::new();
         for live in live_views(nets) {
             for entry in &live.view.incoming {
                 let g = &entry.grant;
@@ -443,14 +445,22 @@ impl Node {
                 if !self.healthy(&path.adjacent.device, at) {
                     continue;
                 }
-                if let Some(hop) = self.relay.entry(path.route.clone()).or_default().poll(
-                    &path.route,
-                    &self.local.private,
-                    &g.peer,
-                    at.tick,
-                )? {
-                    self.send_hop(&path.adjacent.device, hop, end)
+                let session = self.relay.entry(path.route.clone()).or_default();
+                let probe = (path, &g.peer, end);
+                if session.available(at.tick) {
+                    probes.push(probe);
+                    continue;
                 }
+                handshakes.push((session.last_tx, probe));
+            }
+        }
+        // Let live paths send heartbeats and receive replies between bursts of new handshakes.
+        handshakes.sort_unstable_by_key(|(last, _)| *last);
+        probes.extend(handshakes.into_iter().take(8).map(|(_, probe)| probe));
+        for (path, peer, end) in probes {
+            let session = self.relay.get_mut(&path.route).unwrap();
+            if let Some(hop) = session.poll(&path.route, &self.local.private, peer, at.tick)? {
+                self.send_hop(&path.adjacent.device, hop, end);
             }
         }
         Ok(())

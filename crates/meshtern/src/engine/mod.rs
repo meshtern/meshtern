@@ -124,6 +124,8 @@ async fn start(
         .context("Cannot resolve the control host")?;
     let uplink = routes::Uplink::new(grpc)?;
     let udp = UdpSocket::bind(listen).await?;
+    // A shared relay receives bursts from many peers through this one socket.
+    socket2::SockRef::from(&udp).set_recv_buffer_size(2 * 1024 * 1024)?;
     uplink.pin(&udp, listen.is_ipv6())?;
     let address = udp.local_addr()?;
     let endpoint = match (advertise, profile.intent.endpoint) {
