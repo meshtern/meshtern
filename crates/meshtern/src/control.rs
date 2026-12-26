@@ -20,6 +20,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
 const PURPOSE: &str = "meshtern.control.v1.snapshot";
+const SEQUENCE_BLOCK: u64 = 128;
 
 #[allow(
     deprecated,
@@ -231,18 +232,27 @@ impl Center {
         catalog: &Catalog,
         view: &View,
         at: i64,
+        sub: &mut Subscription,
     ) -> Result<ViewUpdate> {
         let s = scope;
-        let (seq, operations) = self.store.write(|db| {
+        // Only an acknowledged, unchanged full view can renew without a delivery transaction.
+        sub.lease_only = sub.rev == catalog.rev
+            && sub.acknowledged
+            && sub.seq < sub.reserved
+            && sub.view.as_ref() == Some(view);
+        let (seq, operations) = match sub.lease_only {
+            true => (sub.seq+1,Vec::new()),
+            false => self.store.write(|db| {
             if check(db, s)? != catalog.rev {
                 return Err(invalid("STALE_COMPILE"));
             }
-            let seq = db.query_row(
-                "INSERT INTO cursor(tenant,network,device,seq) VALUES(?,?,?,1)
-                ON CONFLICT(tenant,network,device) DO UPDATE SET seq=seq+1 RETURNING seq",
-                params![s.tenant_id, s.network_id, s.device_id],
+            let reserved = db.query_row(
+                "INSERT INTO cursor(tenant,network,device,seq) VALUES(?,?,?,?)
+                ON CONFLICT(tenant,network,device) DO UPDATE SET seq=seq+excluded.seq RETURNING seq",
+                params![s.tenant_id, s.network_id, s.device_id, SEQUENCE_BLOCK],
                 |r| r.get::<_, u64>(0),
             )?;
+            let seq = reserved - SEQUENCE_BLOCK + 1;
             let mut operations = db
                 .prepare_cached(
                     "UPDATE delivery SET epoch=?,binding=?,session=?,seq=?,reason=NULL
@@ -262,8 +272,10 @@ impl Center {
                 )?
                 .collect::<rusqlite::Result<Vec<String>>>()?;
             operations.sort();
+            sub.reserved = reserved;
             Ok((seq, operations))
-        })?;
+        })?,
+        };
         Snapshot {
             scope: scope.clone(),
             seq,
@@ -286,8 +298,8 @@ impl Center {
                     params![ack.result().as_str_name(),s.tenant_id,s.device_id,s.network_id,s.session_epoch,ack.view_seq])?;
                 return Ok(())
             }
-            db.execute("UPDATE cursor SET applied=seq WHERE tenant=? AND device=? AND network=? AND seq=?",
-                params![s.tenant_id,s.device_id,s.network_id,ack.view_seq])?;
+            db.execute("UPDATE cursor SET applied=?1 WHERE tenant=?2 AND device=?3 AND network=?4 AND seq>=?1 AND applied<?1",
+                params![ack.view_seq,s.tenant_id,s.device_id,s.network_id])?;
             if !ack.operation_id.is_empty(){
                 db.execute("UPDATE delivery SET applied=?,reason=NULL WHERE tenant=? AND device=? AND network=?
                     AND operation=? AND epoch=? AND binding=? AND session=? AND seq=? AND applied IS NULL",
@@ -302,6 +314,9 @@ impl Center {
 #[derive(Default)]
 struct Subscription {
     view: Option<View>,
+    reserved: u64,
+    acknowledged: bool,
+    lease_only: bool,
     seq: u64,
     resumed: bool,
     renew: i64,
@@ -396,7 +411,13 @@ impl Center {
                         {
                             continue;
                         }
-                        self.applied(&scope, &ack)?;
+                        if !sub.lease_only {
+                            self.applied(&scope, &ack)?;
+                        }
+                        if ack.result() == Outcome::Applied {
+                            sub.operations.retain(|op| op != &ack.operation_id);
+                            sub.acknowledged = sub.operations.is_empty();
+                        }
                         if ack.result() == Outcome::ResyncRequired {
                             sub.renew = 0
                         }
@@ -426,11 +447,11 @@ impl Center {
                 let pending=sub.rev!=catalog.rev && self.store.read(|db|Ok(db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM delivery WHERE tenant=? AND device=? AND network=? AND applied IS NULL)",
                     params![s.tenant_id,s.device_id,network],|r|r.get::<_,bool>(0))?))?;
-                sub.rev = catalog.rev;
                 if !pending && sub.renew > at && sub.view.as_ref() == Some(view) {
+                    sub.rev = catalog.rev;
                     continue;
                 }
-                let update = match self.snapshot(&scope, &catalog, view, at) {
+                let update = match self.snapshot(&scope, &catalog, view, at, sub) {
                     Ok(u) => u,
                     Err(e) if e.1 == "STALE_COMPILE" => {
                         refresh = true;
@@ -438,6 +459,8 @@ impl Center {
                     }
                     Err(e) => return Err(e),
                 };
+                sub.rev = catalog.rev;
+                sub.acknowledged = false;
                 sub.seq = update.view_seq;
                 sub.sent_at = at;
                 sub.operations = update.operation_ids.clone();

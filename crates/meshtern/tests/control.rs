@@ -176,6 +176,47 @@ async fn one_stream_isolates_memberships_and_individual_receipts() -> Result<()>
 }
 
 #[tokio::test]
+async fn unchanged_views_renew_without_writes_and_reconnect_skips_reserved_sequences() -> Result<()>
+{
+    let lab = Lab::new("10.0.0.0/24")?;
+    let remote = lab.start().await?;
+    let profile = lab.profile(&remote, &lab.key(1, "invitation")?, "laptop")?;
+    let mut stream = Stream::connect(&profile).await?;
+    let n = &lab.network;
+    let first = stream.get(&BTreeMap::new()).await?.remove(n).unwrap();
+    stream.applied(n, &first, "").await?;
+    let second = stream.get(&BTreeMap::new()).await?.remove(n).unwrap();
+    assert_eq!(second.view_seq, first.view_seq + 1);
+    let cursor = || {
+        lab.store.read(|db| {
+            Ok(db.query_row(
+                "SELECT seq, applied, total_changes() FROM cursor",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, u64>(0)?,
+                        row.get::<_, u64>(1)?,
+                        row.get::<_, u64>(2)?,
+                    ))
+                },
+            )?)
+        })
+    };
+    let persisted = cursor()?;
+    assert_eq!(persisted.1, first.view_seq);
+    stream.applied(n, &second, "").await?;
+    let third = stream.get(&BTreeMap::new()).await?.remove(n).unwrap();
+    assert_eq!(third.view_seq, second.view_seq + 1);
+    assert_eq!(cursor()?, persisted);
+    let replacement = Stream::connect(&profile)
+        .await?
+        .get(&BTreeMap::new())
+        .await?;
+    assert!(replacement[n].view_seq > persisted.0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn signatures_heartbeats_and_hard_deadlines_survive_replay() -> Result<()> {
     let lab = Lab::new("10.0.0.0/24")?;
     let remote = lab.start().await?;
