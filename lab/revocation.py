@@ -19,7 +19,7 @@ WIRE = struct.Struct("!I")
 
 
 class Streams:
-    def __init__(self, stack, monitor, sender, target, address, listen_ip="0.0.0.0"):
+    def __init__(self, stack, monitor, sender, target, address, service_net, listen_ip):
         self.stack = stack
         self.monitor = monitor
         self.sender = sender
@@ -37,7 +37,7 @@ class Streams:
         self.new_attempts = 0
         self.sent = []
         for port in (KEEP, TCP):
-            server = stack.enter_context(listen(target.net, port, host=listen_ip))
+            server = stack.enter_context(listen(service_net, port, host=listen_ip))
             client = stack.enter_context(sender.tcp(address, port, 3))
             self.clients[port] = client
             accepted, _ = server.accept()
@@ -46,7 +46,7 @@ class Streams:
             self.watch(accepted, port, True)
             self.watch(client, port, False)
             self.watch(server, port, None)
-        self.udp = stack.enter_context(listen(target.net, UDP, False, listen_ip))
+        self.udp = stack.enter_context(listen(service_net, UDP, False, listen_ip))
         self.clients[UDP] = stack.enter_context(sender.net.socket(socket.SOCK_DGRAM))
         self.clients[UDP].connect((address, UDP))
         self.watch(self.udp, UDP, True)
@@ -134,16 +134,20 @@ def pump(monitor, timeout):
         instance.process(key.fileobj, port, inbound)
 
 
-def run_round(center, sender, targets, changes, label, number, addresses=None, before=None):
+def run_round(center, sender, targets, changes, label, number, paths=None, before=None):
     body = {"changes": changes}
     base = center.api("POST", "policy/preview", body)["base_policy_rev"]
     with ExitStack() as stack:
         monitor = stack.enter_context(selectors.DefaultSelector())
-        streams = [Streams(stack, monitor, sender, target,
-                           addresses[i] if addresses else target.address) for i, target in enumerate(targets)]
+        if paths is None:
+            paths = [(sender, t.address, t.net, "0.0.0.0") for t in targets]
+        streams = [Streams(stack, monitor, source, target, addr, net, ip)
+                   for target, (source, addr, net, ip) in zip(targets, paths, strict=True)]
         work = stack.enter_context(ThreadPoolExecutor(1))
-        sender.freeze()
-        stack.callback(sender.freeze, False)
+        sources = {source for source, _, _, _ in paths}
+        for source in sources:
+            source.freeze()
+            stack.callback(source.freeze, False)
         start = ms()
         t0 = None
         submit = None
@@ -183,14 +187,16 @@ def run_round(center, sender, targets, changes, label, number, addresses=None, b
         results = [s.result(t0, end, rows) for s in streams]
         worst = max(value["bound_ms"] for item in results for value in item["streams"].values())
         ack = max(item["applied_ms"] for item in rows)
-        sender_status = sender.local()
+        online = any(source.local()["control_online"] for source in sources)
+        ids = {agent.id: agent.index for agent in center.devices.values()}
+        receipts = [{"executor": ids[d["device_id"]], "seq": d["view_seq"], "ack_ms": d["applied_ms"]} for d in rows]
         emit("withdraw", kind=label, round=number, t0=t0, rev=op["policy_rev"], accepted_at=op["accepted_at"],
              baseline_ms=t0-start, observation_ms=end-t0, interval_ms=100, max_gap_ms=max(
                  b-a for s in streams for a,b in zip(s.sent, s.sent[1:])),
-             sender_online=sender_status["control_online"], required=len(rows), confirmed=op["applied_executors"],
+             sender_online=online, receipts=receipts, required=len(rows), confirmed=op["applied_executors"],
              observed_confirmation_ms=confirmed_at-t0 if confirmed_at else None,
              max_ack_ms=ack, max_bound_ms=worst, results=results)
-        check(not sender_status["control_online"], "source applied revocation")
+        check(not online, "source applied revocation")
         check(all(s.late and s.late_returned is None for s in streams), "delayed UDP after confirmation")
         check(worst <= 5000 and all(x["retained"] and x["retired"] >= 2 for x in results), "withdrawal failure")
     return op
