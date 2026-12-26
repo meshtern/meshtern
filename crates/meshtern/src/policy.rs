@@ -650,10 +650,7 @@ impl Policy {
                     if !out.views.contains_key(&dst) {
                         continue;
                     }
-                    let Some(m) = self.members.get(&dst).filter(|m| capable(m, r.kind)) else {
-                        continue;
-                    };
-                    self.grant(&mut out, rule, r, src, &dst, m, end)?;
+                    self.grant(&mut out, rule, r, src, &dst, end)?;
                 }
             }
         }
@@ -710,17 +707,17 @@ impl Policy {
                 g.excluded = excluded[&(g.peer.device.clone(), g.generation.clone())].clone();
             }
         }
-        let mut visible: BTreeMap<&str, Vec<(&str, IpNet, &[String], Kind)>> = BTreeMap::new();
+        let mut visible: BTreeMap<&str, Vec<&Outbound>> = BTreeMap::new();
         for v in out.views.values() {
             let ranges = visible.entry(&v.local.device).or_default();
             for a in v.outgoing.iter().filter(|a| a.grant.kind != Kind::Exit) {
                 let g = &a.grant;
-                if ranges.iter().any(|(key, net, names, kind)| {
-                    *key != g.resource
-                        && (net.contains(&g.destination)
-                            || g.destination.contains(net)
-                            || !(*kind == Kind::Dns && g.kind == Kind::Dns)
-                                && a.names.iter().any(|s| names.contains(s)))
+                if ranges.iter().any(|prior| {
+                    let other = &prior.grant;
+                    other.resource != g.resource
+                        && (crate::mapping::overlaps(other.destination, g.destination)
+                            || !(other.kind == Kind::Dns && g.kind == Kind::Dns)
+                                && a.names.iter().any(|s| prior.names.contains(s)))
                 }) {
                     return Err(conflict("AMBIGUOUS_DESTINATION"));
                 }
@@ -729,7 +726,7 @@ impl Policy {
                 {
                     return Err(conflict("LOCAL_ADDRESS_CONFLICT"));
                 }
-                ranges.push((&g.resource, g.destination, &a.names, g.kind));
+                ranges.push(a);
             }
         }
         Ok(out)
@@ -742,9 +739,12 @@ impl Policy {
         r: &Resource,
         src: &Target,
         dst: &Target,
-        m: &Member,
         end: Option<i64>,
     ) -> Result<()> {
+        let m = &self.members[dst];
+        if !capable(m, r.kind) {
+            return Ok(());
+        }
         let source = &self.members[src].peer;
         let target = &m.peer;
         let end = [end, self.members[src].expires, m.expires]

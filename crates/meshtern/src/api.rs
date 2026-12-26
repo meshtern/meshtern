@@ -510,10 +510,10 @@ async fn submit(
         .and_then(|s| s.to_str().ok())
         .and_then(|s| s.trim_matches('"').parse::<u64>().ok())
         .ok_or(invalid("PREVIEW_REQUIRED"))?;
-    if input
-        .base_policy_rev
-        .is_some_and(|r| r != base && r != base.to_string())
-    {
+    if input.base_policy_rev.is_some_and(|value| match value {
+        Value::String(rev) => rev != base.to_string(),
+        rev => rev != base,
+    }) {
         return Err(invalid("PREVIEW_MISMATCH"));
     }
     let action = Mutation::Policy(

@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
-    PutRule { rule: Rule },
+    PutRule { rule: Box<Rule> },
     RemoveRule { rule_id: String },
     PutResource { resource: Resource },
     RemoveResource { resource_id: String },
@@ -147,7 +147,7 @@ impl Batch {
                                 params![actor.tenant,rule.network,hop],|_|Ok(()))?;
                         }
                     }
-                    p.rules.insert(rule.id.clone(), rule.clone());
+                    p.rules.insert(rule.id.clone(), rule.as_ref().clone());
                     p.generations.insert(rule.id.clone(), id());
                 }
                 Change::RemoveRule { rule_id } => {
