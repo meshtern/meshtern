@@ -32,6 +32,8 @@ class Streams:
         self.udp_peer = None
         self.fresh = None
         self.late = False
+        self.late_at = None
+        self.late_returned = None
         self.new_attempts = 0
         self.sent = []
         for port in (KEEP, TCP):
@@ -72,17 +74,21 @@ class Streams:
         raw = self.buffers[sock] + block
         while len(raw) >= WIRE.size:
             number = WIRE.unpack_from(raw)[0]
-            check(number < 0xffff, "delayed or fresh response delivered")
+            if number == 0xffffffff:
+                self.late_returned = ms()
+                raw = raw[WIRE.size:]
+                continue
+            check(number < 0xffff, "invalid delivery sequence")
             stream = self.delivered if inbound else self.replied
             stream[port].append((number, ms()))
             raw = raw[WIRE.size:]
         self.buffers[sock] = raw
 
-    def send(self, seq, age):
+    def send(self, seq, age, confirmed):
         self.sent.append(ms())
         for sock in self.clients.values():
             sock.sendall(WIRE.pack(seq))
-        if age < 2000:
+        if age < 2000 or not confirmed:
             return
         if age >= 2000 + 2000 * self.new_attempts:
             tcp = self.stack.enter_context(self.sender.net.socket(socket.SOCK_STREAM))
@@ -93,6 +99,7 @@ class Streams:
             self.new_attempts += 1
         if not self.late:
             check(self.udp_peer, "no UDP baseline")
+            self.late_at = ms()
             self.udp.sendto(WIRE.pack(0xffffffff), self.udp_peer)
             self.late = True
 
@@ -113,7 +120,9 @@ class Streams:
         after = self.target.local("diagnose")
         receipt = next(d for d in deliveries if d["device_id"] == self.target.id)
         return {"target": self.target.index, "streams": latest, "new_attempts": self.new_attempts,
-                "late_probe": self.late, "sent": len(expected), "kept": len(self.replied[KEEP]),
+                "late_probe_ms": self.late_at - t0 if self.late else None,
+                "late_returned_ms": self.late_returned - t0 if self.late_returned else None,
+                "sent": len(expected), "kept": len(self.replied[KEEP]),
                 "retained": keep_ok, "retired": after["retired"] - self.before["retired"],
                 "rejected": after["denied"] - self.before["denied"], "view_seq": receipt["view_seq"],
                 "applied_ms": receipt["applied_ms"]}
@@ -138,25 +147,37 @@ def run_round(center, sender, targets, changes, label, number, addresses=None, b
         start = ms()
         t0 = None
         submit = None
+        confirmed_at = None
+
+        def revoke():
+            operation = center.submit(body, base)
+            emit("accepted", kind=label, round=number, t0=t0, rev=operation["policy_rev"],
+                 accepted_at=operation["accepted_at"], http_ms=ms()-t0)
+            return center.confirm(operation)
         seq = 0
         next_tick = start
-        while t0 is None or ms() - t0 < 12200:
+        while t0 is None or ms() - t0 < 15500 or (confirmed_at and ms() - confirmed_at < 10500):
             now = ms()
             if t0 is None and now - start >= 10100:
                 if before:
                     before()
                 t0 = ms()
-                submit = work.submit(center.submit, body, base)
+                submit = work.submit(revoke)
+            if submit and submit.done() and not confirmed_at:
+                operation = submit.result()
+                confirmed_at = ms()
+                emit("barrier", kind=label, round=number, confirmed=operation["applied_executors"],
+                     delay_ms=confirmed_at-t0, rev=operation["policy_rev"])
             if now >= next_tick:
                 for stream in streams:
-                    stream.send(seq, now - t0 if t0 else -1)
+                    stream.send(seq, now - t0 if t0 else -1, confirmed_at is not None)
                 seq += 1
                 next_tick = start + seq * 100
             pump(monitor, max(0, (next_tick-ms()) / 1000))
         end = ms()
         while ms() < end + 500:
             pump(monitor, 0.02)
-        op = center.confirm(submit.result())
+        op = submit.result()
         rows = [{**d, "applied_ms": d["applied_at"] - op["accepted_at"]} for d in op["targets"]]
         check(len(rows) == op["required_executors"] > 0, "missing barrier")
         results = [s.result(t0, end, rows) for s in streams]
@@ -167,8 +188,10 @@ def run_round(center, sender, targets, changes, label, number, addresses=None, b
              baseline_ms=t0-start, observation_ms=end-t0, interval_ms=100, max_gap_ms=max(
                  b-a for s in streams for a,b in zip(s.sent, s.sent[1:])),
              sender_online=sender_status["control_online"], required=len(rows), confirmed=op["applied_executors"],
+             observed_confirmation_ms=confirmed_at-t0 if confirmed_at else None,
              max_ack_ms=ack, max_bound_ms=worst, results=results)
         check(not sender_status["control_online"], "source applied revocation")
+        check(all(s.late and s.late_returned is None for s in streams), "delayed UDP after confirmation")
         check(worst <= 5000 and all(x["retained"] and x["retired"] >= 2 for x in results), "withdrawal failure")
     return op
 
