@@ -1,0 +1,147 @@
+import { useEffect, useRef, useState } from "react";
+import type { Telemetry, TimeRange } from "@/lib/api";
+import { Button } from "@/components/ui/button";
+import { Alert, errorText, useBoard, useText } from "./ui";
+
+const ranges = ["24h", "7d", "30d"] as const;
+const days = { "24h": 1, "7d": 7, "30d": 30 };
+const valueFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+
+interface Sample {
+  time: number;
+  first: number | null;
+  second: number | null;
+}
+
+export function TelemetryChart({ satelliteId }: { satelliteId?: string }) {
+  const { request, data } = useBoard();
+  const t = useText();
+  const [range, setRange] = useState<TimeRange>("24h");
+  const [telemetry, setTelemetry] = useState<Telemetry>();
+  const [error, setError] = useState("");
+  const [cursor, setCursor] = useState<number>();
+  const [width, setWidth] = useState(360);
+  const canvas = useRef<SVGSVGElement>(null);
+  const timestamp = data.telemetry?.fleet.ts_ms;
+
+  useEffect(() => {
+    const observer = new ResizeObserver(([entry]) => setWidth(entry.contentRect.width));
+    observer.observe(canvas.current!);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    const query = new URLSearchParams({ range });
+    if (satelliteId) query.set("satellite", satelliteId);
+    request<Telemetry>(`/telemetry?${query}`, { signal: controller.signal }).then(result => {
+      setTelemetry(result);
+      setError("");
+    }).catch(failure => { if (!controller.signal.aborted) setError(errorText(t, failure)); });
+    return () => controller.abort();
+  }, [request, range, satelliteId, timestamp, t]);
+
+  const title = satelliteId ? t("satelliteTrend") : t("connectionTrend");
+  const labels = satelliteId ? [t("latency"), t("load")] : [t("p2pDirect"), t("satelliteRelay")];
+  const series = telemetry?.range === range ? telemetry : undefined;
+  const points: Sample[] = satelliteId
+    ? (series?.satellites[satelliteId] ?? []).map(p => ({ time: p.ts_ms, first: p.latency_ms, second: p.load_pct }))
+    : (series?.fleet ?? []).map(p => ({ time: p.ts_ms, first: p.p2p_peers, second: p.relay_peers }));
+  const latest = points.at(-1);
+  const hasValues = points.some(p => p.first !== null || p.second !== null);
+  const max = Math.max(1, ...points.map(p => Math.max(p.first ?? 0, satelliteId ? 0 : p.second ?? 0)));
+  const ceiling = Math.ceil(max / 4) * 4;
+  const lines = [
+    { key: "first", color: "var(--chart-p2p)", limit: ceiling, suffix: satelliteId ? "\u00a0ms" : "" },
+    { key: "second", color: "var(--chart-relay)", limit: satelliteId ? 100 : ceiling, suffix: satelliteId ? "%" : "" },
+  ] as const;
+  const left = satelliteId ? 55 : 40;
+  const right = width - (satelliteId ? 40 : 22);
+  const bottom = satelliteId ? 117 : 156;
+  const duration = days[range] * 86400000;
+  const start = (latest?.time ?? 0) - duration;
+  const x = (time: number) => left + (time - start) / duration * (right - left);
+  const y = (value: number, limit: number) => bottom - value / limit * (bottom - 12);
+  const format = (value: number | null, suffix: string) => value === null ? "—" : valueFormat.format(value) + suffix;
+  const timeFormat = new Intl.DateTimeFormat(document.documentElement.lang, range === "24h"
+    ? { hour: "2-digit", minute: "2-digit", hourCycle: "h23" } : { month: "2-digit", day: "2-digit" });
+  const ticks = width < 500 ? 2 : 6;
+  const hovered = cursor === undefined ? undefined : points[cursor];
+  return <section aria-label={title} aria-busy={!series && !error} className="min-w-0 space-y-3 tabular-nums">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h2 className="m-0">{title}</h2>
+      <div className="tabs" role="group" aria-label={t("timeRange")}>
+        {ranges.map(item => <Button key={item} size="sm" variant="ghost" aria-pressed={range === item}
+          className="h-7 rounded-sm px-3 aria-pressed:bg-card aria-pressed:text-foreground aria-pressed:shadow-xs"
+          onClick={() => { setCursor(undefined); setRange(item); }}>{item}</Button>)}
+      </div>
+    </div>
+    <div className="flex flex-wrap gap-x-5 gap-y-1 text-[13px] text-secondary-foreground">
+      {lines.map((line, index) => <span key={line.key} className="inline-flex items-center gap-2">
+        <svg width="14" height="2" aria-hidden="true"><path d="M0 1H14" stroke={line.color} strokeWidth="1.5" /></svg>
+        {labels[index]}<strong className="text-foreground">{format(latest?.[line.key] ?? null, line.suffix)}</strong>
+      </span>)}
+    </div>
+    <Alert message={error} />
+    <svg ref={canvas} width="100%" height={bottom + 28} role="img" aria-label={title} tabIndex={points.length ? 0 : -1}
+      className="block cursor-crosshair rounded-sm fill-muted-foreground text-xs"
+      onPointerMove={event => {
+        if (!points.length) return;
+        const position = event.clientX - event.currentTarget.getBoundingClientRect().left;
+        setCursor(points.reduce((best, point, i) =>
+          Math.abs(x(point.time) - position) < Math.abs(x(points[best].time) - position) ? i : best, 0));
+      }}
+      onFocus={() => setCursor(points.length - 1)} onBlur={() => setCursor(undefined)}
+      onPointerLeave={() => setCursor(undefined)} onKeyDown={event => {
+        if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) event.preventDefault();
+        if (event.key === "Home") setCursor(0);
+        if (event.key === "End") setCursor(points.length - 1);
+        if (event.key === "Escape") setCursor(undefined);
+        if (event.key === "ArrowLeft") setCursor(Math.max(0, (cursor ?? points.length) - 1));
+        if (event.key === "ArrowRight") setCursor(Math.min(points.length - 1, (cursor ?? -1) + 1));
+      }}>
+      {[0, 1, 2, 3, 4].map(i => <g key={i} transform={`translate(0 ${y(i, 4)})`}>
+        <path d={`M${left} 0H${right}`} className="stroke-border" strokeDasharray="2 4" />
+        <text x={left - 9} y="4" textAnchor="end">{format(i * ceiling / 4, lines[0].suffix)}</text>
+        {satelliteId && <text x={right + 7} y="4">{i * 25}%</text>}
+      </g>)}
+      {latest && Array.from({ length: ticks + 1 }, (_, i) => {
+        const time = start + duration * i / ticks;
+        return <text key={i} textAnchor="middle" x={x(time)} y={bottom + 21}>{timeFormat.format(time)}</text>;
+      })}
+      {series && (!hasValues || points.length === 1) && <text x="50%" y={y(2, 4) + 4}
+        textAnchor="middle" className="stroke-card" strokeWidth="8" paintOrder="stroke">
+        {hasValues ? t("firstTelemetrySample") : t("noTelemetry")}
+      </text>}
+      {lines.map(line => {
+        const path = points.map((point, index) => {
+          const value = point[line.key];
+          if (value === null) return "";
+          const command = points[index - 1]?.[line.key] == null ? "M" : "L";
+          return command + x(point.time) + " " + y(value, line.limit);
+        }).join(" ");
+        return <g key={line.key} stroke={line.color} strokeWidth="1.5" strokeLinejoin="round">
+          <path d={path} fill="none" />
+          {points.map((point, index) => {
+            const value = point[line.key];
+            if (value === null) return null;
+            if (points[index + 1]?.[line.key] != null && points[index - 1]?.[line.key] != null) return null;
+            return <circle key={point.time} cx={x(point.time)} cy={y(value, line.limit)}
+              r={line.key === "first" ? 3.5 : 2} className="fill-card" />;
+          })}
+        </g>;
+      })}
+      {hovered && <g role="tooltip" className="pointer-events-none">
+        <path d={`M${x(hovered.time)} 8V${bottom}`} className="stroke-muted-foreground" strokeDasharray="3 3" />
+        <g transform={`translate(${Math.min(width - 174, Math.max(0, x(hovered.time) - 86))} 16)`}>
+          <rect width="174" height="80" rx="6" className="fill-card stroke-border" />
+          <text x="12" y="20">{new Date(hovered.time).toLocaleString(document.documentElement.lang)}</text>
+          {lines.map((line, index) => <g key={line.key} transform={`translate(12 ${42 + index * 21})`}>
+            <circle cy="-4" r="3" fill={line.color} />
+            <text x="10" className="fill-foreground">{labels[index]}</text>
+            <text x="150" textAnchor="end" className="fill-foreground">{format(hovered[line.key], line.suffix)}</text>
+          </g>)}
+        </g>
+      </g>}
+    </svg>
+  </section>;
+}

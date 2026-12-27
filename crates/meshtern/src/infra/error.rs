@@ -59,10 +59,11 @@ impl From<serde_json::Error> for Fault {
 
 impl IntoResponse for Fault {
     fn into_response(self) -> Response {
-        (
-            self.0,
-            Json(json!({"code":self.1, "request_id":Uuid::new_v4().to_string()})),
-        )
-            .into_response()
+        let mut body = json!({"code":self.1, "request_id":Uuid::new_v4().to_string()});
+        if matches!(self.1, "CAPTCHA_REQUIRED" | "INVALID_CAPTCHA") {
+            body["captcha_required"] = json!(true);
+            body["captcha_url"] = json!(super::captcha::URL);
+        }
+        (self.0, Json(body)).into_response()
     }
 }

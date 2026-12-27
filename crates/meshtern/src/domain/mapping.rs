@@ -1,10 +1,12 @@
+#[cfg(feature = "center")]
 use crate::{
     error::{Result, conflict, invalid},
     policy::{Kind, Resource},
 };
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use ipnet::IpNet;
+#[cfg(feature = "center")]
 use rusqlite::Connection;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
 pub fn overlaps(a: IpNet, b: IpNet) -> bool {
     a.contains(&b) || b.contains(&a)
@@ -22,12 +24,16 @@ pub fn translate(address: IpAddr, range: IpNet) -> Option<IpAddr> {
     }
 }
 
+#[cfg(feature = "center")]
 pub fn assign<'a>(
     db: &Connection,
     tenant: &str,
     resource: &mut Resource,
     resources: impl Iterator<Item = &'a Resource>,
 ) -> Result<()> {
+    use ipnet::{Ipv4Net, Ipv6Net};
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
     let mut used = db
         .prepare_cached("SELECT cidr FROM pool WHERE tenant=?")?
         .query_map([tenant], |row| {

@@ -1,20 +1,23 @@
+mod edge;
+
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, builder::BoolishValueParser};
+use edge::{Connection, lock, print_json};
 use ipnet::IpNet;
 #[cfg(feature = "engine")]
-use meshtern::engine::{self, Action};
+use meshtern::engine;
 use meshtern::{
     api, auth,
-    client::{Profile, Remote},
-    control::{self, Center},
+    client::{Captcha, Login, Rejection},
+    control::{self, Center, parse_proxies},
     identity::Issuer,
     store::{Store, id, write_file},
 };
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Read,
-    net::{IpAddr, SocketAddr},
+    io::{self, IsTerminal, Read, Write},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -40,38 +43,6 @@ struct Options {
     home: PathBuf,
     #[command(subcommand)]
     command: Command,
-}
-
-#[derive(Args)]
-struct Connection {
-    /// Management URL (defaults to https://localhost:3001).
-    #[arg(long, visible_alias = "url", env = "MESHTERN_URL")]
-    server: Option<String>,
-    #[arg(long, env = "MESHTERN_GRPC", default_value = "https://localhost:28444")]
-    grpc: String,
-    #[arg(long, env = "MESHTERN_CA")]
-    ca: Option<PathBuf>,
-}
-
-impl Connection {
-    fn server(&self, plain_http: bool) -> &str {
-        match (self.server.as_deref(), plain_http) {
-            (Some(server), _) => server.trim_end_matches('/'),
-            (None, true) => "http://127.0.0.1:3000",
-            (None, false) => "https://localhost:3001",
-        }
-    }
-
-    fn load(self, home: &Path) -> Result<Remote> {
-        let https = self.server(false).to_owned();
-        let ca = fs::read_to_string(self.ca.unwrap_or_else(|| home.join("ca.pem")))
-            .context("Supply the deployment CA using --ca")?;
-        Ok(Remote {
-            ca,
-            https,
-            grpc: self.grpc,
-        })
-    }
 }
 
 #[cfg(feature = "engine")]
@@ -205,48 +176,20 @@ enum Command {
         connection: Connection,
         #[command(flatten)]
         account: Account,
+        /// One-time authenticator code.
+        #[arg(long, env = "MESHTERN_OTP", hide_env_values = true)]
+        code: Option<String>,
+        /// Challenge ID from GET /api/v1/captcha.
+        #[arg(long, requires = "captcha_answer")]
+        captcha_id: Option<String>,
+        #[arg(long, requires = "captcha_id")]
+        captcha_answer: Option<String>,
     },
-    /// Redeem MESHTERN_ENROLLMENT_KEY, retrying the same request after approval.
-    Enroll {
-        #[command(flatten)]
-        connection: Connection,
-        #[arg(long)]
-        tenant: Option<String>,
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        endpoint: Option<SocketAddr>,
-    },
-    /// Rotate the control and data keys together over mutual TLS.
-    Rotate,
-    /// Announce a new reachable UDP endpoint.
-    Announce { endpoint: SocketAddr },
+    #[command(flatten)]
+    Edge(edge::Command),
     /// Employee sign-in, device enrollment and background connectivity.
     #[cfg(feature = "engine")]
     Desktop(Desktop),
-    /// Run the foreground tunnel service for a registered device.
-    #[cfg(feature = "engine")]
-    Agent {
-        #[arg(long, default_value = "mt0")]
-        tun: String,
-        #[arg(long, default_value = "0.0.0.0:31000")]
-        listen: SocketAddr,
-        #[arg(long)]
-        advertise: Option<String>,
-    },
-    /// Show local network and service status.
-    #[cfg(feature = "engine")]
-    Status,
-    #[cfg(feature = "engine")]
-    Connect,
-    #[cfg(feature = "engine")]
-    Disconnect,
-    /// Select an authorized exit. Omit the ID to clear the personal choice.
-    #[cfg(feature = "engine")]
-    Exit { resource: Option<String> },
-    /// Print redacted diagnostics. Optionally check one authorized resource.
-    #[cfg(feature = "engine")]
-    Diagnose { resource: Option<String> },
 }
 
 fn listen_address(address: Option<SocketAddr>, ports: &[&str], default: u16) -> Result<SocketAddr> {
@@ -270,37 +213,17 @@ fn listen_address(address: Option<SocketAddr>, ports: &[&str], default: u16) -> 
     Ok(SocketAddr::new(ip, default))
 }
 
-fn parse_proxies(input: &str) -> Result<Arc<[IpNet]>> {
-    input
-        .split_terminator(',')
-        .map(str::trim)
-        .map(|value| {
-            value
-                .parse::<IpNet>()
-                .or_else(|_| value.parse::<IpAddr>().map(IpNet::from))
-                .with_context(|| format!("Invalid proxy IP or CIDR: {value}"))
-        })
-        .collect()
-}
-
-fn lock(home: &Path) -> Result<fs::File> {
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(home.join("server.lock"))?;
-    file.try_lock().context("Stop the running service first")?;
-    Ok(file)
-}
-
 fn password() -> Result<String> {
     std::env::var("MESHTERN_PASSWORD").context("Set MESHTERN_PASSWORD")
 }
 
-fn print_json(value: impl serde::Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(&value)?);
-    Ok(())
+fn prompt(label: &str) -> Result<String> {
+    eprint!("{label} ");
+    io::stderr().flush()?;
+    let mut value = String::new();
+    io::stdin().read_line(&mut value)?;
+    ensure!(!value.trim().is_empty(), "No input supplied");
+    Ok(value.trim().to_owned())
 }
 
 fn main() -> Result<()> {
@@ -325,38 +248,7 @@ async fn run(options: Options) -> Result<()> {
                 })
                 .await
         }
-        #[cfg(feature = "engine")]
-        Command::Agent {
-            tun,
-            listen,
-            advertise,
-        } => {
-            let advertise = match advertise {
-                Some(endpoint) => Some(
-                    tokio::net::lookup_host(endpoint)
-                        .await?
-                        .min_by_key(|addr| addr.is_ipv4() != listen.is_ipv4())
-                        .context("No address found for the advertised endpoint")?,
-                ),
-                None => None,
-            };
-            let _guard = lock(&home)?;
-            engine::run(&home, &tun, listen, advertise).await
-        }
-        #[cfg(feature = "engine")]
-        Command::Status => print_json(engine::call(&home, Action::Status).await?),
-        #[cfg(feature = "engine")]
-        Command::Connect => print_json(engine::call(&home, Action::Connect).await?),
-        #[cfg(feature = "engine")]
-        Command::Disconnect => print_json(engine::call(&home, Action::Disconnect).await?),
-        #[cfg(feature = "engine")]
-        Command::Exit { resource } => {
-            print_json(engine::call(&home, Action::Exit { resource }).await?)
-        }
-        #[cfg(feature = "engine")]
-        Command::Diagnose { resource } => {
-            print_json(engine::call(&home, Action::Diagnose { resource }).await?)
-        }
+        Command::Edge(edge) => edge.run(home).await,
         Command::Init { hosts } => {
             Store::create(&home)?;
             Issuer::init(&home, hosts)?;
@@ -506,50 +398,68 @@ async fn run(options: Options) -> Result<()> {
         Command::Login {
             connection,
             account,
+            code,
+            captcha_id,
+            captcha_answer,
         } => {
             let (tenant, login) = account.into_parts();
             let remote = connection.load(&home)?;
-            let session: auth::Session = remote
-                .post(
-                    "login",
-                    json!({"tenant":tenant,"login":login,"password":password()?,
-                "code":std::env::var("MESHTERN_OTP").ok()}),
-                )
-                .await?;
             meshtern::store::directory(&home)?;
+            let mut credentials = json!({
+                "tenant":tenant,"login":login,"password":password()?,"code":code,
+                "captcha_id":captcha_id,"captcha_answer":captcha_answer
+            });
+            let result: Login<auth::Session> = match remote.post("login", &credentials).await {
+                Err(error)
+                    if captcha_answer.is_none()
+                        && error
+                            .downcast_ref::<Rejection>()
+                            .is_some_and(|e| e.code == "CAPTCHA_REQUIRED") =>
+                {
+                    let captcha: Captcha = remote.get("captcha").await?;
+                    let mut file = tempfile::Builder::new()
+                        .prefix("captcha-")
+                        .suffix(".svg")
+                        .tempfile_in(&home)?;
+                    file.write_all(captcha.svg.as_bytes())?;
+                    file.flush()?;
+                    eprintln!("Open the captcha image at {}", file.path().display());
+                    if !io::stdin().is_terminal() {
+                        file.keep()?;
+                        bail!(
+                            "CAPTCHA_REQUIRED. Run login again with --captcha-id {} --captcha-answer <answer>",
+                            captcha.id
+                        );
+                    }
+                    credentials["captcha_id"] = json!(captcha.id);
+                    credentials["captcha_answer"] = json!(prompt("Captcha answer:")?);
+                    remote.post("login", &credentials).await?
+                }
+                result => result?,
+            };
+            let session = match result {
+                Login::SignedIn(session) => session,
+                Login::Challenge {
+                    mfa_required: true,
+                    mfa_token,
+                } => {
+                    ensure!(
+                        io::stdin().is_terminal(),
+                        "MFA_REQUIRED. Supply --code or MESHTERN_OTP"
+                    );
+                    remote
+                        .post(
+                            "login/mfa",
+                            json!({
+                                "mfa_token":mfa_token,"code":prompt("Authenticator code:")?
+                            }),
+                        )
+                        .await?
+                }
+                Login::Challenge { .. } => bail!("Invalid MFA challenge"),
+            };
             write_file(&home.join("session.token"), format!("{}\n", session.token))?;
             print_json(session.actor)
-        }
-        Command::Enroll {
-            connection,
-            tenant,
-            name,
-            endpoint,
-        } => {
-            let key =
-                std::env::var("MESHTERN_ENROLLMENT_KEY").context("Set MESHTERN_ENROLLMENT_KEY")?;
-            ensure!(
-                !home.join("issuer.json").exists(),
-                "Use a separate device home"
-            );
-            let r = Profile::enroll(&home, connection.load(&home)?, tenant, name, endpoint, key)
-                .await?;
-            print_json(
-                json!({"status":r.status,"device":r.device,"request":r.request,"memberships":r.memberships}),
-            )
-        }
-        Command::Rotate => {
-            let r = Profile::load(&home)?.rotate(&home).await?;
-            print_json(json!({"device":r.device,"binding":r.binding,"memberships":r.memberships}))
-        }
-        Command::Announce { endpoint } => {
-            let mut rpc = Profile::load(&home)?.channel().await?;
-            let r = rpc
-                .announce(meshtern::wire::Endpoint {
-                    socket: endpoint.to_string(),
-                })
-                .await?;
-            print_json(json!({"policy_rev":r.into_inner().policy_rev}))
         }
     }
 }

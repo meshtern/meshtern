@@ -225,6 +225,48 @@ async fn serve_api(home: &Path, env: &[(&str, &str)]) -> Result<(Child, String, 
 }
 
 #[tokio::test]
+async fn online_backup_works_without_a_system_temp_directory() -> Result<()> {
+    let home = initialize().await?;
+    let not_a_directory = home.path().join("authority");
+    let path = not_a_directory.to_str().unwrap();
+    let (_server, api, _) = serve_api(
+        home.path(),
+        &[("TMPDIR", path), ("TEMP", path), ("TMP", path)],
+    )
+    .await?;
+    let http = Client::builder().no_proxy().build()?;
+    let session = http
+        .post(format!("{api}/bootstrap/init"))
+        .json(&json!({
+            "setup_token":fs::read_to_string(home.path().join("operator.token"))?,
+            "organization":"Acme","login":"owner","password":id()
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Session>()
+        .await?;
+    let export = http
+        .post(format!(
+            "{api}/tenants/{}/settings/backup",
+            session.actor.tenant
+        ))
+        .bearer_auth(session.token)
+        .send()
+        .await?;
+    assert_eq!(export.status(), StatusCode::OK);
+    assert!(export.bytes().await?.starts_with(b"SQLite format 3\0"));
+    assert!(!home.path().read_dir()?.any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("meshtern-")
+    }));
+    Ok(())
+}
+
+#[tokio::test]
 async fn setup_is_atomic_and_returns_the_first_live_session() -> Result<()> {
     let home = initialize().await?;
     let token = fs::read_to_string(home.path().join("operator.token"))?;
@@ -235,7 +277,8 @@ async fn setup_is_atomic_and_returns_the_first_live_session() -> Result<()> {
     assert_eq!(
         status().await?.json::<Value>().await?,
         json!({
-            "initialized":false, "suspended":false, "tenant":null, "organization":null, "oidc":false
+            "initialized":false, "suspended":false, "tenant":null, "organization":null, "oidc":false,
+            "oidc_enabled":false,"captcha_mode":"on_failure","captcha_required":false,"captcha_url":"/api/v1/captcha"
         })
     );
     let credentials = json!({"login":"owner", "password":id()});
@@ -284,7 +327,8 @@ async fn setup_is_atomic_and_returns_the_first_live_session() -> Result<()> {
     assert_eq!(
         status().await?.json::<Value>().await?,
         json!({
-            "initialized":true, "suspended":false, "tenant":session.actor.tenant, "organization":"Acme", "oidc":false
+            "initialized":true, "suspended":false, "tenant":session.actor.tenant, "organization":"Acme", "oidc":false,
+            "oidc_enabled":false,"captcha_mode":"on_failure","captcha_required":false,"captcha_url":"/api/v1/captcha"
         })
     );
     let me = http
@@ -320,7 +364,8 @@ async fn setup_is_atomic_and_returns_the_first_live_session() -> Result<()> {
         .error_for_status()?;
     assert_eq!(
         status().await?.json::<Value>().await?,
-        json!({"initialized":true, "suspended":true, "tenant":session.actor.tenant, "organization":"Acme", "oidc":false})
+        json!({"initialized":true, "suspended":true, "tenant":session.actor.tenant, "organization":"Acme", "oidc":false,
+            "oidc_enabled":false,"captcha_mode":"on_failure","captcha_required":false,"captcha_url":"/api/v1/captcha"})
     );
     let second = http
         .post(format!("{api}/tenants"))
@@ -351,6 +396,7 @@ async fn serve_provisions_once_and_ignores_later_bootstrap_credentials() -> Resu
         ("MESHTERN_ADMIN_PASSWORD", password.as_str()),
         ("MESHTERN_PUBLIC_GRPC", "https://control.example:18444"),
         ("MESHTERN_PUBLIC_URL", "https://console.example"),
+        ("MESHTERN_TRUSTED_PROXIES", "10.0.0.0/8"),
     ];
     let (mut server, api, port) = serve_api(home.path(), &vars).await?;
     let login = |api: &str| {
@@ -378,6 +424,13 @@ async fn serve_provisions_once_and_ignores_later_bootstrap_credentials() -> Resu
         json!({"control_port":port,"public_grpc":vars[2].1,"public_url":vars[3].1})
     );
     assert_eq!(inventory["tenant_limit"], 1);
+    assert_eq!(inventory["settings"]["trusted_proxies"], vars[4].1);
+    http.put(format!("{base}/settings"))
+        .bearer_auth(&session.token)
+        .json(&json!({"public_url":"https://updated.example","trusted_proxies":""}))
+        .send()
+        .await?
+        .error_for_status()?;
     server.kill().await?;
     let (_server, api, _) = serve_api(
         home.path(),
@@ -385,6 +438,9 @@ async fn serve_provisions_once_and_ignores_later_bootstrap_credentials() -> Resu
             vars[0],
             ("MESHTERN_ADMIN_PASSWORD", "short"),
             ("MESHTERN_ORG_NAME", "Changed"),
+            vars[2],
+            vars[3],
+            vars[4],
         ],
     )
     .await?;
@@ -395,5 +451,27 @@ async fn serve_provisions_once_and_ignores_later_bootstrap_credentials() -> Resu
         .await?;
     assert_eq!(after.actor.id, session.actor.id);
     assert_eq!(after.organization, "MeshTern");
+    let settings = format!("{api}/tenants/{}/settings", after.actor.tenant);
+    let persisted: Value = http
+        .get(&settings)
+        .bearer_auth(&after.token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(persisted["public_url"], "https://updated.example");
+    assert_eq!(persisted["public_grpc"], vars[2].1);
+    assert_eq!(persisted["trusted_proxies"], "");
+    let restored: Value = http
+        .put(&settings)
+        .bearer_auth(&after.token)
+        .json(&json!({"public_url":null}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(restored["public_url"], vars[3].1);
     Ok(())
 }

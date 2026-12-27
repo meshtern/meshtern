@@ -34,9 +34,11 @@ pub(super) async fn create(
 ) -> Created {
     platform(&c, &h)?;
     let key = idem(&h)?.to_string();
-    let actor = tokio::task::spawn_blocking(move || auth::create_tenant(&c.store, input, &key))
+    let store = c.store.clone();
+    let actor = tokio::task::spawn_blocking(move || auth::create_tenant(&store, input, &key))
         .await
         .map_err(|_| UNAVAILABLE)??;
+    c.settings.write().take();
     Ok((StatusCode::CREATED, Json(json!(actor))))
 }
 
@@ -56,6 +58,7 @@ pub(super) async fn tenant_status(
             params![input.status, t],
         )?)?;
         db.execute("DELETE FROM session WHERE tenant=?", [&t])?;
+        db.execute("DELETE FROM mfa_challenge WHERE tenant=?", [&t])?;
         db.execute("UPDATE device SET session=session+1 WHERE tenant=?", [&t])?;
         audit(db, &t, "platform", "tenant.status", &input.status)
     })?;
@@ -92,6 +95,8 @@ pub(super) async fn delete_tenant(
             "api_token_profile",
             "satellite_meta",
             "session",
+            "mfa_challenge",
+            "settings",
             "delegation",
             "oidc_flow",
             "provider",

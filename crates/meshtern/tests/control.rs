@@ -5,6 +5,7 @@ mod rpc;
 use anyhow::{Context, Result, ensure};
 use common::Lab;
 use meshtern::{
+    auth,
     changes::{self, Batch, Mutation},
     client::Profile,
     lease::{Network, Time},
@@ -12,12 +13,13 @@ use meshtern::{
     policy::{Grade, Limit},
     store::{advance, id, now},
     wire::{
-        AgentFrame, Applied, CenterFrame, Confirmation, Probe, Resume, Scope, ViewUpdate,
-        agent_frame::Event, applied::Result as Outcome, center_frame::Event as Received,
+        AgentFrame, Applied, CenterFrame, Confirmation, PeerSample, Probe, Resume, Scope,
+        ViewUpdate, agent_frame::Event, applied::Result as Outcome,
+        center_frame::Event as Received,
     },
 };
 use rusqlite::params;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::{sync::mpsc, time::timeout};
 use tokio_stream::wrappers::ReceiverStream;
@@ -94,6 +96,154 @@ impl Stream {
         )
         .await
     }
+}
+
+#[tokio::test]
+async fn telemetry_samples_only_visible_networks_and_current_control_sessions() -> Result<()> {
+    let lab = Lab::new("10.0.0.0/24")?;
+    let remote = lab.start().await?;
+    let http = remote.http()?;
+    let base = format!("{}/api/v1/tenants/{}", remote.https, lab.admin.tenant);
+    let token = lab
+        .store
+        .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?
+        .token;
+    let key = lab.key(2, "setup")?;
+    let edge = lab.profile(&remote, &key, "edge")?;
+    let agent = lab.profile(&remote, &key, "agent")?;
+    let id = edge.registration.device.as_deref().unwrap();
+    http.post(format!("{base}/satellites/{id}/promote"))
+        .bearer_auth(&token)
+        .json(&json!({"capabilities":{"relay":true}}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let role: Value = http
+        .post(format!("{base}/roles"))
+        .bearer_auth(&token)
+        .json(&json!({"name":"Office","permissions":["satellites:read"],
+            "resource_scopes":{"networks":[lab.network],"satellites":[id]}}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let ops = auth::add_user(
+        &lab.store,
+        &lab.admin,
+        serde_json::from_value(json!({
+            "login":"ops", "role_id":role["id"], "password":meshtern::store::id()
+        }))?,
+    )?;
+    let session = lab
+        .store
+        .write(|db| auth::issue_session(db, ops, "local", None))?;
+    let mut streams = Vec::new();
+    let before = now();
+    for (profile, sample) in [
+        (
+            &edge,
+            Some(PeerSample {
+                p2p_peers: 3,
+                relay_peers: 1,
+                active_peers: 4,
+                latency_ms: Some(17),
+                load_pct: 12,
+            }),
+        ),
+        (&agent, None),
+    ] {
+        let mut stream = Stream::connect(profile).await?;
+        let view = stream
+            .get(&BTreeMap::new())
+            .await?
+            .remove(&lab.network)
+            .unwrap();
+        stream.applied(&lab.network, &view, "").await?;
+        stream
+            .event(
+                &lab.network,
+                Event::Probe(Probe {
+                    nonce: vec![5; 16],
+                    last_applied_seq: view.view_seq,
+                    telemetry: sample,
+                }),
+            )
+            .await?;
+        let ack = timeout(Duration::from_secs(3), stream.rx.message())
+            .await??
+            .unwrap();
+        assert!(matches!(ack.event, Some(Received::Confirmation(_))));
+        streams.push(stream);
+    }
+    let get = |path: &str| http.get(format!("{base}/{path}")).bearer_auth(&token);
+    let inventory: Value = get("inventory")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(inventory["telemetry"]["fleet"]["online_devices"], 1);
+    assert_eq!(inventory["telemetry"]["fleet"]["online_satellites"], 1);
+    assert_eq!(inventory["telemetry"]["satellites"][id]["latency_ms"], 17.0);
+    for range in ["24h", "7d", "30d"] {
+        let data: Value = get(&format!("telemetry?range={range}"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(data["range"], range);
+        let points = data["fleet"].as_array().unwrap();
+        assert!((1..=289).contains(&points.len()));
+        assert!(
+            points
+                .windows(2)
+                .all(|w| w[0]["ts_ms"].as_i64() < w[1]["ts_ms"].as_i64())
+        );
+        let point = points.last().unwrap();
+        assert!((before..=now()).contains(&point["ts_ms"].as_i64().unwrap()));
+        assert_eq!(point["online_devices"], 1);
+        assert_eq!(point["online_satellites"], 1);
+        assert_eq!(point["p2p_peers"], 3);
+        assert_eq!(point["relay_peers"], 1);
+        assert_eq!(point["p2p_ratio"], 0.75);
+        assert_eq!(point["avg_latency_ms"], 17.0);
+        let series = data["satellites"][id].as_array().unwrap();
+        assert!((1..=points.len()).contains(&series.len()));
+        assert_eq!(
+            *series.last().unwrap(),
+            json!({"ts_ms":point["ts_ms"],"online":true,
+            "latency_ms":17.0,"active_peers":4,"load_pct":12})
+        );
+    }
+    assert_eq!(get("telemetry?range=1h").send().await?.status(), 400);
+    let scoped: Value = http
+        .get(format!("{base}/telemetry"))
+        .bearer_auth(session.token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        scoped["fleet"].as_array().unwrap().last().unwrap()["online_devices"],
+        0
+    );
+    assert_eq!(
+        scoped["satellites"][id].as_array().unwrap().last().unwrap()["online"],
+        true
+    );
+    let _replacement = Stream::connect(&edge).await?;
+    let refreshed: Value = get("inventory")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(refreshed["telemetry"]["satellites"][id]["online"], false);
+    assert_eq!(refreshed["telemetry"]["fleet"]["online_devices"], 1);
+    Ok(())
 }
 
 #[tokio::test]
@@ -277,6 +427,7 @@ async fn one_stream_isolates_memberships_and_individual_receipts() -> Result<()>
             Event::Probe(Probe {
                 nonce: vec![7; 16],
                 last_applied_seq: updates[&office].view_seq,
+                ..Default::default()
             }),
         )
         .await?;
@@ -351,6 +502,7 @@ async fn one_stream_isolates_memberships_and_individual_receipts() -> Result<()>
             Event::Probe(Probe {
                 nonce: vec![8; 16],
                 last_applied_seq: refreshed[n].view_seq,
+                ..Default::default()
             }),
         )
         .await?;
@@ -429,6 +581,7 @@ async fn source_changes_use_reserved_sequences_and_keep_executor_receipts() -> R
             Event::Probe(Probe {
                 nonce: vec![1; 16],
                 last_applied_seq: first.view_seq,
+                ..Default::default()
             }),
         )
         .await?;
@@ -498,6 +651,20 @@ async fn signatures_heartbeats_and_hard_deadlines_survive_replay() -> Result<()>
     net.enter(scope)?;
     let at = Time::sample();
     let signed = meshtern::control::Snapshot::verify(&u, &net.scope, key)?.issued;
+    let mut tampered = u.clone();
+    let signature = tampered
+        .signed_view
+        .rsplit_mut(|&b| b == b'.')
+        .next()
+        .unwrap();
+    signature[0] = match signature[0] {
+        b'A' => b'B',
+        _ => b'A',
+    };
+    assert!(meshtern::control::Snapshot::verify(&tampered, &net.scope, key).is_err());
+    let mut mismatched = u.clone();
+    mismatched.view_seq += 1;
+    assert!(meshtern::control::Snapshot::verify(&mismatched, &net.scope, key).is_err());
     assert_eq!(net.install(&u, key, at), Outcome::Failed);
     for skew in [-120_000, 120_000, 0] {
         let local = |ms| Time {

@@ -1,4 +1,4 @@
-use super::Member;
+use super::{Balance, Grade, Kind, Member, Protocol, Service};
 use crate::{
     auth::{Actor, Role, label},
     error::{DENIED, Result, invalid},
@@ -9,25 +9,6 @@ use ipnet::IpNet;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, net::IpAddr};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Kind {
-    #[default]
-    Device,
-    Subnet,
-    Exit,
-    Dns,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Balance {
-    Primary,
-    Connection,
-    #[default]
-    ClientTarget,
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,48 +32,6 @@ pub struct Resource {
     pub balance: Balance,
     #[serde(default)]
     pub mandatory: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Protocol {
-    Tcp,
-    Udp,
-    Icmp,
-    Icmpv6,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Service {
-    pub protocol: Protocol,
-    pub port: u16,
-    pub last: Option<u16>,
-}
-
-impl Service {
-    pub fn includes(&self, protocol: Protocol, port: u16) -> bool {
-        self.protocol == protocol && (self.port..=self.last.unwrap_or(self.port)).contains(&port)
-    }
-}
-
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Grade {
-    #[default]
-    Ordinary,
-    Sensitive,
-    Critical,
-}
-
-impl Grade {
-    pub fn lifetime(self) -> u32 {
-        match self {
-            Self::Ordinary => 300,
-            Self::Sensitive => 30,
-            Self::Critical => 10,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

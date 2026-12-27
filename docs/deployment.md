@@ -10,7 +10,7 @@ Before running `init`, decide which names and IP addresses clients will use. Inc
 
 ### Port migration
 
-| Listener | v0.0.1-beta.1 | v0.0.1-beta.2 |
+| Listener | v0.0.1-alpha.1 | v0.0.1-alpha.2 |
 | --- | --- | --- |
 | Management HTTPS (default) | TCP 8443 | TCP 3001 |
 | Management HTTP behind a TLS proxy | Unavailable in release | TCP 3000 |
@@ -79,6 +79,8 @@ Clients default to `https://localhost:3001` and `https://localhost:28444`. Set `
 For unattended setup, set both `MESHTERN_ADMIN_USER` and `MESHTERN_ADMIN_PASSWORD` in the environment of `meshtern serve` or export them before the first `docker compose -f deploy/compose.yaml up -d`. Set `MESHTERN_ORG_NAME` to override the default `MeshTern`. Once an organization exists, subsequent starts ignore these settings. Remove the variables after provisioning.
 
 The Community console and desktop use the only active organization. The CLI also selects it for `meshtern login LOGIN`, `meshtern enroll --name NAME` and `meshtern recover-admin LOGIN`. For older deployments with multiple active organizations, pass `--tenant ORGANIZATION_ID` to these commands. A suspended organization must be reactivated before sign-in. Setup cannot replace a suspended or deleted organization.
+
+Set `MESHTERN_PASSWORD` for CLI sign-in. If the center requests a captcha, open the SVG at the printed path and enter the answer. In a non-interactive shell, rerun login with the printed `--captcha-id` and `--captcha-answer ANSWER`. For two-step sign-in, enter the authenticator code when prompted or supply `--code` or `MESHTERN_OTP`.
 
 ## First network
 
@@ -185,11 +187,11 @@ These system settings persist across sign-out and service stops so private names
 
 ## Build locally
 
-The [Dockerfile](../deploy/Dockerfile) takes a prebuilt Linux executable for each target architecture plus the license files. Build the [current binary](../README.md#start-a-local-center) for the target architecture. Extract the [Linux amd64 bundle](../README.md#releases) into `out/v0.0.1-beta.1/Linux-amd64` for its license files. For arm64, use the matching bundle and `Linux-arm64` directory, and set `arch=arm64` below.
+The [Dockerfile](../deploy/Dockerfile) takes a prebuilt Linux executable for each target architecture plus the license files. Build the [current binary](../README.md#start-a-local-center) for the target architecture. Extract the [Linux amd64 bundle](../README.md#releases) into `out/v0.0.1-alpha.3/Linux-amd64` for its license files. For arm64, use the matching bundle and `Linux-arm64` directory, and set `arch=arm64` below.
 
 ```sh
 arch=amd64
-bundle="out/v0.0.1-beta.1/Linux-$arch"
+bundle="out/v0.0.1-alpha.3/Linux-$arch"
 mkdir -p "out/container/linux-$arch"
 install -m 755 target/debug/meshtern "out/container/linux-$arch/meshtern"
 cp "$bundle/LICENSE" "$bundle/NOTICE" out/container/
@@ -207,7 +209,23 @@ docker buildx build --platform linux/amd64,linux/arm64 \
   -f deploy/Dockerfile -t meshtern:local --load out/container
 ```
 
-The [build wrapper](../tools/cargo.sh) pins [huacnlee/cargo](https://github.com/huacnlee/cargo) and protoc. Cargo fetches the engine revision in the [manifest](../crates/meshtern/Cargo.toml) via Git. Add `--no-default-features` for a control-only binary. To embed the UI, build the Web assets first and keep `--features console`.
+The [build wrapper](../tools/cargo.sh) pins [huacnlee/cargo](https://github.com/huacnlee/cargo) and protoc. Cargo fetches the engine revision in the [manifest](../crates/meshtern/Cargo.toml) via Git. For a control-only binary, use `--no-default-features --features center --bin meshtern`. To embed the UI, build the Web assets first and use `--features console`, which enables `center`.
+
+### Build the standalone agent
+
+The edge binary uses the same device home, enrollment flow and local commands as `meshtern`. This build excludes the control center, SQLite, Axum and the Web console.
+
+```sh
+bash tools/cargo.sh build --locked --profile release-lite \
+  --no-default-features --features engine --bin meshtern-agent
+target/release-lite/meshtern-agent --version
+```
+
+Use `meshtern-agent` in place of `meshtern` in the [Linux device instructions](#connect-a-linux-device). Supported commands are `enroll`, `agent`, `rotate`, `announce`, `status`, `connect`, `disconnect`, `exit` and `diagnose`.
+
+For an OpenWrt router, use a matching musl target such as `--target aarch64-unknown-linux-musl` or `--target x86_64-unknown-linux-musl`. Install the Rust target and configure its C compiler and linker before cross-compiling. The router needs TUN, iproute2 with JSON support and nftables.
+
+For the Android ARM64 CLI, use the Android NDK toolchain and `--target aarch64-linux-android`. Enrollment and key rotation run from a shell with a writable device home. Running the tunnel directly requires network administration privileges, access to `/dev/tun`, iproute2 and nftables. A regular Android app needs a separate `VpnService` integration.
 
 ## Backup and recovery
 
@@ -238,8 +256,8 @@ Start the center with its original listener settings. Review the restored config
 
 ## Release reference
 
-Run `./meshtern --version` on Linux or `.\service\meshtern.exe --version` on Windows. Keep `desktop\MeshTern.exe` with its `nsh` directory, separate from the service. The Windows bundle excludes Wintun and deployment credentials. The [release](https://github.com/r1172464137/MeshTern/releases/tag/v0.0.1-beta.1) includes matching EasyTier source as `MeshTern-EasyTier-4a2eb158abc4.tar.gz`. See [NOTICE](../NOTICE) for rebuild instructions.
+Run `./meshtern --version` on Linux or `.\service\meshtern.exe --version` on Windows. Keep `desktop\MeshTern.exe` with its `nsh` directory, separate from the service. The Windows bundle excludes Wintun and deployment credentials. The [release](https://github.com/r1172464137/MeshTern/releases/tag/v0.0.1-alpha.3) includes matching EasyTier source as `MeshTern-EasyTier-5676650b1997.tar.gz`. See [NOTICE](../NOTICE) for rebuild instructions.
 
-The center, agent, console and desktop app share a version. Test builds use `-beta.N` and feature-frozen candidates use `-rc.N`, starting at 1. During 0.x, compatible fixes increment the patch number. New capabilities or breaking changes increment the minor number. Release notes document migrations. Published tags and binaries are immutable.
+The center, agent, console and desktop app share a version. Releases progress through four maturity stages: early preview builds use `-alpha.N`, public beta builds use `-beta.N`, feature-frozen release candidates use `-rc.N` (each starting at 1), and production releases drop the prerelease suffix (`vX.Y.Z`). During 0.x, compatible fixes increment the patch number. New capabilities or breaking changes increment the minor number. Release notes document migrations. Published tags and binaries are immutable.
 
 See the [P1–P4 validation report](./p1-p4-validation.md) for measurements, failed runs, reproduction commands and remaining physical platform checks. The [P0 report](./p0-validation.md) covers the original engine experiment. The [roadmap](./roadmap.md) reserves P5 for future work and P6 for release acceptance.

@@ -3,11 +3,11 @@
   <h1>MeshTern</h1>
   <p>可自托管的零信任组网 VPN，由目标端按服务和端口执行访问策略。</p>
   <p>
-    <a href="https://github.com/r1172464137/MeshTern/releases/tag/v0.0.1-beta.2"><img src="https://img.shields.io/badge/release-v0.0.1--beta.2-00816f" alt="Release v0.0.1-beta.2" /></a>
+    <a href="https://github.com/r1172464137/MeshTern/releases"><img src="https://img.shields.io/badge/release-v0.0.1--alpha.3-18181b" alt="Release v0.0.1-alpha.3" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0_%2F_LGPL--3.0-526471" alt="License AGPL-3.0 / LGPL-3.0" /></a>
     <a href="#从源码启动本地控制中心"><img src="https://img.shields.io/badge/built_with-Rust_%2B_TypeScript-2672a5" alt="Built with Rust + TypeScript" /></a>
     <a href="#容器部署"><img src="https://img.shields.io/badge/Docker-amd64_%2F_arm64-167891" alt="Docker amd64 / arm64" /></a>
-    <a href="#平台支持与-beta-验证进度"><img src="https://img.shields.io/badge/platforms-Linux_%C2%B7_Windows-00816f" alt="Platforms Linux · Windows" /></a>
+    <a href="#平台支持与-alpha-验证进度"><img src="https://img.shields.io/badge/platforms-Linux_%C2%B7_Windows_%C2%B7_OpenWrt_%C2%B7_Android-18181b" alt="Platforms Linux · Windows · OpenWrt · Android" /></a>
   </p>
   <p><a href="README.md">English</a> | <strong>简体中文</strong></p>
   <p>
@@ -21,15 +21,17 @@
   </p>
 </div>
 
+**`v0.0.1-alpha.3` 新功能**　通过 [OpenWrt 与 LuCI](apps/openwrt/README.md) 接入分支路由器，用 [Android 客户端](apps/android/README.md) 访问授权服务，或让已有的 Linux 设备代理局域网。Web 控制台 v3 可实时查看直连与中转趋势，并处理入网申请。
+
 ## 产品截图
 
-<a href="docs/images/console-zh.png"><img src="docs/images/console-zh.png" width="100%" alt="Web 控制台 v3 总览，显示 5 台在线卫星、3 条待审批入网申请和最近下发的策略" /></a>
+<a href="docs/images/console-zh.png"><img src="docs/images/console-zh.png" width="100%" alt="Web 控制台 v3 总览，显示 24 小时直连与中转趋势、5 台在线卫星和 3 条待审批入网申请" /></a>
 
 <table>
   <tr>
     <td width="50%" align="center" valign="top">
-      <a href="docs/images/satellites-zh.png"><img src="docs/images/satellites-zh.png" width="100%" alt="五地卫星列表，右侧抽屉展示新加坡节点的能力开关和允许的协议" /></a>
-      <br /><strong>卫星</strong> · 能力开关与隧道协议
+      <a href="docs/images/satellites-zh.png"><img src="docs/images/satellites-zh.png" width="100%" alt="五地卫星列表，右侧抽屉展示新加坡节点的延迟、负载和客户端版本" /></a>
+      <br /><strong>卫星</strong> · 延迟与负载
     </td>
     <td width="50%" align="center" valign="top">
       <a href="docs/images/rbac-dark.png"><img src="docs/images/rbac-dark.png" width="100%" alt="深色模式下的角色与权限页，展示亚太运维自定义角色的权限矩阵和数据作用范围" /></a>
@@ -51,9 +53,12 @@
 ## 核心功能
 
 - **目标端执行白名单。** 设计组可以通过 TCP 445 访问工作室 NAS，只有运维组能用 SSH 管理它。目标端校验带签名的限时租约，即使与控制中心断开，授权也会按时到期。
-- **卫星（Satellites）。** 将 Linux 服务器提升为卫星，在右侧抽屉分别启用或停用中转、P2P 协助、子网网关和互联网出口，并选择允许的隧道协议。一键生成 Docker Compose 配置或 Linux CLI 部署命令。
+- **设备子网代理（Device Subnet Router）。** 普通 Linux 设备可直接为局域网服务和 DNS 转发流量，保留原有设备身份。卫星仍支持子网网关、中转、P2P 协助和互联网出口。可在控制台生成 Docker Compose 配置或 Linux CLI 部署命令。
+- **两步登录。** 启用双因素认证（2FA）后，先验证密码，再输入六位 TOTP 动态码。管理员可要求每次密码登录时显示离线 SVG 验证码，也可设为连续失败后触发。
+- **设置中心与成员组。** 集中管理组织信息、登录策略、网络默认值和 OIDC，下载 CA 证书或在线导出 SQLite 备份。在独立的「成员组」页设置允许加入的网络和设备上限，在「入网规则」页管理密钥、审批入网申请。
+- **实时遥测。** 控制台采用 Tailwind CSS v4、shadcn/ui 和 Vercel Monochrome Obsidian 黑曜石灰阶配色。总览可对比近 24 小时、7 天或 30 天的 P2P 直连和卫星中转数量，卫星详情可查看延迟与负载。支持浅色与深色主题、中英文切换，以及 `Ctrl+K` / `⌘K` 快速搜索。
+- **轻量节点。** 仅包含引擎的 `meshtern-agent` 在 Linux 上约为 5–6 MB，大小随目标架构而异。构建时去掉控制中心、SQLite 和内嵌控制台。[精简后的 EasyTier 分支](NOTICE)保留了 WireGuard 支持，包括 Linux 内核 WireGuard 客户端集成。
 - **细粒度 RBAC。** 选用内置角色，或按「功能域 × 操作」自定义权限矩阵。可限定角色能管理的网络、成员组和卫星。修改权限或数据作用范围后，该角色成员的现有会话立即失效。API Token 模板可限定权限、资源范围和最长有效期。
-- **单组织 Web 控制台 v3。** 按首次设置向导操作，约 3 分钟即可创建组织和管理员。网页、CLI 和桌面端登录都无需输入组织 UUID。Shadcn 风格的 `SidebarInset` 布局提供浅色和哑光锌灰两种主题，按 `⌘K` 或 `Ctrl+K` 快速搜索。中英文界面使用 `zh-CN` 和 `en-US` 结构化词典。
 - **端口与反向代理。** 所有监听地址和端口均可通过[环境变量](docs/deployment.md#listener-configuration)配置。CLI 和桌面服务访问管理接口时，同时信任部署 CA、公共根证书和系统根证书。限流只采信 `MESHTERN_TRUSTED_PROXIES` 中[可信代理](docs/deployment.md#https-reverse-proxy)转发的客户端 IP。
 - **原生 Windows 客户端。** 员工通过 NSH 应用查找服务、查看连接路径。独立的特权服务负责设备密钥、隧道和出口策略。
 
@@ -68,7 +73,9 @@ flowchart TB
     subgraph Mesh["设备网络"]
         direction LR
         App["NSH 应用"] <-->|本地 IPC| Win["Windows 服务"]
-        Win <-->|直连| Peer["Linux 节点"]
+        Win <-->|直连| Peer["Linux / OpenWrt 节点"]
+        Android["Android VpnService"] <-->|JNI| Mobile["Rust 引擎"]
+        Mobile <--> Peer
         Win <--> Sat["卫星 Satellites<br/>中转 · P2P · 网关 · 出口"]
         Sat <--> Peer
         Sat --> Site["私有子网<br/>互联网"]
@@ -76,37 +83,41 @@ flowchart TB
     style Sat font-size:15px
 ```
 
-设备 gRPC 只信任部署 CA。业务流量在节点间直传或经授权的中继转发，使用 Noise 端到端加密。每一跳依次尝试双方允许的 UDP、TCP 和 WSS。Linux 网关通过 NAT 映射重叠网段，支持分流 DNS 和受管互联网出口。
+设备 gRPC 只信任部署 CA。业务流量在节点间直传或经授权的中继转发，使用 Noise 端到端加密。新设备默认启用 UDP 和 TCP，已有的 WSS 配置仍然有效。Linux 网关通过 NAT 映射重叠网段，支持分流 DNS 和受管互联网出口。
 
-## 平台支持与 Beta 验证进度
+## 平台支持与 Alpha 验证进度
 
 <a name="verification"></a>
 
-`v0.0.1-beta.2` 是未签名的社区版预发布版本。[P1–P4 验证报告](docs/p1-p4-validation.md)记录了开发阶段的测试结果和[待验证项目](docs/p1-p4-validation.md#remaining-qualification)。
+`v0.0.1-alpha.3` 是未签名的社区版 Alpha 预发布版本。[P1–P4 验证报告](docs/p1-p4-validation.md)记录了开发阶段的测试结果和[待验证项目](docs/p1-p4-validation.md#remaining-qualification)。
 
 | 平台 | 支持的组件 | 验证情况 |
 | --- | --- | --- |
 | Linux amd64 | 控制中心、CLI、节点和卫星 | 在 WSL2 中完成生命周期和网络命名空间测试 |
 | Linux arm64 | 控制中心、CLI、节点和卫星 | 在 QEMU 下完成生命周期测试，尚未验证物理机 |
+| [OpenWrt 23.05 / 24.10](apps/openwrt/README.md) | procd 管理 `meshtern-agent`，可选装 LuCI 设置页和状态页 | `v0.0.1-alpha.3` 提供已验证的 `x86_64` 和 `aarch64`（`aarch64_generic`）预编译 `.ipk` 包及架构无关的 LuCI 插件包 |
+| [Android 8.0+](apps/android/README.md) | Kotlin 与 Jetpack Compose 客户端，前台 `VpnService` 通过 JNI 将 TUN 文件描述符交给 Rust 引擎 | 已核验调试版 APK 包含 `arm64-v8a` 和 `x86_64` 两套 JNI 库 |
 | Windows x64 | 控制中心、CLI、NSH 应用和后台服务 | 已测试界面和未启用隧道的前台服务。Wintun 通信、WFP 策略执行和 SCM 服务安装仍待物理机验证 |
 | Docker | 内嵌 Web 控制台 v3 的控制中心 | 本地构建的 amd64 和 QEMU 模拟的 arm64 镜像均通过 HTTPS、反代 HTTP 和首次设置检查 |
 
+从源码构建 ARM64 包时，可将 `OPENWRT_ARM_ARCH` 设为路由器报告的包架构。后续社区适配 `mips` 和 `mipsel` 需要自定义 Rust 工具链。
+
 ## 快速开始
 
-**从 beta.1 升级时**，请保留原数据目录和 CA，按[端口迁移指南](docs/deployment.md#port-migration)同步调整监听端口和客户端地址。
+**从 alpha.1 升级时**，请保留原数据目录和 CA，按[端口迁移指南](docs/deployment.md#port-migration)同步调整监听端口和客户端地址。
 
 ### 下载发行包
 
-[v0.0.1-beta.2 发布页](https://github.com/r1172464137/MeshTern/releases/tag/v0.0.1-beta.2) · [Linux amd64](https://github.com/r1172464137/MeshTern/releases/download/v0.0.1-beta.2/MeshTern-v0.0.1-beta.2-Linux-amd64.tar.gz) · [Linux arm64](https://github.com/r1172464137/MeshTern/releases/download/v0.0.1-beta.2/MeshTern-v0.0.1-beta.2-Linux-arm64.tar.gz) · [Windows x64](https://github.com/r1172464137/MeshTern/releases/download/v0.0.1-beta.2/MeshTern-v0.0.1-beta.2-Windows-x64.zip) · [SHA256SUMS.txt](https://github.com/r1172464137/MeshTern/releases/download/v0.0.1-beta.2/SHA256SUMS.txt)
+在 [GitHub Releases](https://github.com/r1172464137/MeshTern/releases) 中选择 `v0.0.1-alpha.3`，下载 Linux amd64、Linux arm64 或 Windows x64 发行包和同一版本的 `SHA256SUMS.txt`。发行包尚未发布时，可[从源码构建](#从源码启动本地控制中心)。
 
-下载对应平台的发行包和校验文件。各平台发行包均内嵌 Web 控制台 v3。Windows x64 用户请按[桌面端与服务安装指南](apps/desktop/README.md#install-on-a-new-machine)部署，并单独准备 Wintun。
+控制中心发行包内嵌 Web 控制台 v3。Windows x64 用户请按[桌面端与服务安装指南](apps/desktop/README.md#install-on-a-new-machine)部署，并单独准备 Wintun。
 
 在 Linux 上，将两个文件放入同一个新目录，进入该目录后校验并解压。arm64 设备请改用 `arch=arm64`。
 
 ```sh
 arch=amd64
 sha256sum -c --ignore-missing SHA256SUMS.txt &&
-  tar -xzf "MeshTern-v0.0.1-beta.2-Linux-$arch.tar.gz"
+  tar -xzf "MeshTern-v0.0.1-alpha.3-Linux-$arch.tar.gz"
 ```
 
 直接运行以下命令启动本地控制中心，也可以跳至[容器部署](#容器部署)。每个数据目录或数据卷**只需初始化一次**。如需[接入远程设备](docs/deployment.md#remote-access)，请在初始化前配置监听地址，并将服务器域名加入 `--hosts`。
@@ -117,7 +128,7 @@ export MESHTERN_HOME="$HOME/.meshtern/center"
 ./meshtern serve
 ```
 
-信任控制中心数据目录中的 `ca.pem`，打开 [https://localhost:3001/](https://localhost:3001/)。在向导中粘贴 `operator.token` 的内容，填写组织名称、管理员账号和密码，点击**创建并登录**。请妥善保管口令。后续直接使用账号密码或已配置的单点登录。
+信任控制中心数据目录中的 `ca.pem`，打开 [https://localhost:3001/](https://localhost:3001/)。在向导中粘贴 `operator.token` 的内容，填写组织名称、管理员账号和密码，点击**创建并登录**。请妥善保管口令。后续直接使用账号密码或已配置的单点登录。单组织控制台无需输入组织 ID。
 
 [接入首批设备](docs/deployment.md#first-network) · [通过环境变量设置首个管理员](docs/deployment.md#first-run-setup)
 
@@ -125,7 +136,7 @@ export MESHTERN_HOME="$HOME/.meshtern/center"
 
 <a name="build-locally"></a>
 
-[Compose 配置](deploy/compose.yaml)默认使用 [`ghcr.io/r1172464137/meshtern:0.0.1-beta.2`](https://github.com/users/r1172464137/packages/container/meshtern/1851772020)，支持 `linux/amd64` 和 `linux/arm64`。拉取该私有镜像前，请使用具备 `read:packages` 权限的账号[登录 GHCR](https://docs.github.com/zh/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)。
+[Compose 配置](deploy/compose.yaml)默认使用 [`ghcr.io/r1172464137/meshtern:0.0.1-alpha.3`](https://github.com/users/r1172464137/packages/container/meshtern)，支持 `linux/amd64` 和 `linux/arm64`。拉取该私有镜像前，请使用具备 `read:packages` 权限的账号[登录 GHCR](https://docs.github.com/zh/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)。
 
 在仓库根目录执行以下命令。Compose 默认仅监听回环地址。如需远程访问，请在初始化前设置 `MESHTERN_LISTEN` 并调整 `--hosts`。
 
@@ -139,7 +150,7 @@ docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator
 
 信任复制出的 `ca.pem`，在 [https://localhost:3001/](https://localhost:3001/) 使用上一步显示的口令[完成首次设置](docs/deployment.md#first-run-setup)。
 
-如需按摘要固定多架构镜像，请在执行 Compose 命令前将 `MESHTERN_IMAGE` 设为 `ghcr.io/r1172464137/meshtern@sha256:fd709524a547ab4731b17c8dc684042eb992b3c601eb148a53d90712e767985f`。也可以[在本地构建镜像](docs/deployment.md#build-locally)。
+如需固定镜像版本，请使用该版本发布的多架构清单摘要，将 `MESHTERN_IMAGE` 设为 `ghcr.io/r1172464137/meshtern@sha256:<摘要>`。也可以[在本地构建镜像](docs/deployment.md#build-locally)。
 
 <a name="connect-a-linux-device"></a><a name="gateways-and-dns"></a><a name="backup-and-recovery"></a>
 
@@ -147,7 +158,7 @@ docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator
 
 ### 从源码启动本地控制中心
 
-在 Linux x86-64 或 WSL2 中安装稳定版 Rust、C/C++ 构建工具、pkg-config、CMake、curl、Git 和 Node.js 22.12 或更高版本。请确保 Git 能读取 MeshTern 和 [MeshTern-EasyTier](https://github.com/r1172464137/MeshTern-EasyTier/tree/4a2eb158abc4cd9096dc6f7efc23c7dd3ac8a2c4) 两个私有仓库。
+在 Linux x86-64 或 WSL2 中安装稳定版 Rust、C/C++ 构建工具、pkg-config、CMake、curl、Git 和 Node.js 22.12 或更高版本。请确保 Git 能读取 MeshTern 和 [MeshTern-EasyTier](https://github.com/r1172464137/MeshTern-EasyTier/tree/5676650b199793ac74c8e1e2cad790686d5cd778) 两个私有仓库。
 
 在仓库根目录执行以下命令。[构建脚本](tools/cargo.sh)会校验项目锁定的 Cargo 和 protobuf 编译器。
 
@@ -168,8 +179,12 @@ target/debug/meshtern serve
 MeshTern/
 ├── apps/
 │   ├── web/           Web 控制台 v3 与 Playwright 测试
-│   └── desktop/       Windows NSH 桌面应用与测试
-├── crates/meshtern/   Rust 控制中心、CLI、节点与桌面后台服务
+│   ├── desktop/       Windows NSH 桌面应用与测试
+│   ├── openwrt/       节点与 LuCI 插件的 .ipk 安装包
+│   └── android/       Jetpack Compose 应用与 Android VpnService
+├── crates/
+│   ├── meshtern/      Rust 控制中心、CLI、节点与桌面后台服务
+│   └── meshtern-android/  连接 Rust 引擎的 JNI 桥接层
 ├── deploy/            Docker、Compose、服务安装与网关脚本
 ├── docs/              使用指南、设计规范、截图与历史验证记录
 ├── proto/             gRPC 控制协议
@@ -184,6 +199,8 @@ MeshTern/
 | [部署与运维](docs/deployment.md) | 端口、反向代理、设备入网、网关、DNS 与恢复 |
 | [Web 控制台 v3](apps/web/README.md) | 首次设置、入网规则、访问策略与下发回执 |
 | [Windows 桌面端](apps/desktop/README.md) | NSH 应用、服务安装与网络诊断 |
+| [OpenWrt 与 LuCI](apps/openwrt/README.md) | 安装包、路由器入网、procd 服务和局域网转发 |
+| [Android](apps/android/README.md) | 构建 JNI 库与 APK、登录、VPN 授权和网络切换 |
 | [界面设计规范](DESIGN.md) · [桌面端设计](docs/design/desktop.md) | 控制台布局、主题与原生窗口行为 |
 | [系统架构](docs/architecture.md) · [协议](docs/protocol.md) | 信任边界、授权租约与撤权 |
 | [P1–P4 验证报告](docs/p1-p4-validation.md) · [路线图](docs/roadmap.md) | 测试记录、已知限制与后续计划 |

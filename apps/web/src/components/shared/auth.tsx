@@ -1,7 +1,11 @@
 import { useEffect, useState } from "react";
-import { ArrowLeft, Copy, Globe2, KeyRound } from "lucide-react";
-import { client, Failure, type BootstrapStatus, type Session } from "@/lib/api";
-import { Action, ActionForm, Alert, Brand, errorText, useText, value } from "./ui";
+import { ArrowLeft, Copy, Globe2, KeyRound, RefreshCw } from "lucide-react";
+import { client, Failure, type BootstrapStatus, type Captcha, type LoginResult, type Session } from "@/lib/api";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Action, ActionForm, Alert, errorText, ThemeButton, useText, value } from "./ui";
 
 export function SignIn({ enter, language, message }: {
   enter: (auth: Session) => Promise<void>; language: () => void; message: string;
@@ -37,18 +41,28 @@ export function SignIn({ enter, language, message }: {
       .catch(error => { if (!controller.signal.aborted) setFailure(error); });
     return () => controller.abort();
   }, []);
-  if (!status) {
-    return <main className="auth"><Brand />
-      {failure ? <div>
-        <Alert message={errorText(t, failure)} />
-        <button onClick={() => location.reload()}>{t("retry")}</button>
-      </div> : <p role="status">{t("connecting")}</p>}
-    </main>;
-  }
-  const setup = !status.initialized;
-  const login = mode === "login";
+  const [mfa, setMfa] = useState<string>();
+  const [account, setAccount] = useState("");
+  const [captcha, setCaptcha] = useState<Captcha>();
+  const [captchaError, setCaptchaError] = useState<unknown>();
+  const [refresh, setRefresh] = useState(0);
+  const login = mode === "login" && !mfa;
+  const showCaptcha = login && status?.initialized && !status.suspended &&
+    (status.captcha_mode === "always" || status.captcha_required || refresh > 0);
+  useEffect(() => {
+    setCaptcha(undefined);
+    setCaptchaError(undefined);
+    if (!showCaptcha) return;
+    const controller = new AbortController();
+    client()<Captcha>("/captcha", { signal: controller.signal }).then(setCaptcha)
+      .catch(error => { if (!controller.signal.aborted) setCaptchaError(error); });
+    return () => controller.abort();
+  }, [showCaptcha, refresh]);
+
+  const setup = !status?.initialized;
+  const unavailable = status?.suspended || (status?.initialized && !status.tenant);
   const title = {
-    login: setup ? t("setUpMeshtern") : t("signIn"),
+    login: setup ? t("setUpMeshtern") : status.organization,
     code: t("returnToTheApp"),
     oidc: t("finishSignIn"),
   }[mode];
@@ -61,9 +75,23 @@ export function SignIn({ enter, language, message }: {
   }
 
   async function submit(form: FormData) {
-    const mfa = value(form, "mfa") || null;
+    setFailure(undefined);
     if (mode === "oidc") {
-      return enter(await client()<Session>("/oidc/complete", { body: { tenant, state, code, mfa } }));
+      return enter(await client()<Session>("/oidc/complete", { body: { tenant, state, code, mfa: value(form, "mfa") || null } }));
+    }
+    if (mfa) {
+      try {
+        const session = await client()<Session>("/login/mfa", {
+          body: { mfa_token: mfa, code: value(form, "mfa") },
+        });
+        return enter(session);
+      } catch (error) {
+        // The center consumes the challenge even when the code fails.
+        setMfa(undefined);
+        setFailure(error instanceof Failure && error.status === 401
+          ? new Failure(401, "MFA_RESTART") : error);
+        return;
+      }
     }
     const credentials = { login: value(form, "login"), password: form.get("password") };
     if (setup) {
@@ -71,65 +99,103 @@ export function SignIn({ enter, language, message }: {
         ...credentials, setup_token: value(form, "setup_token"), organization: value(form, "organization"),
       } }));
     }
-    await enter(await client()<Session>("/login", { body: { ...credentials, code: mfa } }));
+    try {
+      const result = await client()<LoginResult>("/login", { body: {
+        ...credentials, captcha_id: captcha?.id, captcha_answer: captcha && value(form, "captcha"),
+      } });
+      if ("mfa_required" in result) {
+        setAccount(credentials.login);
+        setMfa(result.mfa_token);
+        return;
+      }
+      return enter(result);
+    } catch (error) {
+      if (captcha || error instanceof Failure && ["CAPTCHA_REQUIRED", "INVALID_CAPTCHA"].includes(error.message)) {
+        setRefresh(n => n + 1);
+      }
+      throw error;
+    }
   }
 
-  return <main className="auth">
-    <div className="auth-top"><Brand />
-      <button onClick={language} className="quiet"><Globe2 />{t("language")}</button>
+  const back = () => {
+    setMfa(undefined);
+    setMode("login");
+    setFailure(undefined);
+  };
+
+  return <main className="auth-canvas flex min-h-dvh items-center justify-center bg-shell px-4">
+    <div className="absolute top-4 right-4 flex items-center gap-1">
+      <ThemeButton />
+      <Button variant="ghost" size="icon" aria-label={t("language")} onClick={language}><Globe2 /></Button>
     </div>
-    <section className="signin card">
-      {status.suspended || (status.initialized && !status.tenant) ? <div className="sign-form">
-        <h1>{status.organization ?? "MeshTern"}</h1>
-        <Alert message={status.suspended ? t("organizationSuspended") : t("errorNoActiveTenant")} />
-        <button onClick={() => location.reload()}>{t("retry")}</button>
-      </div> : <div className="sign-form">
-        <h1>{title}</h1>
-        {login && status.organization && <p>{status.organization}</p>}
+    <Card className="w-full max-w-[400px] rounded-xl p-7 shadow-sm max-sm:p-6">
+      <img alt="MeshTern" fetchPriority="high" src="/tern.svg" width={48} height={48} className="mx-auto mb-4" />
+      {!status && !failure && <p className="text-center text-muted-foreground" role="status">{t("connecting")}</p>}
+      {status && <header className="mb-6 space-y-2 text-center">
+        <h1 className="text-[22px] font-semibold tracking-tight">{mfa ? t("twoStepVerification") : title ?? "MeshTern"}</h1>
+        {!unavailable && mode === "login" && <p className="text-sm text-secondary-foreground">
+          {mfa ? t("totpHint", { account }) : setup ? t("setupHint") : t("signIn")}
+        </p>}
+      </header>}
+      {failure != null && <Alert message={errorText(t, failure)} />}
+      {unavailable && <Alert message={status.suspended ? t("organizationSuspended") : t("errorNoActiveTenant")} />}
+      {(unavailable || (!status && !!failure)) && <Button className="w-full" onClick={() => location.reload()}>{t("retry")}</Button>}
+      {status && !unavailable && <div key={mfa ? "mfa" : mode}
+        className="motion-safe:animate-[enter-step_.18s_ease-out] [&_input]:h-10 [&_button[type=submit]]:h-10 [&_button[type=submit]]:w-full">
         <Alert message={message || (callback && login ? t("canceledOrInvalidSignIn") : "")} />
         {mode === "code" && <>
-          <p>{t("pasteThisOneTimeCodeIntoYour")}</p>
+          <p className="mb-3">{t("pasteThisOneTimeCodeIntoYour")}</p>
           <CopyValue text={code!} />
         </>}
-        {mode !== "code" && <ActionForm key={mode} run={submit}
-          label={setup ? t("createAndSignIn") : t("submitLogin")}>
+        {mode !== "code" && <ActionForm run={submit} disabled={showCaptcha && !captcha}
+          label={setup ? t("createAndSignIn") : mfa ? t("verifyAndSignIn") : t("submitLogin")}>
           {setup && <>
-            <label>{t("setupToken")}
-              <input required type="password" name="setup_token" autoComplete="off" placeholder="operator.token" />
-            </label>
-            <label>{t("organizationName")}
-              <input required name="organization" autoComplete="organization" />
-            </label>
+            <Label>{t("setupToken")}
+              <Input required type="password" name="setup_token" autoComplete="off" placeholder="operator.token" />
+            </Label>
+            <Label>{t("organizationName")}
+              <Input required name="organization" autoComplete="organization" placeholder={t("organizationPlaceholder")} />
+            </Label>
           </>}
           {login && <>
-            <label>{setup ? t("administratorAccount") : t("account")}
-              <input required name="login" autoComplete="username" />
-            </label>
-            <label>{t("password")}
-              <input required name="password" type="password" autoComplete={setup ? "new-password" : "current-password"}
-                placeholder={setup ? t("value12To512Bytes") : undefined} />
-            </label>
+            <Label>{setup ? t("administratorAccount") : t("account")}
+              <Input required name="login" autoComplete="username" defaultValue={account} placeholder={t("accountPlaceholder")} />
+            </Label>
+            <Label>{t("password")}
+              <Input required name="password" type="password" autoComplete={setup ? "new-password" : "current-password"}
+                placeholder={setup ? t("value12To512Bytes") : t("passwordPlaceholder")} />
+            </Label>
           </>}
-          {!setup && <label>{t("verificationCodeIfEnabled")}
-            <input name="mfa" autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]{6}" />
-          </label>}
+          {showCaptcha && <div className="space-y-2">
+            <Label htmlFor="captcha">{t("imageCaptcha")}</Label>
+            <div className="flex items-center gap-3">
+              <Input id="captcha" key={captcha?.id} required name="captcha" autoComplete="off" inputMode="numeric"
+                placeholder={t("captchaPlaceholder")} disabled={!captcha} />
+              <Button variant="outline" className="h-10 w-32 overflow-hidden p-0" aria-label={t("refreshCaptcha")}
+                title={t("refreshCaptcha")} onClick={() => setRefresh(n => n + 1)}>
+                {captcha ? <img alt={t("imageCaptcha")} width={180} height={56} src={"data:image/svg+xml;base64," + btoa(captcha.svg)} />
+                  : <RefreshCw className={captchaError ? "" : "animate-spin"} />}
+              </Button>
+            </div>
+            {captchaError != null && <Alert message={errorText(t, captchaError)} />}
+          </div>}
+          {(mfa || mode === "oidc") && <Label>{mfa ? t("totpCode") : t("oidcCode")}
+            <Input name="mfa" autoFocus={matchMedia("(pointer: fine)").matches} required={!!mfa} autoComplete="one-time-code" inputMode="numeric"
+              pattern="[0-9]{6}" maxLength={6} placeholder={t("totpPlaceholder")} className="tabular-nums" />
+          </Label>}
         </ActionForm>}
-        {login && status.oidc && <div className="auth-options">
-          <Action className="link" run={startSso}><KeyRound />{t("useSso")}</Action>
-        </div>}
-        {!login && <div className="auth-options">
-          <button className="link" onClick={() => setMode("login")}><ArrowLeft />{t("backToSignIn")}</button>
-        </div>}
+        {login && status.oidc && <Action className="mt-3 w-full" run={startSso}><KeyRound />{t("useSso")}</Action>}
+        {!login && <Button variant="ghost" className="mt-3 w-full" onClick={back}><ArrowLeft />{t("backToSignIn")}</Button>}
       </div>}
-    </section>
+    </Card>
   </main>;
 }
 
 export function CopyValue({ text }: { text: string }) {
   const t = useText();
   const [copied, setCopied] = useState(false);
-  return <div className="copy"><code>{text}</code>
-    <Action run={async () => {
+  return <div className="copy"><code translate="no">{text}</code>
+    <Action size="sm" aria-live="polite" run={async () => {
       try {
         await navigator.clipboard.writeText(text);
         setCopied(true);

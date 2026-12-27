@@ -1,0 +1,18 @@
+{
+  "admin/services/meshtern": {
+    "title": "MeshTern",
+    "order": 65,
+    "action": { "type": "firstchild" },
+    "depends": { "acl": ["luci-app-meshtern"] }
+  },
+  "admin/services/meshtern/status": {
+    "title": "Status",
+    "order": 10,
+    "action": { "type": "view", "path": "meshtern/status" }
+  },
+  "admin/services/meshtern/settings": {
+    "title": "Settings",
+    "order": 20,
+    "action": { "type": "view", "path": "meshtern/settings" }
+  }
+}

@@ -1,6 +1,6 @@
 # MeshTern Design Contract (`DESIGN.md`)
 
-本文件是 MeshTern `v0.0.1-beta.2` 及后续版本的界面设计与交互契约。所有 `apps/web/` 与 `apps/desktop/` 的视觉和组件改动必须遵循本文件，禁止在业务页面里随意发明裸色值、圆角或装饰元素。
+本文件是 MeshTern `v0.0.1-alpha.2` 及后续版本的界面设计与交互契约。所有 `apps/web/` 与 `apps/desktop/` 的视觉和组件改动必须遵循本文件，禁止在业务页面里随意发明裸色值、圆角或装饰元素。
 
 ---
 
@@ -13,29 +13,27 @@
 
 ---
 
-## 2. 色彩预算与语义 Token
+## 2. Web 控制台配色与语义 Token
 
-- **90% 中性面 + 10% 语义色**：把品牌主色当成稀缺预算；每个页面最多一个主 CTA 焦点按钮。
-- 所有业务组件只引用语义 CSS 变量，禁止写死十六进制色值。
+Web 采用 Vercel / Shadcn 风格的黑曜石灰阶（Monochrome Obsidian）。品牌青色只保留在 `tern.svg`，每页最多一个主操作按钮。业务组件引用语义 CSS 变量，禁止写死十六进制色值。
 
-### 浅色模式（默认）
-- `--surface-shell`: `#F4F4F5`（外层侧栏壳）
-- `--surface-canvas`: `#FFFFFF`（12px 圆角 `SidebarInset` 主画布）
-- `--surface-card`: `#FFFFFF`（8px 圆角内容区块，1px `#E4E4E7` 细边框）
-- `--surface-subtle`: `#FAFAFA`（表头、代码块、弱选中态）
-- `--border-default`: `#E4E4E7`
-- `--text-primary`: `#09090B` / `--text-secondary`: `#52525B` / `--text-muted`: `#71717A`
-- `--brand-primary`: `#0F766E` / `--brand-hover`: `#115E59` / `--brand-soft`: `#F0FDFA`
-- `--status-ok`: `#10B981` / `--status-warn`: `#D97706` / `--status-danger`: `#DC2626`
+| 用途 | Token | 浅色（默认） | 深色 |
+| --- | --- | --- | --- |
+| 外壳与侧栏 | `--surface-shell` | `#FAFAFA` | `#09090B` |
+| 主画布 | `--surface-canvas` | `#FFFFFF` | `#0C0C0E` |
+| 卡片 | `--surface-card` | `#FFFFFF` | `#111114` |
+| 侧栏当前项 | `--surface-sidebar-active` | `#FFFFFF` | `#18181B` |
+| 表头、悬停、标签、代码块与选中行 | `--surface-subtle` / `--brand-soft` | `#F4F4F5` | `#18181B` |
+| 默认边框 / 悬停边框 | `--border-default` / `--border-hover` | `#E4E4E7` / `#D4D4D8` | `#27272A` / `#3F3F46` |
+| 主文字 / 次文字 / 弱提示 | `--text-primary` / `--text-secondary` / `--text-muted` | `#09090B` / `#52525B` / `#71717A` | `#FAFAFA` / `#A1A1AA` / `#71717A` |
+| 主操作 / 悬停 / 前景 | `--brand-primary` / `--brand-hover` / `--on-brand` | `#18181B` / `#27272A` / `#FAFAFA` | `#FAFAFA` / `#E4E4E7` / `#09090B` |
+| 在线 / 离线 | `--status-ok` / `--status-offline` | `#10B981` / `#A1A1AA` | `#10B981` / `#A1A1AA` |
+| 告警 / 危险操作 | `--status-warn` / `--status-danger` | `#D97706` / `#DC2626` | `#D97706` / `#EF4444` |
+| P2P 直连 / 卫星中转 | `--chart-p2p` / `--chart-relay` | `#18181B` / `#94A3B8` | `#FAFAFA` / `#71717A` |
 
-### 深色模式（哑光 Zinc Dark）
-- `--surface-shell`: `#09090B`
-- `--surface-canvas`: `#0F1013`（12px 圆角 `SidebarInset` 主画布）
-- `--surface-card`: `#141519`（8px 圆角区块，1px `#27272A` 细边框）
-- `--surface-subtle`: `#18181B`
-- `--border-default`: `#27272A`
-- `--text-primary`: `#FAFAFA` / `--text-secondary`: `#D4D4D8` / `--text-muted`: `#A1A1AA`
-- `--brand-primary`: `#0D9488` / `--brand-hover`: `#14B8A6` / `--brand-soft`: `#042F2E`
+- 主按钮、选中复选框、开启的开关、当前页签下划线和键盘焦点环共用主操作色。
+- 8px 圆角卡片和侧栏当前项使用 1px 默认边框与 `shadow-xs`。当前项的图标与文字使用主文字色。
+- 登录与初始化共用纯 CSS 径向渐变和点阵背景，表单卡片使用 `shadow-sm`。背景写在外部样式表中，遵守控制台 CSP。
 
 ---
 
@@ -59,7 +57,7 @@
 
 - **禁止霓虹光晕与滥用毛玻璃**：暗色模式不得加发光边框、赛博光圈或全局模糊背景。
 - **禁止卡片套卡片**：最多两层表面（外框 + `SidebarInset` + 单层区块卡片），不得多层嵌套。
-- **禁止彩虹色药丸堆砌**：卫星能力（中转 / P2P / 网关 / 出口）与协议（UDP / TCP / WSS）一律使用低饱和中性灰标签；彩色仅用于在线/告警/危险状态与唯一主按钮。
+- **禁止彩虹色药丸堆砌**：卫星能力（中转 / P2P / 网关 / 出口）与协议（UDP / TCP / WSS）一律使用中性灰标签。状态色只用于在线、告警与危险操作。
 - **禁止装饰性微折线与假科幻仪表盘**：指标卡内只放真实可验证数据与必要对比文本。
 - **禁止废话副标题与重复标签**：导航叫「卫星」就不再写「卫星节点管理中心」；不靠大段解释文字充数。
 - **强制等宽数字**：延迟、带宽、计数、IP、端口、CIDR、时间戳统一使用 `tabular-nums` 或等宽字体。

@@ -1,3 +1,8 @@
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select } from "@/components/ui/select";
 import { useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { version } from "../../../package.json";
@@ -28,6 +33,7 @@ export function RuleEditor({ existing, close, readOnly }: {
   const [services, setServices] = useState(() =>
     (existing?.services ?? [{ protocol: "tcp", port: 443, last: null }]).map(item => ({ ...item, key: crypto.randomUUID() })));
   const [grade, setGrade] = useState(existing?.grade ?? "ordinary");
+  const leaseLimit = Math.min(lifetimes[grade], data.settings.max_lease_secs);
   const [scheduled, schedule] = useState(!!existing?.schedule);
   const [relay, setRelay] = useState(!!existing?.via);
   const [hops, setHops] = useState(existing?.via?.hops ?? []);
@@ -40,9 +46,9 @@ export function RuleEditor({ existing, close, readOnly }: {
 
   if (!data.resources.length || !data.networks.length) return <Modal title={title} close={close}>
     <Empty title={t("policyPrerequisites")}>
-      {(data.networks.length ? can("resources:read") : can("networks:read")) && <button onClick={() => show(data.networks.length ? "resources" : "networks")}>
+      {(data.networks.length ? can("resources:read") : can("networks:read")) && <Button onClick={() => show(data.networks.length ? "resources" : "networks")}>
         {data.networks.length ? t("addAResource") : t("createANetwork")}
-      </button>}
+      </Button>}
     </Empty>
   </Modal>;
   async function save(form: FormData) {
@@ -94,37 +100,34 @@ export function RuleEditor({ existing, close, readOnly }: {
       label={readOnly ? t("readOnly") : t("previewImpact")}>
       <fieldset className="fields" disabled={readOnly}>
         <div className="split">
-          <label>{t("policyName")}
-            <input name="id" required readOnly={!!existing} defaultValue={existing?.id} maxLength={120}
+          <Label>{t("policyName")}
+            <Input name="id" required readOnly={!!existing} defaultValue={existing?.id} maxLength={120}
               onChange={event => event.currentTarget.setCustomValidity(
                 !existing && data.rules.some(r => r.id === event.currentTarget.value.trim())
                   ? t("policyAlreadyExists") : "")} />
-          </label>
-          <label>{t("sourceNetwork")}
-            <select required value={network} onChange={event => {
-              selectNetwork(event.target.value); setHops([]);
-            }}>
-              {data.networks.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-            </select>
-          </label>
+          </Label>
+          <Label>{t("sourceNetwork")}
+            <Select required name="network" value={network} options={data.networks} onValueChange={id => {
+              selectNetwork(id);
+              setHops([]);
+            }} />
+          </Label>
         </div>
-        <label>{t("destination")}
-          <select required name="resource" value={resource} onChange={event => setResource(event.target.value)}>
-            <option value="" disabled>{t("chooseAResource")}</option>
-            {data.resources.map(item => <option key={item.id} value={item.id}>
-              {item.name} · {data.networks.find(n => n.id === item.network)?.name}
-            </option>)}
-          </select>
-        </label>
-        {destination?.kind === "subnet" && <label>{t("limitToOneLanHost")}
-          <input key={resource} name="host" defaultValue={existing?.resource === resource ? existing.host ?? "" : ""}
+        <Label>{t("destination")}
+          <Select required name="resource" value={resource} onValueChange={setResource}
+            placeholder={t("chooseAResource")} options={data.resources.map(item => ({
+              id: item.id, name: item.name + " · " + data.networks.find(n => n.id === item.network)?.name,
+            }))} />
+        </Label>
+        {destination?.kind === "subnet" && <Label>{t("limitToOneLanHost")}
+          <Input key={resource} name="host" defaultValue={existing?.resource === resource ? existing.host ?? "" : ""}
             placeholder={t("entireSubnet", { name: destination.backend! })} />
-        </label>}
+        </Label>}
         <fieldset className="source-group">
-          {(admin || readOnly) && <label className="check">
-            <input type="checkbox" checked={all} onChange={event => setAll(event.target.checked)} />
+          {(admin || readOnly) && <Label className="check">
+            <Checkbox checked={all} onCheckedChange={on => setAll(on === true)} />
             {t("allGroups")}
-          </label>}
+          </Label>}
           {!all && <>
             <Checks title={t("anyOfTheseGroups")} name="groups" options={groups} selected={match?.any_groups} />
             <Checks title={t("allOfTheseGroups")} name="required" options={groups} selected={match?.all_groups} />
@@ -138,98 +141,93 @@ export function RuleEditor({ existing, close, readOnly }: {
             <Checks title={t("specificDevices")} name="devices" options={members} selected={match?.devices} />
           </>}
           <div className="split">
-            <label>{t("requiredTags")}
-              <input name="tags" defaultValue={match?.tags.join(", ")} placeholder="managed, office" /></label>
-            <label>{t("operatingSystems")}
-              <input name="systems" defaultValue={match?.systems.join(", ")} placeholder="windows, linux" /></label>
-            <label>{t("minimumVersion")}
-              <input name="minimum" defaultValue={match?.minimum_version ?? ""} placeholder={version} /></label>
-            <label className="check"><input type="checkbox" name="compliant" defaultChecked={match?.compliant} />
-              {t("compliantDevicesOnly")}</label>
+            <Label>{t("requiredTags")}
+              <Input name="tags" defaultValue={match?.tags.join(", ")} placeholder="managed, office" /></Label>
+            <Label>{t("operatingSystems")}
+              <Input name="systems" defaultValue={match?.systems.join(", ")} placeholder="windows, linux" /></Label>
+            <Label>{t("minimumVersion")}
+              <Input name="minimum" defaultValue={match?.minimum_version ?? ""} placeholder={version} /></Label>
+            <Label className="check"><Checkbox name="compliant" defaultChecked={match?.compliant} />
+              {t("compliantDevicesOnly")}</Label>
           </div>
         </details>
         <div className="rows">
           {services.map(item => <div key={item.key} className="service-line">
-            <label>{t("protocol")}
-              <select name={"protocol" + item.key} defaultValue={item.protocol}>
-                {["tcp", "udp", "icmp", "icmpv6"].map(protocol =>
-                  <option key={protocol} value={protocol}>{protocol.toUpperCase()}</option>)}
-              </select>
-            </label>
-            <label>{t("portOrType")}
-              <input required type="number" min={0} max={65535} name={"port" + item.key} defaultValue={item.port} /></label>
-            <label>{t("rangeEnd")}
-              <input type="number" min={0} max={65535} name={"last" + item.key} defaultValue={item.last ?? ""} /></label>
-            <button type="button" className="icon" aria-label={t("removeService")}
+            <Label>{t("protocol")}
+              <Select name={"protocol" + item.key} defaultValue={item.protocol}
+                options={["tcp", "udp", "icmp", "icmpv6"].map(id => ({ id, name: id.toUpperCase() }))} />
+            </Label>
+            <Label>{t("portOrType")}
+              <Input required type="number" min={0} max={65535} name={"port" + item.key} defaultValue={item.port} /></Label>
+            <Label>{t("rangeEnd")}
+              <Input type="number" min={0} max={65535} name={"last" + item.key} defaultValue={item.last ?? ""} /></Label>
+            <Button variant="ghost" size="icon" aria-label={t("removeService")}
               disabled={services.length === 1} onClick={() => setServices(services.filter(entry => entry !== item))}>
               <Trash2 />
-            </button>
+            </Button>
           </div>)}
-          <button type="button" className="link" onClick={() =>
+          <Button variant="link" size="sm" className="justify-self-start" onClick={() =>
             setServices([...services, { key: crypto.randomUUID(), protocol: "tcp", port: 80, last: null }])}>
             <Plus />{t("addService")}
-          </button>
+          </Button>
         </div>
         <details open={!!existing?.schedule || !!existing?.via}>
           <summary>{t("leaseScheduleAndRelays")}</summary>
           <div className="split">
-            <label>{t("sensitivity")}
-              <select value={grade} onChange={event => setGrade(event.target.value as Rule["grade"])}>
-                <option value="ordinary">{t("ordinary")}</option>
-                <option value="sensitive">{t("sensitive")}</option>
-                <option value="critical">{t("critical")}</option>
-              </select>
-            </label>
-            <label>{t("leaseSeconds")}
-              <input name="lease" type="number" min={1} max={lifetimes[grade]} key={grade}
+            <Label>{t("sensitivity")}
+              <Select name="grade" value={grade} onValueChange={value => setGrade(value as Rule["grade"])}
+                options={Object.keys(lifetimes).map(id => ({ id, name: t(id as Rule["grade"]) }))} />
+            </Label>
+            <Label>{t("leaseSeconds")}
+              <Input name="lease" type="number" min={1} max={leaseLimit} key={grade}
                 defaultValue={existing?.grade === grade ? existing.lease_seconds ?? "" : ""}
-                placeholder={String(lifetimes[grade])} /></label>
-            <label>{t("validFrom")}
-              <input name="start" type="datetime-local" defaultValue={localDate(existing?.starts)} /></label>
-            <label>{t("validUntil")}
-              <input name="end" type="datetime-local" defaultValue={localDate(existing?.expires)} /></label>
-            <label>{t("graceSeconds")}
-              <input name="grace" type="number" min={0} max={2} required defaultValue={existing?.grace_seconds ?? 0} /></label>
+                placeholder={String(leaseLimit)} /></Label>
+            <Label>{t("validFrom")}
+              <Input name="start" type="datetime-local" defaultValue={localDate(existing?.starts)} /></Label>
+            <Label>{t("validUntil")}
+              <Input name="end" type="datetime-local" defaultValue={localDate(existing?.expires)} /></Label>
+            <Label>{t("graceSeconds")}
+              <Input name="grace" type="number" min={0} max={2} required defaultValue={existing?.grace_seconds ?? 0} /></Label>
           </div>
-          <label className="check"><input type="checkbox" checked={scheduled} onChange={event => schedule(event.target.checked)} />
-            {t("limitWeeklyHours")}</label>
+          <Label className="check"><Checkbox checked={scheduled} onCheckedChange={on => schedule(on === true)} />
+            {t("limitWeeklyHours")}</Label>
           {scheduled && <>
             <Checks title={t("days")} name="days"
               options={t("monTueWedThuFriSatSun").split(" ")
                 .map((name, index) => ({ id: String(index + 1), name }))}
               selected={(existing?.schedule?.days ?? [1, 2, 3, 4, 5]).map(String)} />
-            <label>{t("timeZone")}<input name="zone" required
-              defaultValue={existing?.schedule?.zone ?? Intl.DateTimeFormat().resolvedOptions().timeZone} /></label>
+            <Label>{t("timeZone")}<Input name="zone" required
+              defaultValue={existing?.schedule?.zone ?? data.settings.default_timezone} /></Label>
             <div className="split">
-              <label>{t("start")}<input type="time" name="from" required
-                defaultValue={formatMinute(existing?.schedule?.start_minute ?? 540)} /></label>
-              <label>{t("end")}<input type="time" name="until" required
-                defaultValue={formatMinute(existing?.schedule?.end_minute ?? 1080)} /></label>
+              <Label>{t("start")}<Input type="time" name="from" required
+                defaultValue={formatMinute(existing?.schedule?.start_minute ?? 540)} /></Label>
+              <Label>{t("end")}<Input type="time" name="until" required
+                defaultValue={formatMinute(existing?.schedule?.end_minute ?? 1080)} /></Label>
             </div>
           </>}
-          {(admin || readOnly) && <label className="check">
-            <input type="checkbox" checked={relay} onChange={event => setRelay(event.target.checked)} />
+          {(admin || readOnly) && <Label className="check">
+            <Checkbox checked={relay} onCheckedChange={on => setRelay(on === true)} />
             {t("configureRelayPath")}
-          </label>}
+          </Label>}
           {relay && <>
             <OrderedDevices selected={hops} select={setHops} title={t("addARelaySatellite")}
               placeholder={t("chooseARelaySatellite")}
               members={data.satellites.filter(node => node.capabilities.relay && node.status === "active" &&
                 node.memberships.some(member => member.network === network))} />
             <div className="split">
-              <label>{t("maximumHops")}
-                <input type="number" name="hops" min={Math.max(1, hops.length)} max={255} required defaultValue={existing?.via?.max_hops ?? 2} /></label>
-              <label>{t("bytesPerSecond")}
-                <input type="number" name="rate" min={1} required defaultValue={existing?.via?.bytes_per_second ?? 1048576} /></label>
-              <label>{t("quotaInBytes")}
-                <input type="number" name="quota" min={1} required defaultValue={existing?.via?.quota_bytes ?? 1073741824} /></label>
-              <label className="check"><input type="checkbox" name="required_path" defaultChecked={existing?.via?.required} />
-                {t("requireRelay")}</label>
+              <Label>{t("maximumHops")}
+                <Input type="number" name="hops" min={Math.max(1, hops.length)} max={255} required defaultValue={existing?.via?.max_hops ?? 2} /></Label>
+              <Label>{t("bytesPerSecond")}
+                <Input type="number" name="rate" min={1} required defaultValue={existing?.via?.bytes_per_second ?? 1048576} /></Label>
+              <Label>{t("quotaInBytes")}
+                <Input type="number" name="quota" min={1} required defaultValue={existing?.via?.quota_bytes ?? 1073741824} /></Label>
+              <Label className="check"><Checkbox name="required_path" defaultChecked={existing?.via?.required} />
+                {t("requireRelay")}</Label>
             </div>
           </>}
         </details>
-        <label className="check"><input type="checkbox" name="enabled" defaultChecked={!existing?.disabled} />
-          {t("enablePolicy")}</label>
+        <Label className="check"><Checkbox name="enabled" defaultChecked={!existing?.disabled} />
+          {t("enablePolicy")}</Label>
       </fieldset>
     </ActionForm>
   </Modal>;

@@ -1,11 +1,79 @@
-use super::{Balance, Grade, Kind, Service};
-use crate::auth::ExitControl;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
+
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize, Ord, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitControl {
+    #[default]
+    Choose,
+    Locked,
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    Device,
+    Subnet,
+    Exit,
+    Dns,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Balance {
+    Primary,
+    Connection,
+    #[default]
+    ClientTarget,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    Tcp,
+    Udp,
+    Icmp,
+    Icmpv6,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    pub protocol: Protocol,
+    pub port: u16,
+    pub last: Option<u16>,
+}
+
+impl Service {
+    pub fn includes(&self, protocol: Protocol, port: u16) -> bool {
+        self.protocol == protocol && (self.port..=self.last.unwrap_or(self.port)).contains(&port)
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Grade {
+    #[default]
+    Ordinary,
+    Sensitive,
+    Critical,
+}
+
+impl Grade {
+    pub fn lifetime(self) -> u32 {
+        match self {
+            Self::Ordinary => 300,
+            Self::Sensitive => 30,
+            Self::Critical => 10,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]

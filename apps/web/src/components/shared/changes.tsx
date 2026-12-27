@@ -1,3 +1,4 @@
+import { Button } from "@/components/ui/button";
 import { receiptReason, statusText } from "@/i18n";
 import { useEffect, useState } from "react";
 import { CircleCheck, Clock3, RefreshCcw } from "lucide-react";
@@ -49,9 +50,9 @@ export function ReviewDialog({ review, close }: { review: Review; close: () => v
     }).join(" / ")}</p>
     <div className="row tabs">
       {(["gained", "lost", "retained"] as const).map(key =>
-        <button key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>
+        <Button variant="ghost" size="sm" key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>
           {categories[key]} {result[key].length}
-        </button>)}
+        </Button>)}
     </div>
     <Query label={t("findADeviceServiceOrResource")} value={query} change={setQuery} />
     <div className="records compact">
@@ -69,7 +70,7 @@ export function ReviewDialog({ review, close }: { review: Review; close: () => v
     {outdated && <Alert message={t("previewOutdated")} />}
     <div className="form-foot">
       <Action run={() => preview(changes, review.title, inspect)}><RefreshCcw />{t("refreshPreview")}</Action>
-      {inspect ? <button onClick={close}>{t("close")}</button>
+      {inspect ? <Button variant="outline" onClick={close}>{t("close")}</Button>
         : <ActionForm run={submit} disabled={outdated}
           danger={changes.some(item => item.action.startsWith("remove_"))}
           label={t("confirmChanges")} />}

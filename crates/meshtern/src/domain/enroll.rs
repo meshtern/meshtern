@@ -1,8 +1,9 @@
+pub use crate::client::Registration;
 use crate::{
     auth::{Actor, Approval, Role, account, group_policies, label},
     error::{DENIED, MISSING, Result, UNAUTHENTICATED, conflict, invalid},
     identity::{Challenge, Intent, Issuer, Proof},
-    network::{self, Membership},
+    network,
     store::{Store, advance, audit, digest, id, json_column, now, secret},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -15,29 +16,20 @@ pub struct KeyInput {
     pub owner: String,
     pub networks: BTreeSet<String>,
     pub kind: String,
-    pub expires: i64,
+    pub expires: Option<i64>,
     pub uses: u32,
     #[serde(default)]
     pub manual: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Registration {
-    #[serde(default)]
-    pub tenant: String,
-    pub request: String,
-    pub status: String,
-    pub device: Option<String>,
-    pub certificate: Option<String>,
-    pub binding: u64,
-    pub epoch: u64,
-    pub verify_key: String,
-    pub memberships: Vec<Membership>,
-}
-
 pub fn issue_key(db: &Connection, actor: &Actor, k: &KeyInput) -> Result<String> {
     let t = &actor.tenant;
-    if k.expires <= now()
+    let self_service = k.kind == "employee" && actor.id == k.owner;
+    let valid_expiry = match k.expires {
+        Some(expires) => expires > now(),
+        None => self_service,
+    };
+    if !valid_expiry
         || k.networks.is_empty()
         || k.uses == 0
         || !matches!(
@@ -52,7 +44,6 @@ pub fn issue_key(db: &Connection, actor: &Actor, k: &KeyInput) -> Result<String>
     if owner.role == Role::Auditor {
         return Err(DENIED);
     }
-    let self_service = k.kind == "employee" && actor.id == k.owner;
     let allowed = group_policies(db, &owner)?
         .into_iter()
         .flat_map(|p| p.networks)
@@ -83,6 +74,16 @@ pub fn issue_key(db: &Connection, actor: &Actor, k: &KeyInput) -> Result<String>
 
 pub(crate) fn mint(db: &Connection, actor: &Actor, k: &KeyInput) -> Result<String> {
     let t = &actor.tenant;
+    let limit: i64 = db.query_row(
+        "SELECT max_enrollment_key_ttl_secs FROM settings WHERE tenant=?",
+        [t],
+        |row| row.get(0),
+    )?;
+    let issued = now();
+    let expires = k.expires.unwrap_or(issued + limit.min(300) * 1000);
+    if expires > issued + limit * 1000 {
+        return Err(invalid("INVALID_TTL"));
+    }
     let key = secret();
     db.execute(
         "INSERT INTO enrollment_key(tenant,digest,owner,networks,kind,expires,remaining,manual)
@@ -93,7 +94,7 @@ pub(crate) fn mint(db: &Connection, actor: &Actor, k: &KeyInput) -> Result<Strin
             k.owner,
             serde_json::to_string(&k.networks)?,
             k.kind,
-            k.expires,
+            expires,
             k.uses,
             k.manual
         ],
@@ -269,8 +270,8 @@ fn activate(
     if db.execute("UPDATE enrollment_key SET remaining=remaining-1 WHERE tenant=? AND digest=? AND remaining>0",
         params![t,hash])?!=1 {return Err(conflict("CREDENTIAL_USED"))}
     db.execute(
-        "INSERT INTO device(tenant,id,owner,name,os,version,data_key,csr,cert,fingerprint,endpoint)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO device(tenant,id,owner,name,os,version,data_key,csr,cert,fingerprint,endpoint,transports)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,(SELECT default_transports FROM settings WHERE tenant=?1))",
         params![
             t,
             d,
@@ -397,6 +398,9 @@ pub fn set_status(db: &Connection, a: &Actor, d: &str, status: &str) -> Result<(
         return Err(invalid("INVALID_DEVICE_STATE"));
     }
     let t = &a.tenant;
+    if matches!(status, "disabled" | "deleted") {
+        crate::policy::ensure_router_unused(db, t, d, None)?;
+    }
     if db.execute("UPDATE device SET status=?1,session=session+1,binding=binding+(?1 IN ('revoked','deleted'))
         WHERE tenant=?2 AND id=?3 AND status!='deleted' AND (status!='revoked' OR ?1='deleted')",
         params![status,t,d])?!=1 {return Err(MISSING)}

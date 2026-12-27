@@ -1,38 +1,20 @@
-# Backend Development Guidelines
+# Backend development guidelines
 
-> Best practices for backend development in this project.
+Start with the [workspace manifest](../../../Cargo.toml) and identify which binary or library consumes the change. The center, lightweight agent and Android library share code but have different dependency limits.
 
----
+| Guide | Use it to decide | Status |
+| --- | --- | --- |
+| [Directory structure](./directory-structure.md) | Where to put an HTTP route, policy decision, device action or platform binding | Active |
+| [Database guidelines](./database-guidelines.md) | How to scope a query, select a transaction, migrate or back up SQLite | Active |
+| [Error handling](./error-handling.md) | Which fault and transport status a caller should receive | Active |
+| [Logging guidelines](./logging-guidelines.md) | What belongs in the tenant audit trail, stderr and diagnostics | Active |
+| [Quality guidelines](./quality-guidelines.md) | Which builds and invariants cover each feature combination | Active |
 
-## Overview
+## Before editing
 
-This directory contains guidelines for backend development. Fill in each file with your project's specific conventions.
+- Locate the entry point and follow the call through authorization, persistence and any affected control stream.
+- Check the nearest [integration test](../../../crates/meshtern/tests) and the [cross-layer guide](../guides/cross-layer-thinking-guide.md) for shared contracts.
 
----
+## Before handoff
 
-## Guidelines Index
-
-| Guide | Description | Status |
-|-------|-------------|--------|
-| [Directory Structure](./directory-structure.md) | Module organization and file layout | Complete |
-| [Database Guidelines](./database-guidelines.md) | ORM patterns, queries, migrations | To fill |
-| [Error Handling](./error-handling.md) | Error types, handling strategies | To fill |
-| [Quality Guidelines](./quality-guidelines.md) | Code standards, forbidden patterns | To fill |
-| [Logging Guidelines](./logging-guidelines.md) | Structured logging, log levels | To fill |
-
----
-
-## How to Fill These Guidelines
-
-For each guideline file:
-
-1. Document your project's **actual conventions** (not ideals)
-2. Include **code examples** from your codebase
-3. List **forbidden patterns** and why
-4. Add **common mistakes** your team has made
-
-The goal is to help AI assistants and new team members understand how YOUR project works.
-
----
-
-**Language**: All documentation should be written in **English**.
+Run the [quality checks](./quality-guidelines.md). Verify both the successful request and the relevant denial or rollback. Report any skipped platform or load tests separately.

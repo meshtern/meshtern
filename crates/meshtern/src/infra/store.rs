@@ -1,17 +1,24 @@
+#[cfg(feature = "center")]
 use crate::error::{Result, UNAVAILABLE, conflict};
+#[cfg(feature = "center")]
 use anyhow::{Context, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+#[cfg(feature = "center")]
 use parking_lot::Mutex;
+#[cfg(feature = "center")]
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+#[cfg(feature = "center")]
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
-    path::{Path, PathBuf},
-    sync::Arc,
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(feature = "center")]
+use std::{path::PathBuf, sync::Arc};
+#[cfg(feature = "center")]
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -34,6 +41,7 @@ pub fn digest(data: impl AsRef<[u8]>) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(data))
 }
 
+#[cfg(feature = "center")]
 pub fn json_column<T: DeserializeOwned>(
     row: &rusqlite::Row<'_>,
     idx: usize,
@@ -67,28 +75,33 @@ pub fn write_file(path: &Path, data: impl AsRef<[u8]>) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "center")]
 struct Inner {
     db: Connection,
     fence: String,
 }
 
+#[cfg(feature = "center")]
 #[derive(Clone)]
 pub struct Store {
     inner: Arc<Mutex<Inner>>,
     pub epoch: u64,
-    home: PathBuf,
+    pub(crate) home: PathBuf,
     pub changed: watch::Sender<u64>,
 }
 
+#[cfg(feature = "center")]
 fn path(home: &Path) -> PathBuf {
     home.join("meshtern.sqlite")
 }
 
+#[cfg(feature = "center")]
 fn metadata(db: &Connection) -> rusqlite::Result<(u64, String)> {
     db.prepare_cached("SELECT epoch,fence FROM authority WHERE singleton=1")?
         .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
 }
 
+#[cfg(feature = "center")]
 impl Store {
     pub fn create(home: &Path) -> anyhow::Result<Self> {
         directory(home)?;
@@ -97,6 +110,9 @@ impl Store {
             "Deployment already initialized"
         );
         let db = Connection::open(path(home))?;
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
+        )?;
         db.execute_batch(include_str!("schema.sql"))?;
         let fence = secret();
         db.execute("INSERT INTO authority VALUES (1,1,?)", [&fence])?;
@@ -128,44 +144,46 @@ impl Store {
             tx.execute_batch(
                 r#"DELETE FROM member WHERE (tenant,device) IN
                    (SELECT tenant,id FROM device WHERE status IN ('revoked','deleted'));
-                   ALTER TABLE device ADD COLUMN transports TEXT NOT NULL DEFAULT '["udp","tcp","wss"]';"#,
+                   ALTER TABLE device ADD COLUMN transports TEXT NOT NULL DEFAULT '["udp","tcp"]';
+                   UPDATE device SET transports='["udp","tcp","wss"]';"#,
             )?;
         }
-        if version < 4 {
-            tx.execute_batch(
-                "CREATE INDEX IF NOT EXISTS audit_object ON audit(tenant,action,object,actor);
-                 CREATE INDEX IF NOT EXISTS audit_feed ON audit(tenant,id);
-                 PRAGMA user_version = 4;",
-            )?;
-        }
-        if version < 5 {
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS rbac_role(
-                    tenant TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL,
-                    description TEXT NOT NULL DEFAULT '', builtin INTEGER NOT NULL DEFAULT 0,
-                    permissions TEXT NOT NULL, resource_scopes TEXT NOT NULL, updated_at INTEGER NOT NULL,
-                    PRIMARY KEY(tenant,id), UNIQUE(tenant,name));
-                 CREATE TABLE IF NOT EXISTS account_rbac(
-                    tenant TEXT NOT NULL, account TEXT NOT NULL, role_id TEXT NOT NULL,
-                    resource_scopes TEXT NOT NULL, PRIMARY KEY(tenant,account));
-                 CREATE TABLE IF NOT EXISTS api_token_profile(
-                    tenant TEXT NOT NULL,id TEXT NOT NULL,name TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',
-                    permissions TEXT NOT NULL,resource_scopes TEXT NOT NULL,max_ttl_secs INTEGER NOT NULL,
-                    created_by TEXT NOT NULL,created_at INTEGER NOT NULL,
-                    PRIMARY KEY(tenant,id), UNIQUE(tenant,name));
-                 CREATE TABLE IF NOT EXISTS satellite_meta(
-                    tenant TEXT NOT NULL,device TEXT NOT NULL,region TEXT NOT NULL DEFAULT '',
-                    note TEXT NOT NULL DEFAULT '',p2p_assist INTEGER NOT NULL DEFAULT 1,
-                    updated_at INTEGER NOT NULL,PRIMARY KEY(tenant,device));
-                 PRAGMA user_version=5;"
-            )?;
+        if version < 6 {
             if !tx.column_exists(None, "enrollment_key", "satellite_plan")? {
                 tx.execute_batch("ALTER TABLE enrollment_key ADD COLUMN satellite_plan TEXT;")?;
             }
+            if !tx.column_exists(None, "device", "subnet_router")? {
+                tx.execute_batch(
+                    "ALTER TABLE device ADD COLUMN subnet_router INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
+            if version >= 3 {
+                tx.execute_batch(
+                    r#"ALTER TABLE device RENAME COLUMN transports TO previous_transports;
+                       ALTER TABLE device ADD COLUMN transports TEXT NOT NULL DEFAULT '["udp","tcp"]';
+                       UPDATE device SET transports=previous_transports;
+                       ALTER TABLE device DROP COLUMN previous_transports;"#,
+                )?;
+            }
+            tx.execute_batch(include_str!("schema.sql"))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO settings(tenant,updated_at) SELECT id,0 FROM tenant WHERE status!='deleted'",
+                [],
+            )?;
+        }
+        if version < 5 {
             let mut tenants = tx.prepare("SELECT id FROM tenant WHERE status!='deleted'")?;
             for tenant in tenants.query_map([], |row| row.get::<_, String>(0))? {
                 crate::rbac::seed(&tx, &tenant?)?;
             }
+        }
+        if version == 6 {
+            tx.execute_batch(
+                "ALTER TABLE settings ADD COLUMN default_timezone TEXT NOT NULL DEFAULT 'UTC';
+                 ALTER TABLE settings ADD COLUMN max_enrollment_key_ttl_secs INTEGER NOT NULL DEFAULT 604800;
+                 ALTER TABLE settings ADD COLUMN login_rate_per_min INTEGER NOT NULL DEFAULT 20;
+                 PRAGMA user_version=7;",
+            )?;
         }
         tx.commit()?;
         Ok(Self {
@@ -316,6 +334,9 @@ impl Store {
         let mut restored = Connection::open(&recovery)?;
         let fence = secret();
         let tx = restored.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.table_exists(None, "mfa_challenge")? {
+            tx.execute("DELETE FROM mfa_challenge", [])?;
+        }
         tx.execute_batch(
             "DELETE FROM session; DELETE FROM challenge; DELETE FROM oidc_flow;
             DELETE FROM delivery; DELETE FROM operation; DELETE FROM cursor; DELETE FROM rule;
@@ -353,6 +374,7 @@ impl Store {
     }
 }
 
+#[cfg(feature = "center")]
 pub fn audit(db: &Connection, tenant: &str, actor: &str, action: &str, object: &str) -> Result<()> {
     db.execute(
         "INSERT INTO audit(tenant,actor,action,object,at_ms) VALUES(?,?,?,?,?)",
@@ -361,6 +383,7 @@ pub fn audit(db: &Connection, tenant: &str, actor: &str, action: &str, object: &
     Ok(())
 }
 
+#[cfg(feature = "center")]
 pub fn advance(db: &Connection, tenant: &str) -> Result<u64> {
     let rev = db.query_row(
         "UPDATE tenant SET rev=rev+1 WHERE id=? AND status='active' RETURNING rev",
@@ -370,6 +393,7 @@ pub fn advance(db: &Connection, tenant: &str) -> Result<u64> {
     Ok(rev)
 }
 
+#[cfg(feature = "center")]
 pub fn changed(count: usize) -> Result<()> {
     if count == 0 {
         return Err(conflict("STALE_STATE"));

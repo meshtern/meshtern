@@ -1,0 +1,199 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: MeshTern 0.0.1-alpha.3\n"
+"PO-Revision-Date: 2026-12-27 00:00+0000\n"
+"Last-Translator: MeshTern\n"
+"Language-Team: MeshTern\n"
+"Language: en\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "Active links"
+msgstr ""
+
+msgid "Address"
+msgstr ""
+
+msgid "Advertised endpoint"
+msgstr ""
+
+msgid "Agent unavailable"
+msgstr ""
+
+msgid "Authorized resources"
+msgstr ""
+
+msgid "Automatic"
+msgstr ""
+
+msgid "Available"
+msgstr ""
+
+msgid "Awaiting approval. Retry with the same key after approval."
+msgstr ""
+
+msgid "CA PEM path"
+msgstr ""
+
+msgid "Certificate imported. Save and apply before enrollment."
+msgstr ""
+
+msgid "Check the saved settings"
+msgstr ""
+
+msgid "Choose a LAN zone"
+msgstr ""
+
+msgid "Choose a PEM certificate up to 16 KiB"
+msgstr ""
+
+msgid "Choose a PEM file under /etc/meshtern or /etc/ssl/certs"
+msgstr ""
+
+msgid "Close"
+msgstr ""
+
+msgid "Connect"
+msgstr ""
+
+msgid "Connected"
+msgstr ""
+
+msgid "Control plane"
+msgstr ""
+
+msgid "Delivered packets"
+msgstr ""
+
+msgid "Denied packets"
+msgstr ""
+
+msgid "Device enrolled"
+msgstr ""
+
+msgid "Diagnostics"
+msgstr ""
+
+msgid "Direct"
+msgstr ""
+
+msgid "Disconnect"
+msgstr ""
+
+msgid "Disconnected"
+msgstr ""
+
+msgid "Enable MeshTern"
+msgstr ""
+
+msgid "Enroll"
+msgstr ""
+
+msgid "Enrollment failed. Check the saved settings and key."
+msgstr ""
+
+msgid "Enrollment key"
+msgstr ""
+
+msgid "Enrollment required"
+msgstr ""
+
+msgid "Enter an HTTPS origin with an optional port"
+msgstr ""
+
+msgid "Import CA"
+msgstr ""
+
+msgid "Invalid enrollment key"
+msgstr ""
+
+msgid "LAN firewall zone"
+msgstr ""
+
+msgid "LAN subnet router"
+msgstr ""
+
+msgid "Last error"
+msgstr ""
+
+msgid "Latency"
+msgstr ""
+
+msgid "Listen address"
+msgstr ""
+
+msgid "Manage MeshTern"
+msgstr ""
+
+msgid "MeshTern"
+msgstr ""
+
+msgid "No authorized resources"
+msgstr ""
+
+msgid "Offline"
+msgstr ""
+
+msgid "Online"
+msgstr ""
+
+msgid "Path"
+msgstr ""
+
+msgid "Queue drops"
+msgstr ""
+
+msgid "Relay"
+msgstr ""
+
+msgid "Resource"
+msgstr ""
+
+msgid "Running"
+msgstr ""
+
+msgid "Save and apply the connection settings first. The key is used once and is never saved in UCI."
+msgstr ""
+
+msgid "Server URL"
+msgstr ""
+
+msgid "Service"
+msgstr ""
+
+msgid "Sessions"
+msgstr ""
+
+msgid "Settings"
+msgstr ""
+
+msgid "Split DNS"
+msgstr ""
+
+msgid "Status"
+msgstr ""
+
+msgid "Stopped"
+msgstr ""
+
+msgid "TUN interface"
+msgstr ""
+
+msgid "The router rejected the certificate"
+msgstr ""
+
+msgid "Tunnel"
+msgstr ""
+
+msgid "Unavailable"
+msgstr ""
+
+msgid "Use up to 15 letters, numbers or hyphens"
+msgstr ""
+
+msgid "Virtual IP"
+msgstr ""
+
+msgid "gRPC URL"
+msgstr ""

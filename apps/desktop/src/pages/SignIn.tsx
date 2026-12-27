@@ -13,44 +13,79 @@ export function SignIn(props: { model: Model }) {
   const password = signal("");
   const mfa = signal("");
   const code = signal("");
-  const incomplete = () => model.sso() ? !code().trim() : !login().trim() || !password();
+  const answer = signal("");
+  const passwordStep = () => !model.sso() && !model.mfa();
 
-  function submit() {
-    if (incomplete()) return;
-    const token = mfa().trim() || undefined;
-    const request = model.sso()
-      ? model.send({ action: "finish_sso", code: code().trim(), mfa: token })
-      : model.send({ action: "sign_in", login: login().trim(), password: password(), code: token });
-    code.set("");
-    password.set("");
+  function incomplete() {
+    if (model.mfa()) return !/^\d{6}$/.test(mfa().trim());
+    if (model.sso()) return !code().trim();
+    return !login().trim() || !password() || Boolean(model.captcha() && !answer().trim());
+  }
+
+  async function submit() {
+    if (model.busy() || incomplete()) return;
+    const token = mfa().trim();
     mfa.set("");
-    return request;
+    if (model.mfa()) return model.send({ action: "login_mfa", code: token });
+    if (model.sso()) {
+      const authorization = code().trim();
+      code.set("");
+      return model.send({ action: "finish_sso", code: authorization, mfa: token || undefined });
+    }
+    const image = model.captcha();
+    await model.send({
+      action: "sign_in", login: login().trim(), password: password(), code: token || undefined,
+      captcha_id: image?.id, captcha_answer: image ? answer().trim() : undefined,
+    });
+    answer.set("");
+    if (!model.captcha() || model.fault() === 401) password.set("");
   }
 
   return (
     <Scroll class="flex-1">
       <View class="items-center px-6 pt-4 pb-6">
-        <View class="max-w-[360px] w-full gap-3">
+        <View class="max-w-[360px] w-full gap-2">
           <View class="items-center pb-1 gap-1">
-            <Image src={tern} class="size-12" />
+            <If when={!model.captcha()}><Image src={tern} class="size-12" /></If>
             <Text class="font-semibold text-foreground text-2xl">
               {model.sso() ? t("completeSignIn") : t("signInToYourOrganization")}
             </Text>
           </View>
-          <If when={!model.sso()}>
+          <If when={passwordStep()}>
             <Field label={t("account")} value={login} />
             <Field label={t("password")} masked value={password} onSubmit={submit} />
+            <If when={model.captcha()}>{image => (
+              <View class="gap-1.5">
+                <View class="flex-row items-center justify-between gap-2 flex-wrap">
+                  <Image style={{ width: 180, height: 56 }} fadeDuration={0}
+                    accessibilityLabel={t("captchaImage")}
+                    src={"data:image/svg+xml," + encodeURIComponent(image().svg)} />
+                  <Action label={t("refreshCaptcha")} variant="quiet" disabled={model.busy()}
+                    onPress={() => {
+                      answer.set("");
+                      return model.send({ action: "fetch_captcha" });
+                    }} />
+                </View>
+                <Field label={t("captchaAnswer")} value={answer} onSubmit={submit} />
+              </View>
+            )}</If>
           </If>
           <If when={model.sso()}>
             <Field label={t("oneTimeCodeFromYourBrowser")} masked value={code} onSubmit={submit} />
           </If>
-          <Field label={t("authenticatorCodeIfEnabled")} value={mfa} onSubmit={submit} />
+          <Field label={model.mfa() ? t("authenticatorCode") : t("authenticatorCodeIfEnabled")}
+            value={mfa} onSubmit={submit} />
           <Action label={t("signIn")} variant="primary" disabled={incomplete()} busy={model.busy()} onPress={submit} />
-          <If when={!model.sso()}>
+          <If when={passwordStep()}>
             <Action label={t("useSingleSignOn")} disabled={model.busy()}
-              onPress={() => model.send({ action: "start_sso" })} />
+              onPress={() => {
+                password.set("");
+                answer.set("");
+                mfa.set("");
+                return model.send({ action: "start_sso" });
+              }} />
           </If>
-          <If when={model.sso()}>
+          <If when={!passwordStep()}>
             <Action label={t("cancel")} disabled={model.busy()} onPress={() => {
               code.set("");
               mfa.set("");

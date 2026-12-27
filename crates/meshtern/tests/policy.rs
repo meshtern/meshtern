@@ -28,7 +28,7 @@ fn member(lab: &Lab, login: &str, groups: &[&str]) -> Result<(Actor, String)> {
             &KeyInput {
                 owner: actor.id.clone(),
                 uses: 1,
-                expires: now() + 10000,
+                expires: Some(now() + 10000),
                 kind: "one_time".into(),
                 manual: false,
                 networks: [lab.network.clone()].into(),

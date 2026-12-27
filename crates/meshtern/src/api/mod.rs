@@ -3,6 +3,7 @@ mod devices;
 mod inventory;
 mod operations;
 mod sessions;
+mod settings;
 
 use crate::{
     auth::{self, Actor, Role},
@@ -110,11 +111,7 @@ fn console(directory: Option<&std::path::Path>) -> anyhow::Result<Router> {
 }
 
 pub(crate) fn bearer(h: &HeaderMap) -> Result<&str> {
-    h.get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim_start().strip_prefix("Bearer "))
-        .map(str::trim)
-        .ok_or(UNAUTHENTICATED)
+    crate::infra::bearer(h).ok_or(UNAUTHENTICATED)
 }
 
 fn platform(c: &Center, h: &HeaderMap) -> Result<String> {
@@ -218,6 +215,10 @@ pub fn router(c: Center) -> Router {
         .route("/satellites/deploy-plan", post(satellites::deploy))
         .route("/me", get(inventory::me))
         .route("/inventory", get(inventory::inventory))
+        .route("/telemetry", get(inventory::telemetry))
+        .route("/settings", get(settings::get).put(settings::put))
+        .route("/settings/ca.pem", get(settings::ca))
+        .route("/settings/backup", post(settings::backup))
         .route("/audit", get(admin::audit_log))
         .route("/enrollment-keys", post(devices::key))
         .route("/enrollment-keys/{id}", delete(devices::disable_key))
@@ -248,6 +249,8 @@ pub fn router(c: Center) -> Router {
         .route("/bootstrap/status", get(sessions::bootstrap_status))
         .route("/bootstrap/init", post(sessions::bootstrap_init))
         .route("/login", post(sessions::login))
+        .route("/login/mfa", post(sessions::login_mfa))
+        .route("/captcha", get(sessions::captcha))
         .route("/oidc/start", post(sessions::begin_oidc))
         .route("/oidc/complete", post(sessions::finish_oidc))
         .route("/challenge", post(devices::challenge))

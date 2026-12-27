@@ -1,11 +1,15 @@
+#[cfg(feature = "center")]
 pub mod desktop;
 mod dns;
+pub mod employee;
 mod flows;
 #[cfg(target_os = "linux")]
 mod gateway;
 mod ipc;
 #[cfg(all(feature = "lab", debug_assertions))]
 mod lab;
+#[cfg(unix)]
+pub mod mobile;
 mod node;
 mod packet;
 mod relay;
@@ -52,6 +56,7 @@ use transport::{Local, Socket};
 struct Shared {
     state: State,
     node: Arc<Mutex<Node>>,
+    reconnect: Arc<tokio::sync::Notify>,
 }
 
 struct ControlHost {
@@ -159,6 +164,7 @@ async fn control(
                 &profile,
                 &shared.state,
                 discovery,
+                |live, at| Some(shared.node.lock().telemetry(live, at)),
                 |nets, certificate| {
                     let mut node = shared.node.lock();
                     if let Some(pem) = certificate {
@@ -186,8 +192,17 @@ async fn control(
             }
             #[cfg(not(windows))]
             stream.await
-        }
-        .await;
+        };
+        let attempt = tokio::select! {
+            result = attempt => result,
+            _ = shared.reconnect.notified() => {
+                announced = None;
+                refresh = true;
+                shared.state.write().disconnect(Time::sample());
+                shared.node.lock().links.clear();
+                continue;
+            }
+        };
         let revoked = attempt.as_ref().is_err_and(|err| {
             err.downcast_ref::<tonic::Status>().is_some_and(|status| {
                 status.code() == tonic::Code::PermissionDenied
@@ -225,9 +240,24 @@ struct Instance {
     workers: JoinSet<Result<()>>,
 }
 
+#[cfg(any(feature = "center", unix))]
+impl Instance {
+    fn sign_out_locked(&self) -> bool {
+        let nets = self.shared.state.read();
+        let managed = nets.by_id.values().any(|n| {
+            n.current.as_ref().is_some_and(|v| {
+                let policy = &v.view.restrictions;
+                policy.conflict || policy.force_exit.is_some() || !v.view.enforced.is_empty()
+            })
+        });
+        let unknown = nets.by_id.is_empty() || nets.by_id.values().any(|n| n.current.is_none());
+        managed || (unknown && !self.shared.node.lock().tun.applied.protected.is_empty())
+    }
+}
+
 async fn start(
     home: &Path,
-    name: &str,
+    open: impl FnOnce() -> Result<routes::Interface>,
     mut listen: SocketAddr,
     advertise: Option<SocketAddr>,
     connected: bool,
@@ -239,7 +269,9 @@ async fn start(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ExitPref::default(),
         Err(e) => return Err(e.into()),
     };
-    let tun = routes::Interface::new(name)?;
+    let tun = open()?;
+    let name = tun.name.clone();
+    let vpn_service = tun.vpn_network.is_some();
     let file = home.join("control-address.json");
     let authority = crate::store::digest(format!("{}\n{}", profile.remote.grpc, profile.remote.ca));
     let verified = std::fs::read(&file)
@@ -310,11 +342,11 @@ async fn start(
         #[cfg(all(feature = "lab", debug_assertions))]
         observer: Default::default(),
     });
-    let dev = tun.dev.clone();
+    let mut devices = tun.dev.subscribe();
     let (incoming, mut rx) = mpsc::channel(1024);
     let (resolver, upstream) = mpsc::channel(128);
-    let dns = match dns::Server::bind().await {
-        Ok(server) => Some(server),
+    let dns = match dns::Server::bind(vpn_service).await {
+        Ok(server) => server,
         Err(error)
             if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
                 matches!(
@@ -331,7 +363,7 @@ async fn start(
     let node = Arc::new(Mutex::new(Node {
         session: 0,
         resolver,
-        dns_available: dns.is_some(),
+        dns_available: vpn_service || dns.is_some(),
         requests: Default::default(),
         local: local.clone(),
         tun,
@@ -363,11 +395,14 @@ async fn start(
     let shared = Shared {
         state: state.clone(),
         node: node.clone(),
+        reconnect: Default::default(),
     };
     let mut workers = JoinSet::new();
     workers.spawn(streams::serve(shared.clone(), local.clone()));
     #[cfg(target_os = "linux")]
-    workers.spawn(gateway::monitor(shared.clone(), name.into()));
+    if !vpn_service {
+        workers.spawn(gateway::monitor(shared.clone(), name.clone()));
+    }
     workers.spawn(dns::forwarder(shared.clone(), upstream));
     if let Some(dns) = dns {
         workers.spawn(dns.serve(shared.clone()));
@@ -378,34 +413,62 @@ async fn start(
         Ok(())
     });
     eprintln!("MeshTern agent {name} UDP/TCP/WSS {address}");
+    let resolver = shared.clone();
     workers.spawn(async move {
-    let mut tick = interval(Duration::from_millis(200));
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut buf = [0; 4096];
-    loop {
-        tokio::select! {
-            _=tick.tick()=>{
-                let nets=state.read();
-                let mut node=node.lock();
-                if let Err(e)=node.tick(&nets,Time::sample()){
-                    if node.last_error.as_deref()!=Some("network_installation_failed"){eprintln!("Network installation failed: {e:#}");}
-                    node.last_error=Some("network_installation_failed".into());
+        let mut tick = interval(Duration::from_millis(200));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut dev = devices.borrow_and_update().clone();
+        let mut lookups = JoinSet::new();
+        let mut buf = [0; 4096];
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let nets = state.read();
+                    let mut node = node.lock();
+                    if let Err(error) = node.tick(&nets, Time::sample()) {
+                        if node.last_error.as_deref() != Some("network_installation_failed") {
+                            eprintln!("Network installation failed: {error:#}");
+                        }
+                        node.last_error = Some("network_installation_failed".into());
+                    }
+                }
+                session = local.layer.accept() => node.lock().accept(session?),
+                Some(msg) = rx.recv() => {
+                    let nets = state.read();
+                    let mut node = node.lock();
+                    if node.incoming(&nets, msg, Time::sample()).is_none() {
+                        node.stats.denied += 1;
+                    }
+                }
+                changed = devices.changed(), if vpn_service => {
+                    changed?;
+                    dev = devices.borrow_and_update().clone();
+                }
+                Some(done) = lookups.join_next(), if !lookups.is_empty() => { done?; }
+                size = async {
+                    match &dev {
+                        Some(device) => device.recv(&mut buf).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(packet) = Packet::parse(buf[..size?].to_vec()) else {
+                        node.lock().stats.denied += 1;
+                        continue;
+                    };
+                    if vpn_service && dns::is_vpn_query(&resolver, &packet) {
+                        if lookups.len() < 128 {
+                            lookups.spawn(dns::vpn_reply(resolver.clone(), packet));
+                        }
+                        continue;
+                    }
+                    let nets = state.read();
+                    let mut node = node.lock();
+                    if node.outbound(&nets, packet, Time::sample()).is_none() {
+                        node.stats.denied += 1;
+                    }
                 }
             }
-            session=local.layer.accept()=>{node.lock().accept(session?)}
-            Some(msg)=rx.recv()=>{
-                let nets=state.read();
-                let mut node=node.lock();
-                if node.incoming(&nets,msg,Time::sample()).is_none(){node.stats.denied+=1}
-            }
-            size=dev.recv(&mut buf)=>{
-                let bytes=buf[..size?].to_vec();
-                let nets=state.read();
-                let mut node=node.lock();
-                if Packet::parse(bytes).and_then(|p|node.outbound(&nets,p,Time::sample())).is_none(){node.stats.denied+=1}
-            }
         }
-    }
     });
     Ok(Instance { shared, workers })
 }
@@ -416,12 +479,19 @@ pub async fn run(
     listen: SocketAddr,
     advertise: Option<SocketAddr>,
 ) -> Result<()> {
-    let mut agent = start(home, name, listen, advertise, true).await?;
-    let (server, router) = ipc::open(home, ipc::agent(agent.shared.clone())).await?;
-    #[cfg(target_os = "linux")]
+    let mut agent = start(
+        home,
+        || routes::Interface::new(name),
+        listen,
+        advertise,
+        true,
+    )
+    .await?;
+    let server = ipc::open(home).await?;
+    #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let stopping = async {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         tokio::select! {
             result=tokio::signal::ctrl_c()=>result,
             _=terminate.recv()=>Ok(()),
@@ -431,7 +501,7 @@ pub async fn run(
     };
     let result = tokio::select! {
         r=stopping=>r.map_err(Into::into),
-        r=axum::serve(server, router).into_future()=>r.map_err(Into::into),
+        r=server.serve(agent.shared, ipc::execute)=>r,
         r=agent.workers.join_next()=>r.context("No agent workers")?.context("Agent worker stopped")?,
     };
     agent.workers.shutdown().await;

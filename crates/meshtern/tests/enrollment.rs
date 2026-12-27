@@ -264,7 +264,7 @@ fn two_members_cannot_claim_the_last_group_slot_together() -> Result<()> {
                     uses: 1,
                     kind: "one_time".into(),
                     networks: [lab.network.clone()].into(),
-                    expires: now() + 60_000,
+                    expires: Some(now() + 60_000),
                     manual: false,
                 },
             )

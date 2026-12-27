@@ -1,11 +1,15 @@
 import { useEffect, useState } from "react";
-import { ArrowUpRight, Clock3, Laptop, Plus, Satellite, ShieldCheck, UserPlus } from "lucide-react";
+import { ArrowUpRight, Waypoints, Laptop, Plus, Satellite, ShieldCheck, UserPlus } from "lucide-react";
 import type { Delivery, Progress } from "@/lib/api";
 import { Action, Alert, dateTime, Empty, errorText, useBoard, useText } from "@/components/shared/ui";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { TelemetryChart } from "@/components/shared/charts";
 import { Online } from "./satellites";
 import { Pending } from "./devices";
+
+const countFormat = new Intl.NumberFormat();
+const rateFormat = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 });
 
 export function Dashboard() {
   const { data, can, show, request, track, deploy, enroll, newPolicy, canDeploy, canEnroll, delegated } = useBoard();
@@ -24,39 +28,44 @@ export function Dashboard() {
   const metrics = [
     [Satellite, t("onlineSatellites"), s.satellites_online, s.satellites_total, "satellites:read"],
     [Laptop, t("onlineDevices"), s.devices_online, s.devices_total, "devices:read"],
-    [Clock3, t("pendingEnrollments"), s.pending_enrollments, null, "devices:read"],
     [ShieldCheck, t("policies"), s.rules_total, null, "policies:read"],
   ] as const;
   return <>
     <div className="page-title">
       <h1>{t("dashboard")}</h1>
       <div className="row push">
-        {(can("policies:write") || delegated) && <Button onClick={newPolicy}><ShieldCheck />{t("newPolicy")}</Button>}
-        {canEnroll && <Button onClick={enroll}><UserPlus />{t("enrollDevice")}</Button>}
-        {canDeploy && <Button className="primary" onClick={deploy}><Plus />{t("deploySatellite")}</Button>}
+        {(can("policies:write") || delegated) && <Button variant="outline" onClick={newPolicy}><ShieldCheck />{t("newPolicy")}</Button>}
+        {canEnroll && <Button variant="outline" onClick={enroll}><UserPlus />{t("enrollDevice")}</Button>}
+        {canDeploy && <Button onClick={deploy}><Plus />{t("deploySatellite")}</Button>}
       </div>
     </div>
     <div className="metrics">
       {metrics.map(([Icon, label, count, total, permission]) => can(permission) &&
         <Card key={permission + label}>
-          <div className="row">{label}<Icon className="push" /></div>
-          <strong>{count}</strong>{total !== null && <span> / {total}</span>}
+          <div className="row">{label}<Icon className="push text-muted-foreground" /></div>
+          <strong className="text-3xl">{countFormat.format(count)}</strong>
+          {total !== null && <span className="ml-1 text-base text-secondary-foreground"> / {countFormat.format(total)}</span>}
         </Card>)}
+      {data.telemetry && <Card>
+        <div className="row">{t("directRate")}<Waypoints className="push text-muted-foreground" /></div>
+        <strong className="text-3xl">{rateFormat.format(data.telemetry.fleet.p2p_ratio)}</strong>
+      </Card>}
     </div>
+    {data.telemetry && <Card className="mb-4"><TelemetryChart /></Card>}
     {!s.networks_total && can("networks:read") && can("networks:write", true) &&
       <div className="notice">{t("firstNetworkHint")}
         <Button className="push" onClick={() => show("networks")}>{t("createANetwork")}<ArrowUpRight /></Button>
       </div>}
     <div className="operations">
       {can("devices:read") && <Card>
-        <h2>{t("pendingEnrollments")}
-          <Button className="link push" onClick={() => show("devices")}>{t("devices")}<ArrowUpRight /></Button>
+        <h2>{t("pendingEnrollments")} · {s.pending_enrollments}
+          <Button variant="link" size="sm" className="ml-auto" onClick={() => show("devices")}>{t("devices")}<ArrowUpRight /></Button>
         </h2>
         {data.pending.length ? <Pending compact /> : <Empty title={t("noDevicesAwaitingApproval")} />}
       </Card>}
       {can("satellites:read") && <Card>
         <h2>{t("coreSatelliteStatus")}
-          <Button className="link push" onClick={() => show("satellites")}>{t("satellites")}<ArrowUpRight /></Button>
+          <Button variant="link" size="sm" className="ml-auto" onClick={() => show("satellites")}>{t("satellites")}<ArrowUpRight /></Button>
         </h2>
         <div className="records">
           {data.satellites.slice(0, 5).map(node => <article key={node.id}>
@@ -72,10 +81,10 @@ export function Dashboard() {
       <h2>{t("recentDeliveries")}</h2>
       <Alert message={error} />
       <div className="records">
-        {recent.map(item => <Action key={item.id} className="quiet" run={async () =>
+        {recent.map(item => <Action key={item.id} variant="ghost" className="h-auto justify-start gap-3 whitespace-normal" run={async () =>
           track(await request<Progress>(`/operations/${item.id}`))}>
           <ShieldCheck />{t("revision")}{item.rev}
-          <small>{dateTime(item.accepted)}</small><ArrowUpRight />
+          <small><time dateTime={new Date(item.accepted).toISOString()}>{dateTime(item.accepted)}</time></small><ArrowUpRight />
         </Action>)}
         {!recent.length && !error && <Empty title={t("noDeliveries")} />}
       </div>

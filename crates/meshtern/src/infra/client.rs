@@ -1,7 +1,6 @@
 use crate::{
-    enroll::Registration,
     identity::{Challenge, Intent, Keys, Proof},
-    lease::{Networks, Time},
+    lease::{Live, Networks, Time},
     store::{directory, id, write_file},
     wire::{
         self, AgentFrame, Applied, Resume, Scope, agent_frame::Event, applied::Result as Outcome,
@@ -11,16 +10,89 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{fs, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    fs,
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Membership {
+    pub id: String,
+    pub network: String,
+    pub address: Ipv4Addr,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Registration {
+    #[serde(default)]
+    pub tenant: String,
+    pub request: String,
+    pub status: String,
+    pub device: Option<String>,
+    pub certificate: Option<String>,
+    pub binding: u64,
+    pub epoch: u64,
+    pub verify_key: String,
+    pub memberships: Vec<Membership>,
+}
+
+#[allow(
+    deprecated,
+    reason = "Both TLS stacks in the cross-platform agent use the ring provider"
+)]
+pub fn configure_tls() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Remote {
     pub https: String,
     pub grpc: String,
     pub ca: String,
+}
+
+#[derive(Deserialize)]
+pub struct Bootstrap {
+    pub initialized: bool,
+    pub suspended: bool,
+    pub organization: Option<String>,
+    pub captcha_required: bool,
+    #[serde(default)]
+    pub oidc_enabled: bool,
+}
+
+#[derive(Deserialize)]
+pub struct Captcha {
+    pub id: String,
+    pub svg: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum Login<T> {
+    Challenge {
+        mfa_required: bool,
+        mfa_token: String,
+    },
+    SignedIn(T),
+}
+
+#[derive(Debug)]
+pub struct Rejection {
+    pub status: reqwest::StatusCode,
+    pub code: String,
+}
+
+impl std::fmt::Display for Rejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.status, self.code)
+    }
 }
 
 impl Remote {
@@ -34,6 +106,15 @@ impl Remote {
             .build()?)
     }
 
+    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let response = self
+            .http()?
+            .get(format!("{}/api/v1/{path}", self.https))
+            .send()
+            .await?;
+        Self::response(response).await
+    }
+
     pub async fn post<T: DeserializeOwned>(&self, path: &str, input: impl Serialize) -> Result<T> {
         let response = self
             .http()?
@@ -41,8 +122,24 @@ impl Remote {
             .json(&input)
             .send()
             .await?;
+        Self::response(response).await
+    }
+
+    async fn response<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
         if let Err(error) = response.error_for_status_ref() {
-            return Err(error).context(format!("{} {}", response.status(), response.text().await?));
+            #[derive(Deserialize)]
+            struct Fault {
+                code: String,
+            }
+            let status = response.status();
+            let body = response.text().await?;
+            if let Ok(fault) = serde_json::from_str::<Fault>(&body) {
+                return Err(error).context(Rejection {
+                    status,
+                    code: fault.code,
+                });
+            }
+            return Err(error).context(format!("{status} {body}"));
         }
         ensure!(response.status().is_success(), "Unexpected HTTP redirect");
         Ok(response.json().await?)
@@ -206,9 +303,14 @@ pub async fn sync(
     state: &State,
     install: impl Fn(&Networks) -> Result<()>,
 ) -> Result<()> {
-    stream(profile.channel().await?, profile, state, None, |nets, _| {
-        install(nets)
-    })
+    stream(
+        profile.channel().await?,
+        profile,
+        state,
+        None,
+        |_, _| None,
+        |nets, _| install(nets),
+    )
     .await
 }
 
@@ -217,6 +319,7 @@ pub async fn stream(
     profile: &Profile,
     state: &State,
     discovery: Option<(&tokio::net::UdpSocket, SocketAddr)>,
+    observe: impl Fn(&Live, Time) -> Option<wire::PeerSample>,
     install: impl Fn(&Networks, Option<&str>) -> Result<()>,
 ) -> Result<()> {
     let (tx, rx) = mpsc::channel(64);
@@ -246,7 +349,13 @@ pub async fn stream(
                     ensure!(empty || online || at.tick - joined < 3000, "All control probes timed out");
                     guard.by_id.values_mut()
                         .filter(|net| Some(net.scope.session_epoch) == session)
-                        .map(|net| (net.scope.clone(), net.probe(at)))
+                        .map(|net| {
+                            let mut probe = net.probe(at);
+                            probe.telemetry = net.current.as_ref()
+                                .filter(|live| !live.suspended && !live.resuming)
+                                .and_then(|live| observe(live, at));
+                            (net.scope.clone(), probe)
+                        })
                         .collect::<Vec<_>>()
                 };
                 for (scope, probe) in probes {

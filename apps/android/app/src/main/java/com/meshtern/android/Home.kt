@@ -1,0 +1,171 @@
+package com.meshtern.android
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import org.json.JSONObject
+
+@Composable
+private fun Panel(content: @Composable ColumnScope.() -> Unit) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        shape = corners
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp), content = content)
+    }
+}
+
+@Composable
+private fun Detail(label: Int, value: String) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(stringResource(label), Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
+private fun ExitPicker(status: Status, model: MeshViewModel) {
+    var expanded by remember { mutableStateOf(false) }
+    val exits = status.exits
+    val local = stringResource(R.string.local_exit)
+    val current = exits.find { it.id == status.selectedExit } ?: exits.find { it.active }
+    Panel {
+        Text(stringResource(R.string.exit_label), fontWeight = FontWeight.SemiBold)
+        if (status.canSelectExit) {
+            Box {
+                OutlinedButton(
+                    onClick = { expanded = true }, shape = corners, modifier = Modifier.fillMaxWidth(),
+                    enabled = status.online && !model.busy
+                ) {
+                    Text(current?.name ?: local)
+                }
+                DropdownMenu(
+                    expanded = expanded,
+                    onDismissRequest = { expanded = false },
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    shape = corners
+                ) {
+                    DropdownMenuItem(text = { Text(local) }, onClick = {
+                        expanded = false
+                        model.selectExit(null)
+                    })
+                    exits.forEach { exit ->
+                        DropdownMenuItem(text = { Text(exit.name) }, onClick = {
+                            expanded = false
+                            model.selectExit(exit.id)
+                        })
+                    }
+                }
+            }
+        }
+        if (status.exitControl == "locked") {
+            current?.let { Text(it.name) }
+            Text(stringResource(R.string.managed), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        when {
+            status.exitBlocked -> Text(stringResource(R.string.blocked), color = MaterialTheme.colorScheme.error)
+            status.exitStatus == "fallback" -> Text(stringResource(R.string.fallback))
+        }
+    }
+}
+
+@Composable
+private fun Target(resource: Resource) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.weight(1f)) {
+            Text(resource.name, fontWeight = FontWeight.Medium)
+            Text(resource.address, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Column(horizontalAlignment = Alignment.End) {
+            val path = when (resource.path) {
+                "direct" -> R.string.direct
+                "relay" -> R.string.relay
+                else -> R.string.unavailable
+            }
+            Text(stringResource(path), style = MaterialTheme.typography.bodyMedium)
+            resource.latency?.let {
+                Text(stringResource(R.string.latency, it), fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun Diagnostics(data: JSONObject, onDismiss: () -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.surface) {
+        Column(Modifier.padding(horizontal = 24.dp).padding(bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(stringResource(R.string.diagnostics), style = MaterialTheme.typography.titleLarge)
+            Detail(R.string.links, data.getString("links"))
+            Detail(R.string.sessions, data.getString("session_count"))
+            Detail(R.string.delivered, data.getString("delivered"))
+            Detail(R.string.denied, data.getString("denied"))
+            Detail(R.string.queue_drops, data.getString("queue_drops"))
+            Detail(R.string.dns, stringResource(if (data.getBoolean("dns_available")) R.string.available else R.string.unavailable))
+            if (!data.isNull("error")) Detail(R.string.last_error, data.getString("error"))
+        }
+    }
+}
+
+@Composable
+fun Home(status: Status, model: MeshViewModel, toggle: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Column {
+        Text(status.network, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+        Text(status.organization + " · " + status.login, color = colors.onSurfaceVariant)
+    }
+    Panel {
+        val connection = when {
+            status.connected -> R.string.connected
+            status.running -> R.string.connecting
+            else -> R.string.disconnected
+        }
+        Text(stringResource(connection), style = MaterialTheme.typography.titleLarge)
+        Detail(R.string.virtual_ip, status.address)
+        Row(
+            Modifier.background(colors.surfaceVariant, corners).padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(Modifier.size(7.dp).background(if (status.online) Color(0xFF10B981) else colors.outline, CircleShape))
+            Text(stringResource(if (status.online) R.string.control_online else R.string.control_offline),
+                style = MaterialTheme.typography.labelMedium)
+        }
+        PrimaryButton(stringResource(if (status.running) R.string.disconnect else R.string.connect),
+            !model.busy && !status.locked, toggle)
+        if (status.locked) Text(stringResource(R.string.managed), color = colors.onSurfaceVariant)
+    }
+    if (status.running && (status.exitControl == "locked" || status.canSelectExit || status.exitBlocked)) {
+        ExitPicker(status, model)
+    }
+    if (status.running) {
+        Panel {
+            Text(stringResource(R.string.resources), fontWeight = FontWeight.SemiBold)
+            if (status.services.isEmpty()) {
+                Text(stringResource(if (status.online) R.string.no_resources else R.string.wait_control),
+                    color = colors.onSurfaceVariant)
+            }
+            status.services.forEachIndexed { index, resource ->
+                if (index > 0) HorizontalDivider()
+                Target(resource)
+            }
+        }
+        OutlinedButton(onClick = model::diagnose, shape = corners, modifier = Modifier.fillMaxWidth(), enabled = !model.busy) {
+            Text(stringResource(R.string.diagnostics))
+        }
+    }
+    model.diagnostics?.let { Diagnostics(it) { model.diagnostics = null } }
+}

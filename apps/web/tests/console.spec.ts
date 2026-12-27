@@ -1,10 +1,11 @@
 import { join } from "node:path";
-import { test, expect } from "./center";
-import type { Progress } from "@/lib/api";
+import { test, expect, chooseOption } from "./center";
+import type { Progress, Telemetry } from "@/lib/api";
 
 const shots = process.env.MESHTERN_VERIFICATION_DIR;
 
 test("dashboard, quick search, satellite capabilities and scoped deployment", async ({ center, page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
   await center.seed();
   const inventory = await center.inventory();
   const regions: Record<string, string> = {
@@ -22,12 +23,34 @@ test("dashboard, quick search, satellite capabilities and scoped deployment", as
   await center.enroll(center.principal, "研发工作站", true);
   await center.enroll(center.principal, "测试终端", true);
   await center.enroll(center.principal, "设计工作站", true);
+  await page.goto(center.url);
+  await expect(page.getByRole("heading", { name: "星云科技" })).toBeVisible();
+  await expect(page.getByText("登录 MeshTern 控制中心")).toBeVisible();
+  const card = await page.locator("main .card").boundingBox();
+  expect(card?.width).toBe(400);
+  expect(card!.x + card!.width / 2).toBeCloseTo(720);
+  expect(card!.y + card!.height / 2).toBeCloseTo(450);
+  await expect(page.locator("main input")).toHaveCount(2);
+  await expect(page.locator("img[alt=MeshTern]")).toHaveCount(1);
+  await expect(page.locator("main .card img[alt=MeshTern]")).toBeVisible();
+  if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "login-light.png") });
   await center.signIn(page);
   await expect(page.locator(".metrics .card").filter({ hasText: "在线设备" })).toContainText("0 / 1");
   await expect(page.locator(".metrics .card").filter({ hasText: "在线卫星" })).toContainText("0 / 5");
   await expect(page.getByText("研发工作站")).toBeVisible();
   await expect(page.locator(".recent")).toContainText("策略版本");
+  const chart = page.getByRole("img", { name: "连接趋势" });
+  await expect(chart.locator("circle")).toHaveCount(2);
+  await expect(page.locator(".metrics .card").filter({ hasText: "P2P 直连率" })).toContainText("0%");
   if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "dashboard-light.png") });
+  for (const range of ["7d", "30d", "24h"]) {
+    const response = page.waitForResponse(res => res.url().endsWith("/telemetry?range=" + range));
+    await page.getByRole("button", { name: range, exact: true }).click();
+    expect((await (await response).json()).range).toBe(range);
+    await expect(chart.locator("circle")).toHaveCount(2);
+  }
+  await chart.hover();
+  await expect(chart.getByRole("tooltip")).toContainText("卫星中转");
   await page.getByRole("article").filter({ hasText: "研发工作站" })
     .getByRole("button", { name: "通过", exact: true }).click();
   await expect(page.getByText("研发工作站")).toHaveCount(0);
@@ -36,13 +59,35 @@ test("dashboard, quick search, satellite capabilities and scoped deployment", as
   await page.keyboard.press("Enter");
   const row = page.getByRole("row").filter({ hasText: "GitLab" });
   await expect(row).toContainText("中转");
+  await expect(page.getByRole("button", { name: /提升/ })).toHaveCount(0);
+  await expect(row).not.toContainText("WSS");
+  await page.getByRole("combobox", { name: "协议" }).click();
+  await expect(page.getByRole("option")).toHaveText(["全部协议", "UDP", "TCP"]);
+  await page.keyboard.press("Escape");
   await row.click();
   const dialog = page.getByRole("dialog");
+  const chartInSheet = dialog.getByRole("img", { name: "延迟与负载" });
+  await expect(chartInSheet).toContainText("暂无遥测数据");
+  const ranges = dialog.getByRole("group", { name: "时间范围" });
+  await expect(ranges.getByRole("button")).toHaveText(["24h", "7d", "30d"]);
+  await expect(ranges.getByRole("button", { pressed: true })).toHaveText("24h");
+  const satellite = inventory.devices.find(item => item.name === "GitLab")!;
+  for (const range of ["7d", "30d", "24h"]) {
+    const response = page.waitForResponse(res => res.url().endsWith(`/telemetry?range=${range}&satellite=${satellite.id}`));
+    await ranges.getByRole("button", { name: range, exact: true }).click();
+    const series: Telemetry = await (await response).json();
+    expect(series.range).toBe(range);
+    expect(Object.keys(series.satellites)).toEqual([satellite.id]);
+    await expect(ranges.getByRole("button", { pressed: true })).toHaveText(range);
+    await expect(chartInSheet).toContainText("暂无遥测数据");
+  }
+  await chartInSheet.hover();
+  await expect(chartInSheet.getByRole("tooltip")).toContainText("负载");
   await dialog.getByRole("tab", { name: "能力与协议" }).click();
   await expect(dialog).toContainText("标记此卫星参与 P2P 直连与 UDP 端点发现");
   const relay = dialog.getByRole("switch", { name: "中转 Relay" });
   await expect(relay).toBeChecked();
-  if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "satellites-light.png") });
+  await expect(dialog.getByRole("checkbox", { name: "WSS" })).toHaveCount(0);
   await relay.click();
   await dialog.getByRole("checkbox", { name: "UDP" }).click();
   await dialog.getByRole("button", { name: "保存更改" }).click();
@@ -56,12 +101,17 @@ test("dashboard, quick search, satellite capabilities and scoped deployment", as
   await page.keyboard.press("Escape");
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "部署卫星" }).click();
+  await expect(dialog.getByRole("checkbox", { name: "WSS" })).toHaveCount(0);
+  await expect(dialog.getByRole("checkbox")).toHaveCount(2);
+  await expect(dialog.getByText(/仅限此网络和节点的一次性卫星入网凭据，有效期为 1 小时/)).toBeVisible();
   await dialog.getByLabel("节点名称").fill("sat-hk-01");
   await dialog.getByLabel("地区").fill("香港");
   await expect(dialog.getByLabel("控制流地址")).toHaveValue(`https://${center.grpc}`);
   await dialog.getByLabel("监听地址").fill("0.0.0.0:32000");
   await dialog.getByLabel("公网广播端点").fill("203.0.113.10:42000");
+  const plan = page.waitForRequest(request => request.url().endsWith("/satellites/deploy-plan"));
   await dialog.getByRole("button", { name: "生成部署命令" }).click();
+  expect((await plan).postDataJSON().create_key).toBe(true);
   await expect(dialog.locator("code").first()).toContainText("services:");
   await expect(dialog.locator("code").first()).not.toContainText("REPLACE_WITH_ENROLLMENT_KEY");
   await expect(dialog.locator("code").last()).toContainText("meshtern enroll");
@@ -84,9 +134,10 @@ test("dashboard, quick search, satellite capabilities and scoped deployment", as
   await expect(page.getByRole("heading", { name: "Satellites" })).toBeVisible();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await page.getByRole("button", { name: "中文" }).click();
+  await page.mouse.move(0, 0);
+  if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "satellites-dark.png") });
   await page.getByRole("navigation").getByText("角色与权限").click();
   await expect(page.getByText("功能权限矩阵")).toBeVisible();
-  if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "rbac-dark.png") });
   await page.reload();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await page.getByRole("button", { name: "登录", exact: true }).waitFor();
@@ -113,7 +164,7 @@ test("role matrix, scoped member reassignment, session invalidation and token pr
   const member = page.getByRole("row").filter({ hasText: "测试员工" });
   await member.getByRole("button", { name: "编辑" }).click();
   const dialog = page.getByRole("dialog");
-  await dialog.getByRole("combobox", { name: "角色" }).selectOption({ label: "卫星观察员" });
+  await chooseOption(dialog, "角色", "卫星观察员");
   await dialog.getByLabel("研发网络").check();
   await dialog.getByRole("group", { name: "所属组" }).getByLabel("设计组").check();
   await dialog.getByRole("button", { name: "保存更改" }).click();

@@ -1,11 +1,11 @@
 use crate::{
     api::{Reply, Tenant, rows},
     auth::{Actor, label},
-    control::Center,
+    control::{Center, telemetry::Target},
     enroll::{self, KeyInput},
     error::{DENIED, MISSING, Result, conflict, invalid},
     network,
-    policy::{Policy, Transport},
+    policy::{Policy, Transport, ensure_router_unused},
     store::{advance, audit, digest, json_column, now},
 };
 use axum::{
@@ -56,6 +56,7 @@ impl Capabilities {
 pub(crate) struct Inventory {
     pub devices: Vec<Value>,
     pub satellites: Vec<Value>,
+    pub targets: Vec<Target>,
 }
 
 fn visible(a: &Actor, id: &str, satellite: bool, groups: &[String]) -> bool {
@@ -91,12 +92,14 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
     let mut result = Inventory {
         devices: vec![],
         satellites: vec![],
+        targets: vec![],
     };
     if !a.can("devices:read") && !a.can("satellites:read") {
         return Ok(result);
     }
     let devices=rows(db,t,"SELECT json_object('id',d.id,'name',d.name,'owner',owner,'version',version,'os',os,'status',status,
         'tags',json(tags),'compliant',compliant,'transports',json(transports),'endpoint',endpoint,
+        'subnet_router',json(iif(d.subnet_router,'true','false')),
         'binding',binding,'session',session,'approver',log.actor,'region',s.region,'note',s.note,'groups',json(u.groups_json))
         FROM device d JOIN account u ON u.tenant=d.tenant AND u.id=d.owner
         LEFT JOIN satellite_meta s ON s.tenant=d.tenant AND s.device=d.id
@@ -117,6 +120,14 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
         members.retain(|m| a.can_network(&m.network));
         if a.network_scoped() && members.is_empty() {
             continue;
+        }
+        if satellite && a.can("satellites:read") || !satellite && a.can("devices:read") {
+            result.targets.push(Target {
+                id: id.to_owned(),
+                satellite,
+                session: d["session"].as_u64().unwrap(),
+                networks: members.iter().map(|m| m.network.clone()).collect(),
+            });
         }
         let last = members
             .iter()
@@ -164,8 +175,9 @@ pub(crate) async fn list(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
 pub(crate) struct Device {
     pub tags: Vec<String>,
     pub satellite: bool,
-    os: String,
-    status: String,
+    pub os: String,
+    pub status: String,
+    pub subnet_router: bool,
     region: String,
     note: String,
     transports: BTreeSet<Transport>,
@@ -174,7 +186,7 @@ pub(crate) struct Device {
 
 pub(crate) fn target(db: &Connection, a: &Actor, id: &str) -> Result<Device> {
     let (device, groups) = db.query_row(
-        "SELECT d.tags,d.os,d.status,d.transports,d.compliant,s.region,s.note,u.groups_json
+        "SELECT d.tags,d.os,d.status,d.transports,d.compliant,s.region,s.note,u.groups_json,d.subnet_router
         FROM device d JOIN account u ON u.tenant=d.tenant AND u.id=d.owner
         LEFT JOIN satellite_meta s ON s.tenant=d.tenant AND s.device=d.id
         WHERE d.tenant=? AND d.id=? AND d.status!='deleted'",
@@ -190,6 +202,7 @@ pub(crate) fn target(db: &Connection, a: &Actor, id: &str) -> Result<Device> {
                     satellite,
                     os: r.get(1)?,
                     status: r.get(2)?,
+                    subnet_router: r.get(8)?,
                     transports: json_column(r, 3)?,
                     compliant: r.get(4)?,
                     region: region.unwrap_or_default(),
@@ -266,6 +279,9 @@ fn apply(
         )?;
     }
     if !matches!(action, Action::Demote) {
+        if initial.gateway && !caps.gateway && !device.subnet_router {
+            ensure_router_unused(db, t, id, None)?;
+        }
         if matches!(action, Action::Promote) && (device.os != "linux" || device.status != "active")
         {
             return Err(invalid("ACTIVE_LINUX_DEVICE_REQUIRED"));
@@ -455,10 +471,15 @@ pub(crate) async fn deploy(
     if let Some(addr) = plan.advertise {
         agent.push_str(&format!(" --advertise {addr}"));
     }
+    let defaults = c.tenant_settings(&a.tenant)?;
+    let transports = plan
+        .transports
+        .unwrap_or_else(|| defaults.default_transports.clone());
     let server = match plan.server_url.as_deref() {
         Some(url) => https_url(url)?,
-        None => c
+        None => defaults
             .public_url
+            .clone()
             .unwrap_or_else(|| reqwest::Url::parse("https://localhost:3001").unwrap()),
     };
     let grpc = match plan
@@ -466,7 +487,7 @@ pub(crate) async fn deploy(
         .as_deref()
         .map(https_url)
         .transpose()?
-        .or(c.public_grpc)
+        .or_else(|| defaults.public_grpc.clone())
     {
         Some(url) => url,
         None => {
@@ -487,7 +508,9 @@ pub(crate) async fn deploy(
         if !plan.create_key {
             return Ok((None, None));
         }
-        let ttl = plan.ttl_secs.unwrap_or(3600);
+        let ttl = plan
+            .ttl_secs
+            .unwrap_or(u64::from(defaults.max_enrollment_key_ttl_secs.min(3600)));
         let at = now();
         if ttl == 0 || ttl > ((i64::MAX - at) / 1000) as u64 {
             return Err(invalid("INVALID_TTL"));
@@ -500,7 +523,7 @@ pub(crate) async fn deploy(
                 owner: a.id.clone(),
                 networks: [plan.network].into(),
                 kind: "one_time".into(),
-                expires,
+                expires: Some(expires),
                 uses: 1,
                 manual: false,
             },
@@ -508,7 +531,7 @@ pub(crate) async fn deploy(
         let settings = Update {
             region: Some(plan.region),
             capabilities: Some(plan.capabilities),
-            transports: plan.transports,
+            transports: Some(transports.clone()),
             ..Default::default()
         };
         let enrollment = EnrollmentPlan {
@@ -543,7 +566,7 @@ pub(crate) async fn deploy(
     build:
       context: .
       dockerfile_inline: |
-        FROM ghcr.io/r1172464137/meshtern:0.0.1-beta.2
+        FROM ghcr.io/r1172464137/meshtern:{version}
         USER root
         RUN apt-get update && apt-get install -y --no-install-recommends iproute2 nftables ca-certificates
     entrypoint: ["/bin/sh", "-ec"]
@@ -576,6 +599,7 @@ pub(crate) async fn deploy(
 volumes:
   state:
 "#,
+        version = env!("CARGO_PKG_VERSION"),
         server = yaml_string(server),
         grpc = yaml_string(grpc),
         tenant = yaml_string(t),
@@ -583,7 +607,7 @@ volumes:
         credential = yaml_string(credential)
     );
     Ok(Json(
-        json!({"compose_yaml":compose,"cli_command":command,"enrollment_key":key,"expires_at":expires,
+        json!({"compose_yaml":compose,"cli_command":command,"enrollment_key":key,"expires_at":expires,"transports":transports,
         "ports":{"http":3000,"https":https_port,"grpc":grpc_port,"discovery_udp":grpc_port,"agent":port}}),
     ))
 }

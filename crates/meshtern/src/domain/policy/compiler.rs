@@ -287,7 +287,10 @@ impl Policy {
             .min();
         let limit = Limit {
             grade: rule.grade,
-            seconds: rule.lease_seconds.unwrap_or(rule.grade.lifetime()),
+            seconds: rule
+                .lease_seconds
+                .unwrap_or(rule.grade.lifetime())
+                .min(self.max_lease_secs),
             grace: rule.grace_seconds,
             end,
         };

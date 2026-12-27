@@ -3,21 +3,21 @@ use super::{
     node::{Node, live_views},
 };
 use crate::{
-    auth::ExitControl,
     lease::{Networks, Time},
-    policy::{Kind, Protocol, Transport},
+    policy::{ExitControl, Kind, Protocol, Transport},
     store::{secret, write_file},
 };
 use anyhow::{Context, Result, ensure};
-use axum::{
-    Json, Router,
-    extract::{DefaultBodyLimit, Request, State},
-    http::StatusCode,
-    middleware::{self, Next},
-    response::Response,
-    routing::post,
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::{Bytes, Incoming},
+    header::CONTENT_TYPE,
+    server::conn::http1,
+    service::service_fn,
 };
-use serde::{Deserialize, Serialize};
+use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap, fs, net::SocketAddr, path::Path, sync::atomic::Ordering, time::Duration,
@@ -25,6 +25,7 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::{
     net::{TcpListener, TcpStream},
+    task::JoinSet,
     time::timeout,
 };
 
@@ -66,26 +67,96 @@ pub async fn call(home: &Path, action: Action) -> Result<Value> {
     Ok(response.json().await?)
 }
 
-pub(super) fn agent(shared: Shared) -> Router {
-    Router::new()
-        .route("/local/v1", post(invoke))
-        .with_state(shared)
+pub(super) type LocalResult = Result<Value, StatusCode>;
+
+pub(super) struct Server {
+    socket: TcpListener,
+    token: String,
 }
 
-pub(super) async fn open(home: &Path, router: Router) -> Result<(TcpListener, Router)> {
+pub(super) async fn open(home: &Path) -> Result<Server> {
     let socket = TcpListener::bind("127.0.0.1:0").await?;
     let connection = Connection {
         port: socket.local_addr()?.port(),
         token: secret(),
     };
     write_file(&home.join("service.json"), serde_json::to_vec(&connection)?)?;
-    let app = router
-        .layer(DefaultBodyLimit::max(4096))
-        .layer(middleware::from_fn_with_state(connection, authorize));
-    Ok((socket, app))
+    Ok(Server {
+        socket,
+        token: connection.token,
+    })
 }
 
-pub(super) type LocalResult = Result<Json<Value>, StatusCode>;
+async fn read_request<T: DeserializeOwned>(
+    request: Request<Incoming>,
+    expected: &str,
+) -> Result<T, StatusCode> {
+    if request.uri().path() != "/local/v1" {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if request.method() != Method::POST {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    let headers = request.headers();
+    let token = crate::infra::bearer(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    if headers.contains_key("origin") || !bool::from(token.as_bytes().ct_eq(expected.as_bytes())) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next());
+    if !content_type.is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json")) {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    let bytes = Limited::new(request.into_body(), 4096)
+        .collect()
+        .await
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?
+        .to_bytes();
+    serde_json::from_slice(&bytes).map_err(|error| match error.classify() {
+        serde_json::error::Category::Data => StatusCode::UNPROCESSABLE_ENTITY,
+        _ => StatusCode::BAD_REQUEST,
+    })
+}
+
+impl Server {
+    pub(super) async fn serve<S, T, F>(self, state: S, invoke: fn(S, T) -> F) -> Result<()>
+    where
+        S: Clone + Send + Sync + 'static,
+        T: DeserializeOwned + Send + 'static,
+        F: Future<Output = LocalResult> + Send + 'static,
+    {
+        let mut clients = JoinSet::new();
+        loop {
+            let (stream, _) = tokio::select! {
+                incoming = self.socket.accept(), if clients.len() < 16 => incoming?,
+                Some(_) = clients.join_next() => continue,
+            };
+            let state = state.clone();
+            let token = self.token.clone();
+            clients.spawn(async move {
+                let service = service_fn(|request| async {
+                    let result = match read_request(request, &token).await {
+                        Ok(action) => invoke(state.clone(), action).await,
+                        Err(status) => Err(status),
+                    };
+                    match result {
+                        Ok(value) => Response::builder()
+                            .header(CONTENT_TYPE, "application/json")
+                            .header(hyper::header::CACHE_CONTROL, "no-store")
+                            .body(Full::new(Bytes::from(value.to_string()))),
+                        Err(status) => Response::builder().status(status).body(Full::default()),
+                    }
+                });
+                let connection = http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(stream), service);
+                let _ = timeout(Duration::from_secs(60), connection).await;
+            });
+        }
+    }
+}
 
 fn exit_control(nets: &Networks) -> ExitControl {
     live_views(nets)
@@ -256,26 +327,7 @@ fn diagnostics(
     (summary, None)
 }
 
-async fn authorize(
-    State(connection): State<Connection>,
-    request: Request,
-    next: Next,
-) -> Result<Response, StatusCode> {
-    let headers = request.headers();
-    let token = crate::api::bearer(headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    if headers.contains_key("origin")
-        || !bool::from(token.as_bytes().ct_eq(connection.token.as_bytes()))
-    {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    Ok(next.run(request).await)
-}
-
-async fn invoke(State(shared): State<Shared>, Json(action): Json<Action>) -> LocalResult {
-    execute(&shared, action).await
-}
-
-pub(super) async fn execute(shared: &Shared, action: Action) -> LocalResult {
+pub(super) async fn execute(shared: Shared, action: Action) -> LocalResult {
     if let Action::Diagnose { resource } = action {
         let (mut response, probe) = {
             let nets = shared.state.read();
@@ -292,13 +344,13 @@ pub(super) async fn execute(shared: &Shared, action: Action) -> LocalResult {
             };
             response["status"] = json!(code);
         }
-        return Ok(Json(response));
+        return Ok(response);
     }
     let nets = shared.state.read();
     let mut node = shared.node.lock();
     let at = Time::sample();
     match action {
-        Action::Status => return Ok(Json(status(&node, &nets, at))),
+        Action::Status => return Ok(status(&node, &nets, at)),
         Action::Connect => node.connected = true,
         Action::Disconnect => node.connected = false,
         Action::Exit { resource } => {
@@ -345,5 +397,5 @@ pub(super) async fn execute(shared: &Shared, action: Action) -> LocalResult {
     }
     node.reconcile(&nets, at)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(status(&node, &nets, at)))
+    Ok(status(&node, &nets, at))
 }

@@ -1,12 +1,15 @@
-use super::{Action, Instance, ipc};
-use crate::{
-    auth::Session,
-    client::{Profile, Remote},
-    store::{digest, directory, now, write_file},
+use super::{
+    Action, Instance,
+    employee::{Choosing, Enrollment, Selection, Session, Sso},
+    ipc,
 };
-use anyhow::{Context, Result, ensure};
-use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
-use serde::{Deserialize, Serialize};
+use crate::{
+    client::{Bootstrap, Captcha, Login, Rejection, Remote},
+    store::{directory, now, write_file},
+};
+use anyhow::{Context, Result};
+use reqwest::StatusCode;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{fs, net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
@@ -31,11 +34,20 @@ enum Request {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Account {
+    FetchCaptcha {
+        #[serde(default)]
+        if_required: bool,
+    },
     SignIn {
         tenant: Option<String>,
         login: String,
         password: String,
         code: Option<String>,
+        captcha_id: Option<String>,
+        captcha_answer: Option<String>,
+    },
+    LoginMfa {
+        code: String,
     },
     StartSso {
         tenant: Option<String>,
@@ -53,196 +65,56 @@ enum Account {
     SignOut,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-struct Network {
-    id: String,
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct Directory {
-    organization: String,
-    networks: Vec<Network>,
-    recovery_epoch: u64,
-    invalidated: Vec<String>,
-}
-
-struct Choosing {
-    session: Session,
-    directory: Directory,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Selection {
-    tenant: String,
-    organization: String,
-    owner: String,
-    login: String,
-    network: Network,
-    auto_connect: bool,
-}
-
-impl Selection {
-    fn folder(&self, config: &Config) -> PathBuf {
-        let key = digest(
-            serde_json::to_vec(&(
-                &config.remote.https,
-                &config.remote.ca,
-                &self.tenant,
-                &self.owner,
-                &self.network.id,
-            ))
-            .expect("profile identifier"),
-        );
-        config.home.join("profiles").join(key)
-    }
-}
-
 struct Desktop {
     config: Config,
-    sso: Option<(String, String)>,
+    sso: Option<Sso>,
+    mfa: Option<String>,
     choosing: Option<Choosing>,
     selected: Option<Selection>,
     agent: Option<Instance>,
 }
 
-impl Instance {
-    fn sign_out_locked(&self) -> bool {
-        let nets = self.shared.state.read();
-        let managed = nets.by_id.values().any(|n| {
-            n.current.as_ref().is_some_and(|v| {
-                let policy = &v.view.restrictions;
-                policy.conflict || policy.force_exit.is_some() || !v.view.enforced.is_empty()
-            })
-        });
-        let unknown = nets.by_id.is_empty() || nets.by_id.values().any(|n| n.current.is_none());
-        managed || (unknown && !self.shared.node.lock().tun.applied.protected.is_empty())
-    }
-}
-
 impl Desktop {
+    async fn captcha(&self, invalid: bool) -> ipc::LocalResult {
+        let image: Captcha = self
+            .config
+            .remote
+            .get("captcha")
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        Ok(json!({"state":"captcha","id":image.id,"svg":image.svg,"invalid":invalid}))
+    }
+
     async fn authenticate(&mut self, session: Session) -> Result<()> {
-        let remote = &self.config.remote;
-        let directory = remote
-            .http()?
-            .get(format!(
-                "{}/api/v1/tenants/{}/me",
-                remote.https, session.actor.tenant
-            ))
-            .bearer_auth(&session.token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        self.choosing = Some(Choosing { session, directory });
+        self.choosing = Some(Choosing::authenticate(&self.config.remote, session).await?);
         self.sso = None;
+        self.mfa = None;
         Ok(())
     }
 
     async fn forget_session(&mut self) {
         self.sso = None;
+        self.mfa = None;
         if let Some(user) = self.choosing.take() {
-            let remote = &self.config.remote;
-            if let Ok(client) = remote.http() {
-                let _ = client
-                    .post(format!("{}/api/v1/logout", remote.https))
-                    .bearer_auth(&user.session.token)
-                    .send()
-                    .await;
-            }
+            user.logout(&self.config.remote).await;
         }
     }
 
     async fn join(&mut self, id: String) -> Result<Option<String>> {
         let signed = self.choosing.as_ref().context("Sign in first")?;
-        let actor = &signed.session.actor;
-        ensure!(signed.session.expires > now(), "Session expired");
-        let network = signed
-            .directory
-            .networks
-            .iter()
-            .find(|n| n.id == id)
-            .context("Network outside account scope")?;
-        let selected = Selection {
-            tenant: actor.tenant.clone(),
-            owner: actor.id.clone(),
-            login: actor.login.clone(),
-            organization: signed.directory.organization.clone(),
-            network: network.clone(),
-            auto_connect: true,
-        };
-        let home = selected.folder(&self.config);
-        let device = home.join("device.json");
-        if device.is_file() {
-            let existing = Profile::load(&home)?.registration;
-            if existing.epoch != signed.directory.recovery_epoch
-                || existing
-                    .device
-                    .as_ref()
-                    .is_some_and(|id| signed.directory.invalidated.contains(id))
-            {
-                fs::rename(
-                    &device,
-                    home.join(format!("retired-{}.json", existing.request)),
-                )?;
-            }
-        }
-        if !device.is_file() {
-            let remote = &self.config.remote;
-            let pending = home.join("registration.token");
-            let key = match pending.is_file() {
-                true => fs::read_to_string(&pending)?.trim().to_owned(),
-                false => {
-                    #[derive(Deserialize)]
-                    struct Issued {
-                        key: String,
-                    }
-                    let issued: Issued = remote
-                        .http()?
-                        .post(format!(
-                            "{}/api/v1/tenants/{}/enrollment-keys",
-                            remote.https, actor.tenant
-                        ))
-                        .bearer_auth(&signed.session.token)
-                        .json(
-                            &json!({"owner":actor.id,"networks":[id],"kind":"employee","uses":1,
-                            "expires":signed.session.expires}),
-                        )
-                        .send()
-                        .await?
-                        .error_for_status()?
-                        .json()
-                        .await?;
-                    directory(&home)?;
-                    write_file(&pending, format!("{}\n", issued.key))?;
-                    issued.key
-                }
-            };
-            let registration = Profile::enroll(
-                &home,
-                remote.clone(),
-                Some(actor.tenant.clone()),
-                self.config.name.clone(),
+        let selected = match signed
+            .join(
+                &self.config.home,
+                &self.config.remote,
+                &self.config.name,
                 self.config.advertise,
-                key,
+                id,
             )
-            .await;
-            if let Err(error) = &registration
-                && let Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN) =
-                    error
-                        .downcast_ref::<reqwest::Error>()
-                        .and_then(reqwest::Error::status)
-            {
-                fs::remove_file(home.join("pending.json"))?;
-                fs::remove_file(&pending)?;
-            }
-            let registration = registration?;
-            if registration.device.is_none() {
-                return Ok(Some(registration.request));
-            }
-            fs::remove_file(pending)?;
-        }
+            .await?
+        {
+            Enrollment::Pending(request) => return Ok(Some(request)),
+            Enrollment::Active(selected) => selected,
+        };
         self.agent = Some(self.start(&selected, true).await?);
         self.selected = Some(selected);
         self.save()?;
@@ -252,9 +124,10 @@ impl Desktop {
 
     async fn start(&self, selected: &Selection, connected: bool) -> Result<Instance> {
         let config = &self.config;
+        let home = selected.prepare(&config.home, &config.remote, None)?;
         super::start(
-            &selected.folder(config),
-            &config.tun,
+            &home,
+            || super::routes::Interface::new(&config.tun),
             config.listen,
             config.advertise,
             connected,
@@ -281,16 +154,16 @@ impl Desktop {
             if !matches!(action, Action::Status) {
                 return Err(StatusCode::CONFLICT);
             }
-            return Ok(Json(
+            return Ok(
                 json!({"state":"choose","organization":user.directory.organization,
                 "login":user.session.actor.login,"networks":user.directory.networks}),
-            ));
+            );
         }
         let Some(selected) = &self.selected else {
             if !matches!(action, Action::Status) {
                 return Err(StatusCode::UNAUTHORIZED);
             }
-            return Ok(Json(json!({"state":"signed_out"})));
+            return Ok(json!({"state":"signed_out"}));
         };
         if self.agent.is_none() && matches!(action, Action::Connect) {
             self.agent = Some(self.start(selected, true).await.map_err(|error| {
@@ -305,7 +178,7 @@ impl Desktop {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let diagnostic = matches!(action, Action::Diagnose { .. });
-        let mut response = ipc::execute(&agent.shared, action).await?;
+        let mut response = ipc::execute(agent.shared.clone(), action).await?;
         if !diagnostic {
             response["state"] = json!("active");
             response["organization"] = json!(selected.organization);
@@ -329,17 +202,63 @@ impl Desktop {
             return Err(StatusCode::CONFLICT);
         }
         match action {
+            Account::FetchCaptcha { if_required } => {
+                if if_required {
+                    let bootstrap: Bootstrap = remote
+                        .get("bootstrap/status")
+                        .await
+                        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                    if !bootstrap.captcha_required {
+                        return Ok(None);
+                    }
+                }
+                return self.captcha(false).await.map(Some);
+            }
             Account::SignIn {
                 tenant,
                 login,
                 password,
                 code,
+                captcha_id,
+                captcha_answer,
             } => {
+                self.sso = None;
+                self.mfa = None;
+                let credentials = json!({
+                    "tenant":tenant,"login":login,"password":password,"code":code,
+                    "captcha_id":captcha_id,"captcha_answer":captcha_answer
+                });
+                let session = match remote.post("login", credentials).await {
+                    Ok(Login::SignedIn(session)) => session,
+                    Ok(Login::Challenge {
+                        mfa_required: true,
+                        mfa_token,
+                    }) => {
+                        self.mfa = Some(mfa_token);
+                        return Ok(Some(json!({"state":"mfa"})));
+                    }
+                    Ok(Login::Challenge { .. }) => return Err(StatusCode::BAD_GATEWAY),
+                    Err(error) => {
+                        match error.downcast_ref::<Rejection>().map(|e| e.code.as_str()) {
+                            Some("CAPTCHA_REQUIRED") => return self.captcha(false).await.map(Some),
+                            Some("INVALID_CAPTCHA") => return self.captcha(true).await.map(Some),
+                            Some("RATE_LIMITED") => return Err(StatusCode::TOO_MANY_REQUESTS),
+                            Some("SSO_REQUIRED") => {
+                                return Ok(Some(json!({"state":"sso_required"})));
+                            }
+                            Some(_) => return Err(StatusCode::UNAUTHORIZED),
+                            None => return Err(StatusCode::BAD_GATEWAY),
+                        }
+                    }
+                };
+                self.authenticate(session)
+                    .await
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            }
+            Account::LoginMfa { code } => {
+                let token = self.mfa.take().ok_or(StatusCode::CONFLICT)?;
                 let session = remote
-                    .post(
-                        "login",
-                        json!({"tenant":tenant,"login":login,"password":password,"code":code}),
-                    )
+                    .post("login/mfa", json!({"mfa_token":token,"code":code}))
                     .await
                     .map_err(|_| StatusCode::UNAUTHORIZED)?;
                 self.authenticate(session)
@@ -347,32 +266,17 @@ impl Desktop {
                     .map_err(|_| StatusCode::BAD_GATEWAY)?;
             }
             Account::StartSso { tenant } => {
-                #[derive(Deserialize)]
-                struct Redirect {
-                    url: String,
-                    tenant: String,
-                }
-                let redirect: Redirect = remote
-                    .post("oidc/start", json!({"tenant":tenant}))
+                self.mfa = None;
+                let (sso, url) = Sso::start(remote, tenant)
                     .await
                     .map_err(|_| StatusCode::BAD_GATEWAY)?;
-                let url =
-                    reqwest::Url::parse(&redirect.url).map_err(|_| StatusCode::BAD_GATEWAY)?;
-                let state = url
-                    .query_pairs()
-                    .find(|(k, _)| k == "state")
-                    .map(|(_, v)| v.into_owned())
-                    .ok_or(StatusCode::BAD_GATEWAY)?;
-                self.sso = Some((redirect.tenant, state));
-                return Ok(Some(json!({"state":"sso","url":redirect.url.as_str()})));
+                self.sso = Some(sso);
+                return Ok(Some(json!({"state":"sso","url":url})));
             }
             Account::FinishSso { code, mfa } => {
-                let (tenant, state) = self.sso.take().ok_or(StatusCode::CONFLICT)?;
-                let session = remote
-                    .post(
-                        "oidc/complete",
-                        json!({"tenant":tenant,"state":state,"code":code,"mfa":mfa}),
-                    )
+                let sso = self.sso.take().ok_or(StatusCode::CONFLICT)?;
+                let session = sso
+                    .complete(remote, code, mfa)
                     .await
                     .map_err(|_| StatusCode::UNAUTHORIZED)?;
                 self.authenticate(session)
@@ -419,16 +323,13 @@ impl Desktop {
     }
 }
 
-async fn invoke(
-    State(service): State<Arc<Mutex<Desktop>>>,
-    Json(request): Json<Request>,
-) -> ipc::LocalResult {
+async fn invoke(service: Arc<Mutex<Desktop>>, request: Request) -> ipc::LocalResult {
     let mut desktop = service.lock().await;
     match request {
         Request::Agent(action) => desktop.command(action).await,
         Request::Account(action) => {
             if let Some(response) = desktop.account(action).await? {
-                return Ok(Json(response));
+                return Ok(response);
             }
             desktop.command(Action::Status).await
         }
@@ -446,6 +347,7 @@ pub async fn serve(
         config,
         choosing: None,
         sso: None,
+        mfa: None,
         selected: None,
         agent: None,
     };
@@ -459,15 +361,12 @@ pub async fn serve(
             desktop.selected = Some(selection);
         }
     }
+    let path = desktop.config.ipc.clone();
     let service = Arc::new(Mutex::new(desktop));
-    let router = Router::new()
-        .route("/local/v1", post(invoke))
-        .with_state(service.clone());
-    let path = service.lock().await.config.ipc.clone();
-    let (socket, router) = ipc::open(&path, router).await?;
+    let server = ipc::open(&path).await?;
     ready()?;
     tokio::select! {
-        r=axum::serve(socket,router).into_future()=>r?,
+        r=server.serve(service.clone(), invoke)=>r?,
         _=stop=>{},
     }
     fs::remove_file(path.join("service.json"))?;

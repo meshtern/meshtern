@@ -1,23 +1,33 @@
 # Backend directory structure
 
-The Cargo workspace builds [crates/meshtern](../../../crates/meshtern). Keep source code under `apps/`, `crates/`, `deploy/`, `docs/`, `proto/`, `tests/` and `tools/`. Run [preflight](../../../tools/preflight.py) from the repository root to check these boundaries.
+The [Cargo workspace](../../../Cargo.toml) contains [crates/meshtern/](../../../crates/meshtern) and [crates/meshtern-android/](../../../crates/meshtern-android). Keep shared behavior in Rust and platform lifecycle code in the consuming app.
 
-## Rust modules
+## Entry points
 
-Paths in the table are relative to [crates/meshtern/src](../../../crates/meshtern/src). [lib.rs](../../../crates/meshtern/src/lib.rs) exposes `api`, `control`, the feature-gated `engine` and the generated `wire` bindings. It re-exports public modules from the private `domain` and `infra` layers so callers keep imports such as `meshtern::policy` and `meshtern::store`. Keep `mapping` and `limits` internal. The binary uses `main.rs` for CLI dispatch and `windows.rs` for the Windows service.
+- [main.rs](../../../crates/meshtern/src/main.rs) dispatches the full `meshtern` CLI, including initialization, serving and recovery. `windows.rs` integrates the Windows service.
+- [agent.rs](../../../crates/meshtern/src/agent.rs) builds `meshtern-agent`. Both binaries dispatch device commands through [edge.rs](../../../crates/meshtern/src/edge.rs). Add a shared enrollment, status or `diagnose` option there.
+- [lib.rs](../../../crates/meshtern/src/lib.rs) re-exports public modules from the private `domain` and `infra` trees. Preserve imports such as `meshtern::policy` and `meshtern::client`. Keep `mapping` and `limits` internal.
+- [build.rs](../../../crates/meshtern/build.rs) generates `wire` from [proto/control.proto](../../../proto/control.proto). Only `center` builds the gRPC server bindings.
 
-| Entry | Files and ownership |
+## Module ownership
+
+Paths are relative to [crates/meshtern/src/](../../../crates/meshtern/src).
+
+| Path | Responsibility |
 | --- | --- |
-| [api/mod.rs](../../../crates/meshtern/src/api/mod.rs) | HTTP listener, console assets, tenant extraction and route registration. `admin.rs`, `devices.rs`, `inventory.rs`, `operations.rs` and `sessions.rs` own their route groups. |
-| [control/mod.rs](../../../crates/meshtern/src/control/mod.rs) | `Center`, the gRPC service and policy cache. `discovery.rs` tracks UDP endpoints, `snapshot.rs` handles signed views and delivery, and `stream.rs` drives subscriptions. |
-| [domain/mod.rs](../../../crates/meshtern/src/domain/mod.rs) | Account and role decisions in `auth.rs`, `oidc.rs` and `rbac.rs`. Enrollment, addressing and leases in `enroll.rs`, `network.rs`, `mapping.rs` and `lease.rs`. Policy operations in `changes.rs` and satellite capabilities and deployment plans in `satellites.rs`. |
-| [domain/policy/mod.rs](../../../crates/meshtern/src/domain/policy/mod.rs) | Tenant policy loading and conflict checks. `rules.rs` defines selectors and rules, `compiler.rs` builds grants and `view.rs` defines device views. |
-| [engine/mod.rs](../../../crates/meshtern/src/engine/mod.rs) | Tunnel runtime. `desktop.rs` and `ipc.rs` serve local clients. `dns.rs`, `flows.rs`, `gateway.rs`, `packet.rs`, `relay.rs`, `routes.rs`, `streams.rs`, `transport.rs` and `windows.rs` handle networking and platform integration. `lab.rs` provides debug-only instrumentation with the `lab` feature. |
-| [engine/node/mod.rs](../../../crates/meshtern/src/engine/node/mod.rs) | Installed views and routes. `links.rs` manages peers and probes. `packets.rs` handles selection, forwarding and delivery. |
-| [infra/mod.rs](../../../crates/meshtern/src/infra/mod.rs) | `client.rs`, `error.rs`, `identity.rs` and `limits.rs` provide client, error, identity and rate-limit facilities. Keep `store.rs` beside [schema.sql](../../../crates/meshtern/src/infra/schema.sql) for SQLite initialization. |
+| [api/mod.rs](../../../crates/meshtern/src/api/mod.rs) | Listener, asset routes, tenant extraction and route registration. `admin.rs`, `devices.rs`, `inventory.rs`, `operations.rs` and `sessions.rs` adapt HTTP requests. `api/settings.rs` handles settings, CA and backup downloads. |
+| [domain/mod.rs](../../../crates/meshtern/src/domain/mod.rs) | `auth.rs`, `oidc.rs` and `rbac.rs` own identity and authorization. `domain/settings.rs` validates and applies runtime settings. `enroll.rs`, `network.rs`, `mapping.rs` and `lease.rs` handle enrollment, addressing and leases. `satellites.rs` owns capabilities and deployment plans. |
+| [domain/policy/](../../../crates/meshtern/src/domain/policy) | `mod.rs` loads policy and checks conflicts, `rules.rs` defines selectors, `compiler.rs` builds grants and `view.rs` holds device views. Without `center`, `policy` resolves directly to `view.rs`. `domain/changes.rs` manages policy changes and progress. |
+| [control/](../../../crates/meshtern/src/control) | `Center`, gRPC and policy cache. `discovery.rs` tracks UDP endpoints, `snapshot.rs` signs views, `stream.rs` handles subscriptions and probes, and `control/telemetry.rs` retains in-memory samples scoped to visible devices and networks. |
+| [infra/](../../../crates/meshtern/src/infra) | `client.rs` and `identity.rs` serve device profiles and credentials. `infra/captcha.rs` generates offline SVG challenges. `limits.rs` controls request budgets, `error.rs` defines faults, and `store.rs` owns SQLite alongside `schema.sql`. |
+| [engine/](../../../crates/meshtern/src/engine) | `engine/employee.rs` shares employee login and network enrollment. `desktop.rs` and `ipc.rs` support local clients. `engine/mobile.rs` exposes the Unix tunnel lifecycle. `node/` installs views, manages links and forwards packets. DNS, flows, gateways, routes, relays and transports stay in their respective modules. |
 
-[build.rs](../../../crates/meshtern/build.rs) compiles [proto/control.proto](../../../proto/control.proto). Build `apps/web/dist/` with `npm run build --prefix apps/web` before enabling `console`. The HTTP module embeds the five assets relative to the crate manifest. The `--web apps/web/dist` option serves the same files from disk.
+## Platform boundaries
+
+[crates/meshtern-android/src/](../../../crates/meshtern-android/src) exports `Bridge` from `bridge.rs` and JNI entry points from `native.rs`. [apps/android/](../../../apps/android) owns the Android `VpnService` and TUN handoff. [apps/openwrt/](../../../apps/openwrt) packages the engine-only binary, procd service and LuCI app. Neither target needs the control center.
+
+[apps/web/](../../../apps/web) builds the five assets served by `api/mod.rs`. Build `apps/web/dist/` before enabling `console`. The `--web apps/web/dist` option loads the same files from disk.
 
 ## Tests and evidence
 
-Run Rust checks through `bash tools/cargo.sh` from the repository root. [Rust integration tests](../../../crates/meshtern/tests) share fixtures in `crates/meshtern/tests/common/`. [System tests](../../../tests/lab) use the network harness in [docs/archive/p0/lab.py](../../../docs/archive/p0/lab.py). The archived PoC is outside the workspace. Its build stages the sources in the P0 cache. Keep its original ZIPs and the [JSONL evidence](../../../docs/archive/evidence) with the [validation records](../../../docs/p1-p4-validation.md#reproduction).
+[Rust integration tests](../../../crates/meshtern/tests) share fixtures in `tests/common/` inside the crate. [System tests](../../../tests/lab) use the [network harness](../../../docs/archive/p0/lab.py). The archived PoC stays outside the workspace. Keep its original ZIPs and [JSONL evidence](../../../docs/archive/evidence) with the [validation records](../../../docs/p1-p4-validation.md#reproduction).

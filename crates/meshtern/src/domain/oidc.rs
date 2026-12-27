@@ -98,6 +98,13 @@ impl Provider {
 }
 
 fn provider(db: &Connection, t: &str) -> Result<Provider> {
+    if !db.query_row(
+        "SELECT oidc_enabled FROM settings WHERE tenant=?",
+        [t],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(DENIED);
+    }
     Ok(db.query_row("SELECT config FROM provider p JOIN tenant t ON p.tenant=t.id WHERE p.tenant=? AND t.status='active'",
         [t],|r|json_column(r,0))?)
 }

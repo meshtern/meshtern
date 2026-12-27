@@ -6,7 +6,7 @@ use crate::{
     error::{DENIED, Result, invalid},
     identity::Proof,
     network::{self, NetworkInput, PoolInput},
-    policy::Transport,
+    policy::{Transport, ensure_router_unused},
     satellites,
     store::{advance, audit, changed, digest, now},
 };
@@ -147,6 +147,7 @@ pub(super) async fn leave(
             return Err(DENIED);
         }
         satellites::target(db, &a, &d)?;
+        ensure_router_unused(db, &t, &d, Some(&n))?;
         network::leave(db, &t, &n, &d)?;
         advance(db, &t)?;
         audit(db, &t, &a.id, "member.left", &format!("{n}/{d}"))
@@ -181,9 +182,10 @@ pub(super) async fn migrate(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Posture {
-    compliant: bool,
-    tags: Vec<String>,
+    compliant: Option<bool>,
+    tags: Option<Vec<String>>,
     transports: Option<BTreeSet<Transport>>,
+    subnet_router: Option<bool>,
 }
 
 pub(super) async fn posture(
@@ -195,8 +197,16 @@ pub(super) async fn posture(
     let progress = changes::track(&c.store, &a, |db| {
         a.require("devices:write")?;
         let target = satellites::target(db, &a, &d)?;
-        let caps = satellites::Capabilities::from_tags(&input.tags);
-        if target.satellite || caps != satellites::Capabilities::default() {
+        if input.subnet_router.is_some() && (target.os != "linux" || target.status != "active") {
+            return Err(invalid("ACTIVE_LINUX_DEVICE_REQUIRED"));
+        }
+        let caps = satellites::Capabilities::from_tags(input.tags.as_ref().unwrap_or(&target.tags));
+        let edits_posture =
+            input.tags.is_some() || input.transports.is_some() || input.compliant.is_some();
+        if !edits_posture && input.subnet_router.is_none() {
+            return Err(invalid("EMPTY_POSTURE"));
+        }
+        if edits_posture && (target.satellite || caps != satellites::Capabilities::default()) {
             a.require("satellites:write")?;
             if !a.can_satellite(&d) {
                 return Err(DENIED);
@@ -206,11 +216,28 @@ pub(super) async fn posture(
                 params![caps.p2p, now(), t, d],
             )?;
         }
+        if !input.subnet_router.unwrap_or(target.subnet_router)
+            && !caps.gateway
+            && (target.subnet_router || target.tags.iter().any(|tag| tag == "gateway"))
+        {
+            ensure_router_unused(db, &t, &d, None)?;
+        }
         changed(db.execute(
-            "UPDATE device SET compliant=?,tags=?,transports=coalesce(?,transports)
+            "UPDATE device SET compliant=coalesce(?,compliant),tags=coalesce(?,tags),
+             transports=coalesce(?,transports),subnet_router=coalesce(?,subnet_router)
              WHERE tenant=? AND id=? AND status='active'",
-            params![input.compliant, serde_json::to_string(&input.tags)?,
-                input.transports.as_ref().map(serde_json::to_string).transpose()?, t, d],
+            params![
+                    input.compliant,
+                    input.tags.as_ref().map(serde_json::to_string).transpose()?,
+                    input
+                        .transports
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
+                    input.subnet_router,
+                    t,
+                    d
+                ],
         )?)?;
         audit(db, &t, &a.id, "device.posture", &d)?;
         advance(db, &t)?;

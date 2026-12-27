@@ -2,10 +2,10 @@ mod compiler;
 mod rules;
 mod view;
 
-pub use rules::{Balance, Grade, Kind, Protocol, Resource, Rule, Schedule, Selector, Service, Via};
+pub use rules::{Resource, Rule, Schedule, Selector, Via};
 pub use view::{
-    DnsMapping, Grant, Inbound, Limit, ObservedEndpoint, Outbound, Peer, RelayPath, Restrictions,
-    Transit, Transport, View,
+    Balance, DnsMapping, ExitControl, Grade, Grant, Inbound, Kind, Limit, ObservedEndpoint,
+    Outbound, Peer, Protocol, RelayPath, Restrictions, Service, Transit, Transport, View,
 };
 
 use crate::{
@@ -14,7 +14,7 @@ use crate::{
     store::json_column,
 };
 use ipnet::IpNet;
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use semver::Version;
 use serde::Serialize;
 use std::{
@@ -28,6 +28,7 @@ struct Member {
     groups: BTreeSet<String>,
     tags: BTreeSet<String>,
     compliant: bool,
+    subnet_router: bool,
     os: String,
     version: Option<Version>,
     expires: Option<i64>,
@@ -160,6 +161,7 @@ impl Compiled {
 
 pub struct Policy {
     pub rev: u64,
+    pub(crate) max_lease_secs: u32,
     pub rules: BTreeMap<String, Rule>,
     pub generations: BTreeMap<String, String>,
     pub resources: BTreeMap<String, Resource>,
@@ -170,14 +172,15 @@ pub struct Policy {
 
 impl Policy {
     pub fn load(db: &Connection, t: &str) -> Result<Self> {
-        let rev = db.query_row(
-            "SELECT rev FROM tenant WHERE id=? AND status='active'",
+        let (rev, max_lease_secs) = db.query_row(
+            "SELECT rev,max_lease_secs FROM tenant t JOIN settings s ON s.tenant=t.id
+             WHERE t.id=? AND t.status='active'",
             [t],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let mut q = db.prepare_cached(
             "SELECT m.device,m.network,m.id,m.address,d.binding,d.data_key,d.endpoint,
-            d.owner,a.groups_json,d.tags,d.compliant,d.os,d.version,a.expires,d.transports FROM member m
+            d.owner,a.groups_json,d.tags,d.compliant,d.os,d.version,a.expires,d.transports,d.subnet_router FROM member m
             JOIN device d ON m.tenant=d.tenant AND m.device=d.id
             JOIN account a ON d.tenant=a.tenant AND d.owner=a.id
             WHERE d.tenant=? AND d.status='active' AND a.active=1 AND a.role!='auditor'",
@@ -210,6 +213,7 @@ impl Policy {
                         os: r.get(11)?,
                         version: r.get::<_, String>(12)?.parse().ok(),
                         expires: r.get(13)?,
+                        subnet_router: r.get(15)?,
                     },
                 ))
             })?
@@ -240,6 +244,7 @@ impl Policy {
             .collect::<rusqlite::Result<_>>()?;
         Ok(Self {
             rev,
+            max_lease_secs,
             reserved,
             rules,
             generations,
@@ -326,9 +331,27 @@ fn check_capability(m: &Member, kind: Kind) -> Result<()> {
         Kind::Device => Ok(()),
         _ if m.os != "linux" => Err(invalid("UNSUPPORTED_EXECUTOR_PLATFORM")),
         Kind::Exit if m.tags.contains("exit") => Ok(()),
-        Kind::Subnet | Kind::Dns if m.tags.contains("gateway") => Ok(()),
+        Kind::Subnet | Kind::Dns if m.subnet_router || m.tags.contains("gateway") => Ok(()),
         _ => Err(invalid("MISSING_EXECUTOR_CAPABILITY")),
     }
+}
+
+pub(crate) fn ensure_router_unused(
+    db: &Connection,
+    t: &str,
+    device: &str,
+    network: Option<&str>,
+) -> Result<()> {
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM resource r, json_each(r.spec,'$.executors') e
+         WHERE r.tenant=?1 AND e.value=?2 AND (?3 IS NULL OR r.network=?3)
+         AND r.spec->>'kind' IN ('subnet','dns'))",
+        params![t, device, network],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(conflict("SUBNET_ROUTER_IN_USE"));
+    }
+    Ok(())
 }
 
 fn valid_domain(s: &str) -> bool {

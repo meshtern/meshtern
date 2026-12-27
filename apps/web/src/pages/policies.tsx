@@ -1,3 +1,7 @@
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Label } from "@/components/ui/label";
+import { Select } from "@/components/ui/select";
 import { useState } from "react";
 import {
   AppWindow, ArrowRight, ChevronDown, ChevronRight, Ellipsis, FileCode2, Filter,
@@ -83,12 +87,12 @@ function Graph({ rows, inspect }: { rows: Row[]; inspect: (row: Row) => void }) 
     </svg>
     <div className="graph-links">
       {rows.map(row => <article key={row.rule.id} className={related(row) ? "" : "dim"}>
-        <button aria-pressed={focus === row.source} onClick={() => toggle(row.source)}>{row.source}</button>
+        <Button variant="outline" className="h-auto min-h-9 whitespace-normal" aria-pressed={focus === row.source} onClick={() => toggle(row.source)}>{row.source}</Button>
         <ArrowRight aria-hidden="true" />
-        <button aria-pressed={focus === row.target.id} onClick={() => toggle(row.target.id)}>{row.target.name}</button>
-        <button className={row.active ? "edge" : "edge inactive"} onClick={() => inspect(row)}>
+        <Button variant="outline" className="h-auto min-h-9 whitespace-normal" aria-pressed={focus === row.target.id} onClick={() => toggle(row.target.id)}>{row.target.name}</Button>
+        <Button variant="secondary" className="edge h-auto min-h-9 whitespace-normal" onClick={() => inspect(row)}>
           {row.rule.id}<small>{row.service}</small>
-        </button>
+        </Button>
       </article>)}
     </div>
   </div>;
@@ -157,41 +161,38 @@ export function Policies() {
     <div className="page-title">
       <h1>{t("policies")}</h1>
       <div className="tabs">
-        <button aria-pressed={!graph} onClick={() => setGraph(false)}>{t("list")}</button>
-        <button aria-pressed={graph} onClick={() => { select(false); setGraph(true); }}>
+        <Button variant="ghost" size="sm" aria-pressed={!graph} onClick={() => setGraph(false)}>{t("list")}</Button>
+        <Button variant="ghost" size="sm" aria-pressed={graph} onClick={() => { select(false); setGraph(true); }}>
           {t("graph")}
-        </button>
+        </Button>
       </div>
-      {writable && <button className="primary push" onClick={() => edit("new")}>
+      {writable && <Button className="ml-auto" onClick={() => edit("new")}>
         <Plus />{t("newPolicy")}
-      </button>}
+      </Button>}
     </div>
     <div className="toolbar">
       <Query value={query} change={search} label={t("findPoliciesGroupsOrResources")} />
-      <button onClick={() => filters(!filter)} aria-expanded={filter} aria-pressed={!!(network || state)}>
-        <Filter />{t("filter")}</button>
-      {writable && <button onClick={() => select(!batch)} aria-pressed={batch}>
-        <Layers3 />{batch ? t("done") : t("bulkActions")}</button>}
+      <Button variant="outline" onClick={() => filters(!filter)} aria-expanded={filter} aria-pressed={!!(network || state)}>
+        <Filter />{t("filter")}</Button>
+      {writable && <Button variant="outline" onClick={() => select(!batch)} aria-pressed={batch}>
+        <Layers3 />{batch ? t("done") : t("bulkActions")}</Button>}
     </div>
     {filter && <div className="filter-bar">
-      <select aria-label={t("policyNetwork")} value={network} onChange={event => setNetwork(event.target.value)}>
-        <option value="">{t("allNetworks")}</option>
-        {data.networks.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-      </select>
-      <select aria-label={t("status")} value={state} onChange={event => setState(event.target.value)}>
-        <option value="">{t("allStatuses")}</option>
-        <option value="active">{t("active")}</option>
-        <option value="outside">{t("outsideSchedule")}</option>
-        <option value="paused">{t("disabled")}</option>
-      </select>
-      <button className="link" onClick={() => { setNetwork(""); setState(""); search(""); }}>{t("reset")}</button>
+      <Select className="w-auto" aria-label={t("policyNetwork")} options={data.networks}
+        value={network} clearLabel={t("allNetworks")} onValueChange={setNetwork} />
+      <Select className="w-auto" aria-label={t("status")} value={state} onValueChange={setState}
+        clearLabel={t("allStatuses")} options={[
+          { id: "active", name: t("active") }, { id: "outside", name: t("outsideSchedule") },
+          { id: "paused", name: t("disabled") },
+        ]} />
+      <Button variant="link" size="sm" onClick={() => { setNetwork(""); setState(""); search(""); }}>{t("reset")}</Button>
     </div>}
     {batch && <div className="filter-bar">
-      <label className="check"><input type="checkbox" disabled={!editable.length}
+      <Label className="check"><Checkbox disabled={!editable.length}
         checked={!!selected.length && selected.length === editable.length}
-        onChange={event => check(event.target.checked ? editable.map(row => row.rule.id) : [])} />
+        onCheckedChange={on => check(on ? editable.map(row => row.rule.id) : [])} />
         {t("selectAll")} · {selected.length}
-      </label>
+      </Label>
       <Action disabled={!selected.some(row => row.rule.disabled)}
         run={() => change(selected.filter(row => row.rule.disabled), "resume")}><Play />{t("enable")}</Action>
       <Action disabled={!selected.some(row => !row.rule.disabled)}
@@ -202,9 +203,9 @@ export function Policies() {
       : t("noPoliciesYet")}>
       {!data.resources.length && (data.networks.length
         ? can("resources:read") && can("resources:write")
-        : can("networks:read") && can("networks:write", true)) && <button onClick={() => show(data.networks.length ? "resources" : "networks")}>
+        : can("networks:read") && can("networks:write", true)) && <Button variant="outline" onClick={() => show(data.networks.length ? "resources" : "networks")}>
         {data.networks.length ? t("addAResource") : t("createANetwork")}
-      </button>}
+      </Button>}
     </Empty>}
     {graph && rows.length > 0 && <Graph rows={rows} inspect={row => {
       expand(row.rule.id);
@@ -213,15 +214,15 @@ export function Policies() {
     {!graph && <div className="policies">
       {rows.map(row => {
         const { rule, source, target, service, allowed } = row;
-        const seconds = rule.lease_seconds ?? lifetimes[rule.grade];
+        const seconds = Math.min(rule.lease_seconds ?? lifetimes[rule.grade], data.settings.max_lease_secs);
         const opened = rule.id === expandedId && !batch;
         const networkName = data.networks.find(item => item.id === rule.network)?.name;
         return <article className={opened ? "policy expanded" : "policy"} key={rule.id}>
           <header>
-            {batch && <input type="checkbox" checked={checked.includes(rule.id)} disabled={!allowed} aria-label={rule.id}
-              onChange={event => check(event.target.checked
+            {batch && <Checkbox checked={checked.includes(rule.id)} disabled={!allowed} aria-label={rule.id}
+              onCheckedChange={on => check(on
                 ? [...checked, rule.id] : checked.filter(id => id !== rule.id))} />}
-            <button className="summary" aria-expanded={opened}
+            <Button variant="ghost" className="summary h-auto min-h-9 min-w-0 flex-1 justify-start gap-2 px-1 py-2 text-left whitespace-normal" aria-expanded={opened}
               onClick={() => {
                 if (batch && !allowed) return;
                 if (batch) {
@@ -241,14 +242,14 @@ export function Policies() {
               </span>}
               <span title={service} className="service">{service}</span>
               {!row.active && <span className="muted">{active(row)}</span>}
-            </button>
+            </Button>
             {opened && allowed && <div className="policy-actions">
-              <Action className="link" run={() => change([row], rule.disabled ? "resume" : "pause", true)}>
+              <Action variant="link" size="sm" run={() => change([row], rule.disabled ? "resume" : "pause", true)}>
                 {t("previewImpact")}</Action>
-              <button className="link" onClick={() => edit(rule)}>{t("editPolicy")}</button>
+              <Button variant="link" size="sm" onClick={() => edit(rule)}>{t("editPolicy")}</Button>
             </div>}
-            {!batch && <button className="icon more" aria-label={t("moreActions") + rule.id}
-              onClick={() => open(rule.id)}><Ellipsis /></button>}
+            {!batch && <Button variant="ghost" size="icon" className="more" aria-label={t("moreActions") + rule.id}
+              onClick={() => open(rule.id)}><Ellipsis /></Button>}
           </header>
           {opened && <div className="policy-body">
             <AccessPath source={source} target={target.name} />
@@ -269,16 +270,16 @@ export function Policies() {
       <p>{current.source} → {current.target.name} · {current.service}</p>
       <p>{active(current)}</p>
       <div className="records">
-        <button className="quiet" onClick={() => { edit(current.rule); open(undefined); }}>
-          {current.allowed ? t("editPolicy") : t("viewDetails")}</button>
+        <Button variant="ghost" onClick={() => { edit(current.rule); open(undefined); }}>
+          {current.allowed ? t("editPolicy") : t("viewDetails")}</Button>
         {current.allowed && <>
-          <Action className="quiet" run={() => change([current], current.rule.disabled ? "resume" : "pause", true)}>
+          <Action variant="ghost" run={() => change([current], current.rule.disabled ? "resume" : "pause", true)}>
             {t("previewImpact")}</Action>
-          <Action className="quiet" run={() => change([current], current.rule.disabled ? "resume" : "pause")}>
+          <Action variant="ghost" run={() => change([current], current.rule.disabled ? "resume" : "pause")}>
             {current.rule.disabled ? <Play /> : <Pause />}
             {current.rule.disabled ? t("enablePolicy") : t("disablePolicy")}</Action>
         </>}
-        {current.removable && <Action className="quiet delete" run={() => change([current], "delete")}>
+        {current.removable && <Action variant="ghost" className="text-danger hover:text-danger" run={() => change([current], "delete")}>
           <Trash2 />{t("deletePolicy")}</Action>}
       </div>
     </Modal>}
