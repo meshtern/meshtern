@@ -11,11 +11,15 @@ export function AuditLog() {
   const { data, request } = useBoard();
   const t = useText();
   const [log, setLog] = useState<Audit[]>([]);
+  const [more, setMore] = useState(false);
   const [query, search] = useState("");
   const [error, setError] = useState("");
   useEffect(() => {
     const controller = new AbortController();
-    request<Audit[]>("/audit", { signal: controller.signal }).then(setLog).catch(failure => {
+    request<Audit[]>("/audit", { signal: controller.signal }).then(page => {
+      setLog(page);
+      setMore(page.length === 200);
+    }).catch(failure => {
       if (!controller.signal.aborted) setError(errorText(t, failure));
     });
     return () => controller.abort();
@@ -26,14 +30,19 @@ export function AuditLog() {
   return <>
     <div className="page-title">
       <h1>{t("审计", "Audit")}</h1>
-      <Action className="push" run={async () => { setLog(await request<Audit[]>("/audit")); setError(""); }}>
+      <Action className="push" run={async () => {
+        const page = await request<Audit[]>("/audit");
+        setLog(page);
+        setMore(page.length === 200);
+        setError("");
+      }}>
         <RefreshCw />{t("刷新", "Refresh")}</Action>
     </div>
-    <Query label={t("在最近 200 条记录中查找操作人、动作或对象", "Search the last 200 events by actor, action or object")}
+    <Query label={t("在已加载记录中查找操作人、动作或对象", "Search loaded events by actor, action or object")}
       value={query} change={search} />
     <Alert message={error} />
     <div className="records">
-      {matches.map((entry, index) => <article key={index}>
+      {matches.map(entry => <article key={entry.id}>
         <time className="grow">{dateTime(entry.at_ms)}</time>
         <span className="grow">{accounts.get(entry.actor) ?? entry.actor}</span>
         <strong className="grow">{entry.action}</strong>
@@ -41,6 +50,11 @@ export function AuditLog() {
       </article>)}
       {!matches.length && !error && <Empty title={t("暂无匹配记录", "No matching audit events")} />}
     </div>
+    {more && <Action run={async () => {
+      const page = await request<Audit[]>(`/audit?before=${log[log.length - 1].id}`);
+      setLog([...log, ...page]);
+      setMore(page.length === 200);
+    }}>{t("加载更早记录", "Load older events")}</Action>}
   </>;
 }
 

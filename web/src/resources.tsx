@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Globe2, Laptop, Plus, Router, Server, Trash2 } from "lucide-react";
 import type { Resource } from "./api";
 import {
-  Action, ActionForm, Empty, list, Modal, OrderedDevices, Query, useBoard, useText, value, type Text,
+  Action, ActionForm, Checks, Empty, list, Modal, OrderedDevices, Query, useBoard, useText, value, type Text,
 } from "./ui";
 
 function kinds(t: Text) {
@@ -19,11 +19,12 @@ function ResourceEditor({ item, close }: { item?: Resource; close: () => void })
   const [network, setNetwork] = useState(item?.network ?? data.networks[0].id);
   const [kind, setKind] = useState(item?.kind ?? "device");
   const [executors, setExecutors] = useState(item?.executors ?? []);
+  const subnets = data.resources.filter(r => r.kind === "subnet" && r.network === network && r.id !== id);
   const gateway = kind === "subnet" || kind === "dns";
   const tag = kind === "exit" ? "exit" : "gateway";
   const candidates = data.devices.filter(device => device.status === "active" &&
     device.memberships.some(member => member.network === network) &&
-    (kind === "device" || device.tags.includes(tag)));
+    (kind === "device" || (device.os === "linux" && device.tags.includes(tag))));
   async function save(form: FormData) {
     const resource: Resource = {
       id, kind, network,
@@ -33,6 +34,7 @@ function ResourceEditor({ item, close }: { item?: Resource; close: () => void })
       names: list(form, "names").map(name => name.toLowerCase()),
       alias_host: value(form, "alias_host") || null,
       dns_priority: Number(form.get("priority")),
+      dns_subnets: form.getAll("dns_subnets").map(String),
       balance: kind === "subnet" ? value(form, "mode") as Resource["balance"] : "primary",
       mandatory: form.has("mandatory"),
     };
@@ -61,7 +63,7 @@ function ResourceEditor({ item, close }: { item?: Resource; close: () => void })
         </select>
       </label> : <OrderedDevices members={candidates} selected={executors} select={setExecutors}
         title={kind === "exit" ? t("添加出口设备", "Add an exit") : t("添加网关", "Add a gateway")}
-        placeholder={t(`选择带有 ${tag} 标签的设备`, `Choose a device tagged ${tag}`)} />}
+        placeholder={t(`选择带有 ${tag} 标签的 Linux 设备`, `Choose a Linux device tagged ${tag}`)} />}
       {gateway && <>
         <small>{t("网关解密隧道流量后转发给目标，列表顺序决定主备优先级。", "Gateways decrypt traffic for the destination. Their order sets failover priority.")}</small>
         <label>{kind === "dns" ? t("解析器地址", "Resolver address") : t("实际网段", "LAN prefix")}
@@ -86,6 +88,12 @@ function ResourceEditor({ item, close }: { item?: Resource; close: () => void })
       {kind === "dns" && <label>{t("优先级（小值优先）", "Priority (lowest first)")}
         <input type="number" name="priority" min="0" max="65535" defaultValue={item?.dns_priority ?? 0} />
       </label>}
+      {kind === "dns" && subnets.length > 0 && <>
+        <Checks name="dns_subnets" title={t("解析结果对应的子网", "Subnets for DNS answers")}
+          selected={item?.dns_subnets} options={subnets.map(r => ({ id: r.id, name: `${r.name} · ${r.mapped}` }))} />
+        <small>{t("独立 DNS 网关需选择对应子网。留空只解析同一网关发布的子网。",
+          "Select the subnets served by a separate DNS gateway. Leave blank for subnets on this gateway only.")}</small>
+      </>}
       {kind === "subnet" && <label>{t("别名对应的内网地址", "LAN address for aliases")}
         <input name="alias_host" defaultValue={item?.alias_host ?? ""} placeholder="192.168.1.10" />
       </label>}

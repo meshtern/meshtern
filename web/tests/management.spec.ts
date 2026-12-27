@@ -64,7 +64,44 @@ test("T34 a tenant can restrict support to one network and end a live session", 
   }
 });
 
-test("ED-02 suspended tenants still occupy a Community slot", async ({ center, page }) => {
+test("access check shows each matching rule and its expiry", async ({ center, page }) => {
+  await center.seed();
+  const expires = Date.now() + 3600000;
+  await center.change([{ action: "put_rule", rule: {
+    id: "临时访问", network: center.network, resource: "site-1", subjects: { any_groups: ["研发组"] },
+    services: [{ protocol: "tcp", port: 443 }], expires,
+  } }]);
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("设备").click();
+  await page.getByRole("article").filter({ hasText: "笔记本" }).getByText("详情").click();
+  const modal = page.getByRole("dialog");
+  await modal.getByText("核对访问权限").click();
+  await modal.getByLabel("目标资源").selectOption({ label: "GitLab" });
+  await modal.getByRole("button", { name: "查询" }).click();
+  const time = await page.evaluate(ms => new Date(ms).toLocaleString(), expires);
+  await expect(modal.getByRole("status")).toContainText("临时访问 · 到期时间 " + time);
+  await expect(modal.getByRole("status")).toContainText("代码托管 · 无到期时间");
+});
+
+test("T49 a device can be restricted to WSS without changing its tags", async ({ center, page }) => {
+  await center.seed();
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("设备").click();
+  await page.getByRole("article").filter({ hasText: "笔记本" }).getByText("详情").click();
+  const modal = page.getByRole("dialog");
+  await modal.getByText("隧道协议、标签与合规状态").click();
+  await modal.getByRole("checkbox", { name: "UDP" }).uncheck();
+  await modal.getByRole("checkbox", { name: "TCP" }).uncheck();
+  await expect(modal.getByRole("checkbox", { name: "WSS" })).toBeChecked();
+  await modal.getByRole("button", { name: "更新设备" }).click();
+  const laptop = async () => (await center.inventory()).devices.find(d => d.name === "笔记本");
+  await expect.poll(laptop).toMatchObject({ transports: ["wss"], tags: [] });
+  const device = await laptop();
+  await center.scoped("PUT", `/devices/${device!.id}/posture`, { compliant: true, tags: ["office"] });
+  expect(await laptop()).toMatchObject({ transports: ["wss"], tags: ["office"] });
+});
+
+test("ED-02 only explicit deletion frees a Community slot", async ({ center, page }) => {
   await platform(page, center.url, center.operator);
   for (const name of ["北方", "南方", "西部"]) {
     await page.getByRole("button", { name: "新建组织" }).click();
@@ -86,6 +123,84 @@ test("ED-02 suspended tenants still occupy a Community slot", async ({ center, p
   });
   expect(fourth.status()).toBe(409);
   expect((await fourth.json()).code).toBe("TENANT_LIMIT");
+  const suspended = page.getByRole("article").filter({ hasText: "已暂停" });
+  const name = await suspended.locator("strong").innerText();
+  await suspended.getByRole("button", { name: "管理" }).click();
+  await page.getByRole("button", { name: "删除组织" }).click();
+  const confirm = page.getByRole("button", { name: "确认删除" });
+  await page.getByLabel("输入组织名称").fill("错误名称");
+  await expect(confirm).toBeDisabled();
+  await page.getByLabel("输入组织名称").fill(name);
+  await confirm.click();
+  await expect(page.locator("main")).toContainText("2 / 3");
+  await page.getByRole("button", { name: "新建组织" }).click();
+  await page.getByLabel("组织名称").fill(name);
+  await page.getByLabel("管理员账号").fill("admin");
+  await page.getByLabel("初始密码").fill(center.password);
+  await page.getByRole("button", { name: "创建", exact: true }).click();
+  await expect(page.locator("main")).toContainText("3 / 3");
+  await expect(page.getByRole("article").filter({ hasText: name })).toContainText("正常");
+});
+
+test("leaving the console discards the consumed OIDC callback", async ({ center, page }) => {
+  await center.seed();
+  await page.goto(center.url);
+  await page.evaluate(tenant => {
+    sessionStorage.setItem("oidc.state", "attempt");
+    sessionStorage.setItem("oidc.tenant", tenant);
+  }, center.tenant);
+  await page.goto(center.url + "/oidc/callback?state=attempt&code=one-time");
+  await expect(page.getByRole("heading", { name: "完成登录" })).toBeVisible();
+  await expect(page).toHaveURL(center.url + "/");
+  await page.getByRole("button", { name: "返回登录" }).click();
+  await page.getByLabel("账号", { exact: true }).fill("林晨");
+  await page.getByLabel("密码", { exact: true }).fill(center.password);
+  await page.getByRole("button", { name: "登录", exact: true }).click();
+  await page.getByRole("button", { name: "林晨", exact: true }).click();
+  await page.getByRole("button", { name: "退出账号" }).click();
+  await expect(page.getByRole("heading", { name: "登录组织" })).toBeVisible();
+  await expect(page.getByLabel("组织 ID")).toHaveValue("");
+});
+
+test("T46 only Linux devices can serve an independent DNS gateway", async ({ center, page }) => {
+  await center.seed();
+  const [resolver, beijing, shanghai] = (await center.inventory()).devices;
+  for (const device of [resolver, beijing, shanghai]) {
+    await center.scoped("PUT", `/devices/${device.id}/posture`, { compliant: true, tags: ["gateway"] });
+  }
+  const sites = [beijing, shanghai].map((device, i) => ({
+    action: "put_resource", resource: {
+      id: "lan-" + i, name: i ? "上海子网" : "北京子网", network: center.network, kind: "subnet",
+      executors: [device.id], backend: "192.168.1.0/24",
+    },
+  }));
+  if (resolver.os !== "linux") {
+    await expect(center.change(sites)).rejects.toThrow("UNSUPPORTED_EXECUTOR_PLATFORM");
+  }
+  if (resolver.os === "linux") await center.change(sites);
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("资源", { exact: true }).click();
+  await page.getByRole("button", { name: "新建资源" }).click();
+  const modal = page.getByRole("dialog");
+  await modal.getByLabel("资源名称").fill("北京 DNS");
+  await modal.getByLabel("类型").selectOption("dns");
+  if (resolver.os !== "linux") {
+    await expect(modal.getByLabel("添加网关").locator("option[value]:not([value=''])")).toHaveCount(0);
+    await expect(modal.getByLabel("添加网关")).toContainText("Linux");
+    return;
+  }
+  await modal.getByLabel("添加网关").selectOption(resolver.id);
+  await modal.getByLabel("解析器地址").fill("192.168.1.53/32");
+  await modal.getByLabel("分流域").fill("bj.corp.example");
+  await modal.getByLabel("北京子网").check();
+  await modal.getByLabel("上海子网").check();
+  await modal.getByRole("button", { name: "预览影响" }).click();
+  await expect(modal.getByRole("alert")).toContainText("实际地址重叠");
+  await modal.getByLabel("上海子网").uncheck();
+  await modal.getByRole("button", { name: "预览影响" }).click();
+  await modal.getByRole("button", { name: "确认提交" }).click();
+  await expect.poll(async () => (await center.inventory()).resources.find(r => r.name === "北京 DNS"))
+    .toMatchObject({ executors: [resolver.id], dns_subnets: ["lan-0"] });
 });
 
 test("a stale policy preview requires fresh consent before submission", async ({ center, page }) => {

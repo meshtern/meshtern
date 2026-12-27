@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { KeyRound, Plus, UserRound, UsersRound } from "lucide-react";
-import type { Account, Group } from "./api";
+import type { Account, Group, Progress } from "./api";
 import { CopyValue } from "./auth";
 import {
   Action, ActionForm, Checks, dateTime, Empty, list, localDate, Modal, number,
@@ -17,15 +17,20 @@ function roles(t: Text) {
 
 function AccountEditor({ account, close }: { account?: Account; close: () => void }) {
   const t = useText();
-  const { data, request, refresh } = useBoard();
+  const { data, request, refresh, track } = useBoard();
   const [role, setRole] = useState<Account["role"]>("member");
   const [sso, useSso] = useState(false);
   const groups = data.groups.map(group => ({ id: group.name, name: group.name }));
   async function save(form: FormData) {
     const membership = form.getAll("groups");
     if (account) {
-      await request(`/accounts/${account.id}`, { method: "PUT",
+      const result = await request<Progress>(`/accounts/${account.id}`, { method: "PUT",
         body: { groups: membership, active: form.has("active"), expires: time(form, "expires") } });
+      if (result.required_executors) {
+        close();
+        track(result);
+        return;
+      }
     }
     if (!account) {
       await request("/accounts", { body: {
@@ -105,19 +110,24 @@ export function People() {
 }
 
 function GroupEditor({ group, close }: { group?: Group; close: () => void }) {
-  const { data, request, refresh } = useBoard();
+  const { data, request, refresh, track } = useBoard();
   const t = useText();
   const p = group?.policy;
   const admin = data.actor.role === "admin";
   const [force, setForce] = useState(p?.force_exit ?? "");
   async function save(form: FormData) {
     const name = value(form, "name");
-    await request(`/groups/${encodeURIComponent(name)}`, { method: "PUT", body: {
+    const result = await request<Progress>(`/groups/${encodeURIComponent(name)}`, { method: "PUT", body: {
       approval: value(form, "approval"), networks: form.getAll("networks"),
       max_devices: number(form, "max"), group_limit: number(form, "limit"),
       require_sso: form.has("sso"), require_mfa: form.has("mfa"), systems: list(form, "systems"),
       exit: value(form, "exit"), force_exit: force || null, allow_fallback: form.has("fallback"),
     } });
+    if (result.required_executors) {
+      close();
+      track(result);
+      return;
+    }
     await refresh();
     close();
   }
@@ -183,8 +193,7 @@ function IssueKey({ close }: { close: () => void }) {
   const [kind, setKind] = useState("one_time");
   const [key, setKey] = useState("");
   const [expiration] = useState(() => localDate(Date.now() + 3600000));
-  const owners = data.accounts.filter(user => user.active && user.role !== "auditor" &&
-    (data.actor.role === "admin" || data.actor.id !== user.id));
+  const owners = data.accounts.filter(user => user.active && user.can_enroll);
   async function create(form: FormData) {
     const response = await request<{ key: string }>("/enrollment-keys", { body: {
       owner: value(form, "owner"), networks: form.getAll("networks"), kind, expires: time(form, "expires"),

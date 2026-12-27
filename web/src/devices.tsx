@@ -19,7 +19,12 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
   };
   const account = (id: string | null) => data.accounts.find(user => user.id === id)?.login ?? id ?? "—";
   async function update(route: string, body: unknown, method: "PUT" | "DELETE" = "PUT") {
-    await request(route, { method, body });
+    const result = await request<Progress>(route, { method, body });
+    if (result.required_executors) {
+      close();
+      track(result);
+      return;
+    }
     await refresh();
     choose("");
   }
@@ -56,9 +61,19 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
         </ActionForm>
       </details>}
       <details>
-        <summary>{t("标签与合规状态", "Tags and compliance")}</summary>
+        <summary>{t("隧道协议、标签与合规状态", "Tunnel protocols, tags and compliance")}</summary>
         <ActionForm label={t("更新设备", "Update device")} run={form => update(`/devices/${device.id}/posture`,
-          { tags: list(form, "tags"), compliant: form.has("compliant") })}>
+          { tags: list(form, "tags"), compliant: form.has("compliant"), transports: form.getAll("transport") })}>
+          <fieldset>
+            <legend>{t("允许的隧道协议", "Allowed tunnel protocols")}</legend>
+            <div className="row">
+              {(["udp", "tcp", "wss"] as const).map(protocol => <label key={protocol} className="check">
+                <input type="checkbox" name="transport" value={protocol} defaultChecked={device.transports.includes(protocol)} />
+                {protocol.toUpperCase()}
+              </label>)}
+            </div>
+            <small>{t("全部取消后，该设备将无法建立数据隧道。", "Clear all to block data tunnels on this device.")}</small>
+          </fieldset>
           <label>{t("设备标签", "Device tags")}<input name="tags" defaultValue={device.tags.join(", ")} placeholder="gateway, relay, exit" /></label>
           <label className="check"><input type="checkbox" name="compliant" defaultChecked={!!device.compliant} />
             {t("合规设备", "Compliant device")}</label>
@@ -88,7 +103,12 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
           <label>{t("端口或类型", "Port or type")}<input type="number" name="port" min={0} max={65535} defaultValue={443} required /></label>
         </div>
       </ActionForm>
-      {result && <p role="status">{result.allowed ? t("已授权", "Allowed") : t("未授权", "Denied")} {Object.keys(result.sources).join(", ")}</p>}
+      {result && <div role="status">
+        {result.allowed ? t("已授权", "Allowed") : t("未授权", "Denied")}
+        {Object.entries(result.sources).map(([rule, expires]) => <div key={rule}>
+          {rule} · {expires === null ? t("无到期时间", "No expiry") : t("到期时间", "Expires") + " " + dateTime(expires)}
+        </div>)}
+      </div>}
     </details>}
     {admin && <div className="row">
       {device.status !== "revoked" && <>
@@ -173,7 +193,7 @@ export function Devices() {
 }
 
 function NetworkPanel({ network, close }: { network?: Network; close: () => void }) {
-  const { data, refresh, request } = useBoard();
+  const { data, refresh, request, track } = useBoard();
   const t = useText();
   const [previous, changePool] = useState("");
   const old = network?.pools.find(pool => pool.cidr === previous);
@@ -211,11 +231,12 @@ function NetworkPanel({ network, close }: { network?: Network; close: () => void
     {admin && network && <details>
       <summary>{t("批准地址迁移", "Approve address transfer")}</summary>
       <ActionForm run={async form => {
-        await request(`/networks/${network.id}/migrate`, {
+        const result = await request<Progress>(`/networks/${network.id}/migrate`, {
           body: { address: value(form, "address"), previous: value(form, "old"), replacement: value(form, "new") },
         });
-        await refresh();
         close();
+        if (result.required_executors) return track(result);
+        await refresh();
       }} label={t("迁移地址", "Transfer address")}>
         <label>{t("原设备 ID", "Previous device ID")}<input name="old" required /></label>
         <label>{t("保留的地址", "Reserved address")}<input name="address" required /></label>

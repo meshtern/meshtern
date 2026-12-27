@@ -28,6 +28,7 @@ export interface Device {
   status: string;
   tags: string[];
   compliant: number;
+  transports: ("udp" | "tcp" | "wss")[];
   binding: number;
   approver: string | null;
   online: boolean;
@@ -42,6 +43,7 @@ export interface Network {
 }
 
 export interface Account {
+  can_enroll: boolean;
   id: string;
   login: string;
   groups: string[];
@@ -78,6 +80,7 @@ export interface Resource {
   backend: string | null;
   alias_host: string | null;
   dns_priority: number;
+  dns_subnets: string[];
   names: string[];
   balance: "primary" | "client_target" | "connection";
   mandatory: boolean;
@@ -145,6 +148,7 @@ export interface Inventory {
 }
 
 export interface Audit {
+  id: number;
   actor: string;
   at_ms: number;
   action: string;
@@ -182,6 +186,8 @@ export interface Progress {
   state: "applied" | "pending" | "partial";
   targets: {
     device_id: string; network_id: string; view_seq: number | null;
+    state: "applied" | "pending" | "offline" | "failed";
+    last_applied_seq: number; lease_not_after: number | null;
     applied_at: number | null; reason: string | null;
   }[];
 }
@@ -229,6 +235,8 @@ export function client(auth?: Session) {
         ? await response.json() : { code: "INVALID_INPUT" };
       throw new Failure(response.status, body.code);
     }
+    const operation = response.headers.get("x-operation-id");
+    if (operation) return request<T>(`/operations/${encodeURIComponent(operation)}`);
     return response.status === 204 ? undefined as T : response.json();
   };
 }

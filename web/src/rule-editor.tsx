@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
+import { version } from "../package.json";
 import { Failure, lifetimes, type Rule, type Service } from "./api";
 import {
   ActionForm, Checks, Empty, list, localDate, Modal, number, OrderedDevices, time, useBoard, useText, value,
@@ -142,7 +143,7 @@ export function RuleEditor({ existing, close, readOnly }: {
             <label>{t("操作系统", "Operating systems")}
               <input name="systems" defaultValue={match?.systems.join(", ")} placeholder="windows, linux" /></label>
             <label>{t("最低客户端版本", "Minimum version")}
-              <input name="minimum" defaultValue={match?.minimum_version ?? ""} placeholder="0.2.0" /></label>
+              <input name="minimum" defaultValue={match?.minimum_version ?? ""} placeholder={version} /></label>
             <label className="check"><input type="checkbox" name="compliant" defaultChecked={match?.compliant} />
               {t("只允许合规设备", "Compliant devices only")}</label>
           </div>

@@ -1,24 +1,28 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowLeft, Building2, Copy, Globe2, KeyRound, LogOut, Plus } from "lucide-react";
 import { client, type Platform, type Session, type Actor, type Request } from "./api";
 import { Action, ActionForm, Alert, Brand, Modal, useText, value } from "./ui";
-
-const query = new URLSearchParams(location.search);
-const state = query.get("state");
-const code = query.get("code");
-const callback = location.pathname === "/oidc/callback";
-const tenant = sessionStorage.getItem("oidc.tenant");
-const expectedState = sessionStorage.getItem("oidc.state");
-if (callback) {
-  history.replaceState({}, "", "/");
-  sessionStorage.removeItem("oidc.tenant");
-  sessionStorage.removeItem("oidc.state");
-}
 
 export function SignIn({ enter, language, message }: {
   enter: (auth: Session) => Promise<void>; language: () => void; message: string;
 }) {
   const t = useText();
+  const [{ callback, code, state, tenant, expectedState }] = useState(() => {
+    const query = new URLSearchParams(location.search);
+    return {
+      callback: location.pathname === "/oidc/callback",
+      state: query.get("state"),
+      code: query.get("code"),
+      tenant: sessionStorage.getItem("oidc.tenant"),
+      expectedState: sessionStorage.getItem("oidc.state"),
+    };
+  });
+  useEffect(() => {
+    if (!callback) return;
+    history.replaceState({}, "", "/");
+    sessionStorage.removeItem("oidc.tenant");
+    sessionStorage.removeItem("oidc.state");
+  }, [callback]);
   const [mode, setMode] = useState<"platform" | "login" | "code" | "oidc" | "sso">(() => {
     if (!callback || message || !code || !state) return "login";
     if (!expectedState) return "code";
@@ -107,7 +111,11 @@ export function PlatformAdmin({ data, request, delegate, refresh, signOut, langu
   const [panel, setPanel] = useState("");
   const [created, setCreated] = useState("");
   const [nonce, setNonce] = useState("");
-  const close = () => setPanel("");
+  const [confirmation, setConfirmation] = useState<string>();
+  const close = () => {
+    setPanel("");
+    setConfirmation(undefined);
+  };
   const current = data.tenants.find(item => item.id === panel);
   const full = data.tenants.length >= data.limit;
   async function create(form: FormData) {
@@ -151,7 +159,22 @@ export function PlatformAdmin({ data, request, delegate, refresh, signOut, langu
             type="password" minLength={12} required /></label>
         </ActionForm>
       </Modal>}
-      {current && <Modal title={current.name} close={close}>
+      {current && confirmation !== undefined && <Modal title={t("删除组织", "Delete organization")} close={close}>
+        <ActionForm label={t("确认删除", "Delete permanently")} danger cancel={close}
+          disabled={confirmation !== current.name} run={async () => {
+            await request(`/tenants/${current.id}`, { method: "DELETE", body: { name: confirmation } });
+            if (created === current.id) setCreated("");
+            close();
+            await refresh();
+          }}>
+          <p>{t("此操作不可撤销。将删除账号、设备和网络配置，保留审计记录并释放名额。",
+            "This permanently deletes accounts, devices and network settings. Audit records remain and the slot becomes available.")}</p>
+          <label>{t(`输入组织名称「${current.name}」确认`, `Type “${current.name}” to confirm`)}
+            <input required autoComplete="off" value={confirmation} onChange={event => setConfirmation(event.target.value)} />
+          </label>
+        </ActionForm>
+      </Modal>}
+      {current && confirmation === undefined && <Modal title={current.name} close={close}>
         <CopyValue text={current.id} />
         {current.status === "active" && <ActionForm label={t("进入代维", "Enter support session")}
           run={form => delegate(current.id, value(form, "grant"))}>
@@ -172,6 +195,8 @@ export function PlatformAdmin({ data, request, delegate, refresh, signOut, langu
             <input type="checkbox" required />{t("暂停将中断当前登录和设备会话", "Suspending ends user and device sessions")}
           </label>}
         </ActionForm>
+        <hr />
+        <button className="danger" onClick={() => setConfirmation("")}>{t("删除组织", "Delete organization")}</button>
       </Modal>}
     </main>
   </>;

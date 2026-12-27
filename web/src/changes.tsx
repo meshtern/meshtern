@@ -83,6 +83,10 @@ export function Operation({ initial, close }: { initial: Progress; close: () => 
   const [error, setError] = useState("");
   const t = useText();
   const done = result.state === "applied";
+  const labels = {
+    applied: t("已执行", "Applied"), pending: t("待确认", "Pending"),
+    offline: t("失联", "Offline"), failed: t("失败", "Failed"),
+  };
   useEffect(() => {
     if (done) return;
     const controller = new AbortController();
@@ -114,7 +118,15 @@ export function Operation({ initial, close }: { initial: Progress; close: () => 
           {data.devices.find(device => device.id === item.device_id)?.name ?? item.device_id}
           <small>{data.networks.find(network => network.id === item.network_id)?.name}</small>
         </div>
-        <span>{item.applied_at ? dateTime(item.applied_at) : item.reason ?? t("待确认", "Pending")}</span>
+        <div>
+          <strong>{labels[item.state]}</strong>
+          {item.reason && <small>{item.reason}</small>}
+          <small>{t("上次确认版本", "Last confirmed view")} {item.last_applied_seq || "—"}</small>
+          {item.applied_at && <small>{dateTime(item.applied_at)}</small>}
+          {!item.applied_at && item.lease_not_after && <small>
+            {t("原授权最晚到期", "Prior access expires by")} {dateTime(item.lease_not_after)}
+          </small>}
+        </div>
       </article>)}
       {!targets.length && <Empty title={result.targets.length
         ? t("未找到匹配的设备", "No matching devices")
