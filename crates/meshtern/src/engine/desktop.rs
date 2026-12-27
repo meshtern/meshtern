@@ -1,12 +1,15 @@
-use super::{Action, Instance, ipc};
-use crate::{
-    auth::Session,
-    client::{Profile, Remote},
-    store::{digest, directory, now, write_file},
+use super::{
+    Action, Instance,
+    employee::{Choosing, Enrollment, Selection, Session},
+    ipc,
 };
-use anyhow::{Context, Result, ensure};
+use crate::{
+    client::Remote,
+    store::{directory, now, write_file},
+};
+use anyhow::{Context, Result};
 use reqwest::StatusCode;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{fs, net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
@@ -53,51 +56,6 @@ enum Account {
     SignOut,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-struct Network {
-    id: String,
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct Directory {
-    organization: String,
-    networks: Vec<Network>,
-    recovery_epoch: u64,
-    invalidated: Vec<String>,
-}
-
-struct Choosing {
-    session: Session,
-    directory: Directory,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Selection {
-    tenant: String,
-    organization: String,
-    owner: String,
-    login: String,
-    network: Network,
-    auto_connect: bool,
-}
-
-impl Selection {
-    fn folder(&self, config: &Config) -> PathBuf {
-        let key = digest(
-            serde_json::to_vec(&(
-                &config.remote.https,
-                &config.remote.ca,
-                &self.tenant,
-                &self.owner,
-                &self.network.id,
-            ))
-            .expect("profile identifier"),
-        );
-        config.home.join("profiles").join(key)
-    }
-}
-
 struct Desktop {
     config: Config,
     sso: Option<(String, String)>,
@@ -106,36 +64,9 @@ struct Desktop {
     agent: Option<Instance>,
 }
 
-impl Instance {
-    fn sign_out_locked(&self) -> bool {
-        let nets = self.shared.state.read();
-        let managed = nets.by_id.values().any(|n| {
-            n.current.as_ref().is_some_and(|v| {
-                let policy = &v.view.restrictions;
-                policy.conflict || policy.force_exit.is_some() || !v.view.enforced.is_empty()
-            })
-        });
-        let unknown = nets.by_id.is_empty() || nets.by_id.values().any(|n| n.current.is_none());
-        managed || (unknown && !self.shared.node.lock().tun.applied.protected.is_empty())
-    }
-}
-
 impl Desktop {
     async fn authenticate(&mut self, session: Session) -> Result<()> {
-        let remote = &self.config.remote;
-        let directory = remote
-            .http()?
-            .get(format!(
-                "{}/api/v1/tenants/{}/me",
-                remote.https, session.actor.tenant
-            ))
-            .bearer_auth(&session.token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        self.choosing = Some(Choosing { session, directory });
+        self.choosing = Some(Choosing::authenticate(&self.config.remote, session).await?);
         self.sso = None;
         Ok(())
     }
@@ -143,106 +74,25 @@ impl Desktop {
     async fn forget_session(&mut self) {
         self.sso = None;
         if let Some(user) = self.choosing.take() {
-            let remote = &self.config.remote;
-            if let Ok(client) = remote.http() {
-                let _ = client
-                    .post(format!("{}/api/v1/logout", remote.https))
-                    .bearer_auth(&user.session.token)
-                    .send()
-                    .await;
-            }
+            user.logout(&self.config.remote).await;
         }
     }
 
     async fn join(&mut self, id: String) -> Result<Option<String>> {
         let signed = self.choosing.as_ref().context("Sign in first")?;
-        let actor = &signed.session.actor;
-        ensure!(signed.session.expires > now(), "Session expired");
-        let network = signed
-            .directory
-            .networks
-            .iter()
-            .find(|n| n.id == id)
-            .context("Network outside account scope")?;
-        let selected = Selection {
-            tenant: actor.tenant.clone(),
-            owner: actor.id.clone(),
-            login: actor.login.clone(),
-            organization: signed.directory.organization.clone(),
-            network: network.clone(),
-            auto_connect: true,
-        };
-        let home = selected.folder(&self.config);
-        let device = home.join("device.json");
-        if device.is_file() {
-            let existing = Profile::load(&home)?.registration;
-            if existing.epoch != signed.directory.recovery_epoch
-                || existing
-                    .device
-                    .as_ref()
-                    .is_some_and(|id| signed.directory.invalidated.contains(id))
-            {
-                fs::rename(
-                    &device,
-                    home.join(format!("retired-{}.json", existing.request)),
-                )?;
-            }
-        }
-        if !device.is_file() {
-            let remote = &self.config.remote;
-            let pending = home.join("registration.token");
-            let key = match pending.is_file() {
-                true => fs::read_to_string(&pending)?.trim().to_owned(),
-                false => {
-                    #[derive(Deserialize)]
-                    struct Issued {
-                        key: String,
-                    }
-                    let issued: Issued = remote
-                        .http()?
-                        .post(format!(
-                            "{}/api/v1/tenants/{}/enrollment-keys",
-                            remote.https, actor.tenant
-                        ))
-                        .bearer_auth(&signed.session.token)
-                        .json(
-                            &json!({"owner":actor.id,"networks":[id],"kind":"employee","uses":1,
-                            "expires":signed.session.expires}),
-                        )
-                        .send()
-                        .await?
-                        .error_for_status()?
-                        .json()
-                        .await?;
-                    directory(&home)?;
-                    write_file(&pending, format!("{}\n", issued.key))?;
-                    issued.key
-                }
-            };
-            let registration = Profile::enroll(
-                &home,
-                remote.clone(),
-                Some(actor.tenant.clone()),
-                self.config.name.clone(),
+        let selected = match signed
+            .join(
+                &self.config.home,
+                &self.config.remote,
+                &self.config.name,
                 self.config.advertise,
-                key,
+                id,
             )
-            .await;
-            if let Err(error) = &registration
-                && let Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN) =
-                    error
-                        .downcast_ref::<reqwest::Error>()
-                        .and_then(reqwest::Error::status)
-            {
-                fs::remove_file(home.join("pending.json"))?;
-                fs::remove_file(&pending)?;
-            }
-            let registration = registration?;
-            if registration.device.is_none() {
-                return Ok(Some(registration.request));
-            }
-            fs::remove_file(pending)?;
-        }
+            .await?
+        {
+            Enrollment::Pending(request) => return Ok(Some(request)),
+            Enrollment::Active(selected) => selected,
+        };
         self.agent = Some(self.start(&selected, true).await?);
         self.selected = Some(selected);
         self.save()?;
@@ -253,8 +103,8 @@ impl Desktop {
     async fn start(&self, selected: &Selection, connected: bool) -> Result<Instance> {
         let config = &self.config;
         super::start(
-            &selected.folder(config),
-            &config.tun,
+            &selected.folder(&config.home, &config.remote),
+            || super::routes::Interface::new(&config.tun),
             config.listen,
             config.advertise,
             connected,

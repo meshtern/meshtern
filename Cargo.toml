@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/meshtern"]
+members = ["crates/meshtern", "crates/meshtern-android"]
 exclude = ["docs/archive/p0"]
 
 [profile.dev]

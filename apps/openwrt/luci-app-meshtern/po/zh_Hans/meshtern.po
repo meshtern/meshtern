@@ -1,0 +1,199 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: MeshTern 0.0.1-beta.3\n"
+"PO-Revision-Date: 2026-12-27 00:00+0000\n"
+"Last-Translator: MeshTern\n"
+"Language-Team: MeshTern\n"
+"Language: zh_Hans\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "Active links"
+msgstr "活跃链路"
+
+msgid "Address"
+msgstr "地址"
+
+msgid "Advertised endpoint"
+msgstr "通告地址"
+
+msgid "Agent unavailable"
+msgstr "无法连接代理服务"
+
+msgid "Authorized resources"
+msgstr "已授权资源"
+
+msgid "Automatic"
+msgstr "自动"
+
+msgid "Available"
+msgstr "可用"
+
+msgid "Awaiting approval. Retry with the same key after approval."
+msgstr "正在等待审批。请在审批通过后使用同一密钥重试。"
+
+msgid "CA PEM path"
+msgstr "CA 证书路径（PEM）"
+
+msgid "Certificate imported. Save and apply before enrollment."
+msgstr "已导入证书。请先保存并应用，再申请入网。"
+
+msgid "Check the saved settings"
+msgstr "请检查已保存的设置"
+
+msgid "Choose a LAN zone"
+msgstr "请选择局域网区域"
+
+msgid "Choose a PEM certificate up to 16 KiB"
+msgstr "请选择不超过 16 KiB 的 PEM 证书"
+
+msgid "Choose a PEM file under /etc/meshtern or /etc/ssl/certs"
+msgstr "请选择 /etc/meshtern 或 /etc/ssl/certs 下的 PEM 文件"
+
+msgid "Close"
+msgstr "关闭"
+
+msgid "Connect"
+msgstr "连接"
+
+msgid "Connected"
+msgstr "已连接"
+
+msgid "Control plane"
+msgstr "控制面"
+
+msgid "Delivered packets"
+msgstr "已送达的数据包"
+
+msgid "Denied packets"
+msgstr "已拒绝的数据包"
+
+msgid "Device enrolled"
+msgstr "设备已入网"
+
+msgid "Diagnostics"
+msgstr "诊断"
+
+msgid "Direct"
+msgstr "直连"
+
+msgid "Disconnect"
+msgstr "断开"
+
+msgid "Disconnected"
+msgstr "已断开"
+
+msgid "Enable MeshTern"
+msgstr "启用 MeshTern"
+
+msgid "Enroll"
+msgstr "申请入网"
+
+msgid "Enrollment failed. Check the saved settings and key."
+msgstr "入网失败，请检查已保存的设置和密钥。"
+
+msgid "Enrollment key"
+msgstr "入网密钥"
+
+msgid "Enrollment required"
+msgstr "等待入网"
+
+msgid "Enter an HTTPS origin with an optional port"
+msgstr "请输入 HTTPS 地址，可附带端口"
+
+msgid "Import CA"
+msgstr "导入 CA 证书"
+
+msgid "Invalid enrollment key"
+msgstr "入网密钥格式错误"
+
+msgid "LAN firewall zone"
+msgstr "局域网防火墙区域"
+
+msgid "LAN subnet router"
+msgstr "局域网子网路由"
+
+msgid "Last error"
+msgstr "最近错误"
+
+msgid "Latency"
+msgstr "延迟"
+
+msgid "Listen address"
+msgstr "监听地址"
+
+msgid "Manage MeshTern"
+msgstr "管理 MeshTern"
+
+msgid "MeshTern"
+msgstr "MeshTern"
+
+msgid "No authorized resources"
+msgstr "暂无已授权资源"
+
+msgid "Offline"
+msgstr "离线"
+
+msgid "Online"
+msgstr "在线"
+
+msgid "Path"
+msgstr "路径"
+
+msgid "Queue drops"
+msgstr "队列丢包"
+
+msgid "Relay"
+msgstr "中继"
+
+msgid "Resource"
+msgstr "资源"
+
+msgid "Running"
+msgstr "运行中"
+
+msgid "Save and apply the connection settings first. The key is used once and is never saved in UCI."
+msgstr "请先保存并应用连接设置。入网密钥仅用于本次请求，不会写入 UCI。"
+
+msgid "Server URL"
+msgstr "服务器地址"
+
+msgid "Service"
+msgstr "服务"
+
+msgid "Sessions"
+msgstr "会话数"
+
+msgid "Settings"
+msgstr "设置"
+
+msgid "Split DNS"
+msgstr "分流 DNS"
+
+msgid "Status"
+msgstr "状态"
+
+msgid "Stopped"
+msgstr "已停止"
+
+msgid "TUN interface"
+msgstr "TUN 接口"
+
+msgid "The router rejected the certificate"
+msgstr "路由器拒绝了该证书"
+
+msgid "Tunnel"
+msgstr "隧道"
+
+msgid "Unavailable"
+msgstr "不可用"
+
+msgid "Use up to 15 letters, numbers or hyphens"
+msgstr "仅限字母、数字或连字符，最长 15 位"
+
+msgid "Virtual IP"
+msgstr "虚拟 IP"
+
+msgid "gRPC URL"
+msgstr "gRPC 地址"

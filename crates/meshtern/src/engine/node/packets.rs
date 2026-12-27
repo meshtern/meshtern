@@ -328,7 +328,13 @@ impl Node {
         }
         #[cfg(all(feature = "lab", debug_assertions))]
         self.local.observer.inbound.inspect(&packet.bytes);
-        let sent = self.tun.dev.try_send(&packet.bytes).ok()?;
+        let sent = self
+            .tun
+            .dev
+            .borrow()
+            .as_ref()?
+            .try_send(&packet.bytes)
+            .ok()?;
         if sent != packet.bytes.len() {
             self.stats.queue_drops += 1;
             return None;

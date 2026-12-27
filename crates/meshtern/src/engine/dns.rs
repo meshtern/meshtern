@@ -1,6 +1,7 @@
 use super::{
-    Shared,
+    Packet, Shared,
     node::{Node, live_views},
+    routes::Interface,
     transport::Business,
 };
 use crate::{
@@ -18,7 +19,7 @@ use hickory_proto::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -29,6 +30,89 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
+
+const VPN_SERVER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53));
+
+fn protected_resolver(tun: &Interface) -> Option<IpAddr> {
+    // Send protected public queries through the normal, grant-checked packet path.
+    tun.vpn_network
+        .as_ref()
+        .and_then(|network| {
+            network
+                .dns
+                .iter()
+                .find(|ip| tun.applied.protected.iter().any(|net| net.contains(*ip)))
+        })
+        .copied()
+}
+
+pub(super) fn vpn_server(tun: &Interface) -> IpAddr {
+    protected_resolver(tun).unwrap_or(VPN_SERVER)
+}
+
+fn public_name(nets: &Networks, name: &str) -> bool {
+    name.contains('.')
+        && !name.ends_with(".mesh")
+        && !live_views(nets).any(|live| {
+            live.view
+                .outgoing
+                .iter()
+                .any(|item| zone(name, &item.names).is_some())
+        })
+}
+
+fn vpn_payload(packet: &Packet) -> &[u8] {
+    let start = if packet.flow.src.is_ipv4() { 28 } else { 48 };
+    &packet.bytes[start..]
+}
+
+pub(super) fn is_vpn_query(shared: &Shared, packet: &Packet) -> bool {
+    if packet.flow.protocol != Protocol::Udp || packet.flow.port != 53 {
+        return false;
+    }
+    let resolver = protected_resolver(&shared.node.lock().tun);
+    if packet.flow.dst != resolver.unwrap_or(VPN_SERVER) {
+        return false;
+    }
+    resolver.is_none()
+        || query(vpn_payload(packet))
+            .is_none_or(|(_, q)| !public_name(&shared.state.read(), &question(&q)))
+}
+
+pub(super) async fn vpn_reply(shared: Shared, packet: Packet) -> Option<()> {
+    let payload = resolve(&shared, vpn_payload(&packet)).await.ok()?;
+    let reply = match (packet.flow.dst, packet.flow.src) {
+        (IpAddr::V4(server), IpAddr::V4(client)) => {
+            etherparse::PacketBuilder::ipv4(server.octets(), client.octets(), 64)
+        }
+        (IpAddr::V6(server), IpAddr::V6(client)) => {
+            etherparse::PacketBuilder::ipv6(server.octets(), client.octets(), 64)
+        }
+        _ => unreachable!(),
+    }
+    .udp(53, packet.flow.sport);
+    let mut bytes = Vec::with_capacity(reply.size(payload.len()));
+    reply.write(&mut bytes, &payload).ok()?;
+    let node = shared.node.lock();
+    node.tun.dev.borrow().as_ref()?.try_send(&bytes).ok()?;
+    Some(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn protected_resolver_uses_grant_checked_routing_only_in_its_range() {
+    let dns = "10.2.3.4".parse().unwrap();
+    let mut tun = Interface::vpn_service(super::routes::PhysicalNetwork {
+        subnets: vec![],
+        dns: vec![dns],
+    });
+    tun.applied
+        .protected
+        .insert("203.0.113.0/24".parse().unwrap());
+    assert_eq!(vpn_server(&tun), VPN_SERVER);
+    tun.applied.protected.insert("0.0.0.0/0".parse().unwrap());
+    assert_eq!(vpn_server(&tun), dns);
+}
 
 pub struct Server {
     udp: Arc<UdpSocket>,
@@ -202,6 +286,7 @@ struct Resolver {
 struct Plan {
     local: BTreeSet<IpAddr>,
     servers: Vec<Resolver>,
+    use_system: bool,
 }
 
 fn plan(shared: &Shared, name: &str) -> Plan {
@@ -213,6 +298,11 @@ fn plan(shared: &Shared, name: &str) -> Plan {
     }
     let at = Time::sample();
     let mut specific = 0;
+    plan.use_system = node.tun.vpn_network.as_ref().is_some_and(|network| {
+        (node.tun.applied.protected.is_empty() || !network.dns.is_empty())
+            && protected_resolver(&node.tun).is_none()
+            && public_name(&state, name)
+    });
     for live in live_views(&state) {
         for service in &live.view.outgoing {
             let g = &service.grant;
@@ -329,6 +419,14 @@ async fn resolve(shared: &Shared, raw: &[u8]) -> Result<Vec<u8>> {
         return reply(id, &q, ResponseCode::NoError, plan.local);
     }
     if plan.servers.is_empty() {
+        if plan.use_system {
+            let lookup = tokio::net::lookup_host((q.name().to_ascii(), 0));
+            return match timeout(Duration::from_secs(4), lookup).await {
+                Ok(Ok(addrs)) => reply(id, &q, ResponseCode::NoError, addrs.map(|addr| addr.ip())),
+                Ok(Err(_)) => reply(id, &q, ResponseCode::NXDomain, []),
+                Err(_) => reply(id, &q, ResponseCode::ServFail, []),
+            };
+        }
         return reply(id, &q, ResponseCode::NXDomain, []);
     }
     for server in plan.servers {
@@ -553,7 +651,10 @@ pub async fn forwarder(shared: Shared, mut upstream: mpsc::Receiver<Forward>) ->
 }
 
 impl Server {
-    pub async fn bind() -> Result<Self> {
+    pub async fn bind(vpn_service: bool) -> Result<Option<Self>> {
+        if vpn_service {
+            return Ok(None);
+        }
         let address = std::env::var("MESHTERN_DNS")
             .unwrap_or_else(|_| "127.77.0.53:53".into())
             .parse::<SocketAddr>()?;
@@ -563,7 +664,7 @@ impl Server {
         );
         let udp = Arc::new(UdpSocket::bind(address).await?);
         let tcp = TcpListener::bind(address).await?;
-        Ok(Self { udp, tcp })
+        Ok(Some(Self { udp, tcp }))
     }
 
     pub async fn serve(self, shared: Shared) -> Result<()> {

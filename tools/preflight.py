@@ -27,6 +27,8 @@ STRUCTURE = (
     "apps/desktop/nsh.json",
     "apps/desktop/src/app/App.tsx",
     "apps/desktop/src/i18n/index.ts",
+    "apps/openwrt/README.md",
+    "apps/android/README.md",
     "crates/meshtern/src/api/mod.rs",
     "crates/meshtern/src/control/mod.rs",
     "crates/meshtern/src/domain/mod.rs",
@@ -232,7 +234,8 @@ def main():
         for error in errors:
             print(f"  {error}")
 
-    readmes = [root / name for name in ("README.md", "README.zh-CN.md", "apps/web/README.md", "apps/desktop/README.md")]
+    readmes = [root / "README.md", root / "README.zh-CN.md"]
+    readmes.extend(root / name for name in STRUCTURE if name.endswith("/README.md"))
     docs = [path for path in (root / "docs").rglob("*") if "__pycache__" not in path.parts and path.is_file()]
     specs = (root / ".trellis/spec").rglob("*.md")
     documents = sorted(
