@@ -163,23 +163,30 @@ function SupportGrants() {
   </>;
 }
 
-function SettingsForm({ children, run }: { children: ReactNode; run: (form: FormData) => Promise<void> }) {
+function SettingsForm({ title, description, children, run }: {
+  title: string; description: string; children: ReactNode; run: (form: FormData) => Promise<void>;
+}) {
   const { can } = useBoard();
   const t = useText();
   const [saved, setSaved] = useState(false);
   const writable = can("settings:write", true);
-  return <Card className="p-6" onChange={() => setSaved(false)}>
+  return <Card className="settings-card overflow-hidden p-0 max-sm:p-0" onChange={() => setSaved(false)}>
+    <header className="space-y-1 border-b px-4 py-5 sm:px-6">
+      <h2>{title}</h2>
+      <p className="text-sm text-secondary-foreground">{description}</p>
+    </header>
     <ActionForm disabled={!writable} label={writable ? t("saveChanges") : t("readOnly")}
+      status={<span role="status" className="mr-auto flex items-center gap-2 text-sm text-secondary-foreground">
+        {saved && <><Check />{t("settingsSaved")}</>}
+      </span>}
       run={async form => {
         setSaved(false);
         await run(form);
         setSaved(true);
       }}>
-      <fieldset disabled={!writable} className="grid min-w-0 gap-5">
+      <fieldset disabled={!writable} className="settings-fields">
         {children}
       </fieldset>
-      {saved && <span role="status" className="flex items-center gap-2 text-sm text-brand">
-        <Check />{t("settingsSaved")}</span>}
     </ActionForm>
   </Card>;
 }
@@ -187,7 +194,7 @@ function SettingsForm({ children, run }: { children: ReactNode; run: (form: Form
 function CaptchaPolicy({ config }: { config: Settings }) {
   const t = useText();
   const [mode, setMode] = useState<string>(config.captcha_mode);
-  return <div className="split">
+  return <>
     <Label>{t("captchaPolicy")}
       <Select name="captcha_mode" value={mode} onValueChange={setMode}
         options={[
@@ -198,7 +205,7 @@ function CaptchaPolicy({ config }: { config: Settings }) {
     {mode === "on_failure" && <Label>{t("captchaThreshold")}
       <Input type="number" name="captcha_threshold" min={1} max={20} required defaultValue={config.captcha_threshold} />
     </Label>}
-  </div>;
+  </>;
 }
 
 function Maintenance({ version }: { version: string }) {
@@ -206,9 +213,9 @@ function Maintenance({ version }: { version: string }) {
   const t = useText();
   const admin = can("settings:admin", true);
   return <>
-    <Card className="space-y-5">
+    <Card className="space-y-4 sm:p-6">
       <div className="flex flex-wrap items-center gap-x-8 gap-y-2">
-        <span className="text-secondary-foreground">{t("systemVersion")} <strong className="ml-2 text-foreground">MeshTern {version}</strong></span>
+        <span className="text-secondary-foreground">{t("systemVersion")} <strong translate="no" className="ml-2 text-foreground">MeshTern {version}</strong></span>
         <span className="text-secondary-foreground">{t("revision")}<strong className="ml-2 text-foreground">{data.policy_rev}</strong></span>
       </div>
       <CopyValue text={data.actor.tenant} />
@@ -245,7 +252,9 @@ export function OrganizationSettings() {
   }, [request, t]);
 
   const heading = <div className="page-title"><h1>{t("settings")}</h1></div>;
-  if (!config) return <>{heading}{error ? <Alert message={error} /> : <p role="status">{t("connecting")}</p>}</>;
+  if (!config) return <div className="mx-auto max-w-3xl">
+    {heading}{error ? <Alert message={error} /> : <p role="status">{t("connecting")}</p>}
+  </div>;
   const save = async (changes: Partial<Settings>) => {
     const body = Object.fromEntries(Object.entries(changes).filter(([key, value]) =>
       value !== config[key as keyof Settings]));
@@ -253,7 +262,7 @@ export function OrganizationSettings() {
     setConfig(next);
     await refresh();
   };
-  const general = <SettingsForm run={form => save({
+  const general = <SettingsForm title={t("organizationInfo")} description={t("publicAddressHint")} run={form => save({
     organization: value(form, "organization"),
     public_url: value(form, "public_url") || null,
     public_grpc: value(form, "public_grpc") || null,
@@ -275,7 +284,7 @@ export function OrganizationSettings() {
     </Label>
   </SettingsForm>;
 
-  const security = <SettingsForm run={form => save({
+  const security = <SettingsForm title={t("signInPolicy")} description={t("signInPolicyHint")} run={form => save({
     captcha_mode: value(form, "captcha_mode") as Settings["captcha_mode"],
     captcha_threshold: form.has("captcha_threshold") ? Number(form.get("captcha_threshold")) : undefined,
     require_admin_mfa: form.has("require_admin_mfa"),
@@ -284,34 +293,30 @@ export function OrganizationSettings() {
     trusted_proxies: list(form, "trusted_proxies").join(","),
   })}>
     <CaptchaPolicy config={config} />
-    <div className="row border-y py-4">
-      <div className="grow"><strong className="font-medium">{t("enforceAdminMfa")}</strong>
-        <small className="mt-1">{t("adminMfaHint")}</small>
-      </div>
-      <Switch name="require_admin_mfa" aria-label={t("enforceAdminMfa")} defaultChecked={config.require_admin_mfa} />
-    </div>
-    <div className="split">
-      <Label>{t("passwordMinimum")}
-        <Input type="number" name="min_password_len" min={8} max={128} required defaultValue={config.min_password_len} />
-      </Label>
-      <Label>{t("sessionHours")}
-        <Input type="number" name="session_ttl_hours" min={1} max={720} required defaultValue={config.session_ttl_hours} />
-      </Label>
-    </div>
+    <Label>
+      <span>{t("enforceAdminMfa")}<small id="mfa-hint">{t("adminMfaHint")}</small></span>
+      <Switch name="require_admin_mfa" aria-label={t("enforceAdminMfa")} aria-describedby="mfa-hint" defaultChecked={config.require_admin_mfa} />
+    </Label>
+    <Label>{t("passwordMinimum")}
+      <Input type="number" name="min_password_len" min={8} max={128} required defaultValue={config.min_password_len} />
+    </Label>
+    <Label>{t("sessionHours")}
+      <Input type="number" name="session_ttl_hours" min={1} max={720} required defaultValue={config.session_ttl_hours} />
+    </Label>
     <Label>{t("trustedProxies")}
       <Textarea name="trusted_proxies" defaultValue={config.trusted_proxies.split(",").join("\n")}
         placeholder={"192.0.2.10\n198.51.100.0/24"} className="font-mono text-[13px]" />
     </Label>
   </SettingsForm>;
 
-  const network = <SettingsForm run={form => save({
+  const network = <SettingsForm title={t("networkAccess")} description={t("networkDefaultsHint")} run={form => save({
     default_transports: changedProtocols(form, config.default_transports),
     default_approval: value(form, "approval") as Settings["default_approval"],
     max_lease_secs: Number(form.get("max_lease_secs")),
   })}>
-    <fieldset>
-      <legend className="mb-3 font-medium">{t("defaultProtocols")}</legend>
-      <div className="flex gap-6">{protocols.map(protocol => <Label key={protocol}>
+    <fieldset className="flex flex-wrap items-center justify-between gap-2 py-4">
+      <legend className="float-left mr-4 font-medium">{t("defaultProtocols")}</legend>
+      <div className="flex gap-6" translate="no">{protocols.map(protocol => <Label key={protocol}>
         <Checkbox name="transports" value={protocol} defaultChecked={config.default_transports.includes(protocol)} />
         {protocol.toUpperCase()}
       </Label>)}</div>
@@ -325,8 +330,8 @@ export function OrganizationSettings() {
   </SettingsForm>;
 
   const enabled = config.oidc_configured && config.oidc_enabled;
-  const identity = <Card>
-    <div className="row">
+  const identity = <Card className="overflow-hidden p-0 max-sm:p-0">
+    <div className="row p-4 sm:p-6">
       <h2>{t("useSingleSignOn")}</h2>
       <Badge>{!config.oidc_configured ? t("notConfigured") : enabled ? t("enabled") : t("disabled")}</Badge>
       <div className="ml-auto">
@@ -335,7 +340,7 @@ export function OrganizationSettings() {
           run={oidc_enabled => save({ oidc_enabled })} />
       </div>
     </div>
-    {can("settings:admin", true) && <div className="row mt-5 border-t pt-5">
+    {can("settings:admin", true) && <div className="row border-t bg-muted/50 px-4 py-3.5 sm:px-6">
       <span className="grow">{t("providerAndMappings")}</span>
       <Button onClick={() => configure(true)}>{t("configureSso")}</Button>
     </div>}
@@ -345,7 +350,7 @@ export function OrganizationSettings() {
     }} />}
   </Card>;
 
-  return <>
+  return <div className="mx-auto max-w-3xl">
     {heading}
     <Tabs label={t("settings")} items={[
       { id: "general", label: t("general"), content: general },
@@ -354,5 +359,5 @@ export function OrganizationSettings() {
       { id: "identity", label: t("identityProvider"), content: identity },
       { id: "maintenance", label: t("certificatesAndOperations"), content: <Maintenance version={config.version} /> },
     ]} />
-  </>;
+  </div>;
 }
