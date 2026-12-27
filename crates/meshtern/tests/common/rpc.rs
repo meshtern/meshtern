@@ -38,7 +38,7 @@ impl Lab {
             tenant: self.admin.tenant.clone(),
             name: name.into(),
             os: "linux".into(),
-            version: "0.2.0".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             csr: keys.csr.clone(),
             data_key: keys.public.clone(),
             request: name.into(),
