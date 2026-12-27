@@ -21,7 +21,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 chrono-tz = { version = "0.10", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 data-encoding = "2"
-easytier-core = { path = "../../.local/upstream/easytier-core", default-features = false, features = ["chacha20"], optional = true }
+easytier-core = { git = "https://github.com/r1172464137/MeshTern-EasyTier.git", rev = "4a2eb158abc4cd9096dc6f7efc23c7dd3ac8a2c4", default-features = false, features = ["chacha20"], optional = true }
 etherparse = { version = "0.19", optional = true }
 futures = { version = "0.3", optional = true }
 getifaddrs = { version = "0.6", optional = true }

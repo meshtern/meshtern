@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/meshtern"]
-exclude = ["p0", ".local/upstream"]
+exclude = ["p0"]
 
 [profile.dev]
 debug = 0

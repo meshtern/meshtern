@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# Bootstrap the verified community engine and the pinned Linux Cargo tool.
+# Bootstrap the pinned Linux Cargo tool and protoc. Cargo fetches the engine by commit.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-root=$PWD
 cache=${MESHTERN_CACHE:-"$HOME/.cache/meshtern-p0"}
 export PATH="$HOME/.cargo/bin:$PATH" CARGO_FORK_AUTO_UPDATE=0
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-6}
-mkdir -p "$cache/huacnlee" "$root/.local"
+mkdir -p "$cache/huacnlee"
 cache=$(realpath "$cache")
 fetch() {
     local output=$1 url=$2 sha=$3
@@ -20,40 +19,40 @@ fetch() {
 }
 
 version=0.103.0-6
-archive="cargo-$version-x86_64-unknown-linux-gnu.tar.gz"
-if [[ $(uname -m) == x86_64 ]]; then
-    expected=63790fde92edf216f0d32b10f80ef765580cdf1d93fd27ad0f6bd7cd855194b7
-    if ! echo "$expected  $cache/huacnlee/cargo" | sha256sum --status -c - 2>/dev/null; then
-        fetch "$cache/huacnlee/$archive" "https://github.com/huacnlee/cargo/releases/download/v$version/$archive" \
-            f372e8a1bc0b8d2839c3c3f43684de81d153ee3c33952767cb12abe127fe06ec
-        tar xzf "$cache/huacnlee/$archive" -C "$cache/huacnlee" cargo
-        echo "$expected  $cache/huacnlee/cargo" | sha256sum --check --quiet
-    fi
-    export PATH="$cache/huacnlee:$PATH"
+arch=$(uname -m)
+case "$arch" in
+    x86_64)
+        cargo_archive_sha=f372e8a1bc0b8d2839c3c3f43684de81d153ee3c33952767cb12abe127fe06ec
+        expected=63790fde92edf216f0d32b10f80ef765580cdf1d93fd27ad0f6bd7cd855194b7
+        protoc_dir="$cache/protoc"
+        crate=protoc-bin-vendored-linux-x86_64
+        protoc_version=3.2.0
+        checksum=b38b07546580df720fa464ce124c4b03630a6fb83e05c336fea2a241df7e5d78
+        ;;
+    aarch64)
+        cargo_archive_sha=2b3d75ad820ff5968b0a817e7973ab2d94338662b6231d1746abf0edb4d53766
+        expected=b7357375734365eaf21b025bcc0da412c0e9417c8415659aa7b56a200e1f18b5
+        protoc_dir="$cache/protoc-aarch64"
+        crate=protoc-bin-vendored-linux-aarch_64
+        protoc_version=3.3.0
+        checksum=73fa2624782ca04cd44f51554566717377acd240e4c0016d757dd74fccc9324f
+        ;;
+    *) echo "Unsupported Linux host: $arch" >&2; exit 1 ;;
+esac
+archive="cargo-$version-$arch-unknown-linux-gnu.tar.gz"
+if ! echo "$expected  $cache/huacnlee/cargo" | sha256sum --status -c - 2>/dev/null; then
+    fetch "$cache/huacnlee/$archive" "https://github.com/huacnlee/cargo/releases/download/v$version/$archive" "$cargo_archive_sha"
+    tar xzf "$cache/huacnlee/$archive" -C "$cache/huacnlee" cargo
+    echo "$expected  $cache/huacnlee/cargo" | sha256sum --check --quiet
 fi
+export PATH="$cache/huacnlee:$PATH"
 cargo -V | grep -F 'huacnlee/cargo' >&2
 
-revision=f7186de73ef4fbd63f1c0b778fbd56919977058a
-fetch "$cache/et.tgz" "https://codeload.github.com/EasyTier/EasyTier/tar.gz/$revision" \
-    fff80069165d06cc0833070fe05208abc4d823855bb90d715cf208ccc8c32636
-fetch "$cache/protoc.tgz" 'https://static.crates.io/crates/protoc-bin-vendored-linux-x86_64/protoc-bin-vendored-linux-x86_64-3.2.0.crate' \
-    b38b07546580df720fa464ce124c4b03630a6fb83e05c336fea2a241df7e5d78
-if [[ ! -x "$cache/protoc/bin/protoc" ]]; then
-    mkdir -p "$cache/protoc"
-    tar xzf "$cache/protoc.tgz" --strip-components=1 -C "$cache/protoc"
+fetch "$protoc_dir.tgz" "https://static.crates.io/crates/$crate/$crate-$protoc_version.crate" "$checksum"
+if [[ ! -x "$protoc_dir/bin/protoc" ]]; then
+    mkdir -p "$protoc_dir"
+    tar xzf "$protoc_dir.tgz" --strip-components=1 -C "$protoc_dir"
 fi
-export PROTOC="$cache/protoc/bin/protoc" PROTOC_INCLUDE="$cache/protoc/include"
-if ! { sha256sum "$cache/et.tgz" p0/managed-udp.patch tools/cargo.sh | cmp -s - .local/pinned.sha256 &&
-       sha256sum --status -c .local/upstream.sha256 2>/dev/null; }; then
-    mkdir -p .local/upstream
-    tar xzf "$cache/et.tgz" --strip-components=1 -C .local/upstream
-    patch -s -d .local/upstream -p1 < p0/managed-udp.patch
-    # The embedded agent uses the Rust library only. Skip the standalone DLL and its PE export limit.
-    sed -i 's/^crate-type = \["rlib", "cdylib"\]$/crate-type = ["rlib"]/' .local/upstream/easytier-core/Cargo.toml
-    # A relay multiplexes many services onto one UDP session. Enlarge only its data receive ring.
-    sed -i '/let (session_recv_rx_socket, session_recv_tx_socket) =$/ { n; s/RingSocket::pair(UDP_SESSION_QUEUE_CAPACITY)/RingSocket::pair(1024)/; }' \
-        .local/upstream/easytier-core/src/socket/udp/session.rs
-    sha256sum .local/upstream/easytier-core/{Cargo.toml,src/socket/udp/{virtual_socket,layer,session}.rs} > .local/upstream.sha256
-    sha256sum "$cache/et.tgz" p0/managed-udp.patch tools/cargo.sh > .local/pinned.sha256
-fi
+export PROTOC="$protoc_dir/bin/protoc" PROTOC_INCLUDE="$protoc_dir/include"
+export CARGO_NET_GIT_FETCH_WITH_CLI=${CARGO_NET_GIT_FETCH_WITH_CLI:-true}
 exec cargo "$@"
