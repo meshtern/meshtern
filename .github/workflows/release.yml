@@ -151,6 +151,7 @@ jobs:
             throw 'NSH archive checksum mismatch'
           }
           Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          $env:NSH_RUNTIME = Join-Path $env:RUNNER_TEMP 'nsh/runtime'
           & "$env:RUNNER_TEMP/nsh/bin/nsh.exe" package --target windows
       - name: Assemble and check the portable Windows ZIP
         env:
