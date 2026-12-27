@@ -13,16 +13,37 @@ LINK = re.compile(
     r"""(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)"""
 )
 REFERENCE = re.compile(r"^ {0,3}\[[^\]]+\]:\s*(<[^>]+>|\S+)")
+HTML_LINK = re.compile(r"""<(?:a|img)\s+[^>]*?\b(?:href|src)=["']([^"']+)["']""", re.IGNORECASE)
+TOP_LEVEL = {"apps", "crates", "deploy", "docs", "proto", "tests", "tools"}
+LEGACY_DIRS = {"web", "desktop", "lab", "p0"}
+GENERATED_DIRS = {"out", "target", "node_modules", "dist", "test-results", "__pycache__"}
 STRUCTURE = (
     "DESIGN.md",
+    "README.zh-CN.md",
+    "apps/web/README.md",
+    "apps/web/src/app/main.tsx",
+    "apps/web/src/i18n/index.ts",
+    "apps/desktop/README.md",
+    "apps/desktop/nsh.json",
+    "apps/desktop/src/app/App.tsx",
+    "apps/desktop/src/i18n/index.ts",
+    "crates/meshtern/src/api/mod.rs",
+    "crates/meshtern/src/control/mod.rs",
+    "crates/meshtern/src/domain/mod.rs",
+    "crates/meshtern/src/domain/rbac.rs",
+    "crates/meshtern/src/domain/satellites.rs",
+    "crates/meshtern/src/engine/mod.rs",
+    "crates/meshtern/src/infra/mod.rs",
+    "crates/meshtern/src/infra/schema.sql",
     "deploy/Dockerfile",
     "deploy/compose.yaml",
+    "docs/archive/p0/run.sh",
+    "docs/archive/p0/lab.py",
+    "docs/design/desktop.md",
     "docs/deployment.md",
     "docs/roadmap.md",
-    "web/src/i18n/index.ts",
-    "desktop/src/i18n/index.ts",
-    "crates/meshtern/src/rbac.rs",
-    "crates/meshtern/src/satellites.rs",
+    "proto/control.proto",
+    "tests/lab/mesh.py",
 )
 STRING = r"""(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)"""
 COMMENT = r"//[^\n]*|/\*[\s\S]*?\*/"
@@ -62,7 +83,7 @@ def dictionary(path):
 
 
 def check_i18n(root, app):
-    src = root / app / "src"
+    src = root / "apps" / app / "src"
     errors = []
     dictionaries = []
     for locale in ("zh-CN", "en-US"):
@@ -133,6 +154,7 @@ def check_links(root, documents):
         for number, line in markdown_lines(path):
             line = re.sub(r"`[^`]*`", "", line)
             links = [match[2] for match in LINK.finditer(line)]
+            links.extend(HTML_LINK.findall(line))
             if definition := REFERENCE.match(line):
                 links.append(definition[1])
             for link in links:
@@ -183,6 +205,22 @@ def main():
         present = has_file(root, patterns)
         report(present, label if present else f"Release blocked: missing {label}")
 
+    directories = {path.name for path in root.glob("*") if not path.name.startswith(".") and path.is_dir()}
+    missing_dirs = TOP_LEVEL - directories
+    legacy_dirs = directories & LEGACY_DIRS
+    unexpected = directories - TOP_LEVEL - LEGACY_DIRS - GENERATED_DIRS
+    report(
+        not (missing_dirs or legacy_dirs or unexpected),
+        f"Top-level structure: {len(TOP_LEVEL)} required directories, {len(missing_dirs)} missing, "
+        f"{len(legacy_dirs)} legacy, {len(unexpected)} unexpected",
+    )
+    for name in sorted(missing_dirs):
+        print(f"  Missing directory: {name}/")
+    for name in sorted(legacy_dirs):
+        print(f"  Legacy top-level directory: {name}/")
+    for name in sorted(unexpected):
+        print(f"  Unexpected top-level directory: {name}/")
+
     missing = [name for name in STRUCTURE if not (root / name).is_file()]
     report(not missing, f"Structure: {len(STRUCTURE)} required files, {len(missing)} missing")
     for name in missing:
@@ -194,11 +232,11 @@ def main():
         for error in errors:
             print(f"  {error}")
 
-    readmes = [root / name for name in ("README.md", "web/README.md", "desktop/README.md")]
-    docs = [path for path in (root / "docs").rglob("*") if path.is_file()]
+    readmes = [root / name for name in ("README.md", "README.zh-CN.md", "apps/web/README.md", "apps/desktop/README.md")]
+    docs = [path for path in (root / "docs").rglob("*") if "__pycache__" not in path.parts and path.is_file()]
     specs = (root / ".trellis/spec").rglob("*.md")
     documents = sorted(
-        path for path in [root / "DESIGN.md", *readmes, *docs, *specs]
+        path for path in [root / "AGENTS.md", root / "DESIGN.md", *readmes, *docs, *specs]
         if path.suffix.lower() == ".md" and path.is_file()
     )
     count, broken = check_links(root, documents)

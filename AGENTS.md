@@ -27,6 +27,6 @@ Managed by Trellis. Edits outside this block are preserved; edits inside may be 
 - 默认由当前会话完成开发和检查。用户明确指定 Orca、Alma 或其他协作工具时只使用指定工具。仅在明确要求 Trellis Channel 时启用它。
 - 所有参与者遵循[评审与封板规范](.trellis/spec/guides/review-governance.md)。先跑 `tools/preflight.py`，统一按 P0/P1/P2 分级。由一名总控核实并分诊，仅派发置信度 `>= 80` 的 P0/P1，写成简短、中性的工程任务。里程碑限全量盲审和增量验收两轮，重大版本可手动加一次仅 P0 阻断的终审。
 - 仅在委托 Neon 评审或复审时，等本轮实现与验证全部结束后再新开独立会话。每次从零开始，只提供当前待审代码、客观需求、验收范围和复现入口。禁止继承、转述或附带此前对话、旧评审、问题清单、整改过程、预期结论或其他引导性材料。要求评审者独立检查当前交付物，不查阅历史会话、任务日志或既往评审材料。此规则不适用于开发、讨论等非评审协作。
-- 本项目 Rust 构建和检查使用 [huacnlee/cargo](https://github.com/huacnlee/cargo)。P0 在 WSL2 内运行 `bash p0/run.sh`，脚本将指定版本放在 `${MESHTERN_CACHE:-$HOME/.cache/meshtern-p0}/huacnlee/cargo`。
+- 本项目 Rust 构建和检查使用 [huacnlee/cargo](https://github.com/huacnlee/cargo)。P0 在 WSL2 内运行 `bash docs/archive/p0/run.sh`，脚本将指定版本放在 `${MESHTERN_CACHE:-$HOME/.cache/meshtern-p0}/huacnlee/cargo`。
 - Git commit 标题和正文使用英文，遵循 Conventional Commits。标题采用 `type(scope): imperative summary`，例如 `fix(relay): pace handshakes on busy links`。范围清晰时可省略 scope。标题简短，复杂改动在正文说明原因和验证结果。按功能保留独立提交，禁止压缩历史。
 - 验证完成后报告结果。仅按用户明确要求提交、推送、归档或记录日志。以上规则适用于所有项目技能及钩子。

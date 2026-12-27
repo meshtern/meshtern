@@ -88,7 +88,7 @@ The Community console and desktop use the only active organization. The CLI also
 4. Publish a destination under **Resources**. In **Access policies**, grant a source group access to one service, such as TCP 445 on a NAS. Preview the change, submit it and check delivery receipts for each device.
 5. Verify that the service responds and an unrelated port stays closed. Withdraw the grant, check the enforcement receipts and confirm the service is no longer reachable.
 
-See the [console guide](../web/README.md#configure-a-network) for group rules and the [Windows guide](../desktop/README.md#install-on-a-new-machine) for employee devices.
+See the [console guide](../apps/web/README.md#configure-a-network) for group rules and the [Windows guide](../apps/desktop/README.md#install-on-a-new-machine) for employee devices.
 
 ## Connect a Linux device
 

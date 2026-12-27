@@ -8,22 +8,22 @@
 
 ## 复现
 
-在 Windows 项目根目录执行以下命令。也可在 WSL2 项目目录中直接运行 `bash p0/run.sh`。
+在 Windows 项目根目录执行以下命令。也可在 WSL2 项目目录中直接运行 `bash docs/archive/p0/run.sh`。
 
 ```powershell
-wsl.exe -d Ubuntu -- bash p0/run.sh
+wsl.exe -d Ubuntu -- bash docs/archive/p0/run.sh
 ```
 
 使用 Linux x86_64、Python 3.12、Rust 2024 工具链、C/C++ 构建工具、curl、tar、patch、iproute2、iptables 和 util-linux。内核需支持用户与网络命名空间、TUN、bridge、veth、连接跟踪和 NAT。首次构建需访问上游源包和 Cargo 依赖。脚本用 `unshare -Urn` 进入隔离环境，再为节点和网关分配网络命名空间。无需在 Windows 或 WSL 默认网络中配置地址、路由或防火墙。
 
-[构建脚本](../p0/build.sh)固定使用 [huacnlee/cargo v0.103.0-6](https://github.com/huacnlee/cargo/releases/tag/v0.103.0-6)。首次运行从 GitHub Releases 获取 Linux x86_64 发行包，校验 SHA-256 后解压到 `~/.cache/meshtern-p0/huacnlee/cargo`。构建期间关闭该工具的自动更新，保留系统 rustup 代理。运行记录包含 Cargo 版本、可执行文件摘要和宿主产物摘要。
+[构建脚本](archive/p0/build.sh)固定使用 [huacnlee/cargo v0.103.0-6](https://github.com/huacnlee/cargo/releases/tag/v0.103.0-6)。首次运行从 GitHub Releases 获取 Linux x86_64 发行包，校验 SHA-256 后解压到 `~/.cache/meshtern-p0/huacnlee/cargo`。构建期间关闭该工具的自动更新，保留系统 rustup 代理。运行记录包含 Cargo 版本、可执行文件摘要和宿主产物摘要。
 
-脚本在同一缓存根目录解压 EasyTier、应用[本地补丁](../p0/managed-udp.patch)，然后按锁文件编译。`Cargo.toml` 的相对依赖按缓存布局解析。可设 `MESHTERN_CACHE` 指向其他 Linux 目录。[运行脚本](../p0/run.sh)为每轮创建单独的 `runs/<时间戳>-<随机后缀>`，出现异常立即返回非零并保留当时日志。
+脚本在同一缓存根目录解压 EasyTier、应用[本地补丁](archive/p0/managed-udp.patch)，然后按锁文件编译。`Cargo.toml` 的相对依赖按缓存布局解析。可设 `MESHTERN_CACHE` 指向其他 Linux 目录。[运行脚本](archive/p0/run.sh)为每轮创建单独的 `runs/<时间戳>-<随机后缀>`，出现异常立即返回非零并保留当时日志。
 
 ## 实验边界
 
 - 上游固定在 [EasyTier f7186de73ef4fbd63f1c0b778fbd56919977058a](https://github.com/EasyTier/EasyTier/tree/f7186de73ef4fbd63f1c0b778fbd56919977058a)。使用 `easytier-core 2.7.2`，关闭默认特性，只选 `chacha20`。宿主为 `meshtern-p0 0.1.0` 的开发构建。工作区没有 Git 提交，可用证据包内的 `source.sha256` 确认版本。
-- [Rust 宿主](../p0/src/main.rs)直接嵌入 EasyTier 的 UDP 会话层、隧道升级器和 ZCPacket，补丁在建立会话前按中心批准的来源端点筛选，保留其他实现的原有默认行为。[隧道](../p0/src/tunnel.rs)另用 snow 的 Noise IK 校验双方设备公钥，握手上下文绑定两端虚拟地址和绑定版本。[资源端策略](../p0/src/policy.rs)在写入 TUN 前判定许可。
+- [Rust 宿主](archive/p0/src/main.rs)直接嵌入 EasyTier 的 UDP 会话层、隧道升级器和 ZCPacket，补丁在建立会话前按中心批准的来源端点筛选，保留其他实现的原有默认行为。[隧道](archive/p0/src/tunnel.rs)另用 snow 的 Noise IK 校验双方设备公钥，握手上下文绑定两端虚拟地址和绑定版本。[资源端策略](archive/p0/src/policy.rs)在写入 TUN 前判定许可。
 - F1–F4 采用上述最小嵌入路径。实验没有启动上游完整实例管理器、PeerManager、OSPF、自动发现、原生打洞 RPC 或中继。地址观测和双向探测由临时控制器协调。完整上游实例的受管路由改造、生产身份签发、跨主机时间校准与商业版仍需各自验证。
 - Ubuntu 24.04.5 LTS，WSL2 内核 6.18.58.1，Ryzen 7 7700，16 个逻辑 CPU，约 15.2 GiB 可见内存。Rust 1.100.1，Python 3.12.3。虚拟网卡 veth、bridge 与 MTU 1280 的 TUN，未配置限速或注入丢包，未测公网带宽。
 - 单个测试网络中 A、B、C 分别为 `10.77.0.1–3`。每次运行包括三个真实 Rust 节点进程，三套内核网络栈，共用一台物理机。一个 Python 进程承担临时控制、观测和测试服务驱动，业务套接字各自创建在对应节点的网络栈内。无模拟数据隧道。控制协议使用本地私有目录内的 Unix 套接字和事件输出，信任本机实验控制器。
@@ -124,7 +124,7 @@ B 在收发时检查截止，另以 10 毫秒周期回收状态。重连时重�
 
 ## 原始证据
 
-[修复后复测包](../p0/evidence-huacnlee.zip)的 SHA-256 为 `6583c46358f6e3f8578ba82f80a0dc1049611f7466a51bee67a7eb9875745fae`。解压后在包根目录运行 `sha256sum -c results.sha256` 和 `sha256sum -c extra.sha256`，再于项目的 `p0/` 目录运行 `sha256sum -c /解压路径/source.sha256`。
+[修复后复测包](archive/p0/evidence-huacnlee.zip)的 SHA-256 为 `6583c46358f6e3f8578ba82f80a0dc1049611f7466a51bee67a7eb9875745fae`。解压后在包根目录运行 `sha256sum -c results.sha256` 和 `sha256sum -c extra.sha256`，再于项目的 `docs/archive/p0/` 目录运行 `sha256sum -c /解压路径/source.sha256`。
 
 | 文件或目录 | 复核内容 |
 |---|---|
@@ -136,7 +136,7 @@ B 在收发时检查截止，另以 10 毫秒周期回收状态。重连时重�
 | `interrupted/` | 意外失联轮的原始日志。使用 `before/source/` 的构建和运行脚本及 `baseline/` 的 Python 脚本，未生成完成清单 |
 | `before/` | 修复前两轮结果、对应源码、复现脚本与 `counterexamples/` 中的 T05 和 T07 反例。复现时使用该目录的源码构建，向脚本传入包含旧宿主 `pre-fix` 的临时目录，使用相同的隔离网络启动方式 |
 
-[原始送审包](../p0/evidence.zip)保持不变，SHA-256 为 `1fd5973c53f70daabaaaa22f0b6cd68d7692a0e8975f1f881d4f0ab440eea2c8`。该轮使用 rustup 自带的 Cargo 1.100.1。
+[原始送审包](archive/p0/evidence.zip)保持不变，SHA-256 为 `1fd5973c53f70daabaaaa22f0b6cd68d7692a0e8975f1f881d4f0ab440eea2c8`。该轮使用 rustup 自带的 Cargo 1.100.1。
 
 ## 复核范围外的能力
 

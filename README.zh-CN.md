@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="web/public/tern.svg" width="72" height="72" alt="MeshTern" />
+  <img src="apps/web/public/tern.svg" width="72" height="72" alt="MeshTern" />
   <h1>MeshTern</h1>
   <p>可自托管的零信任组网 VPN，由目标端执行访问策略，内置 Web 控制台，配套原生桌面客户端。</p>
   <p>
@@ -112,7 +112,7 @@ docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator
 sha256sum -c --ignore-missing SHA256SUMS.txt
 ```
 
-各平台发行包均内嵌 Web 控制台。beta.1 发行包仍使用[旧端口](docs/deployment.md#port-migration)。Linux 用户可将下方命令中的 `target/debug/meshtern` 换成 `./meshtern`。Windows 用户请按[安装指南](desktop/README.md#install-on-a-new-machine)部署，并单独准备 Wintun。
+各平台发行包均内嵌 Web 控制台。beta.1 发行包仍使用[旧端口](docs/deployment.md#port-migration)。Linux 用户可将下方命令中的 `target/debug/meshtern` 换成 `./meshtern`。Windows 用户请按[安装指南](apps/desktop/README.md#install-on-a-new-machine)部署，并单独准备 Wintun。
 
 [Linux 设备入网](docs/deployment.md#connect-a-linux-device) · [网关与 DNS](docs/deployment.md#gateways-and-dns) · [备份与恢复](docs/deployment.md#backup-and-recovery)
 
@@ -123,8 +123,8 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 在仓库根目录执行以下命令。[构建脚本](tools/cargo.sh)会校验项目锁定的 Cargo 和 protobuf 编译器。
 
 ```sh
-npm ci --prefix web
-npm run build --prefix web
+npm ci --prefix apps/web
+npm run build --prefix apps/web
 bash tools/cargo.sh build --locked --features console
 export MESHTERN_HOME="$HOME/.meshtern/center"
 target/debug/meshtern init --hosts localhost,127.0.0.1
@@ -138,8 +138,8 @@ target/debug/meshtern serve
 | 指南 | 内容 |
 | --- | --- |
 | [部署与运维](docs/deployment.md) | 设备入网、传输协议、网关、DNS、容器与恢复 |
-| [Web 控制台](web/README.md) | 入网规则、访问策略与下发回执 |
-| [Windows 桌面端](desktop/README.md) | NSH 应用、服务安装与网络诊断 |
+| [Web 控制台](apps/web/README.md) | 入网规则、访问策略与下发回执 |
+| [Windows 桌面端](apps/desktop/README.md) | NSH 应用、服务安装与网络诊断 |
 | [系统架构](docs/architecture.md) · [协议](docs/protocol.md) | 信任边界、授权租约与撤权 |
 | [P1–P4 验证报告](docs/p1-p4-validation.md) · [路线图](docs/roadmap.md) | 测试记录、已知限制与后续计划 |
 

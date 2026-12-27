@@ -1,20 +1,37 @@
 # Frontend directory structure
 
-[DESIGN.md](../../../DESIGN.md) defines the visual conventions for the browser console and the Windows client. Each app owns its UI components and translations.
+[DESIGN.md](../../../DESIGN.md) defines the shared visual contract. Each app under [apps](../../../apps) owns its components, translations, build configuration and tests.
 
 ## Web console
 
-- [web/src/main.tsx](../../../web/src/main.tsx) mounts React and composes the console pages. Feature modules such as `satellites.tsx`, `rbac.tsx` and `policies.tsx` live beside it.
-- `web/src/api.ts` owns the management HTTP client and response types. `changes.tsx` handles change review and operation progress.
-- `web/src/components/ui/` contains reusable primitives. `ui.tsx` composes shared application controls and `style.css` defines the Tailwind theme.
-- `npm run build --prefix web` type-checks and builds `web/dist/`. The Rust server reads these files with `--web` or embeds them with the `console` feature. Playwright tests under `web/tests/` use `center.ts` to start a temporary server.
+[apps/web/index.html](../../../apps/web/index.html) loads [src/app/main.tsx](../../../apps/web/src/app/main.tsx). The Web app maps `@/*` to `src/*` in `tsconfig.json`. Vite and Playwright use that configuration. Use relative imports within a directory.
+
+| Path under `apps/web/` | Contents |
+| --- | --- |
+| `src/app/` | `main.tsx` mounts React and composes pages. `style.css` defines the Tailwind theme. |
+| [src/pages/](../../../apps/web/src/pages) | `dashboard.tsx`, `satellites.tsx`, `devices.tsx`, `people.tsx`, `policies.tsx`, `rbac.tsx`, `resources.tsx` and `settings.tsx`. |
+| [src/components/ui/](../../../apps/web/src/components/ui) | The 14 primitive and utility modules shared by console features. |
+| [src/components/shared/](../../../apps/web/src/components/shared) | `auth.tsx`, `changes.tsx`, `device-actions.tsx`, `illustration.tsx`, `rule-editor.tsx` and `ui.tsx` compose application controls. |
+| [src/lib/api.ts](../../../apps/web/src/lib/api.ts) | Management HTTP client and response types. |
+| `public/` | `team.png` and `tern.svg`. |
+| [tests/](../../../apps/web/tests) | Playwright specs and the disposable center fixture in `center.ts`. |
+
+From the repository root, run `npm ci --prefix apps/web` and `npm run build --prefix apps/web`. Keep the five fixed files in `apps/web/dist/` in sync with [the Rust asset routes](../../../crates/meshtern/src/api/mod.rs). They are `index.html`, `console.js`, `console.css`, `team.png` and `tern.svg`. After building the Rust server with `console`, run `npm test --prefix apps/web` for external assets and `MESHTERN_EMBEDDED=1 npm test --prefix apps/web` for the embedded console.
 
 ## Windows desktop
 
-- [desktop/nsh.json](../../../desktop/nsh.json) declares the NSH application, version and capabilities. `desktop/App.tsx` creates the model and mounts `Employee.tsx`, which owns the window and tray.
-- `desktop/src/model.ts` manages employee state. `service.ts` calls the local service. `SignIn.tsx`, `Home.tsx` and `Details.tsx` compose native controls from `src/ui/` using `desktop/theme.json`.
-- Run `nsh check`, `nsh build` and `nsh test App.test.tsx` in `desktop/`.
+[apps/desktop/nsh.json](../../../apps/desktop/nsh.json) selects [src/app/App.tsx](../../../apps/desktop/src/app/App.tsx) as the NSH 0.10.0 entry. The [desktop design](../../../docs/design/desktop.md) describes the window, tray and interactions. The app keeps theme tokens in `theme.json`.
+
+| Path under `apps/desktop/` | Contents |
+| --- | --- |
+| `src/app/` | `App.tsx` creates the model and mounts `Employee.tsx`, which owns the window and tray. NSH checks the adjacent `tsconfig.json` and generates types here under `.nsh/`. The app-root TypeScript configuration extends this file for editors. |
+| [src/pages/](../../../apps/desktop/src/pages) | `SignIn.tsx`, `Home.tsx` and `Details.tsx` compose employee screens. |
+| [src/ui/](../../../apps/desktop/src/ui) | `Controls.tsx`, `Icon.tsx` and `tern.svg`. |
+| [src/lib/](../../../apps/desktop/src/lib) | `model.ts` manages employee state, `service.ts` calls the local service and `language.ts` manages language and appearance preferences. |
+| [tests/](../../../apps/desktop/tests) | `App.test.tsx` opens `Client.tsx` relative to the test file. |
+
+In `apps/desktop/`, run `nsh check`, `nsh build`, `nsh test tests/App.test.tsx` and `nsh test --target windows tests/App.test.tsx`.
 
 ## Translations
 
-Each app has `src/i18n/index.ts` for translation and status mapping. Add the same key and named placeholders to `zh-CN.ts` and `en-US.ts`. Use `t("nodeDetails", { name })` for parameterized Web copy. Run `python3 tools/preflight.py` to check both dictionaries and detect legacy two-string calls.
+Both apps use `src/i18n/index.ts` for translation and status mapping. Add matching keys and named placeholders to `zh-CN.ts` and `en-US.ts`. Use `t("nodeDetails", { name })` for parameterized Web copy. Run `python3 tools/preflight.py` to check both dictionaries and detect legacy two-string calls.
