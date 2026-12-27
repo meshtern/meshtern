@@ -175,6 +175,7 @@ export interface Delivery {
 
 export interface Inventory {
   endpoints: { control_port: number; public_grpc: string | null; public_url: string | null };
+  settings: { default_transports: Device["transports"] };
   satellites: Satellite[];
   roles?: Role[];
   permission_catalog: Record<string, string[]>;

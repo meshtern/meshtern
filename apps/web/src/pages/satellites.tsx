@@ -67,7 +67,7 @@ export function DeploySatellite({ node, close }: { node?: Satellite; close: () =
   const [plan, setPlan] = useState<DeployPlan>();
   const urls = enrollmentUrls(data.endpoints);
   const [options, setOptions] = useState<Pick<Satellite, "capabilities" | "transports">>({
-    capabilities: node?.capabilities ?? defaults, transports: node?.transports ?? [...protocols],
+    capabilities: node?.capabilities ?? defaults, transports: node?.transports ?? data.settings.default_transports,
   });
   async function generate(form: FormData) {
     const result = await request<DeployPlan>("/satellites/deploy-plan", { body: {

@@ -269,8 +269,8 @@ fn activate(
     if db.execute("UPDATE enrollment_key SET remaining=remaining-1 WHERE tenant=? AND digest=? AND remaining>0",
         params![t,hash])?!=1 {return Err(conflict("CREDENTIAL_USED"))}
     db.execute(
-        "INSERT INTO device(tenant,id,owner,name,os,version,data_key,csr,cert,fingerprint,endpoint)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO device(tenant,id,owner,name,os,version,data_key,csr,cert,fingerprint,endpoint,transports)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,(SELECT default_transports FROM settings WHERE tenant=?1))",
         params![
             t,
             d,
@@ -397,6 +397,9 @@ pub fn set_status(db: &Connection, a: &Actor, d: &str, status: &str) -> Result<(
         return Err(invalid("INVALID_DEVICE_STATE"));
     }
     let t = &a.tenant;
+    if matches!(status, "disabled" | "deleted") {
+        crate::policy::ensure_router_unused(db, t, d, None)?;
+    }
     if db.execute("UPDATE device SET status=?1,session=session+1,binding=binding+(?1 IN ('revoked','deleted'))
         WHERE tenant=?2 AND id=?3 AND status!='deleted' AND (status!='revoked' OR ?1='deleted')",
         params![status,t,d])?!=1 {return Err(MISSING)}

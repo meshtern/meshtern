@@ -6,7 +6,7 @@ use meshtern::engine::{self, Action};
 use meshtern::{
     api, auth,
     client::{Profile, Remote},
-    control::{self, Center},
+    control::{self, Center, parse_proxies},
     identity::Issuer,
     store::{Store, id, write_file},
 };
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::Read,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -268,19 +268,6 @@ fn listen_address(address: Option<SocketAddr>, ports: &[&str], default: u16) -> 
         }
     }
     Ok(SocketAddr::new(ip, default))
-}
-
-fn parse_proxies(input: &str) -> Result<Arc<[IpNet]>> {
-    input
-        .split_terminator(',')
-        .map(str::trim)
-        .map(|value| {
-            value
-                .parse::<IpNet>()
-                .or_else(|_| value.parse::<IpAddr>().map(IpNet::from))
-                .with_context(|| format!("Invalid proxy IP or CIDR: {value}"))
-        })
-        .collect()
 }
 
 fn lock(home: &Path) -> Result<fs::File> {

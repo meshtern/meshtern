@@ -8,3 +8,4 @@ pub mod oidc;
 pub mod policy;
 pub mod rbac;
 pub mod satellites;
+pub(crate) mod settings;

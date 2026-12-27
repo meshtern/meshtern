@@ -150,6 +150,9 @@ impl Batch {
                     let resource = p.resources.get(&rule.resource).ok_or(MISSING)?;
                     rule.check_scope(actor, resource)?;
                     rule.validate()?;
+                    if rule.lease_seconds.is_some_and(|s| s > p.max_lease_secs) {
+                        return Err(invalid("LEASE_TOO_LONG"));
+                    }
                     rule.check_target(resource)?;
                     db.query_row(
                         "SELECT 1 FROM network WHERE tenant=? AND id=?",

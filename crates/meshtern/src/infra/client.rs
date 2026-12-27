@@ -1,7 +1,7 @@
 use crate::{
     enroll::Registration,
     identity::{Challenge, Intent, Keys, Proof},
-    lease::{Networks, Time},
+    lease::{Live, Networks, Time},
     store::{directory, id, write_file},
     wire::{
         self, AgentFrame, Applied, Resume, Scope, agent_frame::Event, applied::Result as Outcome,
@@ -206,9 +206,14 @@ pub async fn sync(
     state: &State,
     install: impl Fn(&Networks) -> Result<()>,
 ) -> Result<()> {
-    stream(profile.channel().await?, profile, state, None, |nets, _| {
-        install(nets)
-    })
+    stream(
+        profile.channel().await?,
+        profile,
+        state,
+        None,
+        |_, _| None,
+        |nets, _| install(nets),
+    )
     .await
 }
 
@@ -217,6 +222,7 @@ pub async fn stream(
     profile: &Profile,
     state: &State,
     discovery: Option<(&tokio::net::UdpSocket, SocketAddr)>,
+    observe: impl Fn(&Live, Time) -> Option<wire::PeerSample>,
     install: impl Fn(&Networks, Option<&str>) -> Result<()>,
 ) -> Result<()> {
     let (tx, rx) = mpsc::channel(64);
@@ -246,7 +252,13 @@ pub async fn stream(
                     ensure!(empty || online || at.tick - joined < 3000, "All control probes timed out");
                     guard.by_id.values_mut()
                         .filter(|net| Some(net.scope.session_epoch) == session)
-                        .map(|net| (net.scope.clone(), net.probe(at)))
+                        .map(|net| {
+                            let mut probe = net.probe(at);
+                            probe.telemetry = net.current.as_ref()
+                                .filter(|live| !live.suspended && !live.resuming)
+                                .and_then(|live| observe(live, at));
+                            (net.scope.clone(), probe)
+                        })
                         .collect::<Vec<_>>()
                 };
                 for (scope, probe) in probes {

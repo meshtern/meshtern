@@ -1,16 +1,42 @@
 use super::{Reply, Tenant, rows};
 use crate::{
     auth::{self, Actor, Role},
-    control::Center,
+    control::{Center, telemetry::Range},
+    domain::settings::Settings,
     error::DENIED,
     network,
     policy::Policy,
     rbac, satellites,
     store::{digest, now},
 };
-use axum::{Json, extract::State};
+use axum::{
+    Json,
+    extract::{Query, State},
+};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
+
+#[derive(serde::Deserialize)]
+pub(super) struct Window {
+    #[serde(default)]
+    range: Range,
+}
+
+pub(super) async fn telemetry(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Query(query): Query<Window>,
+) -> Reply {
+    if !a.can("devices:read") && !a.can("satellites:read") {
+        return Err(DENIED);
+    }
+    let inventory = c.store.read(|db| satellites::inventory(db, &c, &a))?;
+    Ok(Json(c.telemetry_series(
+        &a.tenant,
+        &inventory.targets,
+        query.range,
+    )))
+}
 
 pub(super) async fn me(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
     c.store.read(|db| {
@@ -50,10 +76,11 @@ pub(super) async fn inventory(State(c): State<Center>, Tenant(a): Tenant) -> Rep
     if a.permissions.is_empty() && !a.delegated() {
         return Err(DENIED);
     }
-    c.store.read(|db| inventory_payload(db, &c, &a))
+    let settings = c.tenant_settings(&a.tenant)?;
+    c.store.read(|db| inventory_payload(db, &c, &a, &settings))
 }
 
-fn inventory_payload(db: &Connection, c: &Center, a: &Actor) -> Reply {
+fn inventory_payload(db: &Connection, c: &Center, a: &Actor, settings: &Settings) -> Reply {
     let t = &a.tenant;
     let p = Policy::load(db, t)?;
     let mut networks = rows(
@@ -89,6 +116,7 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor) -> Reply {
     let satellites::Inventory {
         devices,
         satellites,
+        targets,
     } = satellites::inventory(db, c, a)?;
     let mut accounts=rows(db,t,"SELECT json_object('id',a.id,'login',login,'role',role,'groups',json(groups_json),'active',active,
             'role_id',coalesce(b.role_id,a.role),'resource_scopes',json(coalesce(b.resource_scopes,json_object('networks',json_array(),'groups',json_array(),'satellites',json_array()))),
@@ -161,11 +189,9 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor) -> Reply {
         .collect::<Vec<_>>();
     let mut response = json!({"actor":a,"organization":organization,"scheduled_rules":active,"policy_rev":p.rev,"networks":networks,"accounts":accounts,
             "groups":groups,"devices":devices,"pending":pending,"rules":rules,"resources":resources,"edition":"community","tenant_limit":auth::COMMUNITY_TENANT_LIMIT});
-    response["endpoints"] = json!({
-        "control_port": c.control_port,
-        "public_grpc": c.public_grpc.as_ref().map(|url| url.as_str().trim_end_matches('/')),
-        "public_url": c.public_url.as_ref().map(|url| url.as_str().trim_end_matches('/')),
-    });
+    response["endpoints"] = settings.endpoints();
+    response["endpoints"]["control_port"] = json!(c.control_port);
+    response["settings"] = settings.defaults();
     let terminals = devices.iter().filter(|device| device["satellite"] == false);
     response["summary"] = json!({
         "satellites_total":satellites.len(),"satellites_online":satellites.iter().filter(|v|v["online"]==true).count(),
@@ -173,6 +199,9 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor) -> Reply {
         "pending_enrollments":pending.len(),"networks_total":networks.len(),"resources_total":resources.len(),"rules_total":rules.len()
     });
     response["satellites"] = json!(satellites);
+    if a.can("devices:read") || a.can("satellites:read") {
+        response["telemetry"] = c.telemetry_snapshot(t, &targets);
+    }
     response["permission_catalog"] = json!(rbac::catalog());
     if a.can("members:read") || a.can("members:admin") {
         response["roles"] = json!(rbac::roles(db, a)?);
@@ -181,6 +210,7 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor) -> Reply {
         response["token_profiles"] = json!(rbac::profiles(db, a)?);
     }
     if a.require_global("settings:read").is_ok() {
+        response["settings"] = settings.payload(db, t)?;
         response["delegations"] = json!(rows(
             db,
             t,
