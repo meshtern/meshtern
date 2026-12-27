@@ -50,11 +50,49 @@ pub fn configure_tls() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Remote {
     pub https: String,
     pub grpc: String,
     pub ca: String,
+}
+
+#[derive(Deserialize)]
+pub struct Bootstrap {
+    pub initialized: bool,
+    pub suspended: bool,
+    pub organization: Option<String>,
+    pub captcha_required: bool,
+    #[serde(default)]
+    pub oidc_enabled: bool,
+}
+
+#[derive(Deserialize)]
+pub struct Captcha {
+    pub id: String,
+    pub svg: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum Login<T> {
+    Challenge {
+        mfa_required: bool,
+        mfa_token: String,
+    },
+    SignedIn(T),
+}
+
+#[derive(Debug)]
+pub struct Rejection {
+    pub status: reqwest::StatusCode,
+    pub code: String,
+}
+
+impl std::fmt::Display for Rejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.status, self.code)
+    }
 }
 
 impl Remote {
@@ -68,6 +106,15 @@ impl Remote {
             .build()?)
     }
 
+    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let response = self
+            .http()?
+            .get(format!("{}/api/v1/{path}", self.https))
+            .send()
+            .await?;
+        Self::response(response).await
+    }
+
     pub async fn post<T: DeserializeOwned>(&self, path: &str, input: impl Serialize) -> Result<T> {
         let response = self
             .http()?
@@ -75,8 +122,24 @@ impl Remote {
             .json(&input)
             .send()
             .await?;
+        Self::response(response).await
+    }
+
+    async fn response<T: DeserializeOwned>(response: reqwest::Response) -> Result<T> {
         if let Err(error) = response.error_for_status_ref() {
-            return Err(error).context(format!("{} {}", response.status(), response.text().await?));
+            #[derive(Deserialize)]
+            struct Fault {
+                code: String,
+            }
+            let status = response.status();
+            let body = response.text().await?;
+            if let Ok(fault) = serde_json::from_str::<Fault>(&body) {
+                return Err(error).context(Rejection {
+                    status,
+                    code: fault.code,
+                });
+            }
+            return Err(error).context(format!("{status} {body}"));
         }
         ensure!(response.status().is_success(), "Unexpected HTTP redirect");
         Ok(response.json().await?)

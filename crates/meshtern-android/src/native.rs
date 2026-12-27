@@ -47,6 +47,12 @@ enum Command {
     LoginMfa {
         code: String,
     },
+    StartSso,
+    FinishSso {
+        code: String,
+        mfa: Option<String>,
+    },
+    CancelSso,
     Enroll {
         network: String,
         name: String,
@@ -84,6 +90,9 @@ async fn dispatch(command: Command) -> Result<Value> {
             answer,
         } => bridge.login(login, password, answer).await,
         Command::LoginMfa { code } => bridge.login_mfa(code).await,
+        Command::StartSso => bridge.start_sso().await,
+        Command::FinishSso { code, mfa } => bridge.finish_sso(code, mfa).await,
+        Command::CancelSso => bridge.cancel_sso().await,
         Command::Enroll { network, name } => bridge.enroll(network, &name).await,
         Command::PrepareTunnel(network) => bridge.prepare_tunnel(network).await,
         Command::StartTunnel(fd) => {
@@ -112,8 +121,8 @@ fn invoke(command: Result<Command>) -> String {
             let detail = error.to_string();
             let code = match detail.as_str() {
                 "INVALID_URL" | "ORG_UNAVAILABLE" | "INVALID_STATE" | "SIGN_IN_FAILED"
-                | "CAPTCHA_REQUIRED" | "RATE_LIMITED" | "MANAGED_EXIT" | "ENGINE_STOPPED"
-                | "NO_MEMBERSHIP" | "ACTION_DENIED" => &detail,
+                | "CAPTCHA_REQUIRED" | "SSO_REQUIRED" | "RATE_LIMITED" | "MANAGED_EXIT"
+                | "ENGINE_STOPPED" | "MFA_REQUIRED" | "NO_MEMBERSHIP" | "ACTION_DENIED" => &detail,
                 _ => "REQUEST_FAILED",
             };
             json!({"error_code":code}).to_string()

@@ -4,6 +4,42 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class StatusTest {
+    @Test fun offersSsoForEnabledProvidersAndMembersRequiredToUseIt() {
+        val password = Status.from(decodeReply("""{"state":"password","captcha_required":true}"""))
+        assertFalse(password.canStartSso(null))
+        assertTrue(password.canStartSso("SSO_REQUIRED"))
+        assertTrue(password.captchaRequired)
+        val enabled = Status.from(decodeReply("""{"state":"password","oidc_enabled":true}"""))
+        assertTrue(enabled.canStartSso(null))
+        val sso = Status.from(decodeReply("""{"state":"sso","organization":"Acme"}"""))
+        assertFalse(sso.canStartSso("SSO_REQUIRED"))
+        assertEquals("Acme", sso.organization)
+        assertFalse(sso.captchaRequired)
+        val choose = Status.from(decodeReply("""{"state":"choose","networks":[{"id":"n","name":"Ops"}]}"""))
+        assertFalse(choose.canStartSso(null))
+        assertEquals("n", choose.networks.single().id)
+    }
+
+    @Test fun launchesSsoOnlyOnceAndClearsBothCodesOnCancelOrCompletion() {
+        val form = SsoForm()
+        form.authorizationUrl = "https://id.example.org/authorize?state=one"
+        assertEquals("https://id.example.org/authorize?state=one", form.takeUrl())
+        assertNull(form.takeUrl())
+        assertFalse(form.canSubmit)
+        form.code = "authorization"
+        assertTrue(form.canSubmit)
+        form.mfa = "123"
+        assertFalse(form.canSubmit)
+        form.mfa = "012345"
+        assertTrue(form.canSubmit)
+        form.clear()
+        assertFalse(form.canSubmit)
+        assertTrue(form.code.isEmpty() && form.mfa.isEmpty())
+        form.authorizationUrl = "https://id.example.org/authorize?state=two"
+        form.clear()
+        assertNull(form.takeUrl())
+    }
+
     @Test fun distinguishesPendingEnrollmentFromRunningNetworks() {
         val choice = Status.from(decodeReply("""{
             "state":"choose","networks":[{"id":"n","name":"Ops"}],"pending":"n"

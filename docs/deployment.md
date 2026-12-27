@@ -80,6 +80,8 @@ For unattended setup, set both `MESHTERN_ADMIN_USER` and `MESHTERN_ADMIN_PASSWOR
 
 The Community console and desktop use the only active organization. The CLI also selects it for `meshtern login LOGIN`, `meshtern enroll --name NAME` and `meshtern recover-admin LOGIN`. For older deployments with multiple active organizations, pass `--tenant ORGANIZATION_ID` to these commands. A suspended organization must be reactivated before sign-in. Setup cannot replace a suspended or deleted organization.
 
+Set `MESHTERN_PASSWORD` for CLI sign-in. If the center requests a captcha, open the SVG at the printed path and enter the answer. In a non-interactive shell, rerun login with the printed `--captcha-id` and `--captcha-answer ANSWER`. For two-step sign-in, enter the authenticator code when prompted or supply `--code` or `MESHTERN_OTP`.
+
 ## First network
 
 1. Create a network with an unused address pool.
@@ -185,11 +187,11 @@ These system settings persist across sign-out and service stops so private names
 
 ## Build locally
 
-The [Dockerfile](../deploy/Dockerfile) takes a prebuilt Linux executable for each target architecture plus the license files. Build the [current binary](../README.md#start-a-local-center) for the target architecture. Extract the [Linux amd64 bundle](../README.md#releases) into `out/v0.0.1-beta.1/Linux-amd64` for its license files. For arm64, use the matching bundle and `Linux-arm64` directory, and set `arch=arm64` below.
+The [Dockerfile](../deploy/Dockerfile) takes a prebuilt Linux executable for each target architecture plus the license files. Build the [current binary](../README.md#start-a-local-center) for the target architecture. Extract the [Linux amd64 bundle](../README.md#releases) into `out/v0.0.1-beta.3/Linux-amd64` for its license files. For arm64, use the matching bundle and `Linux-arm64` directory, and set `arch=arm64` below.
 
 ```sh
 arch=amd64
-bundle="out/v0.0.1-beta.1/Linux-$arch"
+bundle="out/v0.0.1-beta.3/Linux-$arch"
 mkdir -p "out/container/linux-$arch"
 install -m 755 target/debug/meshtern "out/container/linux-$arch/meshtern"
 cp "$bundle/LICENSE" "$bundle/NOTICE" out/container/
@@ -254,7 +256,7 @@ Start the center with its original listener settings. Review the restored config
 
 ## Release reference
 
-Run `./meshtern --version` on Linux or `.\service\meshtern.exe --version` on Windows. Keep `desktop\MeshTern.exe` with its `nsh` directory, separate from the service. The Windows bundle excludes Wintun and deployment credentials. The [release](https://github.com/r1172464137/MeshTern/releases/tag/v0.0.1-beta.1) includes matching EasyTier source as `MeshTern-EasyTier-4a2eb158abc4.tar.gz`. See [NOTICE](../NOTICE) for rebuild instructions.
+Run `./meshtern --version` on Linux or `.\service\meshtern.exe --version` on Windows. Keep `desktop\MeshTern.exe` with its `nsh` directory, separate from the service. The Windows bundle excludes Wintun and deployment credentials. The [release](https://github.com/r1172464137/MeshTern/releases/tag/v0.0.1-beta.3) includes matching EasyTier source as `MeshTern-EasyTier-5676650b1997.tar.gz`. See [NOTICE](../NOTICE) for rebuild instructions.
 
 The center, agent, console and desktop app share a version. Test builds use `-beta.N` and feature-frozen candidates use `-rc.N`, starting at 1. During 0.x, compatible fixes increment the patch number. New capabilities or breaking changes increment the minor number. Release notes document migrations. Published tags and binaries are immutable.
 

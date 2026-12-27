@@ -53,6 +53,7 @@ export type Choosing = {
 };
 
 export type Status = { state: "signed_out" } | Choosing | Active;
+export type Captcha = { state: "captcha"; id: string; svg: string; invalid: boolean };
 export type Diagnostic = {
   control_online: boolean;
   connected: boolean;
@@ -67,7 +68,10 @@ export type Diagnostic = {
 
 export type Command =
   | { action: "status" | "connect" | "disconnect" | "sign_out" }
-  | { action: "sign_in"; tenant?: string; login: string; password: string; code?: string }
+  | { action: "fetch_captcha"; if_required?: boolean }
+  | { action: "sign_in"; tenant?: string; login: string; password: string; code?: string;
+      captcha_id?: string; captcha_answer?: string }
+  | { action: "login_mfa"; code: string }
   | { action: "start_sso"; tenant?: string }
   | { action: "finish_sso"; code: string; mfa?: string }
   | { action: "join"; network: string }
@@ -75,7 +79,8 @@ export type Command =
   | { action: "exit"; resource: string | null }
   | { action: "diagnose"; resource?: string };
 
-export type Reply = Status | Diagnostic | { state: "pending"; request: string } | { state: "sso"; url: string };
+export type Reply = Status | Diagnostic | Captcha | { state: "mfa" } | { state: "sso_required" }
+  | { state: "pending"; request: string } | { state: "sso"; url: string };
 
 export class Rejection extends Error {
   constructor(public status: number) {

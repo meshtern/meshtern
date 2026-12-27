@@ -97,33 +97,53 @@ test("organization settings persist, OIDC maps groups, and CA and live backup fi
   await page.getByLabel("对外管理地址").fill("https://console.example.com");
   await page.getByLabel("对外控制流地址").fill("https://stream.example.com:3002");
   await chooseOption(page, "默认语言", "English");
+  await expect(page.getByLabel("默认时区")).toHaveValue("UTC");
+  await page.getByLabel("默认时区").fill("Asia/Shanghai");
   await save();
   expect(await settings()).toMatchObject({
-    organization: "星云科技研发中心", default_language: "en-US",
+    organization: "星云科技研发中心", default_language: "en-US", default_timezone: "Asia/Shanghai",
     public_url: "https://console.example.com", public_grpc: "https://stream.example.com:3002",
   });
   await page.getByRole("tab", { name: "安全与登录" }).click();
   await page.getByLabel("失败阈值").fill("4");
   await page.getByLabel("密码最小长度").fill("14");
   await page.getByLabel("会话时长").fill("48");
+  await page.getByLabel("组织每分钟登录尝试上限").fill("5");
   await page.getByLabel("可信反向代理").fill("192.0.2.10\n198.51.100.0/24");
   await save();
   expect(await settings()).toMatchObject({
-    captcha_threshold: 4, min_password_len: 14, session_ttl_hours: 48,
+    captcha_threshold: 4, min_password_len: 14, session_ttl_hours: 48, login_rate_per_min: 5,
     trusted_proxies: expect.stringContaining("198.51.100.0/24"),
   });
   await chooseOption(page, "图形验证码策略", "始终开启");
   await expect(page.getByLabel("失败阈值")).toHaveCount(0);
   await save();
   expect((await settings()).captcha_mode).toBe("always");
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const response = await center.api.post(center.base + "/login", { data: { login: "member", password: "test" } });
+    expect(response.status()).toBe(401);
+    expect(await response.json()).toMatchObject({ code: "CAPTCHA_REQUIRED", captcha_required: true });
+  }
+  const limited = await center.api.post(center.base + "/login", { data: { login: "other", password: "test" } });
+  expect(limited.status()).toBe(429);
+  expect(await limited.json()).toMatchObject({ code: "RATE_LIMITED" });
   await page.getByRole("tab", { name: "网络默认" }).click();
   await expect(page.getByRole("checkbox")).toHaveCount(2);
   await expect(page.getByText("WSS", { exact: true })).toHaveCount(0);
   await page.getByRole("checkbox", { name: "TCP" }).uncheck();
   await chooseOption(page, "默认审批策略", "禁止入网");
   await page.getByLabel("最大租约时长").fill("1800");
+  await page.getByLabel("入网凭据最长有效期").fill("300");
   await save();
-  expect(await settings()).toMatchObject({ default_approval: "deny", default_transports: ["udp"], max_lease_secs: 1800 });
+  expect(await settings()).toMatchObject({
+    default_approval: "deny", default_transports: ["udp"], max_lease_secs: 1800, max_enrollment_key_ttl_secs: 300,
+  });
+  await expect(center.scoped("POST", "/enrollment-keys", {
+    owner: center.principal, networks: [center.network], kind: "one_time", uses: 1, expires: Date.now() + 600_000,
+  })).rejects.toThrow(/400 .*INVALID_TTL/);
+  await expect(center.scoped("POST", "/satellites/deploy-plan", {
+    name: "edge", network: center.network, create_key: true, capabilities: { gateway: true }, ttl_secs: 600,
+  })).rejects.toThrow(/400 .*INVALID_TTL/);
   await page.getByRole("tab", { name: "身份认证" }).click();
   const oidc = page.getByRole("switch", { name: "启用单点登录" });
   await expect(oidc).toBeDisabled();
@@ -165,6 +185,16 @@ test("organization settings persist, OIDC maps groups, and CA and live backup fi
   await page.mouse.move(0, 0);
   const shots = process.env.MESHTERN_VERIFICATION_DIR;
   if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "settings-light.png") });
+  const nav = page.getByRole("navigation");
+  await nav.getByText("访问策略").click();
+  await page.getByRole("button", { name: "新建策略" }).click();
+  await modal.getByText("租约、时间和中继").click();
+  await modal.getByRole("checkbox", { name: "限定每周时段" }).check();
+  await expect(modal.getByLabel("时区")).toHaveValue("Asia/Shanghai");
+  await page.keyboard.press("Escape");
+  await nav.getByText("卫星", { exact: true }).click();
+  await page.getByRole("button", { name: "部署卫星" }).click();
+  await expect(modal.getByText(/一次性卫星入网凭据，有效期为 300 秒/)).toBeVisible();
 });
 
 test("membership groups have their own page and enrollment only lists keys and pending approvals", async ({ center, page }) => {

@@ -1,15 +1,15 @@
 use anyhow::{Context, Result, bail, ensure};
 use meshtern::{
-    client::{self, Profile, Remote},
+    client::{self, Bootstrap, Captcha, Login, Profile, Rejection, Remote},
     engine::{
         Action,
-        employee::{Choosing, Enrollment, Selection, Session},
+        employee::{Choosing, Enrollment, Selection, Session, Sso},
         mobile::{PhysicalNetwork, Tunnel},
     },
     store::{directory, now, write_file},
 };
-use reqwest::{Response, Url};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -18,27 +18,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Deserialize)]
-struct Bootstrap {
-    initialized: bool,
-    suspended: bool,
-    organization: Option<String>,
-    captcha_required: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Login {
-    Challenge {
-        mfa_required: bool,
-        mfa_token: String,
-    },
-    SignedIn(Session),
-}
-
 struct SignIn {
     remote: Remote,
     organization: String,
+    oidc_enabled: bool,
     captcha_required: bool,
     captcha_id: Option<String>,
 }
@@ -54,6 +37,7 @@ enum State {
     SignedOut,
     Password(SignIn),
     Mfa(SignIn, String),
+    Sso(SignIn, Sso),
     Choose {
         remote: Remote,
         user: Box<Choosing>,
@@ -83,16 +67,15 @@ fn origin(input: &str) -> Result<String> {
     Ok(url.origin().ascii_serialization())
 }
 
-async fn response<T: DeserializeOwned>(reply: Response) -> Result<T> {
-    if !reply.status().is_success() {
-        let error: Value = reply.json().await?;
-        match error["code"].as_str() {
-            Some("INVALID_CAPTCHA" | "CAPTCHA_REQUIRED") => bail!("CAPTCHA_REQUIRED"),
-            Some("RATE_LIMITED") => bail!("RATE_LIMITED"),
-            _ => bail!("SIGN_IN_FAILED"),
-        }
+fn login_error(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<Rejection>().map(|e| e.code.as_str()) {
+        Some("INVALID_CAPTCHA" | "CAPTCHA_REQUIRED") => anyhow::anyhow!("CAPTCHA_REQUIRED"),
+        Some("SSO_REQUIRED") => anyhow::anyhow!("SSO_REQUIRED"),
+        Some("MFA_REQUIRED") => anyhow::anyhow!("MFA_REQUIRED"),
+        Some("RATE_LIMITED") => anyhow::anyhow!("RATE_LIMITED"),
+        Some(_) => anyhow::anyhow!("SIGN_IN_FAILED"),
+        None => error,
     }
-    Ok(reply.json().await?)
 }
 
 impl Bridge {
@@ -127,14 +110,7 @@ impl Bridge {
             grpc: origin(grpc)?,
             ca,
         };
-        let bootstrap: Bootstrap = response(
-            remote
-                .http()?
-                .get(format!("{}/api/v1/bootstrap/status", remote.https))
-                .send()
-                .await?,
-        )
-        .await?;
+        let bootstrap: Bootstrap = remote.get("bootstrap/status").await.map_err(login_error)?;
         ensure!(
             bootstrap.initialized && !bootstrap.suspended,
             "ORG_UNAVAILABLE"
@@ -142,6 +118,7 @@ impl Bridge {
         self.state = State::Password(SignIn {
             remote,
             organization: bootstrap.organization.context("ORG_UNAVAILABLE")?,
+            oidc_enabled: bootstrap.oidc_enabled,
             captcha_required: bootstrap.captcha_required,
             captcha_id: None,
         });
@@ -149,23 +126,10 @@ impl Bridge {
     }
 
     pub async fn fetch_captcha(&mut self) -> Result<Value> {
-        #[derive(Deserialize)]
-        struct Captcha {
-            id: String,
-            svg: String,
-        }
         let State::Password(sign_in) = &mut self.state else {
             bail!("INVALID_STATE")
         };
-        let image: Captcha = response(
-            sign_in
-                .remote
-                .http()?
-                .get(format!("{}/api/v1/captcha", sign_in.remote.https))
-                .send()
-                .await?,
-        )
-        .await?;
+        let image: Captcha = sign_in.remote.get("captcha").await.map_err(login_error)?;
         sign_in.captcha_id = Some(image.id);
         sign_in.captcha_required = true;
         Ok(json!({"svg":image.svg}))
@@ -180,17 +144,11 @@ impl Bridge {
         let State::Password(sign_in) = &mut self.state else {
             bail!("INVALID_STATE")
         };
-        let reply = sign_in
-            .remote
-            .http()?
-            .post(format!("{}/api/v1/login", sign_in.remote.https))
-            .json(&json!({
-                "login":login, "password":password,
-                "captcha_id":sign_in.captcha_id.take(), "captcha_answer":answer
-            }))
-            .send()
-            .await?;
-        match response::<Login>(reply).await {
+        let credentials = json!({
+            "login":login, "password":password,
+            "captcha_id":sign_in.captcha_id.take(), "captcha_answer":answer
+        });
+        match sign_in.remote.post("login", credentials).await {
             Ok(Login::Challenge {
                 mfa_required: true,
                 mfa_token,
@@ -198,10 +156,12 @@ impl Bridge {
             Ok(Login::Challenge { .. }) => bail!("SIGN_IN_FAILED"),
             Ok(Login::SignedIn(session)) => self.authenticate(session).await?,
             Err(error) => {
-                if error.to_string() == "CAPTCHA_REQUIRED" {
-                    sign_in.captcha_required = true;
+                match error.downcast_ref::<Rejection>().map(|e| e.code.as_str()) {
+                    Some("CAPTCHA_REQUIRED" | "INVALID_CAPTCHA") => sign_in.captcha_required = true,
+                    Some("SSO_REQUIRED") => sign_in.oidc_enabled = true,
+                    _ => {}
                 }
-                return Err(error);
+                return Err(login_error(error));
             }
         }
         self.status_json().await
@@ -226,12 +186,59 @@ impl Bridge {
         // The center consumes each challenge before checking the code.
         let remote = sign_in.remote.clone();
         self.state = State::Password(sign_in);
-        let request = remote
-            .http()?
-            .post(format!("{}/api/v1/login/mfa", remote.https))
-            .json(&json!({"mfa_token":token, "code":code}));
-        self.authenticate(response(request.send().await?).await?)
-            .await?;
+        let session = remote
+            .post("login/mfa", json!({"mfa_token":token, "code":code}))
+            .await
+            .map_err(login_error)?;
+        self.authenticate(session).await?;
+        self.status_json().await
+    }
+
+    pub async fn start_sso(&mut self) -> Result<Value> {
+        let State::Password(sign_in) = &self.state else {
+            bail!("INVALID_STATE")
+        };
+        ensure!(sign_in.oidc_enabled, "INVALID_STATE");
+        let (sso, url) = Sso::start(&sign_in.remote, None)
+            .await
+            .map_err(login_error)?;
+        let State::Password(sign_in) = std::mem::replace(&mut self.state, State::SignedOut) else {
+            unreachable!()
+        };
+        self.state = State::Sso(sign_in, sso);
+        let mut status = self.status_json().await?;
+        status["url"] = json!(url);
+        Ok(status)
+    }
+
+    fn take_sso(&mut self) -> Result<Sso> {
+        match std::mem::replace(&mut self.state, State::SignedOut) {
+            State::Sso(sign_in, sso) => {
+                self.state = State::Password(sign_in);
+                Ok(sso)
+            }
+            prior => {
+                self.state = prior;
+                bail!("INVALID_STATE")
+            }
+        }
+    }
+
+    pub async fn cancel_sso(&mut self) -> Result<Value> {
+        self.take_sso()?;
+        self.status_json().await
+    }
+
+    pub async fn finish_sso(&mut self, code: String, mfa: Option<String>) -> Result<Value> {
+        let sso = self.take_sso()?;
+        let State::Password(sign_in) = &self.state else {
+            unreachable!()
+        };
+        let session = sso
+            .complete(&sign_in.remote, code, mfa)
+            .await
+            .map_err(login_error)?;
+        self.authenticate(session).await?;
         self.status_json().await
     }
 
@@ -276,7 +283,7 @@ impl Bridge {
             .context("NO_MEMBERSHIP")?
             .address;
         let info = Box::new(ProfileInfo {
-            remote: remote.clone(),
+            remote: profile.remote,
             selection,
             address,
         });
@@ -328,7 +335,11 @@ impl Bridge {
         let status = match &self.state {
             State::SignedOut => json!({"state":"signed_out"}),
             State::Password(sign_in) => json!({
-                "state":"password", "organization":sign_in.organization, "captcha_required":sign_in.captcha_required
+                "state":"password", "organization":sign_in.organization,
+                "captcha_required":sign_in.captcha_required, "oidc_enabled":sign_in.oidc_enabled
+            }),
+            State::Sso(sign_in, _) => json!({
+                "state":"sso", "organization":sign_in.organization
             }),
             State::Mfa(sign_in, _) => json!({
                 "state":"mfa_required", "organization":sign_in.organization
@@ -423,6 +434,9 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let mut bridge = Bridge::open(home.path()).unwrap();
         assert!(bridge.login_mfa("123456".into()).await.is_err());
+        assert!(bridge.start_sso().await.is_err());
+        assert!(bridge.finish_sso("code".into(), None).await.is_err());
+        assert!(bridge.cancel_sso().await.is_err());
         assert!(bridge.enroll("net".into(), "Phone").await.is_err());
         assert!(
             bridge
@@ -439,14 +453,15 @@ mod tests {
         bridge.state = State::Password(SignIn {
             remote: remote(),
             organization: "Tern".into(),
+            oidc_enabled: false,
             captcha_required: true,
             captcha_id: Some("secret".into()),
         });
         assert_eq!(
             bridge.status_json().await.unwrap(),
-            json!({"state":"password","organization":"Tern","captcha_required":true})
+            json!({"state":"password","organization":"Tern","captcha_required":true,"oidc_enabled":false})
         );
-        let response: Login = serde_json::from_value(
+        let response: Login<Session> = serde_json::from_value(
             json!({"mfa_required":true,"mfa_token":"one-shot","organization":"Tern"}),
         )
         .unwrap();

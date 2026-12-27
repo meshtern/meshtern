@@ -9,6 +9,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 
 const MAX_CHALLENGES: usize = 4096;
+pub(crate) const URL: &str = "/api/v1/captcha";
 const TTL_SECS: i64 = 180;
 
 #[derive(Serialize)]

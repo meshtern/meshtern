@@ -1,10 +1,10 @@
 use super::{
     Action, Instance,
-    employee::{Choosing, Enrollment, Selection, Session},
+    employee::{Choosing, Enrollment, Selection, Session, Sso},
     ipc,
 };
 use crate::{
-    client::Remote,
+    client::{Bootstrap, Captcha, Login, Rejection, Remote},
     store::{directory, now, write_file},
 };
 use anyhow::{Context, Result};
@@ -34,11 +34,20 @@ enum Request {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Account {
+    FetchCaptcha {
+        #[serde(default)]
+        if_required: bool,
+    },
     SignIn {
         tenant: Option<String>,
         login: String,
         password: String,
         code: Option<String>,
+        captcha_id: Option<String>,
+        captcha_answer: Option<String>,
+    },
+    LoginMfa {
+        code: String,
     },
     StartSso {
         tenant: Option<String>,
@@ -58,21 +67,34 @@ enum Account {
 
 struct Desktop {
     config: Config,
-    sso: Option<(String, String)>,
+    sso: Option<Sso>,
+    mfa: Option<String>,
     choosing: Option<Choosing>,
     selected: Option<Selection>,
     agent: Option<Instance>,
 }
 
 impl Desktop {
+    async fn captcha(&self, invalid: bool) -> ipc::LocalResult {
+        let image: Captcha = self
+            .config
+            .remote
+            .get("captcha")
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        Ok(json!({"state":"captcha","id":image.id,"svg":image.svg,"invalid":invalid}))
+    }
+
     async fn authenticate(&mut self, session: Session) -> Result<()> {
         self.choosing = Some(Choosing::authenticate(&self.config.remote, session).await?);
         self.sso = None;
+        self.mfa = None;
         Ok(())
     }
 
     async fn forget_session(&mut self) {
         self.sso = None;
+        self.mfa = None;
         if let Some(user) = self.choosing.take() {
             user.logout(&self.config.remote).await;
         }
@@ -179,17 +201,63 @@ impl Desktop {
             return Err(StatusCode::CONFLICT);
         }
         match action {
+            Account::FetchCaptcha { if_required } => {
+                if if_required {
+                    let bootstrap: Bootstrap = remote
+                        .get("bootstrap/status")
+                        .await
+                        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                    if !bootstrap.captcha_required {
+                        return Ok(None);
+                    }
+                }
+                return self.captcha(false).await.map(Some);
+            }
             Account::SignIn {
                 tenant,
                 login,
                 password,
                 code,
+                captcha_id,
+                captcha_answer,
             } => {
+                self.sso = None;
+                self.mfa = None;
+                let credentials = json!({
+                    "tenant":tenant,"login":login,"password":password,"code":code,
+                    "captcha_id":captcha_id,"captcha_answer":captcha_answer
+                });
+                let session = match remote.post("login", credentials).await {
+                    Ok(Login::SignedIn(session)) => session,
+                    Ok(Login::Challenge {
+                        mfa_required: true,
+                        mfa_token,
+                    }) => {
+                        self.mfa = Some(mfa_token);
+                        return Ok(Some(json!({"state":"mfa"})));
+                    }
+                    Ok(Login::Challenge { .. }) => return Err(StatusCode::BAD_GATEWAY),
+                    Err(error) => {
+                        match error.downcast_ref::<Rejection>().map(|e| e.code.as_str()) {
+                            Some("CAPTCHA_REQUIRED") => return self.captcha(false).await.map(Some),
+                            Some("INVALID_CAPTCHA") => return self.captcha(true).await.map(Some),
+                            Some("RATE_LIMITED") => return Err(StatusCode::TOO_MANY_REQUESTS),
+                            Some("SSO_REQUIRED") => {
+                                return Ok(Some(json!({"state":"sso_required"})));
+                            }
+                            Some(_) => return Err(StatusCode::UNAUTHORIZED),
+                            None => return Err(StatusCode::BAD_GATEWAY),
+                        }
+                    }
+                };
+                self.authenticate(session)
+                    .await
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            }
+            Account::LoginMfa { code } => {
+                let token = self.mfa.take().ok_or(StatusCode::CONFLICT)?;
                 let session = remote
-                    .post(
-                        "login",
-                        json!({"tenant":tenant,"login":login,"password":password,"code":code}),
-                    )
+                    .post("login/mfa", json!({"mfa_token":token,"code":code}))
                     .await
                     .map_err(|_| StatusCode::UNAUTHORIZED)?;
                 self.authenticate(session)
@@ -197,32 +265,17 @@ impl Desktop {
                     .map_err(|_| StatusCode::BAD_GATEWAY)?;
             }
             Account::StartSso { tenant } => {
-                #[derive(Deserialize)]
-                struct Redirect {
-                    url: String,
-                    tenant: String,
-                }
-                let redirect: Redirect = remote
-                    .post("oidc/start", json!({"tenant":tenant}))
+                self.mfa = None;
+                let (sso, url) = Sso::start(remote, tenant)
                     .await
                     .map_err(|_| StatusCode::BAD_GATEWAY)?;
-                let url =
-                    reqwest::Url::parse(&redirect.url).map_err(|_| StatusCode::BAD_GATEWAY)?;
-                let state = url
-                    .query_pairs()
-                    .find(|(k, _)| k == "state")
-                    .map(|(_, v)| v.into_owned())
-                    .ok_or(StatusCode::BAD_GATEWAY)?;
-                self.sso = Some((redirect.tenant, state));
-                return Ok(Some(json!({"state":"sso","url":redirect.url.as_str()})));
+                self.sso = Some(sso);
+                return Ok(Some(json!({"state":"sso","url":url})));
             }
             Account::FinishSso { code, mfa } => {
-                let (tenant, state) = self.sso.take().ok_or(StatusCode::CONFLICT)?;
-                let session = remote
-                    .post(
-                        "oidc/complete",
-                        json!({"tenant":tenant,"state":state,"code":code,"mfa":mfa}),
-                    )
+                let sso = self.sso.take().ok_or(StatusCode::CONFLICT)?;
+                let session = sso
+                    .complete(remote, code, mfa)
                     .await
                     .map_err(|_| StatusCode::UNAUTHORIZED)?;
                 self.authenticate(session)
@@ -293,6 +346,7 @@ pub async fn serve(
         config,
         choosing: None,
         sso: None,
+        mfa: None,
         selected: None,
         agent: None,
     };

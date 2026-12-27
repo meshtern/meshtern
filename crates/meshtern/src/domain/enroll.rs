@@ -70,6 +70,14 @@ pub fn issue_key(db: &Connection, actor: &Actor, k: &KeyInput) -> Result<String>
 
 pub(crate) fn mint(db: &Connection, actor: &Actor, k: &KeyInput) -> Result<String> {
     let t = &actor.tenant;
+    let limit: i64 = db.query_row(
+        "SELECT max_enrollment_key_ttl_secs FROM settings WHERE tenant=?",
+        [t],
+        |row| row.get(0),
+    )?;
+    if k.expires > now() + limit * 1000 {
+        return Err(invalid("INVALID_TTL"));
+    }
     let key = secret();
     db.execute(
         "INSERT INTO enrollment_key(tenant,digest,owner,networks,kind,expires,remaining,manual)

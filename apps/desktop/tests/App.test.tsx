@@ -27,6 +27,83 @@ const active: Active = {
 const endpoint = "POST http://127.0.0.1:49116/local/v1";
 const screen = { platform: "windows", width: 600, height: 660 } as const;
 
+const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="56" viewBox="0 0 180 56">
+<rect width="180" height="56" rx="6" fill="#f4f7fb"/>
+<path d="M0 15 Q90 56 180 15 M0 42 Q90 0 180 42" fill="none" stroke="#95afcd" stroke-width="2"/>
+<text x="90" y="38" transform="rotate(3 90 28)" text-anchor="middle" font-family="monospace" font-size="26" font-weight="bold" fill="#142641">39 + 7 = ?</text>
+</svg>`;
+
+test("always-on captcha refresh and two-step MFA lead to network selection", async () => {
+  for (const colorScheme of ["light", "dark"] as const) {
+    let images = 0;
+    const app = await open("./Client.tsx", {
+      ...screen, colorScheme, storage: { language: "en" },
+      network: { [endpoint](request) {
+        const command: Command = JSON.parse(request.body!);
+        if (command.action === "fetch_captcha") {
+          images++;
+          return { body: { state: "captcha", id: String(images), svg, invalid: false } };
+        }
+        if (command.action === "sign_in") {
+          expect(command.captcha_id).toBe("2");
+          expect(command.captcha_answer).toBe("46");
+          return { body: { state: "mfa" } };
+        }
+        if (command.action === "login_mfa") {
+          expect(command).toEqual({ action: "login_mfa", code: "012345" });
+          return { body: { state: "choose", organization: "Acme", login: "lin", networks: [] } };
+        }
+        return { body: { state: "signed_out" } };
+      } },
+    });
+    await app.waitFor("Captcha answer");
+    expect(app.layout("label:Math captcha")!.width).toBe(180);
+    await app.type("id:Account", "lin");
+    await app.type("id:Password", "example");
+    await app.type("id:Captcha answer", "1");
+    await app.press("Refresh");
+    await app.waitUntil(() => images === 2);
+    await app.type("id:Captcha answer", "46");
+    await app.press("label:Sign in");
+    await app.waitFor("6-digit authenticator code");
+    expect(app.texts()).not.toContain("Password");
+    await app.type("id:6-digit authenticator code", "012345");
+    await app.press("label:Sign in");
+    await app.waitFor("Choose a network");
+    app.dispose();
+  }
+});
+
+test("a captcha requested after sign-in retains the account and accepts a direct OTP", async () => {
+  const app = await open("./Client.tsx", {
+    ...screen, storage: { language: "en" },
+    network: { [endpoint](request) {
+      const command: Command = JSON.parse(request.body!);
+      if (command.action !== "sign_in") return { body: { state: "signed_out" } };
+      if (!command.captcha_id) return { body: { state: "captcha", id: "first", svg, invalid: false } };
+      if (command.captcha_id === "first") return { body: { state: "captcha", id: "new", svg, invalid: true } };
+      expect(command.login).toBe("lin");
+      expect(command.password).toBe("example");
+      expect(command.captcha_answer).toBe("46");
+      expect(command.code).toBe("123456");
+      return { body: active };
+    } },
+  });
+  await app.waitFor("Sign in to your organization");
+  expect(app.texts()).not.toContain("Captcha answer");
+  await app.type("id:Account", "lin");
+  await app.type("id:Password", "example");
+  await app.press("label:Sign in");
+  await app.waitFor("Captcha answer");
+  await app.type("id:Captcha answer", "1");
+  await app.press("label:Sign in");
+  await app.waitFor("The captcha was incorrect or expired. Try the new image.");
+  await app.type("id:Captcha answer", "46");
+  await app.type("id:Authenticator code (if enabled)", "123456");
+  await app.press("label:Sign in");
+  await app.waitFor("Connected");
+});
+
 test("employee login, connection, filtering and account isolation", async () => {
   let state: Status = { state: "signed_out" };
   const app = await open("./Client.tsx", {

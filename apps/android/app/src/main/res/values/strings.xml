@@ -8,6 +8,14 @@
     <string name="replace_ca">Replace CA certificate</string>
     <string name="continue_label">Continue</string>
     <string name="sign_in">Sign in</string>
+    <string name="sso_sign_in">Sign in with SSO</string>
+    <string name="sso_complete">Complete single sign-on</string>
+    <string name="sso_code">One-time code from your browser</string>
+    <string name="sso_totp">6-digit authenticator code (if enabled)</string>
+    <string name="cancel">Cancel</string>
+    <string name="sso_required">Your organization requires single sign-on.</string>
+    <string name="sso_mfa_required">Start SSO again and enter your authenticator code with the new browser code.</string>
+    <string name="browser_unavailable">No browser found. Install one, then try signing in again.</string>
     <string name="login">Username</string>
     <string name="password">Password</string>
     <string name="verification">Two-step verification</string>

@@ -197,7 +197,7 @@ export function RuleEditor({ existing, close, readOnly }: {
                 .map((name, index) => ({ id: String(index + 1), name }))}
               selected={(existing?.schedule?.days ?? [1, 2, 3, 4, 5]).map(String)} />
             <Label>{t("timeZone")}<Input name="zone" required
-              defaultValue={existing?.schedule?.zone ?? Intl.DateTimeFormat().resolvedOptions().timeZone} /></Label>
+              defaultValue={existing?.schedule?.zone ?? data.settings.default_timezone} /></Label>
             <div className="split">
               <Label>{t("start")}<Input type="time" name="from" required
                 defaultValue={formatMinute(existing?.schedule?.start_minute ?? 540)} /></Label>

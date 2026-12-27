@@ -18,6 +18,21 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
 
+internal class SsoForm {
+    var authorizationUrl by mutableStateOf<String?>(null)
+    var code by mutableStateOf("")
+    var mfa by mutableStateOf("")
+    val canSubmit get() = code.isNotBlank() && (mfa.isEmpty() || mfa.matches(Regex("[0-9]{6}")))
+
+    fun takeUrl(): String? = authorizationUrl.also { authorizationUrl = null }
+
+    fun clear() {
+        authorizationUrl = null
+        code = ""
+        mfa = ""
+    }
+}
+
 class MeshViewModel(application: Application) : AndroidViewModel(application) {
     var busy by mutableStateOf(false)
         private set
@@ -29,6 +44,7 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
     var captcha by mutableStateOf<Bitmap?>(null)
         private set
     var diagnostics by mutableStateOf<JSONObject?>(null)
+    internal val sso = SsoForm()
 
     init {
         SVG.setInternalEntitiesEnabled(false)
@@ -46,7 +62,7 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
                         action()
                     } catch (error: BridgeFailure) {
                         NativeBridge.error.value = error.code
-                        if (NativeBridge.status.value?.state in setOf("password", "mfa_required", "choose")) {
+                        if (NativeBridge.status.value?.state in setOf("password", "mfa_required", "sso", "choose")) {
                             NativeBridge.refresh()
                         }
                     }
@@ -107,11 +123,29 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun loginMfa(code: String) = request(updateChallenge = true) { NativeBridge.loginMfa(code) }
+    fun startSso() = request {
+        sso.authorizationUrl = NativeBridge.startSso()
+        captcha = null
+    }
+
+    fun finishSso() = request(updateChallenge = true) {
+        val code = sso.code.trim()
+        val mfa = sso.mfa
+        sso.clear()
+        NativeBridge.finishSso(code, mfa)
+    }
+
+    fun cancelSso() = request(updateChallenge = true) {
+        sso.clear()
+        NativeBridge.cancelSso()
+    }
+
     fun enroll(id: String) = request { NativeBridge.enroll(id) }
     fun selectExit(resource: String?) = request { NativeBridge.selectExit(resource) }
     fun diagnose() = request { diagnostics = NativeBridge.diagnose() }
     fun signOut() = request {
         NativeBridge.signOut()
+        sso.clear()
         username = ""
         captcha = null
         diagnostics = null

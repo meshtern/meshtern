@@ -1,6 +1,6 @@
 pub use crate::policy::ExitControl;
 use crate::{
-    error::{DENIED, MISSING, Result, UNAUTHENTICATED, UNAVAILABLE, conflict, invalid},
+    error::{DENIED, Fault, MISSING, Result, UNAUTHENTICATED, UNAVAILABLE, conflict, invalid},
     rbac::{self, ResourceScopes},
     store::{Store, advance, audit, digest, id, json_column, now, secret},
 };
@@ -557,9 +557,10 @@ fn login_factor(db: &Connection, actor: &Actor, method: &str) -> Result<Option<S
         .optional()?
         .ok_or(UNAUTHENTICATED)?;
     let policies = group_policies(db, actor)?;
-    if method == "local" && policies.iter().any(|p| p.require_sso)
-        || method == "oidc" && !oidc_enabled
-    {
+    if method == "local" && policies.iter().any(|p| p.require_sso) {
+        return Err(Fault(DENIED.0, "SSO_REQUIRED"));
+    }
+    if method == "oidc" && !oidc_enabled {
         return Err(DENIED);
     }
     if key.is_none()

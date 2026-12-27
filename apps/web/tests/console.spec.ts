@@ -89,12 +89,16 @@ test("dashboard, quick search, satellite capabilities and scoped deployment", as
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "部署卫星" }).click();
   await expect(dialog.getByRole("checkbox", { name: "WSS" })).toHaveCount(0);
+  await expect(dialog.getByRole("checkbox")).toHaveCount(2);
+  await expect(dialog.getByText(/仅限此网络和节点的一次性卫星入网凭据，有效期为 1 小时/)).toBeVisible();
   await dialog.getByLabel("节点名称").fill("sat-hk-01");
   await dialog.getByLabel("地区").fill("香港");
   await expect(dialog.getByLabel("控制流地址")).toHaveValue(`https://${center.grpc}`);
   await dialog.getByLabel("监听地址").fill("0.0.0.0:32000");
   await dialog.getByLabel("公网广播端点").fill("203.0.113.10:42000");
+  const plan = page.waitForRequest(request => request.url().endsWith("/satellites/deploy-plan"));
   await dialog.getByRole("button", { name: "生成部署命令" }).click();
+  expect((await plan).postDataJSON().create_key).toBe(true);
   await expect(dialog.locator("code").first()).toContainText("services:");
   await expect(dialog.locator("code").first()).not.toContainText("REPLACE_WITH_ENROLLMENT_KEY");
   await expect(dialog.locator("code").last()).toContainText("meshtern enroll");

@@ -508,7 +508,9 @@ pub(crate) async fn deploy(
         if !plan.create_key {
             return Ok((None, None));
         }
-        let ttl = plan.ttl_secs.unwrap_or(3600);
+        let ttl = plan
+            .ttl_secs
+            .unwrap_or(u64::from(defaults.max_enrollment_key_ttl_secs.min(3600)));
         let at = now();
         if ttl == 0 || ttl > ((i64::MAX - at) / 1000) as u64 {
             return Err(invalid("INVALID_TTL"));

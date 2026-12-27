@@ -1,10 +1,11 @@
 mod common;
 #[path = "common/rpc.rs"]
 mod rpc;
+#[path = "common/totp.rs"]
+mod totp;
 
 use anyhow::{Context, Result};
 use common::Lab;
-use hmac::{Hmac, Mac};
 use meshtern::{
     auth::{self, Session},
     client::Remote,
@@ -160,12 +161,7 @@ async fn password_then_totp_consumes_even_failed_challenges_and_honors_admin_mfa
         );
         Ok(())
     })?;
-    let mut mac = Hmac::<sha1::Sha1>::new_from_slice(&secret)?;
-    mac.update(&(now() / 30_000).to_be_bytes());
-    let output = mac.finalize().into_bytes();
-    let offset = usize::from(output[19] & 15);
-    let digits = u32::from_be_bytes(output[offset..offset + 4].try_into().unwrap()) & 0x7fff_ffff;
-    let code = format!("{:06}", digits % 1_000_000);
+    let code = totp::code(&secret)?;
     error(finish(token, &code), 401, "SESSION_EXPIRED").await?;
     let at = now();
     let session: Session = serde_json::from_value(response(finish(next, &code)).await?)?;
@@ -200,7 +196,13 @@ async fn challenge(api: &Console) -> Result<(String, String)> {
     assert_eq!(image["expires_in"], 180);
     let id = image["id"].as_str().unwrap();
     uuid::Uuid::parse_str(id)?;
-    let svg = image["svg"].as_str().unwrap();
+    Ok((
+        id.to_owned(),
+        captcha_answer(image["svg"].as_str().unwrap())?,
+    ))
+}
+
+fn captcha_answer(svg: &str) -> Result<String> {
     assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"));
     let text = svg
         .split_once("</text>")
@@ -214,10 +216,185 @@ async fn challenge(api: &Console) -> Result<(String, String)> {
         .unwrap()
         .split_once(" + ")
         .unwrap();
-    Ok((
-        id.into(),
-        (left.parse::<u32>()? + right.parse::<u32>()?).to_string(),
-    ))
+    Ok((left.parse::<u32>()? + right.parse::<u32>()?).to_string())
+}
+
+#[tokio::test]
+async fn cli_login_requires_a_private_captcha_image_and_accepts_a_direct_otp() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    response(api.update(json!({"captcha_mode":"always"}))).await?;
+    let password = id();
+    let secret = rand::random::<[u8; 20]>();
+    auth::add_user(
+        &lab.store,
+        &lab.admin,
+        serde_json::from_value(json!({
+            "login":"employee","role":"member","password":password,
+            "totp":data_encoding::BASE32_NOPAD.encode(&secret)
+        }))?,
+    )?;
+    let home = tempfile::tempdir()?;
+    let login = || {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_meshtern"));
+        command
+            .arg("--home")
+            .arg(home.path())
+            .args(["login", "--server", &api.remote.https, "--ca"])
+            .arg(lab._dir.path().join("ca.pem"))
+            .arg("employee")
+            .env("MESHTERN_PASSWORD", &password)
+            .env_remove("MESHTERN_OTP")
+            .stdin(std::process::Stdio::null());
+        command
+    };
+    let missing = login().output().await?;
+    assert!(!missing.status.success());
+    let message = String::from_utf8(missing.stderr)?;
+    assert!(message.contains("CAPTCHA_REQUIRED"), "{message}");
+    assert!(!message.contains(&password));
+    let challenge_id = message
+        .split_once("--captcha-id ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let image = home.path().read_dir()?.next().unwrap()?.path();
+    assert!(message.contains(image.to_str().unwrap()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(image.metadata()?.permissions().mode() & 0o777, 0o600);
+    }
+    let answer = captcha_answer(&std::fs::read_to_string(image)?)?;
+    let mfa = login()
+        .args(["--captcha-id", challenge_id, "--captcha-answer", &answer])
+        .output()
+        .await?;
+    assert!(!mfa.status.success());
+    assert!(String::from_utf8(mfa.stderr)?.contains("MFA_REQUIRED"));
+    assert!(!home.path().join("session.token").exists());
+    let (captcha_id, answer) = challenge(&api).await?;
+    let signed_in = login()
+        .args([
+            "--captcha-id",
+            &captcha_id,
+            "--captcha-answer",
+            &answer,
+            "--code",
+            &totp::code(&secret)?,
+        ])
+        .output()
+        .await?;
+    assert!(
+        signed_in.status.success(),
+        "{}",
+        String::from_utf8_lossy(&signed_in.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&signed_in.stdout)?["login"],
+        "employee"
+    );
+    let token = std::fs::read_to_string(home.path().join("session.token"))?;
+    let me = response(
+        api.http
+            .get(format!("{}/me", api.base))
+            .bearer_auth(token.trim()),
+    )
+    .await?;
+    assert_eq!(me["actor"]["login"], "employee");
+    Ok(())
+}
+
+#[cfg(feature = "engine")]
+#[tokio::test]
+async fn desktop_sign_in_refreshes_captcha_and_keeps_mfa_token_inside_service() -> Result<()> {
+    use meshtern::engine::desktop;
+    use tokio::sync::oneshot;
+
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let password = id();
+    let secret = rand::random::<[u8; 20]>();
+    auth::add_user(
+        &lab.store,
+        &lab.admin,
+        serde_json::from_value(json!({
+            "login":"employee","role":"member","password":password,
+            "totp":data_encoding::BASE32_NOPAD.encode(&secret)
+        }))?,
+    )?;
+    let home = tempfile::tempdir()?;
+    let config = desktop::Config {
+        home: home.path().to_owned(),
+        ipc: home.path().join("ipc"),
+        remote: api.remote.clone(),
+        name: "Workstation".into(),
+        tun: "MeshTern".into(),
+        listen: "127.0.0.1:0".parse()?,
+        advertise: None,
+    };
+    let (ready, started) = oneshot::channel();
+    let (stop, stopped) = oneshot::channel();
+    let task = tokio::spawn(desktop::serve(
+        config,
+        move || {
+            ready.send(()).unwrap();
+            Ok(())
+        },
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    started.await?;
+    let ipc: Value = serde_json::from_slice(&std::fs::read(home.path().join("ipc/service.json"))?)?;
+    let client = Client::builder().no_proxy().build()?;
+    let command = |input: Value| {
+        client
+            .post(format!("http://127.0.0.1:{}/local/v1", ipc["port"]))
+            .bearer_auth(ipc["token"].as_str().unwrap())
+            .json(&input)
+    };
+    let initial = || command(json!({"action":"fetch_captcha","if_required":true}));
+    assert_eq!(response(initial()).await?["state"], "signed_out");
+    response(api.update(json!({"captcha_mode":"always"}))).await?;
+    let image = response(initial()).await?;
+    assert_eq!(image["state"], "captcha");
+    let credentials = json!({"action":"sign_in","login":"employee","password":password});
+    let required = response(command(credentials.clone())).await?;
+    assert_eq!(required["state"], "captcha");
+    assert_ne!(required["id"], image["id"]);
+    let mut sign_in = credentials;
+    sign_in["captcha_id"] = required["id"].clone();
+    sign_in["captcha_answer"] = json!("invalid");
+    let invalid = response(command(sign_in.clone())).await?;
+    assert_eq!(invalid["invalid"], true);
+    let fresh = response(command(json!({"action":"fetch_captcha"}))).await?;
+    assert_ne!(fresh["id"], invalid["id"]);
+    sign_in["captcha_id"] = fresh["id"].clone();
+    sign_in["captcha_answer"] = json!(captcha_answer(fresh["svg"].as_str().unwrap())?);
+    assert_eq!(response(command(sign_in)).await?, json!({"state":"mfa"}));
+    assert_eq!(
+        response(command(json!({"action":"status"}))).await?,
+        json!({"state":"signed_out"})
+    );
+    let mfa = json!({"action":"login_mfa","code":totp::code(&secret)?});
+    let choose = response(command(mfa)).await?;
+    assert_eq!(choose["state"], "choose");
+    assert_eq!(choose["login"], "employee");
+    assert!(choose.get("token").is_none());
+    response(command(json!({"action":"sign_out"}))).await?;
+    assert_eq!(
+        command(json!({"action":"login_mfa","code":"123456"}))
+            .send()
+            .await?
+            .status(),
+        409
+    );
+    stop.send(()).unwrap();
+    task.await??;
+    Ok(())
 }
 
 #[tokio::test]
@@ -234,6 +411,7 @@ async fn offline_captcha_is_one_use_and_tracks_failures_by_ip_and_login() -> Res
     )?;
     let status = |ip: &str| api.status().header("x-forwarded-for", ip);
     let initial = response(status("192.0.2.1")).await?;
+    assert_eq!(initial["captcha_url"], "/api/v1/captcha");
     assert_eq!(initial["captcha_mode"], "on_failure");
     assert_eq!(initial["captcha_required"], false);
     let credentials = json!({"login":"member","password":password});
@@ -267,7 +445,13 @@ async fn offline_captcha_is_one_use_and_tracks_failures_by_ip_and_login() -> Res
     response(api.update(json!({"captcha_mode":"always"}))).await?;
     assert_eq!(response(api.status()).await?["captcha_required"], true);
     error(api.login(&solved), 401, "INVALID_CAPTCHA").await?;
-    error(api.login(&credentials), 401, "CAPTCHA_REQUIRED").await?;
+    let required = api.login(&credentials).send().await?;
+    assert_eq!(required.status(), 401);
+    let required = required.json::<Value>().await?;
+    assert_eq!(required["code"], "CAPTCHA_REQUIRED");
+    assert_eq!(required["captcha_required"], true);
+    assert_eq!(required["captcha_url"], initial["captcha_url"]);
+    assert!(required.get("captcha_answer").is_none());
     let (key, answer) = challenge(&api).await?;
     let mut attempt =
         json!({"login":"owner","password":"invalid","captcha_id":key,"captcha_answer":"0"});
@@ -292,8 +476,12 @@ async fn runtime_settings_apply_immediately_persist_and_validate_atomically() ->
     assert_eq!(initial["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(initial["oidc_configured"], false);
     assert_eq!(initial["oidc_enabled"], true);
+    assert_eq!(response(api.status()).await?["oidc_enabled"], false);
     assert_eq!(initial["default_transports"], json!(["udp", "tcp"]));
     assert_eq!(initial["default_language"], "zh-CN");
+    assert_eq!(initial["default_timezone"], "UTC");
+    assert_eq!(initial["max_enrollment_key_ttl_secs"], 604800);
+    assert_eq!(initial["login_rate_per_min"], 20);
     assert_eq!(initial["default_approval"], "manual");
     assert_eq!(initial["session_ttl_hours"], 24);
     assert_eq!(initial["min_password_len"], 12);
@@ -320,6 +508,20 @@ async fn runtime_settings_apply_immediately_persist_and_validate_atomically() ->
         (json!({"max_lease_secs":0}), "INVALID_SETTINGS"),
         (json!({"default_approval":"open"}), "INVALID_SETTINGS"),
         (json!({"default_language":"invalid"}), "INVALID_SETTINGS"),
+        (
+            json!({"default_timezone":"Asia/Unknown"}),
+            "INVALID_SETTINGS",
+        ),
+        (
+            json!({"max_enrollment_key_ttl_secs":299}),
+            "INVALID_SETTINGS",
+        ),
+        (
+            json!({"max_enrollment_key_ttl_secs":2592001}),
+            "INVALID_SETTINGS",
+        ),
+        (json!({"login_rate_per_min":4}), "INVALID_SETTINGS"),
+        (json!({"login_rate_per_min":301}), "INVALID_SETTINGS"),
     ] {
         error(api.update(bad), 400, code).await?;
     }
@@ -336,6 +538,7 @@ async fn runtime_settings_apply_immediately_persist_and_validate_atomically() ->
             .json(&json!({}))
     };
     assert_eq!(response(api.status()).await?["oidc"], true);
+    assert_eq!(response(api.status()).await?["oidc_enabled"], true);
     assert!(
         response(oidc()).await?["url"]
             .as_str()
@@ -345,7 +548,8 @@ async fn runtime_settings_apply_immediately_persist_and_validate_atomically() ->
     let updates = json!({
         "organization":"Acme Asia","public_url":"https://console.example","public_grpc":"https://control.example:28444",
         "trusted_proxies":"127.0.0.1/32,2001:db8::/32","min_password_len":20,"oidc_enabled":false,
-        "session_ttl_hours":3,"max_lease_secs":120,"default_approval":"auto","default_language":"en-US"
+        "session_ttl_hours":3,"max_lease_secs":120,"default_approval":"auto","default_language":"en-US",
+        "default_timezone":"Asia/Shanghai","max_enrollment_key_ttl_secs":7200,"login_rate_per_min":30
     });
     let updated = response(api.update(updates.clone())).await?;
     for (key, value) in updates.as_object().unwrap() {
@@ -355,6 +559,7 @@ async fn runtime_settings_apply_immediately_persist_and_validate_atomically() ->
     assert!(updated["updated_at"].as_i64().unwrap() > 0);
     let status = response(api.status()).await?;
     assert_eq!(status["oidc"], false);
+    assert_eq!(status["oidc_enabled"], false);
     assert_eq!(status["organization"], "Acme Asia");
     error(oidc(), 403, "DENIED").await?;
     let inventory = response(api.get("inventory")).await?;
@@ -421,6 +626,51 @@ async fn runtime_settings_apply_immediately_persist_and_validate_atomically() ->
     );
     let reloaded = Console::start(&lab).await?;
     assert_eq!(response(reloaded.get("settings")).await?, persisted);
+    Ok(())
+}
+
+#[tokio::test]
+async fn key_and_login_limits_apply_per_tenant_without_a_restart() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let other = Lab::organization(lab.store.clone(), lab._dir.clone(), "Other", "10.1.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    response(api.update(json!({
+        "captcha_mode":"always","login_rate_per_min":5,"max_enrollment_key_ttl_secs":300
+    })))
+    .await?;
+    let issue = |ttl| {
+        api.http
+            .post(format!("{}/enrollment-keys", api.base))
+            .bearer_auth(&api.admin)
+            .json(&json!({
+                "owner":lab.admin.id,"networks":[lab.network],"kind":"one_time","uses":1,
+                "expires": now() + ttl
+            }))
+    };
+    error(issue(600_000i64), 400, "INVALID_TTL").await?;
+    assert!(response(issue(300_000)).await?["key"].is_string());
+    let deploy = |ttl: Option<u64>| {
+        api.http.post(format!("{}/satellites/deploy-plan", api.base))
+        .bearer_auth(&api.admin).json(&json!({
+            "name":"edge","network":lab.network,"capabilities":{"gateway":true},"create_key":true,"ttl_secs":ttl
+        }))
+    };
+    error(deploy(Some(600)), 400, "INVALID_TTL").await?;
+    let plan = response(deploy(None)).await?;
+    assert!(plan["enrollment_key"].is_string());
+    assert!((290_000..=300_000).contains(&(plan["expires_at"].as_i64().unwrap() - now())));
+
+    let login = |tenant: &str, name: &str| {
+        api.login(&json!({"tenant":tenant,"login":name,"password":"test"}))
+    };
+    for _ in 0..5 {
+        error(login(&lab.admin.tenant, "owner"), 401, "CAPTCHA_REQUIRED").await?;
+    }
+    error(login(&lab.admin.tenant, "another"), 429, "RATE_LIMITED").await?;
+    error(login(&other.admin.tenant, "owner"), 401, "SESSION_EXPIRED").await?;
+    response(api.update(json!({"login_rate_per_min":6}))).await?;
+    error(login(&lab.admin.tenant, "owner"), 401, "CAPTCHA_REQUIRED").await?;
+    error(login(&lab.admin.tenant, "owner"), 429, "RATE_LIMITED").await?;
     Ok(())
 }
 
@@ -509,6 +759,35 @@ async fn tenant_members_can_download_the_ca_and_only_admins_can_export_a_consist
 }
 
 #[test]
+fn upgrading_v6_preserves_settings_and_adds_v7_defaults_once() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    lab.store.write(|db| {
+        db.execute_batch(
+            "UPDATE settings SET captcha_mode='always',session_ttl_hours=2;
+             ALTER TABLE settings DROP COLUMN default_timezone;
+             ALTER TABLE settings DROP COLUMN max_enrollment_key_ttl_secs;
+             ALTER TABLE settings DROP COLUMN login_rate_per_min;
+             PRAGMA user_version=6;",
+        )?;
+        Ok(())
+    })?;
+    drop(lab.store);
+    for _ in 0..2 {
+        Store::open(lab._dir.path())?.read(|db| {
+            assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?, 7);
+            let settings: (String, u32, String, u32, u32) = db.query_row(
+                "SELECT captcha_mode,session_ttl_hours,default_timezone,max_enrollment_key_ttl_secs,login_rate_per_min
+                 FROM settings WHERE tenant=?", [&lab.admin.tenant],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            assert_eq!(settings, ("always".into(), 2, "UTC".into(), 604800, 20));
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn upgrading_v5_preserves_device_transport_choice_membership_and_login() -> Result<()> {
     let lab = Lab::new("100.64.0.0/24")?;
     let key = lab.key(2, "setup")?;
@@ -538,7 +817,7 @@ fn upgrading_v5_preserves_device_transport_choice_membership_and_login() -> Resu
         store.read(|db| {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
-                6
+                7
             );
             assert!(db.table_exists(None, "mfa_challenge")?);
             let actor = auth::authenticate(db, &session.token, &lab.admin.tenant)?;

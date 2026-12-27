@@ -1997,11 +1997,19 @@ name = "meshtern-android"
 version = "0.0.1-beta.3"
 dependencies = [
  "anyhow",
+ "axum",
+ "axum-server",
+ "base64 0.22.1",
+ "data-encoding",
+ "hmac 0.12.1",
  "jni",
+ "jsonwebtoken",
  "meshtern",
+ "rcgen",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha1",
  "tempfile",
  "tokio",
 ]
