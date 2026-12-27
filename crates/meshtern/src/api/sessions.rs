@@ -63,12 +63,18 @@ pub(super) async fn limit_public(
 }
 
 pub(super) async fn bootstrap_status(State(c): State<Center>) -> Reply {
-    let org = c.store.read(auth::single_organization)?;
+    let (org, initialized) = c.store.read(|db| {
+        let org = auth::single_organization(db)?;
+        let initialized = org.is_some()
+            || db.query_row("SELECT EXISTS(SELECT 1 FROM tenant)", [], |row| row.get(0))?;
+        Ok((org, initialized))
+    })?;
     Ok(Json(json!({
-        "initialized": org.is_some(),
+        "initialized": initialized,
+        "suspended": org.as_ref().is_some_and(|org| org.suspended),
         "organization": org.as_ref().map(|org| &org.name),
         "tenant": org.as_ref().map(|org| &org.tenant),
-        "oidc": org.is_some_and(|org| org.oidc),
+        "oidc": org.is_some_and(|org| !org.suspended && org.oidc),
     })))
 }
 

@@ -316,18 +316,21 @@ fn competing_tenants_cannot_exceed_the_community_quota() -> Result<()> {
             name,
         )
     };
-    assert_eq!(create("one")?.tenant, create("one")?.tenant);
-    create("two")?;
     let accepted = std::thread::scope(|s| {
-        let third = s.spawn(|| create("three"));
-        let fourth = s.spawn(|| create("four"));
-        [third.join().unwrap(), fourth.join().unwrap()]
+        let first = s.spawn(|| create("one"));
+        let second = s.spawn(|| create("two"));
+        [first.join().unwrap(), second.join().unwrap()]
     });
     assert_eq!(accepted.iter().filter(|r| r.is_ok()).count(), 1);
     assert_eq!(
         accepted.iter().find_map(|r| r.as_ref().err()).unwrap().1,
-        "TENANT_LIMIT"
+        "COMMUNITY_SINGLE_ORG"
     );
-    assert_eq!(create("fifth").unwrap_err().1, "TENANT_LIMIT");
+    let winner = accepted.iter().position(|r| r.is_ok()).unwrap();
+    assert_eq!(
+        create(["one", "two"][winner])?.tenant,
+        accepted[winner].as_ref().unwrap().tenant
+    );
+    assert_eq!(create("third").unwrap_err().1, "COMMUNITY_SINGLE_ORG");
     Ok(())
 }

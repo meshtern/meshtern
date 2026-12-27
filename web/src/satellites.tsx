@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import {
   ArrowLeftRight, ChevronLeft, ChevronRight, Ellipsis, Globe, Plus, Router, Satellite as SatelliteIcon, Waypoints,
 } from "lucide-react";
-import type { Capability, DeployPlan, Device, Satellite } from "./api";
+import { enrollmentUrls, type Capability, type DeployPlan, type Device, type Satellite } from "./api";
+import { DeviceActions } from "./device-actions";
 import { CopyValue } from "./auth";
 import { Badge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
@@ -64,6 +65,7 @@ export function DeploySatellite({ node, close }: { node?: Satellite; close: () =
   const { data, request, refresh, show, can } = useBoard();
   const t = useText();
   const [plan, setPlan] = useState<DeployPlan>();
+  const urls = enrollmentUrls(data.endpoints);
   const [options, setOptions] = useState<Pick<Satellite, "capabilities" | "transports">>({
     capabilities: node?.capabilities ?? defaults, transports: node?.transports ?? [...protocols],
   });
@@ -71,6 +73,7 @@ export function DeploySatellite({ node, close }: { node?: Satellite; close: () =
     const result = await request<DeployPlan>("/satellites/deploy-plan", { body: {
       ...options, name: value(form, "name"), region: value(form, "region"), network: value(form, "network"),
       create_key: form.has("key"), server_url: value(form, "server"), grpc_url: value(form, "grpc"),
+      listen: value(form, "listen"), advertise: value(form, "advertise") || undefined,
     } });
     setPlan(result);
     if (result.expires_at) await refresh();
@@ -90,9 +93,10 @@ export function DeploySatellite({ node, close }: { node?: Satellite; close: () =
       <div className="split">
         <label>{t("nodeName")}<input name="name" required defaultValue={node?.name} /></label>
         <label>{t("region")}<input name="region" defaultValue={node?.region} /></label>
-        <label>{t("managementUrl")}<input type="url" required name="server"
-          defaultValue={location.protocol === "https:" ? location.origin : `https://${location.hostname}:3001`} /></label>
-        <label>gRPC<input type="url" name="grpc" required defaultValue={`https://${location.hostname}:28444`} /></label>
+        <label>{t("managementUrl")}<input type="url" required name="server" defaultValue={urls.server} /></label>
+        <label>{t("controlUrl")}<input type="url" name="grpc" required defaultValue={urls.grpc} /></label>
+        <label>{t("listenAddress")}<input name="listen" required defaultValue="0.0.0.0:31000" /></label>
+        <label>{t("advertiseEndpoint")}<input name="advertise" placeholder="203.0.113.10:31000" /></label>
       </div>
       <Options initial={options} change={setOptions} />
       <label className="check"><input name="key" type="checkbox" defaultChecked />
@@ -105,7 +109,7 @@ export function Promote({ device, close }: { device?: Device; close: () => void 
   const { data, request, refresh } = useBoard();
   const t = useText();
   const candidates = data.devices.filter(item => item.os === "linux" && item.status === "active" &&
-    !data.satellites.some(node => node.id === item.id));
+    !item.satellite);
   const [options, setOptions] = useState<Pick<Satellite, "capabilities" | "transports">>({
     capabilities: defaults, transports: device?.transports ?? candidates[0]?.transports ?? [],
   });
@@ -155,22 +159,22 @@ function Details({ node, close }: { node: Satellite; close: () => void }) {
     <CopyValue text={node.id} />
     {!node.online && <p>{t("heartbeatMissing")}</p>}
     {canDeploy && <Button onClick={() => open("deploy")}>{t("generateDeploymentCommands")}</Button>}
+    <DeviceActions device={node} close={close} />
     {can("satellites:admin") && <Button className="delete" onClick={() => open("demote")}>{t("demoteToDevice")}</Button>}
   </div>;
+  const edit = (content: ReactNode) => <ActionForm label={writable ? t("saveChanges") : t("readOnly")}
+    disabled={!writable} cancel={close} run={async () => {
+      await request(path, { method: "PUT", body: { region, note, compliant, ...options } });
+      await refresh();
+      close();
+    }}>{content}</ActionForm>;
   return <Sheet title={node.name} close={close}>
     <div className="row"><Online node={node} />{node.region}<code>{node.endpoint}</code></div>
-    <ActionForm label={writable ? t("saveChanges") : t("readOnly")} disabled={!writable}
-      cancel={close} run={async () => {
-        await request(path, { method: "PUT", body: { region, note, compliant, ...options } });
-        await refresh();
-        close();
-      }}>
-      <Tabs label={node.name} items={[
-        { id: "overview", label: t("overview"), content: overview },
-        { id: "options", label: t("capabilitiesProtocols"), content: features },
-        { id: "ops", label: t("operations"), content: operations },
-      ]} />
-    </ActionForm>
+    <Tabs label={node.name} items={[
+      { id: "overview", label: t("overview"), content: edit(overview) },
+      { id: "options", label: t("capabilitiesProtocols"), content: edit(features) },
+      { id: "ops", label: t("operations"), content: operations },
+    ]} />
     {panel === "deploy" && <DeploySatellite node={node} close={() => open("")} />}
     {panel === "demote" && <Modal title={t("demoteToDevice")} close={() => open("")}>
       <ActionForm danger label={t("confirmDemotion")} run={async () => {

@@ -79,7 +79,11 @@ export function SignIn({ enter, language, message }: {
       <button onClick={language} className="quiet"><Globe2 />{t("language")}</button>
     </div>
     <section className="signin card">
-      <div className="sign-form">
+      {status.suspended || (status.initialized && !status.tenant) ? <div className="sign-form">
+        <h1>{status.organization ?? "MeshTern"}</h1>
+        <Alert message={status.suspended ? t("organizationSuspended") : t("errorNoActiveTenant")} />
+        <button onClick={() => location.reload()}>{t("retry")}</button>
+      </div> : <div className="sign-form">
         <h1>{title}</h1>
         {login && status.organization && <p>{status.organization}</p>}
         <Alert message={message || (callback && login ? t("canceledOrInvalidSignIn") : "")} />
@@ -116,7 +120,7 @@ export function SignIn({ enter, language, message }: {
         {!login && <div className="auth-options">
           <button className="link" onClick={() => setMode("login")}><ArrowLeft />{t("backToSignIn")}</button>
         </div>}
-      </div>
+      </div>}
     </section>
   </main>;
 }

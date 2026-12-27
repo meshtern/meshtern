@@ -1,7 +1,7 @@
 import { statusText } from "./i18n";
 import { useState } from "react";
 import { KeyRound, Plus, UsersRound } from "lucide-react";
-import type { Group, Progress } from "./api";
+import { enrollmentUrls, type Group, type Progress } from "./api";
 import { CopyValue } from "./auth";
 import {
   Action, ActionForm, Checks, dateTime, Empty, list, localDate, Modal, number,
@@ -91,6 +91,9 @@ export function IssueKey({ close }: { close: () => void }) {
   const t = useText();
   const [kind, setKind] = useState("one_time");
   const [key, setKey] = useState("");
+  const urls = enrollmentUrls(data.endpoints);
+  const [grpc, setGrpc] = useState(urls.grpc);
+  const quote = (text: string) => `'${text.replaceAll("'", "'\"'\"'")}'`;
   const [expiration] = useState(() => localDate(Date.now() + 3600000));
   const owners = data.accounts.filter(user => user.active && user.can_enroll);
   async function create(form: FormData) {
@@ -106,7 +109,8 @@ export function IssueKey({ close }: { close: () => void }) {
       <p>{t("keyShownOnce")}</p>
       <CopyValue text={key} />
       <h3>Linux CLI</h3>
-      <CopyValue text={`MESHTERN_ENROLLMENT_KEY='${key}' meshtern enroll --ca ./ca.pem --server '${location.protocol === "https:" ? location.origin : "https://" + location.hostname + ":3001"}' --grpc 'https://${location.hostname}:28444' --name "$(hostname)"`} />
+      <label>{t("controlUrl")}<input type="url" required value={grpc} onChange={event => setGrpc(event.target.value)} /></label>
+      <CopyValue text={`MESHTERN_ENROLLMENT_KEY=${quote(key)} meshtern enroll --ca ./ca.pem --server ${quote(urls.server)} --grpc ${quote(grpc.trim())} --name "$(hostname)"`} />
     </> : <ActionForm run={create} cancel={close} label={t("generateKey")}>
       <label>{t("deviceOwner")}<select name="owner" required>
         {owners.map(user => <option key={user.id} value={user.id}>{user.login}</option>)}

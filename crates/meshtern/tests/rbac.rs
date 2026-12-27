@@ -251,7 +251,8 @@ async fn account_and_role_scopes_limit_inventory_and_writes() -> Result<()> {
     let data = scoped.get("inventory").await?;
     assert_eq!(data["summary"]["networks_total"], 1);
     assert_eq!(data["summary"]["satellites_total"], 1);
-    assert_eq!(data["summary"]["devices_total"], 1);
+    assert_eq!(data["summary"]["devices_total"], 0);
+    assert_eq!(data["devices"].as_array().unwrap().len(), 1);
     assert_eq!(data["accounts"], json!([]));
     assert!(data.get("roles").is_none());
     assert_eq!(

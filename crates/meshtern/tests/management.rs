@@ -196,6 +196,15 @@ async fn only_the_operator_can_delete_a_tenant_and_reuse_its_name() -> Result<()
     assert_eq!(remove(&operator, "Other").send().await?.status(), 404);
     assert_eq!(remove(&operator, "Acme").send().await?.status(), 204);
     assert_eq!(remove(&operator, "Acme").send().await?.status(), 404);
+    let bootstrap = client
+        .get(format!("{}/api/v1/bootstrap/status", remote.https))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(bootstrap["initialized"], true);
+    assert!(bootstrap["tenant"].is_null() && bootstrap["organization"].is_null());
     assert_eq!(
         client
             .get(format!("{url}/inventory"))
@@ -297,16 +306,24 @@ async fn delegated_access_is_bounded_and_rechecked_on_every_request() -> Result<
             .status(),
         401
     );
-    let other = client
+    let rejected = client
         .post(format!("{api}/tenants"))
         .bearer_auth(&operator)
         .header("idempotency-key", id())
         .json(&json!({"name":"Other","login":lab.admin.login,"password":id()}))
         .send()
-        .await?
-        .error_for_status()?
-        .json::<Value>()
         .await?;
+    assert_eq!(rejected.status(), 409);
+    assert_eq!(
+        rejected.json::<Value>().await?["code"],
+        "COMMUNITY_SINGLE_ORG"
+    );
+    let other = Lab::organization(
+        lab.store.clone(),
+        lab._dir.clone(),
+        "Other",
+        "100.66.0.0/24",
+    )?;
     for (path, body) in [
         ("login", json!({"login":"owner", "password":id()})),
         ("oidc/start", json!({})),
@@ -322,10 +339,7 @@ async fn delegated_access_is_bounded_and_rechecked_on_every_request() -> Result<
             "MULTIPLE_ACTIVE_TENANTS"
         );
     }
-    let url = format!(
-        "{api}/tenants/{}/inventory",
-        other["tenant"].as_str().unwrap()
-    );
+    let url = format!("{api}/tenants/{}/inventory", other.admin.tenant);
     assert_eq!(
         client.get(url).bearer_auth(&token).send().await?.status(),
         404

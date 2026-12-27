@@ -69,7 +69,8 @@ async fn legacy_tags_and_promotion_drive_policy_and_block_referenced_demotion() 
         .json::<Value>()
         .await?;
     assert_eq!(initial["summary"]["satellites_total"], 1);
-    assert_eq!(initial["summary"]["devices_total"], 3);
+    assert_eq!(initial["summary"]["devices_total"], 2);
+    assert_eq!(initial["summary"]["devices_online"], 0);
     assert_eq!(initial["satellites"][0]["id"], relay);
     http.post(format!("{satellites}/{gateway}/promote"))
         .bearer_auth(&admin)
@@ -104,6 +105,7 @@ async fn legacy_tags_and_promotion_drive_policy_and_block_referenced_demotion() 
         .json::<Value>()
         .await?;
     assert_eq!(current["satellites"], list["satellites"]);
+    assert_eq!(current["summary"]["devices_total"], 1);
     assert_eq!(
         current["policy_rev"].as_u64().unwrap(),
         initial["policy_rev"].as_u64().unwrap() + 2
@@ -174,7 +176,8 @@ async fn satellite_ops_deploys_a_single_linux_node_without_account_or_policy_acc
         .token;
     let post = |path: &str| http.post(format!("{base}/{path}")).bearer_auth(&token);
     let body = json!({"name":"edge","region":"West","network":lab.network,"capabilities":{"relay":true,"p2p":true},
-        "transports":["udp"],"server_url":"https://center.example:3001","ttl_secs":120,"create_key":true});
+        "transports":["udp"],"server_url":"https://center.example:3001","ttl_secs":120,"create_key":true,
+        "listen":"0.0.0.0:32100","advertise":"edge.example:43210"});
     let before = now();
     let result = post("satellites/deploy-plan")
         .json(&body)
@@ -186,15 +189,26 @@ async fn satellite_ops_deploys_a_single_linux_node_without_account_or_policy_acc
     let key = result["enrollment_key"].as_str().unwrap();
     assert!((before + 120000..=now() + 120000).contains(&result["expires_at"].as_i64().unwrap()));
     assert_eq!(result["ports"]["http"], 3000);
+    assert_eq!(result["ports"]["agent"], 32100);
+    let control_port = reqwest::Url::parse(&remote.grpc)?.port().unwrap();
+    assert_eq!(result["ports"]["grpc"], control_port);
+    for protocol in ["tcp", "udp"] {
+        assert!(
+            result["compose_yaml"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("32100:32100/{protocol}"))
+        );
+    }
     for field in ["compose_yaml", "cli_command"] {
         let rendered = result[field].as_str().unwrap();
         for part in [
             key,
             "MESHTERN_ENROLLMENT_KEY",
             "https://center.example:3001",
-            "https://center.example:28444",
+            &format!("https://center.example:{control_port}"),
             "meshtern enroll",
-            "meshtern agent",
+            "meshtern agent --listen 0.0.0.0:32100 --advertise edge.example:43210",
             "ca.pem",
         ] {
             assert!(rendered.contains(part), "{field} missing {part}");
@@ -256,5 +270,26 @@ async fn satellite_ops_deploys_a_single_linux_node_without_account_or_policy_acc
         .json::<Value>()
         .await?;
     assert!(dry["enrollment_key"].is_null() && dry["expires_at"].is_null());
+    assert!(
+        dry["cli_command"]
+            .as_str()
+            .unwrap()
+            .ends_with("--listen 0.0.0.0:31000")
+    );
+    for endpoint in [
+        "edge:31000;echo bad",
+        "edge\nother:31000",
+        "$(id):31000",
+        "edge:0",
+        "edge:65536",
+        "0.0.0.0:31000",
+    ] {
+        let response = post("satellites/deploy-plan")
+            .json(&json!({"name":"bad","network":lab.network,"advertise":endpoint}))
+            .send()
+            .await?;
+        assert_eq!(response.status(), 400, "{endpoint}");
+        assert_eq!(response.json::<Value>().await?["code"], "INVALID_ENDPOINT");
+    }
     Ok(())
 }

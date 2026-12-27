@@ -206,7 +206,7 @@ async fn only_trusted_peers_can_split_source_buckets() -> Result<()> {
     Ok(())
 }
 
-async fn serve_api(home: &Path, env: &[(&str, &str)]) -> Result<(Child, String)> {
+async fn serve_api(home: &Path, env: &[(&str, &str)]) -> Result<(Child, String, u16)> {
     let (child, line) = serve(
         home,
         env,
@@ -220,7 +220,8 @@ async fn serve_api(home: &Path, env: &[(&str, &str)]) -> Result<(Child, String)>
     )
     .await?;
     let address = line.split_whitespace().nth(2).unwrap();
-    Ok((child, format!("http://{address}/api/v1")))
+    let grpc: std::net::SocketAddr = line.split_whitespace().last().unwrap().parse()?;
+    Ok((child, format!("http://{address}/api/v1"), grpc.port()))
 }
 
 #[tokio::test]
@@ -228,13 +229,13 @@ async fn setup_is_atomic_and_returns_the_first_live_session() -> Result<()> {
     let home = initialize().await?;
     let token = fs::read_to_string(home.path().join("operator.token"))?;
     assert!(token.ends_with('\n'));
-    let (_server, api) = serve_api(home.path(), &[]).await?;
+    let (_server, api, _) = serve_api(home.path(), &[]).await?;
     let http = Client::builder().no_proxy().build()?;
     let status = || http.get(format!("{api}/bootstrap/status")).send();
     assert_eq!(
         status().await?.json::<Value>().await?,
         json!({
-            "initialized":false, "tenant":null, "organization":null, "oidc":false
+            "initialized":false, "suspended":false, "tenant":null, "organization":null, "oidc":false
         })
     );
     let credentials = json!({"login":"owner", "password":id()});
@@ -283,7 +284,7 @@ async fn setup_is_atomic_and_returns_the_first_live_session() -> Result<()> {
     assert_eq!(
         status().await?.json::<Value>().await?,
         json!({
-            "initialized":true, "tenant":session.actor.tenant, "organization":"Acme", "oidc":false
+            "initialized":true, "suspended":false, "tenant":session.actor.tenant, "organization":"Acme", "oidc":false
         })
     );
     let me = http
@@ -311,6 +312,32 @@ async fn setup_is_atomic_and_returns_the_first_live_session() -> Result<()> {
             .id,
         session.actor.id
     );
+    http.put(format!("{api}/tenants/{}/status", session.actor.tenant))
+        .bearer_auth(token.trim())
+        .json(&json!({"status":"suspended"}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        status().await?.json::<Value>().await?,
+        json!({"initialized":true, "suspended":true, "tenant":session.actor.tenant, "organization":"Acme", "oidc":false})
+    );
+    let second = http
+        .post(format!("{api}/tenants"))
+        .bearer_auth(token.trim())
+        .header("idempotency-key", id())
+        .json(&json!({"name":"Other","login":"owner","password":id()}))
+        .send()
+        .await?;
+    assert_eq!(second.status(), 409);
+    assert_eq!(
+        second.json::<Value>().await?["code"],
+        "COMMUNITY_SINGLE_ORG"
+    );
+    assert_eq!(
+        login().await?.json::<Value>().await?["code"],
+        "NO_ACTIVE_TENANT"
+    );
     Ok(())
 }
 
@@ -322,8 +349,10 @@ async fn serve_provisions_once_and_ignores_later_bootstrap_credentials() -> Resu
     let vars = [
         ("MESHTERN_ADMIN_USER", "admin"),
         ("MESHTERN_ADMIN_PASSWORD", password.as_str()),
+        ("MESHTERN_PUBLIC_GRPC", "https://control.example:18444"),
+        ("MESHTERN_PUBLIC_URL", "https://console.example"),
     ];
-    let (mut server, api) = serve_api(home.path(), &vars).await?;
+    let (mut server, api, port) = serve_api(home.path(), &vars).await?;
     let login = |api: &str| {
         http.post(format!("{api}/login"))
             .json(&json!({"login":"admin","password":password}))
@@ -335,8 +364,22 @@ async fn serve_provisions_once_and_ignores_later_bootstrap_credentials() -> Resu
         .json::<Session>()
         .await?;
     assert_eq!(session.organization, "MeshTern");
+    let base = format!("{api}/tenants/{}", session.actor.tenant);
+    let inventory = http
+        .get(format!("{base}/inventory"))
+        .bearer_auth(&session.token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(
+        inventory["endpoints"],
+        json!({"control_port":port,"public_grpc":vars[2].1,"public_url":vars[3].1})
+    );
+    assert_eq!(inventory["tenant_limit"], 1);
     server.kill().await?;
-    let (_server, api) = serve_api(
+    let (_server, api, _) = serve_api(
         home.path(),
         &[
             vars[0],

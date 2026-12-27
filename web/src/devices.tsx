@@ -4,33 +4,15 @@ import { statusText } from "./i18n";
 import { useState } from "react";
 import { Check, Laptop, Network as NetworkIcon, Plus, X } from "lucide-react";
 import type { Device, Network, Progress } from "./api";
-import { Action, ActionForm, dateTime, Empty, list, Modal, Query, useBoard, useText, value } from "./ui";
+import { Action, ActionForm, dateTime, Empty, Modal, Query, useBoard, useText, value } from "./ui";
+import { DeviceActions } from "./device-actions";
 import { CopyValue } from "./auth";
 
 function DevicePanel({ device, close }: { device: Device; close: () => void }) {
-  const { data, request, track, refresh, can } = useBoard();
+  const { data, request, can } = useBoard();
   const t = useText();
-  const [action, choose] = useState("");
-  const [nonce] = useState(() => crypto.randomUUID());
   const [result, setResult] = useState<{ allowed: boolean; sources: Record<string, number | null> }>();
-  const admin = can("devices:admin");
-  const active = device.status === "active";
-  const available = data.networks.filter(net => !device.memberships.some(item => item.network === net.id));
-  const commands: Record<string, string> = {
-    disabled: t("disableDevice"), active: t("enableDevice"),
-    revoked: t("revokeIdentity"), deleted: t("deleteDevice"),
-  };
   const account = (id: string | null) => data.accounts.find(user => user.id === id)?.login ?? id ?? "—";
-  async function update(route: string, body: unknown, method: "PUT" | "DELETE" = "PUT") {
-    const result = await request<Progress>(route, { method, body });
-    if (result.required_executors) {
-      close();
-      track(result);
-      return;
-    }
-    await refresh();
-    choose("");
-  }
   return <Sheet title={device.name} close={close}>
     <CopyValue text={device.id} />
     <dl className="properties">
@@ -42,47 +24,7 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
       <dt>{t("approvedBy")}</dt>
       <dd>{device.approver === "auto" ? t("automatic") : account(device.approver)}</dd>
     </dl>
-    <div className="records">
-      {device.memberships.map(item => <article key={item.id}>
-        <strong className="grow">{data.networks.find(net => net.id === item.network)?.name}</strong>
-        <code>{item.address}</code>
-        {can("networks:write") && <button className="link delete" onClick={() => choose(item.network)}>
-          {t("removeFromNetwork")}
-        </button>}
-      </article>)}
-    </div>
-    {active && <>
-      {can("networks:write") && !!available.length && <details>
-        <summary>{t("joinAnotherNetwork")}</summary>
-        <ActionForm label={t("join")} run={form =>
-          update(`/networks/${value(form, "network")}/members/${device.id}`, { address: value(form, "address") || null })}>
-          <label>{t("network")}<select name="network">
-            {available.map(net => <option key={net.id} value={net.id}>{net.name}</option>)}
-          </select></label>
-          <label>{t("virtualAddress")}
-            <input name="address" placeholder={t("automaticAssignment")} /></label>
-        </ActionForm>
-      </details>}
-      {can("devices:write") && <details>
-        <summary>{t("tunnelProtocolsTagsAndCompliance")}</summary>
-        <ActionForm label={t("updateDevice")} run={form => update(`/devices/${device.id}/posture`,
-          { tags: list(form, "tags"), compliant: form.has("compliant"), transports: form.getAll("transport") })}>
-          <fieldset>
-            <legend>{t("allowedTunnelProtocols")}</legend>
-            <div className="row">
-              {(["udp", "tcp", "wss"] as const).map(protocol => <label key={protocol} className="check">
-                <input type="checkbox" name="transport" value={protocol} defaultChecked={device.transports.includes(protocol)} />
-                {protocol.toUpperCase()}
-              </label>)}
-            </div>
-            <small>{t("clearAllToBlockDataTunnelsOn")}</small>
-          </fieldset>
-          <label>{t("deviceTags")}<input name="tags" defaultValue={device.tags.join(", ")} placeholder="office, managed" /></label>
-          <label className="check"><input type="checkbox" name="compliant" defaultChecked={!!device.compliant} />
-            {t("compliantDevice")}</label>
-        </ActionForm>
-      </details>}
-    </>}
+    <DeviceActions device={device} close={close} />
     {can("policies:read") && !!device.memberships.length && data.resources.length > 0 && <details>
       <summary>{t("checkAccess")}</summary>
       <ActionForm label={t("check")} run={async form => {
@@ -113,29 +55,6 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
         </div>)}
       </div>}
     </details>}
-    {admin && <div className="row">
-      {device.status !== "revoked" && <>
-        <button onClick={() => choose(active ? "disabled" : "active")}>{active ? commands.disabled : commands.active}</button>
-        <button className="delete" onClick={() => choose("revoked")}>{commands.revoked}</button>
-      </>}
-      <button className="delete" onClick={() => choose("deleted")}>{commands.deleted}</button>
-    </div>}
-    {action && <Modal title={commands[action] ?? t("removeFromNetwork")} close={() => choose("")}>
-      <ActionForm label={t("confirm")} danger={action !== "active"} cancel={() => choose("")} run={async () => {
-        if (action === "revoked") {
-          track(await request<Progress>(`/devices/${device.id}/revoke`, { method: "POST", key: nonce }));
-          close();
-          return;
-        }
-        if (!commands[action]) return update(`/networks/${action}/members/${device.id}`, undefined, "DELETE");
-        await update(`/devices/${device.id}/status`, { status: action });
-        close();
-      }}>
-        <p>{device.name} · {commands[action] ?? data.networks.find(net => net.id === action)?.name}</p>
-        {["revoked", "deleted"].includes(action) &&
-          <p>{t("permanentRevocationWarning")}</p>}
-      </ActionForm>
-    </Modal>}
   </Sheet>;
 }
 
@@ -170,7 +89,7 @@ export function Devices() {
   const [selected, select] = useState("");
   const [promoting, promote] = useState<Device>();
   const current = data.devices.find(device => device.id === selected);
-  const found = data.devices.filter(device => !data.satellites.some(node => node.id === device.id) &&
+  const found = data.devices.filter(device => !device.satellite &&
     [device.name, device.os, device.id, ...device.tags, ...device.memberships.map(member => member.address),
       data.accounts.find(user => user.id === device.owner)?.login].join(" ").toLowerCase().includes(query.toLowerCase().trim()));
   return <>

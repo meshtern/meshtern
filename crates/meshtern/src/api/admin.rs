@@ -23,7 +23,7 @@ pub(super) async fn tenants(State(c): State<Center>, h: HeaderMap) -> Reply {
         let tenants=db.prepare_cached("SELECT id,name,status FROM tenant WHERE status!='deleted' ORDER BY name")?
             .query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"status":r.get::<_,String>(2)?})))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Json(json!({"operator":operator,"edition":"community","limit":3,"tenants":tenants})))
+        Ok(Json(json!({"operator":operator,"edition":"community","limit":auth::COMMUNITY_TENANT_LIMIT,"tenants":tenants})))
     })
 }
 

@@ -160,10 +160,16 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor) -> Reply {
         .map(|r| &r.id)
         .collect::<Vec<_>>();
     let mut response = json!({"actor":a,"organization":organization,"scheduled_rules":active,"policy_rev":p.rev,"networks":networks,"accounts":accounts,
-            "groups":groups,"devices":devices,"pending":pending,"rules":rules,"resources":resources,"edition":"community","tenant_limit":3});
+            "groups":groups,"devices":devices,"pending":pending,"rules":rules,"resources":resources,"edition":"community","tenant_limit":auth::COMMUNITY_TENANT_LIMIT});
+    response["endpoints"] = json!({
+        "control_port": c.control_port,
+        "public_grpc": c.public_grpc.as_ref().map(|url| url.as_str().trim_end_matches('/')),
+        "public_url": c.public_url.as_ref().map(|url| url.as_str().trim_end_matches('/')),
+    });
+    let terminals = devices.iter().filter(|device| device["satellite"] == false);
     response["summary"] = json!({
         "satellites_total":satellites.len(),"satellites_online":satellites.iter().filter(|v|v["online"]==true).count(),
-        "devices_total":devices.len(),"devices_online":devices.iter().filter(|v|v["online"]==true).count(),
+        "devices_total":terminals.clone().count(),"devices_online":terminals.filter(|v|v["online"]==true).count(),
         "pending_enrollments":pending.len(),"networks_total":networks.len(),"resources_total":resources.len(),"rules_total":rules.len()
     });
     response["satellites"] = json!(satellites);
