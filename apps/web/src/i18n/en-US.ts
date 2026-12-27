@@ -153,7 +153,6 @@ export const en: Record<MessageKey, string> = {
   details: "Details",
   device: "Device",
   deviceAddressByDefault: "Device address by default",
-  deviceCountSuffix: " devices",
   deviceOwner: "Device owner",
   deviceRevoked: "Revoked",
   deviceTags: "Device tags",

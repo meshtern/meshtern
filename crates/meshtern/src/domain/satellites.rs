@@ -523,7 +523,7 @@ pub(crate) async fn deploy(
                 owner: a.id.clone(),
                 networks: [plan.network].into(),
                 kind: "one_time".into(),
-                expires,
+                expires: Some(expires),
                 uses: 1,
                 manual: false,
             },

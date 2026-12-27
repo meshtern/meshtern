@@ -28,7 +28,7 @@ center = [
 engine = [
     "dep:async-trait", "dep:easytier-core", "dep:etherparse", "dep:futures", "dep:getifaddrs",
     "dep:hickory-proto", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:libc", "dep:socket2",
-    "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:tower", "dep:tun-rs",
+    "dep:rustls-pemfile", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:tower", "dep:tun-rs",
 ]
 
 [dependencies]
@@ -60,6 +60,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 ring = "0.17"
 rusqlite = { version = "0.37", features = ["bundled", "backup"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std","ring","tls12"] }
+rustls-pemfile = { version = "2", optional = true }
 semver = { version = "1", features = ["serde"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 pub(super) struct Window {
     #[serde(default)]
     range: Range,
+    satellite: Option<String>,
 }
 
 pub(super) async fn telemetry(
@@ -30,7 +31,12 @@ pub(super) async fn telemetry(
     if !a.can("devices:read") && !a.can("satellites:read") {
         return Err(DENIED);
     }
-    let inventory = c.store.read(|db| satellites::inventory(db, &c, &a))?;
+    let mut inventory = c.store.read(|db| satellites::inventory(db, &c, &a))?;
+    if let Some(id) = query.satellite {
+        inventory
+            .targets
+            .retain(|target| target.satellite && target.id == id);
+    }
     Ok(Json(c.telemetry_series(
         &a.tenant,
         &inventory.targets,

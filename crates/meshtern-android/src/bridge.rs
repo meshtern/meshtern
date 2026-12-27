@@ -301,7 +301,7 @@ impl Bridge {
             bail!("INVALID_STATE")
         };
         ensure!(self.tunnel.is_none(), "INVALID_STATE");
-        let home = info.selection.folder(&self.root, &info.remote);
+        let home = info.selection.prepare(&self.root, &info.remote, None)?;
         self.tunnel = Some(Tunnel::prepare(&home, network).await?);
         self.status_json().await
     }

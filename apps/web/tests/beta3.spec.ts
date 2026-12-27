@@ -336,7 +336,7 @@ test("historical SVG series preserve missing satellite samples and support keybo
   const [device] = (await center.inventory()).devices;
   await center.scoped("PUT", `/devices/${device.id}/posture`, { tags: ["relay"] });
   // A new test center has only a live point. Exercise a 24-hour history with one missing interval.
-  await page.route("**/telemetry?range=24h", async route => {
+  await page.route("**/telemetry?range=24h*", async route => {
     const response = await route.fetch();
     const history: Telemetry = await response.json();
     const end = history.fleet[0].ts_ms;

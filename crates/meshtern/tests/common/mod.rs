@@ -21,7 +21,7 @@ impl Lab {
     pub fn new(cidr: &str) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let store = Store::create(dir.path())?;
-        Issuer::init(dir.path(), vec!["localhost".into()])?;
+        Issuer::init(dir.path(), vec!["localhost".into(), "127.0.0.1".into()])?;
         let admin = create_tenant(
             &store,
             TenantInput {
@@ -97,7 +97,7 @@ impl Lab {
                     owner: self.admin.id.clone(),
                     networks: [self.network.clone()].into(),
                     kind: kind.into(),
-                    expires: now() + 60_000,
+                    expires: Some(now() + 60_000),
                     uses,
                     manual: false,
                 },

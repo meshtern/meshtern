@@ -16,7 +16,7 @@ pub struct KeyInput {
     pub owner: String,
     pub networks: BTreeSet<String>,
     pub kind: String,
-    pub expires: i64,
+    pub expires: Option<i64>,
     pub uses: u32,
     #[serde(default)]
     pub manual: bool,
@@ -24,7 +24,12 @@ pub struct KeyInput {
 
 pub fn issue_key(db: &Connection, actor: &Actor, k: &KeyInput) -> Result<String> {
     let t = &actor.tenant;
-    if k.expires <= now()
+    let self_service = k.kind == "employee" && actor.id == k.owner;
+    let valid_expiry = match k.expires {
+        Some(expires) => expires > now(),
+        None => self_service,
+    };
+    if !valid_expiry
         || k.networks.is_empty()
         || k.uses == 0
         || !matches!(
@@ -39,7 +44,6 @@ pub fn issue_key(db: &Connection, actor: &Actor, k: &KeyInput) -> Result<String>
     if owner.role == Role::Auditor {
         return Err(DENIED);
     }
-    let self_service = k.kind == "employee" && actor.id == k.owner;
     let allowed = group_policies(db, &owner)?
         .into_iter()
         .flat_map(|p| p.networks)
@@ -75,7 +79,9 @@ pub(crate) fn mint(db: &Connection, actor: &Actor, k: &KeyInput) -> Result<Strin
         [t],
         |row| row.get(0),
     )?;
-    if k.expires > now() + limit * 1000 {
+    let issued = now();
+    let expires = k.expires.unwrap_or(issued + limit.min(300) * 1000);
+    if expires > issued + limit * 1000 {
         return Err(invalid("INVALID_TTL"));
     }
     let key = secret();
@@ -88,7 +94,7 @@ pub(crate) fn mint(db: &Connection, actor: &Actor, k: &KeyInput) -> Result<Strin
             k.owner,
             serde_json::to_string(&k.networks)?,
             k.kind,
-            k.expires,
+            expires,
             k.uses,
             k.manual
         ],
