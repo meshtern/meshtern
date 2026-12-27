@@ -1,9 +1,10 @@
 services:
   center:
+    image: ${MESHTERN_IMAGE:-ghcr.io/r1172464137/meshtern:0.0.1-beta.1}
+    pull_policy: missing
     build:
       context: ../out/container
       dockerfile: ../../deploy/Dockerfile
-    image: meshtern:local
     volumes:
       - center:/var/lib/meshtern
     ports:

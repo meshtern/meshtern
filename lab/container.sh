@@ -2,8 +2,18 @@
 # Rebuild on the host, then exercise the image on an isolated Docker network.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p out/container
-install -m 755 "${1:-target/debug/meshtern}" out/container/meshtern
+docker_arch=$(docker info --format '{{.Architecture}}')
+case "$docker_arch" in
+    x86_64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *)
+        echo "Unsupported Docker architecture: $docker_arch" >&2
+        exit 1
+        ;;
+esac
+mkdir -p "out/container/linux-$arch" out/container/third-party
+install -m 755 "${1:-target/debug/meshtern}" "out/container/linux-$arch/meshtern"
+cp LICENSE NOTICE out/container/
 name="meshtern-lab-$RANDOM-$$"
 image="$name:local"
 volume="$name-state"
