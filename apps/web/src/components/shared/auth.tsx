@@ -123,7 +123,7 @@ export function SignIn({ enter, language, message }: {
     setFailure(undefined);
   };
 
-  return <main className="flex min-h-dvh items-center justify-center bg-shell px-4 py-16">
+  return <main className="auth-canvas flex min-h-dvh items-center justify-center bg-shell px-4 py-16">
     <div className="absolute top-4 right-4 flex items-center gap-1">
       <ThemeButton />
       <Button variant="ghost" size="icon" aria-label={t("language")} onClick={language}><Globe2 /></Button>

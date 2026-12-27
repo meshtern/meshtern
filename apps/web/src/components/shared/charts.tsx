@@ -48,7 +48,7 @@ export function TelemetryChart({ satelliteId }: { satelliteId?: string }) {
   const max = Math.max(1, ...points.map(p => Math.max(p.first ?? 0, satelliteId ? 0 : p.second ?? 0)));
   const ceiling = Math.ceil(max / 4) * 4;
   const lines = [
-    { key: "first", color: "var(--brand-text)", limit: ceiling, suffix: satelliteId ? " ms" : "" },
+    { key: "first", color: "var(--chart-p2p)", limit: ceiling, suffix: satelliteId ? " ms" : "" },
     { key: "second", color: "var(--chart-relay)", limit: satelliteId ? 100 : ceiling, suffix: satelliteId ? "%" : "" },
   ] as const;
   const left = satelliteId ? 55 : 40;
