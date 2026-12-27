@@ -274,6 +274,7 @@ async fn main() -> Result<()> {
         }
         Command::Backup { destination } => Store::open(&home)?.backup(&destination),
         Command::Recover { backup } => {
+            meshtern::store::directory(&home)?;
             let _guard = lock(&home)?;
             Store::recover(&home, &backup)?;
             print_json(json!({"epoch":Store::open(&home)?.epoch,"approval_required":true}))

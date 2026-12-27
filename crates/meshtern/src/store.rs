@@ -121,20 +121,28 @@ impl Store {
         })
     }
 
-    fn available(&self, inner: &Inner) -> Result<()> {
-        if !path(&self.home).is_file()
-            || fs::read_to_string(self.home.join("authority")).map_err(|_| UNAVAILABLE)?
-                != inner.fence
-            || metadata(&inner.db)? != (self.epoch, inner.fence.clone())
-        {
+    fn disk_fence(&self) -> Result<String> {
+        if !path(&self.home).is_file() {
+            return Err(UNAVAILABLE);
+        }
+        fs::read_to_string(self.home.join("authority")).map_err(|_| UNAVAILABLE)
+    }
+
+    fn available(&self, inner: &Inner, fence: &str) -> Result<()> {
+        if fence != inner.fence || metadata(&inner.db)? != (self.epoch, inner.fence.clone()) {
             return Err(UNAVAILABLE);
         }
         Ok(())
     }
 
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut fence = self.disk_fence()?;
         let inner = self.inner.lock();
-        self.available(&inner)?;
+        // A writer may have advanced the fence while this reader waited for SQLite.
+        if inner.fence != fence {
+            fence = self.disk_fence()?;
+        }
+        self.available(&inner, &fence)?;
         f(&inner.db)
     }
 
@@ -152,20 +160,34 @@ impl Store {
         f: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
         let mut inner = self.inner.lock();
-        self.available(&inner)?;
+        self.available(&inner, &self.disk_fence()?)?;
         let tx = inner
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let before = tx.total_changes();
         let value = f(&tx)?;
-        if !authoritative {
+        if !authoritative || tx.total_changes() == before {
             tx.commit()?;
             return Ok(value);
         }
         // An older SQLite backup must never match the live deployment's write fence.
         let fence = secret();
         tx.execute("UPDATE authority SET fence=?", [&fence])?;
-        write_file(&self.home.join("authority"), &fence).map_err(|_| UNAVAILABLE)?;
-        tx.commit()?;
+        let authority = self.home.join("authority");
+        write_file(&authority, &fence).map_err(|_| UNAVAILABLE)?;
+        if let Err(error) = tx.commit() {
+            // Only undo our own fence after SQLite confirms the old state.
+            let previous = inner.fence.clone();
+            let guard = inner
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if metadata(&guard)? == (self.epoch, previous.clone())
+                && fs::read_to_string(&authority).map_err(|_| UNAVAILABLE)? == fence
+            {
+                write_file(&authority, previous).map_err(|_| UNAVAILABLE)?;
+            }
+            return Err(error.into());
+        }
         inner.fence = fence;
         self.changed.send_modify(|n| *n += 1);
         Ok(value)
@@ -173,9 +195,24 @@ impl Store {
 
     pub fn backup(&self, destination: &Path) -> anyhow::Result<()> {
         ensure!(!destination.exists(), "Refusing to replace existing backup");
-        let inner = self.inner.lock();
-        self.available(&inner)?;
-        inner.db.backup(rusqlite::MAIN_DB, destination, None)?;
+        let mut source =
+            Connection::open_with_flags(path(&self.home), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let snapshot = source.transaction()?;
+        {
+            // Pin the WAL snapshot while the fence and database agree. The
+            // writer can resume before the potentially long copy starts.
+            let mut inner = self.inner.lock();
+            let guard = inner
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            ensure!(
+                metadata(&snapshot)?
+                    == (self.epoch, fs::read_to_string(self.home.join("authority"))?),
+                "Cannot back up a stale authority"
+            );
+            guard.commit()?;
+        }
+        snapshot.backup(rusqlite::MAIN_DB, destination, None)?;
         #[cfg(unix)]
         fs::set_permissions(
             destination,
@@ -185,10 +222,36 @@ impl Store {
     }
 
     pub fn recover(home: &Path, backup: &Path) -> anyhow::Result<()> {
-        let db = Connection::open_with_flags(path(home), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        let current = metadata(&db)?.0;
         let source = Connection::open_with_flags(backup, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let prior = metadata(&source)?.0;
+        directory(home)?;
+        let previous = path(home);
+        let current = match previous.try_exists()? {
+            false => None,
+            true => {
+                ensure!(
+                    previous.canonicalize()? != backup.canonicalize()?,
+                    "Use a separate backup file"
+                );
+                let db = Connection::open_with_flags(&previous, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                match metadata(&db) {
+                    Ok((epoch, _)) => Some(epoch),
+                    Err(_) if previous.metadata()?.len() == 0 => None,
+                    Err(err)
+                        if matches!(
+                            err.sqlite_error_code(),
+                            Some(
+                                rusqlite::ErrorCode::DatabaseCorrupt
+                                    | rusqlite::ErrorCode::NotADatabase
+                            )
+                        ) =>
+                    {
+                        None
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        };
         let recovery = home.join("recovered.sqlite");
         ensure!(
             !recovery.exists(),
@@ -208,17 +271,29 @@ impl Store {
         )?;
         tx.execute(
             "UPDATE authority SET epoch=?,fence=?",
-            params![current.max(prior) + 1, &fence],
+            params![
+                current.unwrap_or_else(|| now() as u64).max(prior) + 1,
+                &fence
+            ],
         )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO reservation SELECT tenant,network,address,device,? FROM member",
+            [now() + 300_000],
+        )?;
+        tx.execute("DELETE FROM member", [])?;
         tx.commit()?;
         restored.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         drop(restored);
-        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        drop(db);
-        let old = home.join(format!("pre-recovery-{}.sqlite", id()));
+        let old = format!("pre-recovery-{}.sqlite", id());
         write_file(&home.join("authority"), &fence)?;
-        fs::rename(path(home), &old).context("move prior authority")?;
-        fs::rename(recovery, path(home))?;
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let file = home.join(format!("meshtern.sqlite{suffix}"));
+            if file.try_exists()? {
+                fs::rename(file, home.join(format!("{old}{suffix}")))
+                    .context("move prior authority")?;
+            }
+        }
+        fs::rename(recovery, previous)?;
         Ok(())
     }
 }

@@ -46,6 +46,48 @@ fn reloading_an_old_database_fails_and_recovery_invalidates_access() -> anyhow::
         home.path().join("detached"),
     )?;
     assert!(recovered.read(|_| Ok(())).is_err());
+    let fresh = home.path().join("new-drive");
+    Store::recover(&fresh, &backup)?;
+    assert!(Store::open(&fresh)?.epoch > 1);
+    for damage in [b"damaged database".as_slice(), b""] {
+        fs::write(fresh.join("meshtern.sqlite"), damage)?;
+        Store::recover(&fresh, &backup)?;
+        assert!(Store::open(&fresh)?.epoch > 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_commit_restores_the_fence_and_online_backup_pins_the_committed_revision()
+-> anyhow::Result<()> {
+    let home = tempdir()?;
+    let store = Store::create(home.path())?;
+    let backup_reader = Store::open(home.path())?;
+    let before = fs::read(home.path().join("authority"))?;
+    let failed = store.change(|db| {
+        db.execute_batch("PRAGMA defer_foreign_keys=ON;")?;
+        db.execute(
+            "INSERT INTO group_policy VALUES ('missing', 'staff', '{}')",
+            [],
+        )?;
+        Ok(())
+    });
+    assert_eq!(failed.unwrap_err().1, "CONSTRAINT_VIOLATION");
+    assert_eq!(fs::read(home.path().join("authority"))?, before);
+    store.change(|db| {
+        db.execute(
+            "INSERT INTO tenant(id,name,creation,digest) VALUES ('t','Acme','r','d')",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let backup = home.path().join("online.sqlite");
+    backup_reader.backup(&backup)?;
+    let snapshot = rusqlite::Connection::open(backup)?;
+    assert_eq!(
+        snapshot.query_row("SELECT name FROM tenant", [], |r| r.get::<_, String>(0))?,
+        "Acme"
+    );
     Ok(())
 }
 
