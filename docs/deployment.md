@@ -1,0 +1,195 @@
+# Deploy and operate MeshTern
+
+Start with the [container](../README.md#container-deployment), a [release bundle](../README.md#releases) or a [source build](../README.md#start-a-local-center). The examples below use Bash and assume `meshtern` is on your `PATH`. Run commands that reference `deploy/` from the repository root.
+
+[First network](#first-network) · [Linux enrollment](#connect-a-linux-device) · [Gateways and DNS](#gateways-and-dns) · [Local images](#build-locally) · [Recovery](#backup-and-recovery)
+
+## Remote access
+
+Before running `init`, decide which names and IP addresses clients will use. Include them in `--hosts` so they appear in the server certificate. Initialize each center home or Compose volume **once**.
+
+| Listener | Default | Clients |
+| --- | --- | --- |
+| HTTPS | TCP 8443 | Web console, API and enrollment |
+| gRPC with mutual TLS | TCP 8444 | Enrolled devices |
+| UDP discovery | UDP 8444 | Agents that discover their public endpoint |
+
+For **Compose**, export `MESHTERN_LISTEN` with the server's bind address before following the [container steps](../README.md#container-deployment). Keep it set for subsequent Compose commands. Replace the loopback-only host list in the `init` command with, for example, `--hosts vpn.example.org,localhost,127.0.0.1`.
+
+The [Compose file](../deploy/compose.yaml) publishes all three listeners. The center runs as UID 65532 with a read-only root filesystem and all capabilities dropped. Its named volume holds `/var/lib/meshtern`.
+
+For a **standalone center**, use a private home. This example binds both services to all IPv4 interfaces. Adjust the addresses for your server and allow the ports above from your clients.
+
+```sh
+export MESHTERN_HOME="$HOME/.meshtern/center"
+meshtern init --hosts vpn.example.org,localhost,127.0.0.1
+meshtern serve --https 0.0.0.0:8443 --grpc 0.0.0.0:8444
+```
+
+Distribute the public `ca.pem` to the intended clients. Keep `operator.token` private. A proxy that replaces the source IP on the control connection can interfere with discovery and inbound source checks.
+
+## First network
+
+1. Trust the CA, open the console at your HTTPS address and choose **Platform**. Use the operator token to create an organization and save its ID.
+2. Sign out and sign in as the first organization administrator. Create a network with an unused address pool. Set group membership, allowed networks, admission mode and device limits.
+3. Enroll a client and a destination. Use employee sign-in or issue a scoped key for each unattended device under **Admission → Issue enrollment key**. When rules allow automatic admission, review only the exceptions in **Devices**.
+4. Publish a destination under **Resources**. In **Access policies**, grant a source group access to one service, such as TCP 445 on a NAS. Preview the change, submit it and check delivery receipts for each device.
+5. Verify that the service responds and an unrelated port stays closed. Withdraw the grant, check the enforcement receipts and confirm the service is no longer reachable.
+
+This beta supports three organizations per deployment, each with multiple networks. Suspended organizations still occupy a slot. In **Platform → Delete organization**, entering the exact organization name permanently removes its accounts, devices and policies. The audit trail remains. Reusing the name creates a new ID.
+
+See the [console guide](../web/README.md#configure-a-network) for group rules and the [Windows guide](../desktop/README.md#install-on-a-new-machine) for employee devices.
+
+## Connect a Linux device
+
+The agent needs Linux TUN, network administration rights, iproute2 and nftables. Use a privileged Bash shell and a separate home for each device. Replace the example addresses, CA path, organization ID and device name.
+
+```sh
+export MESHTERN_HOME=/var/lib/meshtern/device
+export MESHTERN_URL=https://vpn.example.org:8443
+export MESHTERN_GRPC=https://vpn.example.org:8444
+export MESHTERN_CA=/etc/meshtern/ca.pem
+read -rs -p "Setup key: " MESHTERN_ENROLLMENT_KEY
+export MESHTERN_ENROLLMENT_KEY
+meshtern enroll --tenant ORGANIZATION_ID --name laptop
+unset MESHTERN_ENROLLMENT_KEY
+```
+
+If approval is pending, wait for the administrator, then repeat the key prompt and enrollment with the same home, name, organization and endpoint. Once the device is active, start the foreground agent in that shell.
+
+```sh
+meshtern agent --tun mt0 --listen 0.0.0.0:31000
+```
+
+### Discovery and fixed endpoints
+
+The agent listens on the same port for UDP and TCP. Allow UDP for datagrams and TCP for both TCP and secure WebSocket (WSS) tunnels from approved peers.
+
+- **Automatic discovery.** Expose UDP on the center's gRPC port alongside TCP. The agent probes the center from its tunnel socket. Only authorized neighbors receive the observed address. Direct connections across two NATs can work when each NAT reuses the same mapping for the center and the peer.
+- **Fixed endpoint.** Add `--endpoint 192.0.2.10:31000` to `meshtern enroll` or `--advertise 192.0.2.10:31000` to `meshtern agent`. Either disables automatic discovery for that device. Use an address peers can reach.
+- **Blocked UDP or destination-dependent mappings.** Provide a reachable stream listener or an authorized relay. If both clients are behind NAT and UDP is blocked, give the relay a reachable TCP listener and allow TCP or WSS on each hop.
+
+### Transport policy
+
+Upgrade the center and agents together. In **Devices → Details → Tunnel protocols, tags and compliance**, set the protocols allowed on each device. Adjacent nodes try their shared transports in order, from UDP to TCP to WSS. A relay can use TCP on one hop and WSS on the other.
+
+Clearing every protocol blocks data tunnels while keeping the control connection available. A required relay stays in the path. A transport change cannot open an additional application port.
+
+### Status and diagnostics
+
+Open a second shell with access to the same device home and set `export MESHTERN_HOME=/var/lib/meshtern/device`.
+
+| Command | Result |
+| --- | --- |
+| `meshtern status` | Show each service's path, local transport and the local DNS listener status |
+| `meshtern diagnose RESOURCE_ID` | Diagnose one authorized resource |
+| `meshtern disconnect` / `meshtern connect` | Disconnect or reconnect the local agent |
+| `meshtern exit RESOURCE_ID` | Select an authorized personal exit |
+| `meshtern exit` | Clear the personal choice. Enforced exit policy takes precedence |
+
+`no_common_transport` means adjacent nodes share no allowed protocol. `endpoint_conflict` means multiple peers announced the same address and port.
+
+## Gateways and DNS
+
+Only Linux devices can act as subnet, DNS or exit gateways.
+
+### Subnets and internet exits
+
+On a dedicated gateway, enable IP forwarding for the address families in use. Publish a **Subnet gateway** resource with the real LAN prefix and grant the required services. If sites share a subnet, assign each a distinct mapped prefix for clients. A conflict with a client's local subnet makes the affected mapping unavailable.
+
+Run [gateway.sh](../deploy/gateway.sh) with administrative rights. This example forwards traffic from tunnel `mt0` through `eth0` to the site's actual LAN prefix, `192.168.1.0/24`.
+
+```sh
+bash deploy/gateway.sh up mt0 eth0 192.168.1.0/24
+```
+
+The script installs forwarding and masquerading rules with iptables and ip6tables. To remove this deployment, replace `up` with `down` and keep all other arguments identical.
+
+For an **Internet exit**, allow the approved external destinations on the egress path. Exits exclude their own addresses, directly connected networks, private address space and the organization's reserved ranges. Use a subnet resource for private sites. Managed exit restrictions can persist after the service stops. Release them through policy while the agent is connected before retiring it.
+
+### Private DNS
+
+A dedicated DNS gateway needs a route to its upstream resolver and can leave IP forwarding disabled. Under **Resources → DNS upstream → Subnets for DNS answers**, select the site subnets served by that resolver. An empty selection uses only subnets published by the same gateway.
+
+Grant access to both the resolver and the relevant subnet services. The resolver maps only addresses the client can access. Use separate upstream resources for sites with overlapping private ranges.
+
+The client agent serves authorized A and AAAA records over UDP and TCP at `127.77.0.53:53`. It provides no public recursion. Check `dns_available` in `meshtern status` before changing the system resolver, then test a private name.
+
+```sh
+dig @127.77.0.53 nas.bj.corp.example
+```
+
+If the agent cannot bind the port, the tunnel and DNS gateway keep running. Free the port or set `MESHTERN_DNS` to another loopback socket, restart the agent and match the forwarder's address and port. The following integrations assume the default listener.
+
+**Linux with dnsmasq.** If dnsmasq already handles system DNS, copy [dnsmasq.conf.example](../deploy/dnsmasq.conf.example) to its active include directory under a dedicated filename. Replace `corp.example` with your private suffix and keep `mesh` for generated device names. Run `dnsmasq --test` before restarting the resolver. To detach it, remove only that file and reload the configuration. See [dnsmasq forwarding options](https://thekelleys.org.uk/dnsmasq/docs/dnsmasq-man.html).
+
+**Windows with NRPT.** Preview the [split DNS rules](../deploy/split-dns.ps1) in elevated PowerShell.
+
+```powershell
+.\deploy\split-dns.ps1 -Action up -Zone mesh,corp.example -WhatIf
+```
+
+Check the suffixes, then run the command without `-WhatIf`. Use `-Action down` with the same suffixes to remove matching MeshTern rules. The script uses [Add-DnsClientNrptRule](https://learn.microsoft.com/en-us/powershell/module/dnsclient/add-dnsclientnrptrule) and [Remove-DnsClientNrptRule](https://learn.microsoft.com/en-us/powershell/module/dnsclient/remove-dnsclientnrptrule).
+
+These system settings persist across sign-out and service stops so private names stay on the private resolver path when the agent is unavailable. Applications that use their own DNS clients may bypass system settings. Resource permissions still apply to service traffic.
+
+## Build locally
+
+The [Dockerfile](../deploy/Dockerfile) takes a prebuilt Linux executable for each target architecture plus the license files. Extract the [Linux amd64 bundle](../README.md#releases) into `out/v0.0.1-beta.1/Linux-amd64`. For arm64, use the matching bundle and `Linux-arm64` directory, and set `arch=arm64` below.
+
+```sh
+arch=amd64
+bundle="out/v0.0.1-beta.1/Linux-$arch"
+mkdir -p "out/container/linux-$arch"
+install -m 755 "$bundle/meshtern" "out/container/linux-$arch/meshtern"
+cp "$bundle/LICENSE" "$bundle/NOTICE" out/container/
+cp -R "$bundle/third-party" out/container/
+export MESHTERN_IMAGE=meshtern:local
+docker compose -f deploy/compose.yaml build
+```
+
+Keep `MESHTERN_IMAGE` set and follow the [container steps](../README.md#container-deployment), skipping the pull. Use `init` only with a new volume.
+
+For a **multi-platform image**, stage both `linux-amd64/meshtern` and `linux-arm64/meshtern` under `out/container/` alongside the same notices. Loading both targets requires a multi-platform image store.
+
+```sh
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -f deploy/Dockerfile -t meshtern:local --load out/container
+```
+
+For a [source build](../README.md#start-a-local-center), substitute `target/debug/meshtern` of the correct architecture for `"$bundle/meshtern"` in the install command. Keep the release license files. The [build wrapper](../tools/cargo.sh) pins [huacnlee/cargo](https://github.com/huacnlee/cargo) and protoc. Cargo fetches the engine revision in the [manifest](../crates/meshtern/Cargo.toml) via Git. Add `--no-default-features` for a control-only binary. To embed the UI, build the Web assets first and keep `--features console`.
+
+## Backup and recovery
+
+Run the backup against the current **center** home. Choose a new destination for each snapshot. Preserve the deployment home and issuer material separately. The SQLite snapshot alone cannot restore the whole deployment.
+
+```sh
+meshtern backup /secure/path/snapshot.db
+```
+
+**Restore offline.** Stop the center and isolate any older running copy. Point `MESHTERN_HOME` at the existing center home before restoring the snapshot.
+
+```sh
+meshtern recover /secure/path/snapshot.db
+```
+
+Recovery advances the authority epoch, clears service rules and sessions, disables enrollment keys and accounts, and revokes old device identities.
+
+**Restore administrator access.** Independently verify the identity of an existing administrator. While the center is still stopped, replace `ORGANIZATION_ID` and `LOGIN` below. This command reactivates the first administrator in an organization with no active accounts.
+
+```sh
+read -rs -p "New administrator password: " MESHTERN_PASSWORD
+export MESHTERN_PASSWORD
+meshtern recover-admin ORGANIZATION_ID LOGIN
+unset MESHTERN_PASSWORD
+```
+
+Start the center with its original listener settings. Review the restored configuration, reauthorize accounts, enroll devices again and recreate approved service rules.
+
+## Release reference
+
+Run `./meshtern --version` on Linux or `.\service\meshtern.exe --version` on Windows. Keep `desktop\MeshTern.exe` with its `nsh` directory, separate from the service. The Windows bundle excludes Wintun and deployment credentials. The [release](https://github.com/r1172464137/MeshTern/releases/tag/v0.0.1-beta.1) includes matching EasyTier source as `MeshTern-EasyTier-4a2eb158abc4.tar.gz`. See [NOTICE](../NOTICE) for rebuild instructions.
+
+The center, agent, console and desktop app share a version. Test builds use `-beta.N` and feature-frozen candidates use `-rc.N`, starting at 1. During 0.x, compatible fixes increment the patch number. New capabilities or breaking changes increment the minor number. Release notes document migrations. Published tags and binaries are immutable.
+
+See the [P1–P4 validation report](./p1-p4-validation.md) for measurements, failed runs, reproduction commands and remaining physical platform checks. The [P0 report](./p0-validation.md) covers the original engine experiment. The [roadmap](./roadmap.md) reserves P5 for future work and P6 for release acceptance.
