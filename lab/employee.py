@@ -8,7 +8,8 @@ import signal
 import subprocess
 import sys
 
-from mesh import Agent, Center, check, emit, exchange, listen, request, resource, rule, stop, wait_for
+from mesh import Agent, Center, check, emit, exchange, listen, remove, request, resource, rule, stop, wait_for
+from sites import Site
 
 
 class Employee(Agent):
@@ -64,7 +65,8 @@ def scenario(exe):
                 check(first["state"] == "pending", "manual approval bypass")
                 inventory = center.api("GET", "inventory")
                 owner = inventory["pending"][0]["owner"]
-                credential = next(k for k in inventory["credentials"] if k["owner"] == owner)
+                credential = next(k for k in inventory["credentials"] if k["owner"] == owner
+                                  and not k["disabled"] and k["remaining"] > 0)
                 center.api("DELETE", "enrollment-keys/" + credential["id"])
                 user.local("join", network=center.net, expected=(422,))
                 pending = user.local("join", network=center.net)
@@ -114,12 +116,102 @@ def scenario(exe):
         user.local("auto_connect", enabled=False)
         user.proc.send_signal(signal.SIGINT)
         check(user.proc.wait(timeout=5) == 0, "service stop")
+        user.command("ip", "link", "set", "wan", "down")
         user.start()
         restored = user.local()
         check(not restored["connected"] and restored["device"] == second["device"], "restart preferences")
+        wait_for(lambda: user.local()["error"] == "control_unavailable", "offline startup")
+        user.command("ip", "link", "set", "wan", "up")
+        wait_for(user.ready, "control resumed without restarting the service")
         user.local("sign_out")
         check(sign_in("lin")["device"]==initial["device"], "repeat login consumed another key")
         emit("employee", case="T32", isolated=True, preference_restored=True, result="ok")
+
+        center.confirm(center.api("POST", f"devices/{user.id}/revoke"))
+        wait_for(lambda: user.local()["error"] == "device_revoked", "explicit revocation")
+        user.local("sign_out")
+        check(sign_in("lin", manual=True)["device"] != initial["device"], "reused revoked identity")
+        center.api("PUT", "groups/lin", {"networks": [center.net], "exit": "choose"})
+        share = rule("share", center.net, "nas", [user], [("tcp", 18443)])
+        share["rule"]["subjects"]["compliant"] = True
+        center.api("PUT", f"devices/{user.id}/posture", {"tags": [], "compliant": True})
+        center.confirm(center.policy(share))
+        wait_for(lambda: user.ready("nas"), "new identity received access")
+        exchange(user, nas, nas.address)
+        emit("employee", case="offline_reapproval", offline_start=True, reapproved=True, traffic=True, result="ok")
+
+        def check_offline_delivery(path, update, kind):
+            nas.freeze()
+            wait_for(lambda: not nas.local()["control_online"], "NAS disconnected")
+            operation = center.api("PUT", path, update)
+
+            def offline():
+                result = center.api("GET", "operations/" + operation["operation_id"])
+                return next((item for item in result["targets"]
+                             if item["device_id"] == nas.id and item["state"] == "offline"), None)
+
+            target = wait_for(offline, "offline " + kind)
+            check(target["last_applied_seq"] > 0 and target["lease_not_after"] > operation["accepted_at"],
+                  "offline lease information")
+            nas.freeze(False)
+            applied = center.confirm(operation)["targets"]
+            check(all(item["state"] == "applied" for item in applied), "missing receipt")
+            emit("employee", case="offline_delivery", kind=kind, offline=True, confirmed=len(applied),
+                 lease_bound_ms=target["lease_not_after"] - operation["accepted_at"], result="ok")
+
+        check_offline_delivery(f"devices/{user.id}/posture", {"tags": [], "compliant": False}, "posture")
+        center.confirm(center.api("PUT", f"devices/{user.id}/posture", {"tags": [], "compliant": True}))
+
+        isp = Site(stack, "isp", "203.0.113")
+        isp.internet()
+        isp.attach(user.net, 100)
+        user.command("ip", "route", "add", "192.0.2.0/24", "via", "203.0.113.10")
+        exit_node = isp.gateway(center, 3, True)
+        exit_node.start()
+        center.confirm(center.policy(
+            resource("world", center.net, [exit_node], kind="exit", mapped="0.0.0.0/0"),
+            rule("global", center.net, "world", [user], [("tcp", 18443)])))
+        wait_for(lambda: user.ready("world"), "personal exit")
+        user.local("exit", resource="world")
+        check(exchange(user, isp, "192.0.2.10") == "203.0.113.3", "personal exit missing")
+        for invalid in ("missing", "nas"):
+            center.api("PUT", "groups/lin", {"networks": [center.net], "force_exit": invalid},
+                       expected=(400,))
+        center.api("PUT", "groups/lin", {"networks": [center.net], "force_exit": "world"})
+        wait_for(lambda: user.local()["exit_status"] == "managed", "forced exit")
+        for change in ({"action": "remove_resource", "resource_id": "world"},
+                       resource("world", center.net, [exit_node])):
+            center.api("POST", "policy/preview", {"changes": [remove("global"), change]},
+                       expected=(409,))
+        check(user.local()["sign_out_locked"], "service advertised a blocked sign-out")
+        before = (user.home / "active.json").read_bytes()
+        user.command("ip", "link", "delete", "dev", "MeshTern")
+        wait_for(lambda: user.local("status", expected=(200, 503)) == 503, "stopped desktop agent", 3)
+        user.local("sign_out", expected=(503,))
+        check((user.home / "active.json").read_bytes() == before, "lost managed selection")
+        check("meshtern_MeshTern" in user.command("nft", "list", "tables"), "unguarded agent failure")
+        user.local("connect")
+        wait_for(lambda: user.ready("world") and user.local()["sign_out_locked"], "managed reconnect")
+        check(exchange(user, isp, "192.0.2.10") == "203.0.113.3", "managed tunnel did not resume")
+        user.proc.send_signal(signal.SIGINT)
+        check(user.proc.wait(timeout=5) == 0, "managed service stop")
+        with listen(user.net, 31000, False):
+            user.start()
+            user.local("status", expected=(503,))
+            user.local("sign_out", expected=(503,))
+            check((user.home / "active.json").read_bytes() == before, "startup lost managed selection")
+        user.local("connect")
+        wait_for(lambda: user.ready("world") and user.local()["sign_out_locked"], "startup recovery")
+        user.local("sign_out", expected=(403,))
+        center.api("PUT", "groups/lin", {"networks": [center.net], "exit": "choose"})
+        wait_for(lambda: user.local()["exit_control"] == "choose", "personal exit restored")
+        check(not user.local()["sign_out_locked"], "service did not release sign-out")
+        user.local("sign_out")
+        check("meshtern_" not in user.command("nft", "list", "tables"), "sign-out left persistent guards")
+        check(exchange(user, isp, "192.0.2.10") == "203.0.113.100", "direct LAN not restored")
+        emit("employee", case="managed_signout", managed_blocked=True, personal_released=True, result="ok")
+        check_offline_delivery(f"accounts/{initial['owner']}", {"groups": ["lin"], "active": False},
+                               "account_disabled")
 
 
 if __name__=="__main__":

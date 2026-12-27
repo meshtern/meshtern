@@ -32,7 +32,7 @@ def probe(client, server, i):
     return True
 
 
-def scenario(exe, case, relay, fault_ms, heartbeat_only):
+def scenario(exe, case, relay, fault_ms, heartbeat_only, transport):
     if fault_ms or heartbeat_only:
         os.environ["MESHTERN_LAB_HOLD_RENEWAL"] = "100.72.0.2"
     grade, hard, grace, fault = CASES[case]
@@ -41,11 +41,18 @@ def scenario(exe, case, relay, fault_ms, heartbeat_only):
         a, b = center.enroll(1), center.enroll(2)
         hops = [center.enroll(3, relay=True)] if relay else []
         for agent in center.devices.values():
+            if transport:
+                center.api("PUT", f"devices/{agent.id}/posture",
+                           {"compliant": True, "tags": ["relay"] if agent in hops else [],
+                            "transports": [transport]})
             agent.start()
         center.confirm(center.policy(resource("service", center.net, [b]),
             rule("read", center.net, "service", [a], [("udp", 18053)], hops,
                  grade=grade, grace_seconds=grace)))
         wait_for(lambda: a.ready("service") and b.ready(), "initial permission")
+        if transport:
+            for agent in center.devices.values():
+                check(set(agent.local("diagnose")["transports"]) == {transport}, "unexpected transport")
         server = stack.enter_context(listen(b.net, 18053, False))
         server.settimeout(0.07)
         client = stack.enter_context(a.net.socket(socket.SOCK_DGRAM))
@@ -119,7 +126,7 @@ def scenario(exe, case, relay, fault_ms, heartbeat_only):
         check(final["issued_ms"] == after["issued_ms"] and final["online"] == heartbeat_only, "unexpected reissue or probe state")
         check(blocked > 5 and last <= cutoff + 5, "service delivered above local deadline")
         check(fault != "authority" or center.server.poll() is None, "authority process stopped")
-        emit("lease", case=case, grade=grade, relay=relay, result="ok", fault=fault,
+        emit("lease", case=case, grade=grade, relay=relay, transport=transport, result="ok", fault=fault,
              last_probe_ms=last_probe-start, detected_ms=lost-start, grace_ms=grace*1000, hard_ms=expires-start,
              cutoff_ms=cutoff-start, last_good_ms=last-start, first_denied_ms=first-start,
              age_at_fault_ms=after["snapshot_age_ms"], last_good_age_ms=last_age,
@@ -132,10 +139,11 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("exe")
     p.add_argument("--relay", action="store_true")
+    p.add_argument("--transport", choices=["udp", "tcp", "wss"])
     p.add_argument("--at-ms", type=int, default=0)
     p.add_argument("--heartbeat-only", action="store_true")
     p.add_argument("cases", nargs="*", default=list(CASES))
     args = p.parse_args()
     for test in args.cases:
         os.unshare(os.CLONE_NEWNET)
-        scenario(args.exe, test, args.relay, args.at_ms, args.heartbeat_only)
+        scenario(args.exe, test, args.relay, args.at_ms, args.heartbeat_only, args.transport)

@@ -5,12 +5,13 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import errno
+import select
 import selectors
 import socket
 import struct
 import time
 
-from mesh import Center, check, emit, listen, ms, remove, resource, rule, wait_for
+from mesh import Center, check, denied, emit, exchange, listen, ms, remove, resource, rule, wait_for
 
 KEEP = 18443
 TCP = 18022
@@ -42,6 +43,8 @@ class Streams:
             self.clients[port] = client
             accepted, _ = server.accept()
             stack.enter_context(accepted)
+            if port == TCP:
+                self.tcp_peer = accepted
             accepted.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.watch(accepted, port, True)
             self.watch(client, port, False)
@@ -84,7 +87,7 @@ class Streams:
             raw = raw[WIRE.size:]
         self.buffers[sock] = raw
 
-    def send(self, seq, age, confirmed):
+    def send(self, seq, age, confirmed, reciprocal):
         self.sent.append(ms())
         for sock in self.clients.values():
             sock.sendall(WIRE.pack(seq))
@@ -101,6 +104,12 @@ class Streams:
             check(self.udp_peer, "no UDP baseline")
             self.late_at = ms()
             self.udp.sendto(WIRE.pack(0xffffffff), self.udp_peer)
+            if reciprocal:
+                self.tcp_peer.sendall(WIRE.pack(0xffffffff))
+                with listen(self.sender.net, KEEP, False) as server:
+                    server.settimeout(1)
+                    self.udp.sendto(b"independent", (self.sender.address, KEEP))
+                    check(server.recv(64) == b"independent", "revocation blocked a different UDP flow")
             self.late = True
 
     def result(self, t0, end, deliveries):
@@ -174,7 +183,7 @@ def run_round(center, sender, targets, changes, label, number, paths=None, befor
                      delay_ms=confirmed_at-t0, rev=operation["policy_rev"])
             if now >= next_tick:
                 for stream in streams:
-                    stream.send(seq, now - t0 if t0 else -1, confirmed_at is not None)
+                    stream.send(seq, now - t0 if t0 else -1, confirmed_at is not None, label == "reciprocal")
                 seq += 1
                 next_tick = start + seq * 100
             pump(monitor, max(0, (next_tick-ms()) / 1000))
@@ -215,12 +224,88 @@ def run_round(center, sender, targets, changes, label, number, paths=None, befor
              observed_confirmation_ms=confirmed_at-t0 if confirmed_at else None,
              max_ack_ms=ack, max_bound_ms=worst, results=results)
         check(not online, "source applied revocation")
-        check(all(s.late and s.late_returned is None for s in streams), "delayed UDP after confirmation")
+        check(all(s.late and s.late_returned is None for s in streams), "delayed reply after confirmation")
         check(worst <= 5000 and all(x["retained"] and x["retired"] >= 2 for x in results), "withdrawal failure")
     return op
 
 
-def direct(exe, nodes, singles, batches, hops):
+def reverse_traffic(source, destination, phase):
+    check(exchange(source, destination, destination.address) == source.address, "reverse TCP origin")
+    with listen(destination.net, KEEP, False) as server, source.net.socket(socket.SOCK_DGRAM) as client:
+        server.settimeout(2)
+        client.sendto(b"reverse", (destination.address, KEEP))
+        data, peer = server.recvfrom(64)
+        check(data == b"reverse" and peer[0] == source.address, "reverse UDP origin")
+    emit("reverse_traffic", phase=phase, tcp=True, udp=True)
+
+
+def overlapping_rules(exe, hops):
+    with ExitStack() as stack:
+        center = Center(stack, exe, 2 + hops)
+        source, target = center.enroll(1), center.enroll(2)
+        relays = [center.enroll(3 + i, relay=True) for i in range(hops)]
+        for agent in center.devices.values():
+            agent.start()
+        wait_for(lambda: all(a.ready() for a in center.devices.values()), "control streams")
+
+        def apply(*changes):
+            result = center.confirm(center.policy(*changes))
+            wait_for(lambda: source.local()["networks"][0]["revision"] >= result["policy_rev"],
+                     "source policy revision")
+
+        grants = [rule(key, center.net, "files", [source], [("tcp", KEEP)], relays)
+                  for key in ("first", "second")]
+        apply(resource("files", center.net, [target]), *grants)
+        wait_for(lambda: source.ready("files"), "overlapping TCP grants")
+        with listen(target.net, KEEP) as server, source.tcp(target.address, KEEP, 3) as client, \
+                server.accept()[0] as peer:
+            peer.settimeout(2)
+
+            def probe():
+                client.sendall(b"a")
+                check(peer.recv(1) == b"a", "overlapping grant lost the request")
+                peer.sendall(b"b")
+                check(client.recv(1) == b"b", "overlapping grant lost the reply")
+
+            probe()
+            for key, grant in zip(("first", "second"), grants):
+                apply(remove(key))
+                probe()
+                apply(grant)
+                probe()
+            if relays:
+                drop = ("INPUT", "-s", source.ip, "-p", "udp", "--dport", "31000", "-j", "DROP")
+                relays[0].command("iptables", "-I", *drop)
+            expires = int(time.time() * 1000) + 3500
+            apply(rule("second", center.net, "files", [source], [("tcp", KEEP)], relays,
+                       expires=expires))
+            apply(remove("first"))
+            if relays:
+                peer.sendall(b"c")
+                check(not select.select([client], [], [], 0.1)[0], "reply bypassed relay handshake")
+                relays[0].command("iptables", "-D", *drop)
+                check(client.recv(1) == b"c", "relay handshake retired the reply session")
+            wait_for(lambda: source.ready("files"), "expiring path ready", 3)
+            probe()
+            apply(grants[0])
+            check(time.time() * 1000 < expires, "replacement was not installed before expiry")
+            wait_for(lambda: time.time() * 1000 >= expires, "second rule expiry")
+            probe()
+            apply(remove("first"), remove("second"))
+            denied(source, target.address, KEEP)
+            apply(grants[0])
+            wait_for(lambda: source.ready("files"), "regrant")
+            client.sendall(b"x")
+            peer.settimeout(0.5)
+            try:
+                check(not peer.recv(1), "regrant revived a revoked TCP connection")
+            except TimeoutError:
+                pass
+        check(exchange(source, target, target.address) == source.address, "fresh TCP after regrant")
+        emit("overlapping_rules", hops=hops, deletion=True, expiry=True, old_connection_blocked=True)
+
+
+def direct(exe, nodes, singles, batches, hops, transport=None, reciprocal=False):
     with ExitStack() as stack:
         center = Center(stack, exe, max(3, 1 + nodes + hops))
         sender = center.enroll(1)
@@ -228,8 +313,17 @@ def direct(exe, nodes, singles, batches, hops):
         targets = [center.enroll(i + 2, key=key) for i in range(nodes)]
         relays = [center.enroll(i + nodes + 2, relay=True) for i in range(hops)]
         for agent in center.devices.values():
+            if transport:
+                center.api("PUT", f"devices/{agent.id}/posture",
+                           {"compliant": True, "tags": ["relay"] if agent in relays else [],
+                            "transports": [transport]})
             agent.start()
         static = []
+        if reciprocal:
+            reverse = rule("reverse", center.net, "client", targets, [("tcp", 1), ("udp", 1)], relays[::-1])
+            for service in reverse["rule"]["services"]:
+                service["last"] = 65535
+            static.extend([resource("client", center.net, [sender]), reverse])
         for t in targets:
             name = f"nas-{t.index}"
             static.append(resource(name, center.net, [t]))
@@ -238,7 +332,14 @@ def direct(exe, nodes, singles, batches, hops):
         ready_start = ms()
         wait_for(lambda: len([s for s in sender.local()["services"] if s["reachable"]]) == nodes,
                  "all tunnels authenticated", 60)
-        emit("paths_ready", targets=nodes, hops=hops, after_confirmation_ms=ms() - ready_start)
+        path = "relay" if hops else "direct"
+        check(all(s["path"] == path for s in sender.local()["services"]), "unexpected path")
+        if transport:
+            for agent in center.devices.values():
+                report = agent.local("diagnose")
+                check(report["links"] > 0 and report["transports"] == {transport: report["links"]},
+                      f"wrong transport on node {agent.index}")
+        emit("paths_ready", targets=nodes, hops=hops, transport=transport, after_confirmation_ms=ms() - ready_start)
         for n in range(singles + batches):
             subset = [targets[n % nodes]] if n < singles else targets
             activate = [rule(f"revoke-{t.index}", center.net, f"nas-{t.index}", [sender],
@@ -261,7 +362,13 @@ def direct(exe, nodes, singles, batches, hops):
                      unreachable=[service["id"] for service in status["services"] if not service["reachable"]])
                 raise
             label = "relay" if relays else "single" if n < singles else "batch"
+            if reciprocal:
+                wait_for(lambda: targets[0].ready("client"), "reverse authorization")
+                reverse_traffic(targets[0], sender, "before")
+                label = "reciprocal"
             run_round(center, sender, subset, [remove(f"revoke-{t.index}") for t in subset], label, n + 1)
+            if reciprocal:
+                reverse_traffic(targets[0], sender, "after")
         emit("withdrawal_complete", targets=nodes, singles=singles, batches=batches, hops=hops)
 
 
@@ -272,5 +379,13 @@ if __name__ == "__main__":
     p.add_argument("--single", type=int, default=1)
     p.add_argument("--batch", type=int, default=0)
     p.add_argument("--hops", type=int, default=0)
+    p.add_argument("--transport", choices=["udp", "tcp", "wss"])
+    p.add_argument("--reciprocal", action="store_true")
+    p.add_argument("--overlap", action="store_true")
     args = p.parse_args()
-    direct(args.exe, args.targets, args.single, args.batch, args.hops)
+    if args.overlap:
+        overlapping_rules(args.exe, args.hops)
+        raise SystemExit
+    if args.reciprocal and (args.targets, args.single, args.batch) != (1, 1, 0):
+        p.error("--reciprocal requires a single pair and one withdrawal")
+    direct(args.exe, args.targets, args.single, args.batch, args.hops, args.transport, args.reciprocal)

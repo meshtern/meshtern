@@ -5,7 +5,7 @@ from contextlib import ExitStack
 from pathlib import Path
 import time
 
-from mesh import Center, Network, check, denied, emit, exchange, listen, ms, resource, rule, run, stop, wait_for
+from mesh import Center, Network, check, denied, emit, exchange, listen, ms, remove, resource, rule, run, stop, wait_for
 
 ROOT = Path(__file__).resolve().parents[1]
 LAN = "192.168.1.0/24"
@@ -31,6 +31,11 @@ class Site:
         net.interface("lan", f"{self.prefix}.{index}/24")
         run("ip", "link", "set", port, "master", self.name)
         run("ip", "link", "set", port, "up")
+
+    def internet(self):
+        with self.net.enter():
+            for index in (10, 11):
+                run("ip", "addr", "add", f"192.0.2.{index}/32", "dev", "lo")
 
     def gateway(self, center, index, exit_node=False):
         agent = center.enroll(index)
@@ -94,6 +99,7 @@ def sites(exe):
         for site, mapped in [("bj", address), ("sh", other)]:
             item = wait_for(lambda: client.ready(site), "mapped gateway " + site)
             check(item["address"] == mapped + "/32", "automatic subnet mapping")
+        wait_for(lambda: client.ready("bj").get("healthy_executors") == 2, "both Beijing gateways ready")
         check(exchange(client, bj, address) == "192.168.1.2", "Beijing gateway")
         check(exchange(client, sh, other) == "192.168.1.4", "Shanghai gateway")
         check(exchange(client, hq, NAS) == "192.168.1.100", "HQ LAN was intercepted")
@@ -101,6 +107,11 @@ def sites(exe):
             denied(client, address, 18022)
             denied(client, "10.201.1.11", WEB)
         center.api("POST", "policy/preview", {"changes": [to("192.168.2.10")]}, expected=[400])
+        op = center.confirm(center.policy(rule("bj-ssh", center.net, "bj", [client], [("tcp", 18022)])))
+        wait_for(lambda: client.local()["networks"][0]["revision"] >= op["policy_rev"], "subnet permit")
+        check(exchange(client, bj, address, 18022) == "192.168.1.2", "host rule masked subnet SSH")
+        check(exchange(client, bj, address, WEB) == "192.168.1.2", "subnet rule masked host service")
+        center.confirm(center.policy(remove("bj-ssh")))
         duplicate = publication("sh", center.net, [c], mapped="10.201.1.0/24")
         center.api("POST", "policy/preview", {"changes": [duplicate]}, expected=[409])
         client.command("ip", "addr", "add", "10.201.1.77/24", "dev", "lan")
@@ -108,6 +119,11 @@ def sites(exe):
                  "physical interface overlap")
         with listen(bj.net, WEB, host=NAS):
             denied(client, address, WEB)
+        with hq.net.enter():
+            run("ip", "addr", "add", address + "/24", "dev", "lan")
+        check(exchange(client, hq, address) == "10.201.1.77", "conflict captured local LAN traffic")
+        with hq.net.enter():
+            run("ip", "addr", "del", address + "/24", "dev", "lan")
         check(exchange(client, sh, other) == "192.168.1.4", "unrelated mapping was interrupted")
         client.command("ip", "addr", "del", "10.201.1.77/24", "dev", "lan")
         wait_for(lambda: client.ready("bj"), "mapping conflict cleared")
@@ -173,6 +189,16 @@ def sites(exe):
             check(len(set(peers)) == (1 if mode=="client_target" else 2), "gateway selection")
             emit("balance", case="T43", result="ok", mode=mode, connections=len(peers),
                  counts={k:peers.count(k) for k in sorted(set(peers))})
+
+        pending = center.api("DELETE", f"networks/{center.net}/members/{c.id}")
+        check(center.api("GET", "operations/" + pending["operation_id"])["applied_executors"] == 0,
+              "offline gateway was counted as applied")
+        c.start()
+        withdrawn = center.confirm(pending)
+        check(withdrawn["required_executors"] == 1 and withdrawn["targets"][0]["device_id"] == c.id,
+              "missing receipt for the removed gateway")
+        check(not c.local()["networks"], "gateway acknowledged before removing its network")
+        emit("withdrawal", result="ok", applied=withdrawn["applied_executors"])
 
 
 if __name__ == "__main__":

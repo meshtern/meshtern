@@ -81,7 +81,7 @@ fn metrics() -> Result<Value> {
     Ok(Value::Null)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "Runs a wall-clock mTLS control load with live renewals"]
 async fn steady_sessions() -> Result<()> {
     let count: usize = std::env::var("MESHTERN_NODES")
@@ -204,14 +204,23 @@ async fn steady_sessions() -> Result<()> {
     let mut minimum = count;
     let mut stale = 0;
     let mut missed = 0;
+    let mut comparison_writes = 0;
     println!(
         "{}",
         json!({"event":"ready","count":count,"comparison_clients":1,"same_address":true,"ready_tail_ms":elapsed,"time_ms":now()})
     );
     loop {
+        if comparison_writes <= start.elapsed().as_secs() {
+            separate.store.change(|db| {
+                meshtern::store::advance(db, &separate.admin.tenant)?;
+                Ok(())
+            })?;
+            comparison_writes += 1;
+        }
         let mut active = 0;
         let mut probes = 0;
         let mut confirmations = 0;
+        let mut in_flight = 0;
         let mut views = 0;
         let mut expired = 0;
         let mut first_gap = None;
@@ -232,6 +241,7 @@ async fn steady_sessions() -> Result<()> {
             }
             probes += n.probes;
             confirmations += n.confirmations;
+            in_flight += n.probe_times.len();
             views += n.last_seq;
         }
         isolated_view()?;
@@ -256,7 +266,8 @@ async fn steady_sessions() -> Result<()> {
             println!(
                 "{}",
                 json!({"event":"sample","elapsed_s":elapsed,"active":active,"probes":probes,
-                "confirmations":confirmations,"snapshots":views,"expired":expired,"process":metrics()?})
+                "confirmations":confirmations,"in_flight":in_flight,"snapshots":views,
+                "expired":expired,"process":metrics()?})
             );
             next += 10;
         }
@@ -347,7 +358,7 @@ async fn steady_sessions() -> Result<()> {
     control.task.abort();
     println!(
         "{}",
-        json!({"event":"result","comparison_clients":1,"comparison_grants":0,"duration_s":duration,"min_online":minimum,"unavailable_observations":failures,
+        json!({"event":"result","comparison_clients":1,"comparison_grants":0,"comparison_writes":comparison_writes,"duration_s":duration,"min_online":minimum,"unavailable_observations":failures,
         "expired_snapshot_observations":stale,"unanswered":missed,"reconnected":reconnect,
         "resume_ms":resume,"fanout_ms":fanout.elapsed().as_millis(),"end_ms":now()})
     );

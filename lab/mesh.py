@@ -45,6 +45,8 @@ def request(conn, method, path, data, token, expected=(), **headers):
         return response.status
     if not 200 <= response.status < 300:
         raise RuntimeError(f"{method} {path}: {response.status} {raw.decode()[:400]}")
+    if response.getheader("x-operation-id"):
+        return {"operation_id": response.getheader("x-operation-id")}
     return json.loads(raw) if raw else None
 
 
@@ -55,7 +57,7 @@ def stop(proc):
 
 
 class Center:
-    def __init__(self, stack, exe, count=3, nat=False):
+    def __init__(self, stack, exe, count=3, nat=False, domain=None):
         self.stack = stack
         self.nodes, self.gateways = topology(stack, nat)
         for i in range(4, count + 1):
@@ -70,7 +72,8 @@ class Center:
         self.home = self.root / "authority"
         self.cmd = [self.exe, "--home", self.home]
         self.addr = "198.18.42.1"
-        subprocess.run([*self.cmd, "init", "--hosts", self.addr], check=True, stdout=subprocess.DEVNULL)
+        hosts = f"{self.addr},{domain}" if domain else self.addr
+        subprocess.run([*self.cmd, "init", "--hosts", hosts], check=True, stdout=subprocess.DEVNULL)
         self.context = ssl.create_default_context(cafile=str(self.home / "ca.pem"))
         self.start()
         password = secrets.token_urlsafe(24)
@@ -82,9 +85,9 @@ class Center:
         self.net = self.network("staff", "100.72.0.0/24")
         self.devices = {}
 
-    def start(self):
+    def start(self, grpc=None):
         self.server = subprocess.Popen([*self.cmd, "serve", "--https", self.addr + ":8443",
-                                        "--grpc", self.addr + ":8444"])
+                                        "--grpc", grpc or self.addr + ":8444"])
         self.stack.callback(stop, self.server)
         wait_for(self.ready, "control center startup")
 
@@ -145,11 +148,12 @@ class Agent:
         self.cmd = [center.exe, "--home", self.home]
         self.ip = f"198.18.42.{index+10}"
         self.endpoint = self.ip + ":31000"
+        endpoint = [] if nat else ["--endpoint", self.endpoint]
         with self.net.enter():
             raw = subprocess.check_output([*self.cmd, "enroll", "--tenant", center.tenant,
                 "--name", f"workstation-{index}", "--server", "https://" + center.addr + ":8443",
                 "--grpc", "https://" + center.addr + ":8444", "--ca", center.home / "ca.pem",
-                "--endpoint", self.endpoint], env={**os.environ, "MESHTERN_ENROLLMENT_KEY": key})
+                *endpoint], env={**os.environ, "MESHTERN_ENROLLMENT_KEY": key})
         result = json.loads(raw)
         check(result["status"] == "active", f"device {index} pending")
         self.id = result["device"]
@@ -159,11 +163,19 @@ class Agent:
         self.port = None
         self.nat = nat
 
-    def start(self):
+    def start(self, hosts=None, *, listen=None, tun=None):
         ipc = self.home / "service.json"
         ipc.unlink(missing_ok=True)
+        cmd = [*self.cmd, "agent"]
+        if tun:
+            cmd.extend(["--tun", tun])
+        if listen:
+            cmd.extend(["--listen", listen])
+        if hosts:
+            cmd = ["unshare", "--mount", "--propagation", "private", "sh", "-ec",
+                   'mount --bind "$1" /etc/hosts && shift && exec "$@"', "agent", hosts, *cmd]
         with self.net.enter():
-            self.proc = subprocess.Popen([*self.cmd, "agent"])
+            self.proc = subprocess.Popen(cmd)
         self.center.stack.callback(stop, self.proc)
         wait_for(lambda: ipc.exists() or self.proc.poll() is not None, "agent IPC startup")
         check(self.proc.poll() is None, "agent exited")
@@ -268,6 +280,14 @@ def replay_gap(center, source, target, relays):
     operations = [center.policy(remove(f"service-{port}")) for port in ports]
     for operation in operations:
         check(operation["applied_executors"] == 0, "missing receipt counted")
+
+        def offline(change=operation):
+            result = center.api("GET", "operations/" + change["operation_id"])
+            check(len(result["targets"]) == 1 + len(relays), "missing offline executor")
+            return all(entry["state"] == "offline" and entry["last_applied_seq"] > 0
+                       and entry["lease_not_after"] > change["accepted_at"] for entry in result["targets"])
+
+        wait_for(offline, "offline executors and prior lease deadlines")
     for port in ports:
         check(exchange(source, target, target.address, port) == source.address, "ordinary lease lost")
     target.freeze(False)
@@ -289,7 +309,7 @@ def replay_gap(center, source, target, relays):
             return False
         services = source.local()["services"]
         active = {service["services"][0]["port"] for service in services if service["reachable"]}
-        return 18443 in active and (not relays or active == {18443})
+        return 18443 in active
 
     wait_for(retained_ready, "retained service after target resync")
     data_ready_ms = ms() - restored
@@ -300,6 +320,9 @@ def replay_gap(center, source, target, relays):
             denied(source, target.address, port)
     refused = target.local("diagnose")["denied"] - before
     check(refused >= len(ports), "no denials at the receiving endpoint")
+    if relays:
+        wait_for(lambda: {service["services"][0]["port"] for service in source.local()["services"]
+                          if service["reachable"]} == {18443}, "withdrawn relay paths still reachable")
     check(not source.local()["control_online"], "sender updated during recovery")
     for node in relays:
         node.freeze(False)
@@ -347,9 +370,16 @@ def recover_service(center, source, target):
          revoked=len(inventory["devices"]), fresh_sessions=0, result="ok")
 
 
-def smoke(exe, hops=0, nat=False, recovery=False, gap=False):
+def smoke(exe, hops=0, nat=False, recovery=False, gap=False, remap=False):
     with ExitStack() as stack:
         center = Center(stack, exe, 3 + hops, nat)
+        if remap:
+            for index, router in enumerate(center.gateways[:2], 1):
+                with router.enter():
+                    run("iptables", "-t", "nat", "-I", "POSTROUTING", "-o", "wan", "-p", "udp",
+                        "--sport", "31000", "-j", "SNAT", "--to-source", f"198.18.42.{index+10}:{42000+index}")
+                    run("iptables", "-t", "mangle", "-A", "PREROUTING", "-i", "wan", "-p", "udp",
+                        "--dport", str(42000+index), "-s", f"198.18.42.{13-index}")
         other = center.network("research", "100.75.1.0/24")
         a = center.enroll(1, nat=nat)
         b = center.enroll(2, [other], nat=nat)
@@ -357,11 +387,28 @@ def smoke(exe, hops=0, nat=False, recovery=False, gap=False):
         relays = [center.enroll(i + 4, relay=True) for i in range(hops)]
         for agent in center.devices.values():
             agent.start()
+        if nat:
+            wait_for(lambda: all(agent.ready() for agent in center.devices.values()), "local announcements")
+        started = ms()
         op = center.policy(resource("nas", other, [b], names=["nas.work.test"]),
                            rule("files", center.net, "nas", [a], [("tcp", 18443)], relays))
         center.confirm(op)
         route = wait_for(lambda: a.ready("nas"), "ready path")
         check(route["path"] == ("relay" if hops else "direct"), "wrong path")
+        if nat:
+            check(route["transport"] == "udp", "NAT did not use UDP")
+            check(not c.local("diagnose")["links"], "unrelated NAT peer acquired a tunnel")
+            direct_packets = []
+            if remap:
+                for router in center.gateways[:2]:
+                    with router.enter():
+                        counters = run("iptables", "-t", "mangle", "-nvxL", "PREROUTING")
+                        direct_packets.append(int(counters.splitlines()[-1].split()[0]))
+                check(all(n == 0 if hops else n > 0 for n in direct_packets), "unexpected NAT peer packets")
+            emit("discovery", public_endpoints_supplied=False, local_port=31000,
+                 translated_ports=[42001, 42002] if remap else [31000, 31000],
+                 direct_packets=direct_packets, establishment_ms=ms()-started,
+                 path=route["path"], transport=route["transport"])
         wait_for(lambda: c.ready() and len(c.local()["networks"]) == 2, "two networks")
         check(not c.local()["services"], "unrelated peer disclosed")
         source = exchange(a, b, b.address)
@@ -376,17 +423,28 @@ def smoke(exe, hops=0, nat=False, recovery=False, gap=False):
         a.local("connect")
         wait_for(lambda: a.ready("nas"), "reconnect")
         check(exchange(a, b, b.address) == a.address, "reconnected source")
+        with listen(b.net, 18443) as listener:
+            kept = stack.enter_context(a.tcp(b.address, 18443, 3))
+            receiver = stack.enter_context(listener.accept()[0])
+            receiver.settimeout(3)
+        kept.sendall(b"a")
+        check(receiver.recv(1) == b"a", "missing retained baseline")
         seq = a.local()["networks"][0]["sequence"]
         a.freeze()
-        wait_for(lambda: not a.local()["control_online"], "control deadline", 5)
+        wait_for(lambda: a.local()["networks"][0]["disconnected_for_ms"] is not None,
+                 "stream closed after control deadline", 5)
         check(exchange(a, b, b.address) == a.address, "ordinary lease interrupted")
         start = ms()
         a.freeze(False)
         wait_for(lambda: a.ready("nas") and a.local()["networks"][0]["sequence"] > seq,
                  "fresh snapshot after a silent control link", 10)
         resumed = ms() - start
+        kept.sendall(b"b")
+        check(receiver.recv(1) == b"b", "control resumption discarded the existing TCP session")
+        receiver.sendall(b"c")
+        check(kept.recv(1) == b"c", "resumed TCP reply missing")
         check(exchange(a, b, b.address) == a.address, "data path after control resume")
-        emit("smoke", resume_ms=resumed, fresh_snapshot=True, result="ok", networks=2, path=route["path"], hops=hops, nat=nat,
+        emit("smoke", resume_ms=resumed, fresh_snapshot=True, retained_tcp=True, result="ok", networks=2, path=route["path"], hops=hops, nat=nat,
              source=source, target=b.address, reverse=False, other_service=False, unrelated=False,
              relay_counters=[r.local("diagnose")["relay_forwarded"] for r in relays])
         if gap:
@@ -397,4 +455,5 @@ def smoke(exe, hops=0, nat=False, recovery=False, gap=False):
 
 if __name__ == "__main__":
     smoke(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 0,
-          "--nat" in sys.argv, "--recovery" in sys.argv, "--gap" in sys.argv)
+          "--nat" in sys.argv or "--nat-remap" in sys.argv, "--recovery" in sys.argv,
+          "--gap" in sys.argv, "--nat-remap" in sys.argv)
