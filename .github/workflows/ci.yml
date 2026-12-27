@@ -20,13 +20,13 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-      - run: npm ci --prefix web
-      - run: npm run check --prefix web
-      - run: npm run build --prefix web
+      - run: npm ci --prefix apps/web
+      - run: npm run check --prefix apps/web
+      - run: npm run build --prefix apps/web
       - uses: actions/upload-artifact@v6
         with:
           name: console
-          path: web/dist/
+          path: apps/web/dist/
           if-no-files-found: error
           retention-days: 1
 
@@ -40,7 +40,7 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           name: console
-          path: web/dist/
+          path: apps/web/dist/
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: bash tools/cargo.sh fmt --all -- --check
       - run: bash tools/cargo.sh clippy --locked --features console,lab --all-targets -- -D warnings

@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="web/public/tern.svg" width="72" height="72" alt="MeshTern" />
+  <img src="apps/web/public/tern.svg" width="72" height="72" alt="MeshTern" />
   <h1>MeshTern</h1>
   <p>Self-hosted, destination-enforced Zero Trust mesh VPN with an embedded Web console and native desktop client.</p>
   <p>
@@ -116,7 +116,7 @@ Download an unsigned Linux or Windows bundle and `SHA256SUMS.txt` from [v0.0.1-b
 sha256sum -c --ignore-missing SHA256SUMS.txt
 ```
 
-Each bundle includes the console. The beta.1 bundles use the [previous ports](docs/deployment.md#port-migration). On Linux, use `./meshtern` in place of `target/debug/meshtern` below. For Windows, follow the [installation guide](desktop/README.md#install-on-a-new-machine). Supply Wintun separately.
+Each bundle includes the console. The beta.1 bundles use the [previous ports](docs/deployment.md#port-migration). On Linux, use `./meshtern` in place of `target/debug/meshtern` below. For Windows, follow the [installation guide](apps/desktop/README.md#install-on-a-new-machine). Supply Wintun separately.
 
 <a name="connect-a-linux-device"></a><a name="gateways-and-dns"></a><a name="backup-and-recovery"></a>
 
@@ -129,8 +129,8 @@ On Linux x86-64 or WSL2, install stable Rust, C/C++ build tools, pkg-config, CMa
 Run from the repository root. The [build wrapper](tools/cargo.sh) verifies the pinned Cargo and protobuf compiler.
 
 ```sh
-npm ci --prefix web
-npm run build --prefix web
+npm ci --prefix apps/web
+npm run build --prefix apps/web
 bash tools/cargo.sh build --locked --features console
 export MESHTERN_HOME="$HOME/.meshtern/center"
 target/debug/meshtern init --hosts localhost,127.0.0.1
@@ -144,8 +144,8 @@ Keep `$MESHTERN_HOME` private. Trust its `ca.pem` and use `operator.token` for [
 | Guide | Topics |
 | --- | --- |
 | [Deployment](docs/deployment.md) | Enrollment, transports, gateways, DNS, Docker and recovery |
-| [Web console](web/README.md) | Admission, access policies and delivery receipts |
-| [Windows desktop](desktop/README.md) | NSH app, service installation and diagnostics |
+| [Web console](apps/web/README.md) | Admission, access policies and delivery receipts |
+| [Windows desktop](apps/desktop/README.md) | NSH app, service installation and diagnostics |
 | [Architecture](docs/architecture.md) · [Protocol](docs/protocol.md) | Trust boundaries, leases and revocation |
 | [P1–P4 validation](docs/p1-p4-validation.md) · [Roadmap](docs/roadmap.md) | Test evidence, limitations and planned work |
 

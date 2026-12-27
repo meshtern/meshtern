@@ -1,6 +1,6 @@
 # 数据与通信契约
 
-本页说明逻辑模型、协议设计和当前社区版的实现范围。下文的示例保留设计意图。实际数据结构以 [SQLite 表定义](../crates/meshtern/src/schema.sql)、[HTTPS 接口](../crates/meshtern/src/api.rs)和 [gRPC 消息](../proto/control.proto)为准。
+本页说明逻辑模型、协议设计和当前社区版的实现范围。下文的示例保留设计意图。实际数据结构以 [SQLite 表定义](../crates/meshtern/src/infra/schema.sql)、[HTTPS 接口](../crates/meshtern/src/api/mod.rs)和 [gRPC 消息](../proto/control.proto)为准。
 
 [产品需求](PRD.md)定义允许的行为，[架构](architecture.md)说明执行位置。本文说明中心如何保存变更、设备如何按序应用变更，以及如何区分执行确认和实际断流。
 
@@ -488,7 +488,7 @@ message Confirmation {
 - 控制节点从权威存储失去确认时不再产生有效保活。若采用批量验证或短缓存，须把陈旧上界计入 3 秒预算。
 - 若确认中的 `required_seq` 高于本地且无法立即同步，暂停差异范围。范围未知时暂停该网络，直到安装新鲜视图。
 
-当前 [Agent 计时实现](../crates/meshtern/src/lease.rs)在 Windows 使用 `GetTickCount64`，在 Linux 使用 [CLOCK_BOOTTIME](https://man7.org/linux/man-pages/man3/clock_gettime.3.html)。在同一份视图内，中心探测和本机时钟前跳分别估计时间，取较大的估计值，避免重复扣减同一次校时。后续回拨不能增加剩余时间。真实休眠和唤醒仍需逐平台验证。
+当前 [Agent 计时实现](../crates/meshtern/src/domain/lease.rs)在 Windows 使用 `GetTickCount64`，在 Linux 使用 [CLOCK_BOOTTIME](https://man7.org/linux/man-pages/man3/clock_gettime.3.html)。在同一份视图内，中心探测和本机时钟前跳分别估计时间，取较大的估计值，避免重复扣减同一次校时。后续回拨不能增加剩余时间。真实休眠和唤醒仍需逐平台验证。
 
 无法证明剩余预算时暂停受保护流量并重新同步。系统时钟回拨不得导致租约增加。恢复旧数据库时隔离旧签发者，更新 `recovery_epoch` 并重新核查身份。离线旧节点在原期限结束前仍可能有效，不提前复用其地址或路径。
 
