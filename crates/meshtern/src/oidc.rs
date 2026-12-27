@@ -65,7 +65,7 @@ impl Provider {
     }
 
     pub fn save(&self, db: &Connection, a: &Actor) -> Result<()> {
-        a.ensure_admin()?;
+        a.require_global("settings:admin")?;
         for endpoint in [
             &self.issuer,
             &self.authorization_endpoint,

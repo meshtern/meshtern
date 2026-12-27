@@ -32,7 +32,7 @@ pub struct Membership {
 }
 
 pub fn create(db: &Connection, actor: &Actor, input: NetworkInput) -> Result<String> {
-    actor.ensure_admin()?;
+    actor.require_global("networks:write")?;
     label(&input.name)?;
     let network = id();
     db.execute(
@@ -44,7 +44,10 @@ pub fn create(db: &Connection, actor: &Actor, input: NetworkInput) -> Result<Str
 }
 
 pub fn pool(db: &Connection, actor: &Actor, network: &str, p: PoolInput) -> Result<()> {
-    actor.ensure_admin()?;
+    actor.require("networks:write")?;
+    if !actor.can_network(network) || !p.group.is_empty() && !actor.can_group(&p.group) {
+        return Err(DENIED);
+    }
     store_pool(db, actor, network, p)
 }
 
@@ -223,7 +226,11 @@ pub fn migrate(
     previous: &str,
     next: &str,
 ) -> Result<Membership> {
-    admin.ensure_admin()?;
+    admin.require("networks:admin")?;
+    if !admin.can_network(n) {
+        return Err(DENIED);
+    }
+    crate::satellites::target(db, admin, next)?;
     let t = &admin.tenant;
     let release:i64=db.query_row("SELECT r.until_ms FROM reservation r JOIN device d ON d.tenant=r.tenant AND d.id=r.device
         WHERE r.tenant=? AND r.network=? AND r.address=? AND r.device=? AND d.status IN ('deleted','revoked')",

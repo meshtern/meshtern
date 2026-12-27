@@ -138,6 +138,35 @@ impl Store {
                  PRAGMA user_version = 4;",
             )?;
         }
+        if version < 5 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS rbac_role(
+                    tenant TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '', builtin INTEGER NOT NULL DEFAULT 0,
+                    permissions TEXT NOT NULL, resource_scopes TEXT NOT NULL, updated_at INTEGER NOT NULL,
+                    PRIMARY KEY(tenant,id), UNIQUE(tenant,name));
+                 CREATE TABLE IF NOT EXISTS account_rbac(
+                    tenant TEXT NOT NULL, account TEXT NOT NULL, role_id TEXT NOT NULL,
+                    resource_scopes TEXT NOT NULL, PRIMARY KEY(tenant,account));
+                 CREATE TABLE IF NOT EXISTS api_token_profile(
+                    tenant TEXT NOT NULL,id TEXT NOT NULL,name TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',
+                    permissions TEXT NOT NULL,resource_scopes TEXT NOT NULL,max_ttl_secs INTEGER NOT NULL,
+                    created_by TEXT NOT NULL,created_at INTEGER NOT NULL,
+                    PRIMARY KEY(tenant,id), UNIQUE(tenant,name));
+                 CREATE TABLE IF NOT EXISTS satellite_meta(
+                    tenant TEXT NOT NULL,device TEXT NOT NULL,region TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT '',p2p_assist INTEGER NOT NULL DEFAULT 1,
+                    updated_at INTEGER NOT NULL,PRIMARY KEY(tenant,device));
+                 PRAGMA user_version=5;"
+            )?;
+            if !tx.column_exists(None, "enrollment_key", "satellite_plan")? {
+                tx.execute_batch("ALTER TABLE enrollment_key ADD COLUMN satellite_plan TEXT;")?;
+            }
+            let mut tenants = tx.prepare("SELECT id FROM tenant WHERE status!='deleted'")?;
+            for tenant in tenants.query_map([], |row| row.get::<_, String>(0))? {
+                crate::rbac::seed(&tx, &tenant?)?;
+            }
+        }
         tx.commit()?;
         Ok(Self {
             inner: Arc::new(Mutex::new(Inner { db, fence })),
