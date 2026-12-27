@@ -106,13 +106,39 @@ impl Store {
     }
 
     pub fn open(home: &Path) -> anyhow::Result<Self> {
-        let db = Connection::open_with_flags(path(home), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let mut db = Connection::open_with_flags(path(home), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
-        let (epoch, fence) = metadata(&db)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (epoch, fence) = metadata(&tx)?;
         ensure!(
             fs::read_to_string(home.join("authority"))? == fence,
             "Stale or incomplete authority. Recover offline and reapprove devices."
         );
+        let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
+        if version == 1 || version == 2 {
+            if version == 1 {
+                tx.execute_batch("ALTER TABLE delivery ADD COLUMN lease_not_after INTEGER;")?;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO reservation
+                 SELECT m.tenant,network,address,device,? FROM member m JOIN device d
+                 ON d.tenant=m.tenant AND d.id=m.device WHERE d.status IN ('revoked','deleted')",
+                [now() + 300_000],
+            )?;
+            tx.execute_batch(
+                r#"DELETE FROM member WHERE (tenant,device) IN
+                   (SELECT tenant,id FROM device WHERE status IN ('revoked','deleted'));
+                   ALTER TABLE device ADD COLUMN transports TEXT NOT NULL DEFAULT '["udp","tcp","wss"]';"#,
+            )?;
+        }
+        if version < 4 {
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS audit_object ON audit(tenant,action,object,actor);
+                 CREATE INDEX IF NOT EXISTS audit_feed ON audit(tenant,id);
+                 PRAGMA user_version = 4;",
+            )?;
+        }
+        tx.commit()?;
         Ok(Self {
             inner: Arc::new(Mutex::new(Inner { db, fence })),
             epoch,

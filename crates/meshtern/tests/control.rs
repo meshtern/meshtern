@@ -10,7 +10,7 @@ use meshtern::{
     lease::{Network, Time},
     network,
     policy::{Grade, Limit},
-    store::{id, now},
+    store::{advance, id, now},
     wire::{
         AgentFrame, Applied, CenterFrame, Confirmation, Probe, Resume, Scope, ViewUpdate,
         agent_frame::Event, applied::Result as Outcome, center_frame::Event as Received,
@@ -97,6 +97,112 @@ impl Stream {
 }
 
 #[tokio::test]
+async fn repeated_announcement_preserves_policy_revision_and_fence() -> Result<()> {
+    let lab = Lab::new("10.0.0.0/24")?;
+    let remote = lab.start().await?;
+    let profile = lab.profile(&remote, &lab.key(1, "setup")?, "agent")?;
+    let mut rpc = profile.channel().await?;
+    let endpoint = meshtern::wire::Endpoint {
+        socket: "192.0.2.12:30001".into(),
+    };
+    let revision = rpc
+        .announce(endpoint.clone())
+        .await?
+        .into_inner()
+        .policy_rev;
+    let fence = lab._dir.path().join("authority");
+    let before = std::fs::read(&fence)?;
+    assert_eq!(
+        rpc.announce(endpoint).await?.into_inner().policy_rev,
+        revision
+    );
+    assert_eq!(std::fs::read(fence)?, before);
+    let updated = rpc
+        .announce(meshtern::wire::Endpoint {
+            socket: "192.0.2.12:30002".into(),
+        })
+        .await?;
+    assert_eq!(updated.into_inner().policy_rev, revision + 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn owner_expiry_ends_active_sync_and_blocks_rotation_and_announcement() -> Result<()> {
+    let lab = Lab::new("10.0.0.0/24")?;
+    let remote = lab.start().await?;
+    let profile = lab.profile(&remote, &lab.key(1, "setup")?, "expired")?;
+    let mut rpc = profile.channel().await?;
+    let mut stream = Stream::connect(&profile).await?;
+    let snapshot = stream.get(&BTreeMap::new()).await?;
+    stream
+        .applied(&lab.network, &snapshot[&lab.network], "")
+        .await?;
+    let expires = now() + 500;
+    lab.store.change(|db| {
+        db.execute(
+            "UPDATE account SET expires=? WHERE id=?",
+            params![expires, lab.admin.id],
+        )?;
+        advance(db, &lab.admin.tenant)?;
+        Ok(())
+    })?;
+    let closed = timeout(Duration::from_secs(3), stream.rx.message())
+        .await?
+        .unwrap_err();
+    assert_eq!(closed.code(), tonic::Code::PermissionDenied);
+    assert!(now() >= expires);
+    let err = rpc
+        .announce(meshtern::wire::Endpoint {
+            socket: "192.0.2.12:30001".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert!(profile.rotate(lab._dir.path()).await.is_err());
+    lab.store.read(|db| {
+        db.query_row(
+            "SELECT 1 FROM device WHERE endpoint IS NULL AND binding=?",
+            [profile.registration.binding],
+            |_| Ok(()),
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_concurrent_login_is_audited_and_rate_limited_per_certificate() -> Result<()> {
+    let lab = Lab::new("10.0.0.0/24")?;
+    let remote = lab.start().await?;
+    let key = lab.key(2, "setup")?;
+    let profile = lab.profile(&remote, &key, "laptop")?;
+    let other = lab.profile(&remote, &key, "other")?;
+    let mut active = Stream::connect(&profile).await?;
+    for _ in 1..6 {
+        active = Stream::connect(&profile).await?;
+    }
+    let error = Stream::connect(&profile)
+        .await
+        .err()
+        .context("unlimited Sync")?;
+    assert_eq!(
+        error.downcast_ref::<tonic::Status>().unwrap().code(),
+        tonic::Code::ResourceExhausted
+    );
+    assert_eq!(active.get(&BTreeMap::new()).await?.len(), 1);
+    let count = lab.store.read(|db| {
+        Ok(db.query_row(
+            "SELECT count(*) FROM audit WHERE tenant=? AND actor=? AND action='device.concurrent_login'",
+            params![lab.admin.tenant, active.scope.device_id],
+            |row| row.get::<_, usize>(0),
+        )?)
+    })?;
+    assert_eq!(count, 5);
+    Stream::connect(&other).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn one_stream_isolates_memberships_and_individual_receipts() -> Result<()> {
     let lab = Lab::new("10.0.0.0/24")?;
     let remote = lab.start().await?;
@@ -145,6 +251,42 @@ async fn one_stream_isolates_memberships_and_individual_receipts() -> Result<()>
             .collect::<rusqlite::Result<BTreeMap<_, _>>>()?)
     })?;
     assert_eq!((cursors[n], cursors[&office]), (0, 1));
+    first
+        .event(
+            n,
+            Event::Applied(Applied {
+                view_seq: updates[n].view_seq,
+                operation_id: "a".into(),
+                result: Outcome::Failed as i32,
+                reason_code: "network_installation_failed".into(),
+            }),
+        )
+        .await?;
+    let retry = timeout(Duration::from_secs(3), first.rx.message())
+        .await??
+        .unwrap();
+    assert_eq!(retry.scope.unwrap().network_id, *n);
+    let Received::Update(retry) = retry.event.unwrap() else {
+        unreachable!()
+    };
+    assert!(retry.view_seq > updates[n].view_seq);
+    assert_eq!(retry.operation_ids, ["a", "b"]);
+    first
+        .event(
+            &office,
+            Event::Probe(Probe {
+                nonce: vec![7; 16],
+                last_applied_seq: updates[&office].view_seq,
+            }),
+        )
+        .await?;
+    let intact = timeout(Duration::from_secs(2), first.rx.message())
+        .await??
+        .unwrap();
+    assert_eq!(intact.scope.unwrap().network_id, office);
+    assert!(
+        matches!(intact.event, Some(Received::Confirmation(c)) if c.required_seq == updates[&office].view_seq)
+    );
     let mut second = Stream::connect(&client).await?;
     let refreshed = second.get(&cursors).await?;
     assert!(first.scope.session_epoch < second.scope.session_epoch);
@@ -163,6 +305,59 @@ async fn one_stream_isolates_memberships_and_individual_receipts() -> Result<()>
     assert_eq!(query()?, 1);
     second.applied(n, &refreshed[n], "b").await?;
     tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(query()?, 0);
+    lab.store.change(|db| {
+        network::leave(db, t, &office, d)?;
+        let rev = advance(db, t)?;
+        db.execute(
+            "INSERT INTO operation VALUES(?,?,?,?,?,?,?)",
+            params![t, "leave", lab.admin.id, id(), id(), rev, now()],
+        )?;
+        db.execute(
+            "INSERT INTO delivery(tenant,operation,device,network) VALUES(?,?,?,?)",
+            params![t, "leave", d, office],
+        )?;
+        Ok(())
+    })?;
+    lab.store.change(|db| advance(db, t))?;
+    let welcome = timeout(Duration::from_secs(3), second.rx.message())
+        .await??
+        .unwrap();
+    assert_eq!(
+        welcome.scope.unwrap().session_epoch,
+        second.scope.session_epoch
+    );
+    let Some(Received::Welcome(w)) = welcome.event else {
+        anyhow::bail!("Missing withdrawal")
+    };
+    assert_eq!(w.networks, std::slice::from_ref(n));
+    assert_eq!(w.withdrawals.len(), 1);
+    assert_eq!(w.withdrawals[0].network_id, office);
+    assert_eq!(w.withdrawals[0].operation_ids, ["leave"]);
+    second
+        .event(
+            &office,
+            Event::Applied(Applied {
+                view_seq: w.withdrawals[0].view_seq,
+                operation_id: "leave".into(),
+                result: Outcome::Applied as i32,
+                reason_code: String::new(),
+            }),
+        )
+        .await?;
+    second
+        .event(
+            n,
+            Event::Probe(Probe {
+                nonce: vec![8; 16],
+                last_applied_seq: refreshed[n].view_seq,
+            }),
+        )
+        .await?;
+    let reply = timeout(Duration::from_secs(3), second.rx.message())
+        .await??
+        .unwrap();
+    assert!(matches!(reply.event, Some(Received::Confirmation(_))));
     assert_eq!(query()?, 0);
     std::fs::rename(
         lab._dir.path().join("authority"),
@@ -302,12 +497,91 @@ async fn signatures_heartbeats_and_hard_deadlines_survive_replay() -> Result<()>
     let mut net = Network::default();
     net.enter(scope)?;
     let at = Time::sample();
-    assert_eq!(net.install(&u, key, at), Outcome::Applied);
-    let signed = net.current.as_ref().unwrap().issued;
+    let signed = meshtern::control::Snapshot::verify(&u, &net.scope, key)?.issued;
+    assert_eq!(net.install(&u, key, at), Outcome::Failed);
+    for skew in [-120_000, 120_000, 0] {
+        let local = |ms| Time {
+            tick: at.tick + ms,
+            wall: signed + skew + ms,
+        };
+        let install = || -> Result<Network> {
+            let mut network = Network::default();
+            network.enter(net.scope.clone())?;
+            let probe = network.probe(local(0));
+            network.confirm(
+                &Confirmation {
+                    nonce: probe.nonce,
+                    required_seq: 0,
+                    server_time_ms: signed,
+                },
+                local(35),
+            );
+            assert_eq!(network.install(&u, key, local(50)), Outcome::Applied);
+            Ok(network)
+        };
+        let mut adjusted = install()?;
+        let limit = Limit {
+            grade: Grade::Sensitive,
+            seconds: 30,
+            grace: 0,
+            end: None,
+        };
+        let mut shifted = local(5_000);
+        shifted.wall += 2_000;
+        let nonce = adjusted.probe(shifted).nonce;
+        adjusted.confirm(
+            &Confirmation {
+                nonce,
+                required_seq: u.view_seq,
+                server_time_ms: signed + 7_000,
+            },
+            shifted,
+        );
+        let view = adjusted.current.unwrap();
+        // The same adjustment observed by both clocks consumes budget exactly once.
+        assert_eq!(view.deadline(&limit, shifted), Some(at.tick + 28_000));
+        assert_eq!(view.deadline(&limit, local(6_000)), Some(at.tick + 28_000));
+        assert!(!view.valid(&limit, local(28_000)));
+        let mut network = install()?;
+        for grade in [Grade::Critical, Grade::Sensitive, Grade::Ordinary] {
+            let limit = Limit {
+                grade,
+                seconds: grade.lifetime(),
+                grace: 0,
+                end: None,
+            };
+            let lifetime = i64::from(grade.lifetime()) * 1000;
+            let probe = network.probe(local(lifetime - 100));
+            network.confirm(
+                &Confirmation {
+                    nonce: probe.nonce,
+                    required_seq: u.view_seq,
+                    server_time_ms: signed + lifetime - 100,
+                },
+                local(lifetime - 90),
+            );
+            let live = network.current.as_ref().unwrap();
+            assert_eq!(
+                live.deadline(&limit, local(lifetime - 1)),
+                Some(at.tick + lifetime)
+            );
+            assert!(!live.valid(&limit, local(lifetime)));
+        }
+    }
     let clock = |ms| Time {
-        tick: at.tick + signed - at.wall + ms,
+        tick: at.tick + ms,
         wall: signed + ms,
     };
+    let probe = net.probe(clock(0));
+    net.confirm(
+        &Confirmation {
+            nonce: probe.nonce,
+            required_seq: 0,
+            server_time_ms: signed,
+        },
+        clock(0),
+    );
+    assert_eq!(net.install(&u, key, clock(0)), Outcome::Applied);
     let allow = |net: &Network, grade: Grade, grace: u8, ms: i64| {
         net.current.as_ref().unwrap().valid(
             &Limit {

@@ -11,7 +11,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +47,8 @@ pub struct Resource {
     pub alias_host: Option<IpAddr>,
     #[serde(default)]
     pub dns_priority: u16,
+    #[serde(default)]
+    pub dns_subnets: BTreeSet<String>,
     #[serde(default)]
     pub names: Vec<String>,
     #[serde(default)]
@@ -274,6 +276,26 @@ impl Rule {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    Udp,
+    Tcp,
+    Wss,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ObservedEndpoint {
+    pub source: IpAddr,
+    pub udp_port: Option<u16>,
+}
+
+impl ObservedEndpoint {
+    pub fn udp(self) -> Option<SocketAddr> {
+        Some(SocketAddr::new(self.source, self.udp_port?))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Peer {
     pub device: String,
@@ -283,6 +305,35 @@ pub struct Peer {
     pub binding: u64,
     pub data_key: String,
     pub endpoint: Option<SocketAddr>,
+    #[serde(skip)]
+    pub observed: Option<ObservedEndpoint>,
+    pub transports: BTreeSet<Transport>,
+}
+
+impl Peer {
+    pub fn ip(&self, v6: bool) -> IpAddr {
+        if !v6 {
+            return self.address.into();
+        }
+        let [a, b, c, d] = self.address.octets();
+        Ipv6Addr::new(
+            0xfd77,
+            0x4d54,
+            0,
+            0,
+            0,
+            0,
+            u16::from_be_bytes([a, b]),
+            u16::from_be_bytes([c, d]),
+        )
+        .into()
+    }
+
+    pub fn udp_endpoint(&self) -> Option<SocketAddr> {
+        self.observed
+            .and_then(ObservedEndpoint::udp)
+            .or(self.endpoint)
+    }
 }
 
 struct Member {
@@ -341,6 +392,8 @@ pub struct Outbound {
     pub alias: Option<IpAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_priority: Option<u16>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub dns_subnets: BTreeSet<String>,
     pub balance: Balance,
     pub mandatory: bool,
 }
@@ -351,6 +404,15 @@ pub struct Inbound {
     pub backend: Option<IpNet>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zones: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_mappings: Vec<DnsMapping>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsMapping {
+    pub backend: IpNet,
+    pub destination: IpNet,
+    pub limit: Limit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,10 +437,41 @@ pub struct View {
 }
 
 impl View {
+    pub fn neighbors(&self) -> impl Iterator<Item = (&Peer, &Limit)> {
+        let grants = self
+            .incoming
+            .iter()
+            .map(|i| &i.grant)
+            .chain(self.outgoing.iter().map(|o| &o.grant));
+        grants
+            .flat_map(|g| {
+                let direct = g
+                    .path
+                    .as_ref()
+                    .is_none_or(|path| !path.required)
+                    .then_some(&g.peer);
+                let relay = g.path.as_ref().map(|path| &path.adjacent);
+                [direct, relay]
+                    .into_iter()
+                    .flatten()
+                    .map(|peer| (peer, &g.limit))
+            })
+            .chain(
+                self.transit
+                    .iter()
+                    .flat_map(|r| [(&r.previous, &r.limit), (&r.next, &r.limit)]),
+            )
+    }
+
     pub fn renew_in_ms(&self) -> i64 {
         self.incoming
             .iter()
             .map(|a| &a.grant.limit)
+            .chain(
+                self.incoming
+                    .iter()
+                    .flat_map(|i| i.dns_mappings.iter().map(|m| &m.limit)),
+            )
             .chain(self.outgoing.iter().map(|a| &a.grant.limit))
             .chain(self.transit.iter().map(|a| &a.limit))
             .map(|l| i64::from(l.seconds) * 400)
@@ -402,9 +495,111 @@ pub struct Compiled {
     pub views: BTreeMap<Target, View>,
     pub reasons: BTreeMap<Access, BTreeMap<String, Option<i64>>>,
     pub transition: Option<i64>,
+    conflicts: BTreeMap<(String, String), &'static str>,
 }
 
 impl Compiled {
+    pub fn check_changes(&self, before: &Self) -> Result<()> {
+        for (key, code) in &self.conflicts {
+            if before.conflicts.get(key) != Some(code) {
+                return Err(conflict(code));
+            }
+        }
+        Ok(())
+    }
+
+    // A scheduled rule or a new membership can introduce a conflict after
+    // preview. Withdraw both sides of that grant, keeping unrelated views live.
+    fn isolate_conflicts(&mut self) {
+        let mut visible = BTreeMap::<&str, Vec<&Outbound>>::new();
+        let mut addresses = BTreeMap::<&str, Vec<IpAddr>>::new();
+        let mut sources = BTreeMap::<_, Vec<&Grant>>::new();
+        for v in self.views.values() {
+            addresses
+                .entry(&v.local.device)
+                .or_default()
+                .extend([v.local.ip(false), v.local.ip(true)]);
+            for i in &v.incoming {
+                let g = &i.grant;
+                if g.kind == Kind::Dns {
+                    continue;
+                }
+                let peers = sources
+                    .entry((&v.local.device, g.peer.address))
+                    .or_default();
+                for prior in peers
+                    .iter()
+                    .filter(|p| p.peer.membership != g.peer.membership)
+                {
+                    for ambiguous in [*prior, g] {
+                        self.conflicts.insert(
+                            (ambiguous.peer.device.clone(), ambiguous.resource.clone()),
+                            "AMBIGUOUS_SOURCE",
+                        );
+                    }
+                }
+                peers.push(g);
+            }
+        }
+        for v in self.views.values() {
+            let device = &v.local.device;
+            let ranges = visible.entry(device).or_default();
+            for a in v.outgoing.iter().filter(|a| a.grant.kind != Kind::Exit) {
+                let g = &a.grant;
+                for prior in ranges.iter() {
+                    let other = &prior.grant;
+                    if other.resource != g.resource
+                        && (crate::mapping::overlaps(other.destination, g.destination)
+                            || !(other.kind == Kind::Dns && g.kind == Kind::Dns)
+                                && a.names.iter().any(|s| prior.names.contains(s)))
+                    {
+                        for resource in [&other.resource, &g.resource] {
+                            self.conflicts.insert(
+                                (device.clone(), resource.clone()),
+                                "AMBIGUOUS_DESTINATION",
+                            );
+                        }
+                    }
+                }
+                if addresses[device.as_str()]
+                    .iter()
+                    .any(|ip| g.destination.contains(ip))
+                {
+                    self.conflicts.insert(
+                        (device.clone(), g.resource.clone()),
+                        "LOCAL_ADDRESS_CONFLICT",
+                    );
+                }
+                ranges.push(a);
+            }
+        }
+        if self.conflicts.is_empty() {
+            return;
+        }
+        let blocked = |device: &String, resource: &String| {
+            self.conflicts
+                .contains_key(&(device.clone(), resource.clone()))
+        };
+        let mut routes = BTreeSet::new();
+        for v in self.views.values_mut() {
+            v.outgoing.retain(|a| {
+                if !blocked(&v.local.device, &a.grant.resource) {
+                    return true;
+                }
+                if let Some(path) = &a.grant.path {
+                    routes.insert(path.route.clone());
+                }
+                false
+            });
+            v.incoming
+                .retain(|i| !blocked(&i.grant.peer.device, &i.grant.resource));
+        }
+        for v in self.views.values_mut() {
+            v.transit.retain(|r| !routes.contains(&r.route));
+        }
+        self.reasons.retain(|a, _| !blocked(&a.source, &a.resource));
+    }
+
     fn wake(&mut self, at: i64) {
         self.transition = Some(self.transition.map_or(at, |t| t.min(at)));
     }
@@ -429,7 +624,7 @@ impl Policy {
         )?;
         let mut q = db.prepare_cached(
             "SELECT m.device,m.network,m.id,m.address,d.binding,d.data_key,d.endpoint,
-            d.owner,a.groups_json,d.tags,d.compliant,d.os,d.version,a.expires FROM member m
+            d.owner,a.groups_json,d.tags,d.compliant,d.os,d.version,a.expires,d.transports FROM member m
             JOIN device d ON m.tenant=d.tenant AND m.device=d.id
             JOIN account a ON d.tenant=a.tenant AND d.owner=a.id
             WHERE d.tenant=? AND d.status='active' AND a.active=1 AND a.role!='auditor'",
@@ -443,7 +638,13 @@ impl Policy {
                     address: Ipv4Addr::from(r.get::<_, u32>(3)?),
                     binding: r.get(4)?,
                     data_key: r.get(5)?,
-                    endpoint: r.get::<_, Option<String>>(6)?.map(|e| e.parse().unwrap()),
+                    endpoint: r.get::<_, Option<String>>(6)?.map(|e| {
+                        let mut addr = e.parse::<SocketAddr>().unwrap();
+                        addr.set_ip(addr.ip().to_canonical());
+                        addr
+                    }),
+                    observed: None,
+                    transports: json_column(r, 14)?,
                 };
                 Ok((
                     (peer.device.clone(), peer.network.clone()),
@@ -495,10 +696,26 @@ impl Policy {
         })
     }
 
+    pub fn requires_exit(&self, resource: &str) -> bool {
+        self.groups
+            .values()
+            .any(|g| g.force_exit.as_deref() == Some(resource))
+    }
+
     pub fn check_resource(&self, r: &Resource) -> Result<()> {
         label(&r.name)?;
         label(&r.id)?;
+        if self.requires_exit(&r.id)
+            && (r.kind != Kind::Exit
+                || self
+                    .resources
+                    .get(&r.id)
+                    .is_some_and(|old| old.network != r.network))
+        {
+            return Err(conflict("RESOURCE_IN_USE"));
+        }
         if r.executors.is_empty()
+            || r.kind != Kind::Dns && !r.dns_subnets.is_empty()
             || r.executors.iter().collect::<BTreeSet<_>>().len() != r.executors.len()
             || (r.kind == Kind::Device && (r.executors.len() != 1 || r.backend.is_some()))
             || (r.kind != Kind::Device && r.mapped.is_none())
@@ -526,9 +743,7 @@ impl Policy {
                 .members
                 .get(&(id.clone(), r.network.clone()))
                 .ok_or(invalid("INVALID_EXECUTOR"))?;
-            if !capable(m, r.kind) {
-                return Err(invalid("MISSING_EXECUTOR_CAPABILITY"));
-            }
+            check_capability(m, r.kind)?;
         }
         if r.mapped.is_some_and(|ip| {
             ip.addr() != ip.network()
@@ -569,6 +784,12 @@ impl Policy {
             let force: BTreeSet<_> = policies
                 .iter()
                 .filter_map(|g| g.force_exit.clone())
+                .filter(|id| {
+                    !self
+                        .resources
+                        .get(id)
+                        .is_some_and(|r| r.executors.contains(&key.0))
+                })
                 .collect();
             let mut restrictions = Restrictions {
                 exit: policies
@@ -633,6 +854,9 @@ impl Policy {
                 if !out.views.contains_key(src) || !rule.matches(d) {
                     continue;
                 }
+                if r.kind == Kind::Exit && r.executors.contains(&src.0) {
+                    continue;
+                }
                 let source = out.views.get_mut(src).unwrap();
                 if let Some(net) = r.mapped {
                     if r.kind != Kind::Exit {
@@ -659,10 +883,19 @@ impl Policy {
             self.resources
                 .values()
                 .filter(|r| r.kind != Kind::Exit)
-                .filter_map(|r| r.mapped),
+                .flat_map(|r| r.mapped.into_iter().chain(r.backend)),
         );
+        out.isolate_conflicts();
+        self.map_dns(&mut out);
+        let mut internal = BTreeMap::<String, BTreeSet<IpNet>>::new();
         let mut enforced = BTreeMap::<String, BTreeSet<IpNet>>::new();
         for v in out.views.values() {
+            if !v.internal.is_empty() {
+                internal
+                    .entry(v.local.device.clone())
+                    .or_default()
+                    .extend(&v.internal);
+            }
             if !v.enforced.is_empty() {
                 enforced
                     .entry(v.local.device.clone())
@@ -675,8 +908,10 @@ impl Policy {
             for a in v.outgoing.iter_mut().filter(|a| a.grant.kind == Kind::Exit) {
                 let g = &mut a.grant;
                 g.excluded.extend(
-                    reserved
-                        .iter()
+                    internal
+                        .get(&v.local.device)
+                        .into_iter()
+                        .flatten()
                         .copied()
                         .filter(|n| crate::mapping::overlaps(*n, g.destination)),
                 );
@@ -705,31 +940,83 @@ impl Policy {
             for entry in v.incoming.iter_mut().filter(|i| i.grant.kind == Kind::Exit) {
                 let g = &mut entry.grant;
                 g.excluded = excluded[&(g.peer.device.clone(), g.generation.clone())].clone();
-            }
-        }
-        let mut visible: BTreeMap<&str, Vec<&Outbound>> = BTreeMap::new();
-        for v in out.views.values() {
-            let ranges = visible.entry(&v.local.device).or_default();
-            for a in v.outgoing.iter().filter(|a| a.grant.kind != Kind::Exit) {
-                let g = &a.grant;
-                if ranges.iter().any(|prior| {
-                    let other = &prior.grant;
-                    other.resource != g.resource
-                        && (crate::mapping::overlaps(other.destination, g.destination)
-                            || !(other.kind == Kind::Dns && g.kind == Kind::Dns)
-                                && a.names.iter().any(|s| prior.names.contains(s)))
-                }) {
-                    return Err(conflict("AMBIGUOUS_DESTINATION"));
-                }
-                if g.destination
-                    .contains(&std::net::IpAddr::V4(v.local.address))
-                {
-                    return Err(conflict("LOCAL_ADDRESS_CONFLICT"));
-                }
-                ranges.push(a);
+                // Only the exit needs the tenant-wide deny ranges.
+                g.excluded.extend(
+                    reserved
+                        .iter()
+                        .copied()
+                        .filter(|n| crate::mapping::overlaps(*n, g.destination)),
+                );
             }
         }
         Ok(out)
+    }
+
+    fn map_dns(&self, out: &mut Compiled) {
+        // Derive both views from the same surviving source grants. A DNS
+        // gateway gets the address translation, never a subnet forwarding grant.
+        let mut mappings = BTreeMap::new();
+        for view in out.views.values_mut() {
+            if !view.outgoing.iter().any(|o| o.grant.kind == Kind::Dns) {
+                continue;
+            }
+            let (resolvers, services): (Vec<_>, Vec<_>) = view
+                .outgoing
+                .iter_mut()
+                .partition(|o| o.grant.kind == Kind::Dns);
+            for resolver in resolvers {
+                let dns = &resolver.grant;
+                let sites = &self.resources[&dns.resource].dns_subnets;
+                let mut answers = Vec::new();
+                for service in &services {
+                    let g = &service.grant;
+                    if g.kind != Kind::Subnet || g.peer.network != dns.peer.network {
+                        continue;
+                    }
+                    let selected = match sites.is_empty() {
+                        true => g.peer.device == dns.peer.device,
+                        false => sites.contains(&g.resource),
+                    };
+                    if !selected {
+                        continue;
+                    }
+                    let backend = self.resources[&g.resource].backend.unwrap();
+                    let mapping = DnsMapping {
+                        backend: match g.destination.prefix_len() == backend.prefix_len() {
+                            true => backend,
+                            false => crate::mapping::translate(g.destination.addr(), backend)
+                                .unwrap()
+                                .into(),
+                        },
+                        destination: g.destination,
+                        limit: g.limit.clone(),
+                    };
+                    resolver.dns_subnets.insert(g.resource.clone());
+                    if !answers.contains(&mapping) {
+                        answers.push(mapping);
+                    }
+                }
+                mappings.insert(
+                    (
+                        view.local.membership.clone(),
+                        dns.peer.membership.clone(),
+                        dns.generation.clone(),
+                    ),
+                    answers,
+                );
+            }
+        }
+        for v in out.views.values_mut() {
+            for i in v.incoming.iter_mut().filter(|i| i.grant.kind == Kind::Dns) {
+                i.dns_mappings = mappings
+                    .remove(&(
+                        i.grant.peer.membership.clone(),
+                        v.local.membership.clone(),
+                        i.grant.generation.clone(),
+                    ))
+                    .unwrap();
+            }
+        }
     }
 
     fn grant(
@@ -742,7 +1029,7 @@ impl Policy {
         end: Option<i64>,
     ) -> Result<()> {
         let m = &self.members[dst];
-        if !capable(m, r.kind) {
+        if check_capability(m, r.kind).is_err() {
             return Ok(());
         }
         let source = &self.members[src].peer;
@@ -854,6 +1141,7 @@ impl Policy {
             names,
             alias,
             dns_priority: (r.kind == Kind::Dns).then_some(r.dns_priority),
+            dns_subnets: BTreeSet::new(),
             balance: match r.kind {
                 Kind::Subnet => r.balance,
                 _ => Balance::Primary,
@@ -863,6 +1151,7 @@ impl Policy {
         out.views.get_mut(dst).unwrap().incoming.push(Inbound {
             grant: grant(source, false),
             backend: r.backend,
+            dns_mappings: Vec::new(),
             zones: match r.kind {
                 Kind::Dns => r.names.clone(),
                 _ => Vec::new(),
@@ -885,11 +1174,13 @@ impl Policy {
     }
 }
 
-fn capable(m: &Member, kind: Kind) -> bool {
+fn check_capability(m: &Member, kind: Kind) -> Result<()> {
     match kind {
-        Kind::Device => true,
-        Kind::Exit => m.tags.contains("exit"),
-        Kind::Subnet | Kind::Dns => m.tags.contains("gateway"),
+        Kind::Device => Ok(()),
+        _ if m.os != "linux" => Err(invalid("UNSUPPORTED_EXECUTOR_PLATFORM")),
+        Kind::Exit if m.tags.contains("exit") => Ok(()),
+        Kind::Subnet | Kind::Dns if m.tags.contains("gateway") => Ok(()),
+        _ => Err(invalid("MISSING_EXECUTOR_CAPABILITY")),
     }
 }
 

@@ -9,6 +9,7 @@ services:
     ports:
       - "${MESHTERN_LISTEN:-127.0.0.1}:8443:8443"
       - "${MESHTERN_LISTEN:-127.0.0.1}:8444:8444"
+      - "${MESHTERN_LISTEN:-127.0.0.1}:8444:8444/udp"
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     read_only: true

@@ -3,7 +3,7 @@ mod common;
 use anyhow::Result;
 use common::Lab;
 use meshtern::{
-    auth::{TenantInput, create_tenant},
+    auth::{self, TenantInput, create_tenant},
     enroll,
     identity::{Intent, Keys, Proof},
     network,
@@ -42,29 +42,124 @@ fn concurrent_registration_and_cooling_keep_the_last_ip_exclusive() -> Result<()
 }
 
 #[test]
-fn approved_migration_only_transfers_an_address_after_cooling() -> Result<()> {
-    let lab = Lab::new("10.2.0.0/29")?;
-    let key = lab.key(2, "setup")?;
-    let old = lab.register(&key, &Keys::generate()?, "original")?;
-    let ip = old.memberships[0].address;
-    let next = lab
-        .register(&key, &Keys::generate()?, "replacement")?
+fn automatic_allocation_skips_addresses_on_other_networks_of_the_same_device() -> Result<()> {
+    let lab = Lab::new("10.123.0.0/29")?;
+    let device = lab
+        .register(&lab.key(1, "setup")?, &Keys::generate()?, "dual")?
         .device
         .unwrap();
-    let old = old.device.unwrap();
-    lab.store
-        .change(|db| enroll::set_status(db, &lab.admin, &old, "deleted"))?;
-    let transfer =
-        |db: &rusqlite::Connection| network::migrate(db, &lab.admin, &lab.network, ip, &old, &next);
-    assert_eq!(
-        lab.store.change(transfer).err().unwrap().1,
-        "ADDRESS_COOLING"
-    );
     lab.store.change(|db| {
-        db.execute("UPDATE reservation SET until_ms=?", [now() - 1])?;
+        let n = network::create(
+            db,
+            &lab.admin,
+            serde_json::from_value(serde_json::json!({
+                "name":"another","pool":{"cidr":"10.123.0.0/29"}
+            }))?,
+        )?;
+        let m = network::join(db, &lab.admin.tenant, &n, &device, None)?;
+        assert_eq!(m.address.to_string(), "10.123.0.2");
         Ok(())
     })?;
-    assert_eq!(lab.store.change(transfer)?.address, ip);
+    Ok(())
+}
+
+#[test]
+fn schema_upgrade_releases_revoked_members_into_cooling() -> Result<()> {
+    let lab = Lab::new("10.123.0.0/29")?;
+    let key = lab.key(2, "setup")?;
+    let device = lab
+        .register(&key, &Keys::generate()?, "old")?
+        .device
+        .unwrap();
+    lab.store.change(|db| {
+        db.execute("UPDATE device SET status='revoked' WHERE id=?", [&device])?;
+        db.execute_batch(
+            "ALTER TABLE device DROP COLUMN transports;
+             ALTER TABLE delivery DROP COLUMN lease_not_after;
+             PRAGMA user_version=1;",
+        )?;
+        Ok(())
+    })?;
+    drop(lab.store);
+    let migrated = Store::open(lab._dir.path())?;
+    migrated.read(|db| {
+        assert!(network::memberships(db, &lab.admin.tenant, &device)?.is_empty());
+        let until: i64 = db.query_row(
+            "SELECT until_ms FROM reservation WHERE device=?",
+            [&device],
+            |r| r.get(0),
+        )?;
+        assert!(until > now());
+        let allowed: String =
+            db.query_row("SELECT transports FROM device WHERE id=?", [&device], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(allowed, r#"["udp","tcp","wss"]"#);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn approved_migration_only_transfers_an_address_after_cooling() -> Result<()> {
+    for status in ["deleted", "revoked"] {
+        let lab = Lab::new("10.2.0.0/29")?;
+        let key = lab.key(2, "setup")?;
+        let old = lab.register(&key, &Keys::generate()?, "original")?;
+        let ip = old.memberships[0].address;
+        let next = lab
+            .register(&key, &Keys::generate()?, "replacement")?
+            .device
+            .unwrap();
+        let old = old.device.unwrap();
+        lab.store
+            .change(|db| enroll::set_status(db, &lab.admin, &old, status))?;
+        let transfer = |db: &rusqlite::Connection| {
+            network::migrate(db, &lab.admin, &lab.network, ip, &old, &next)
+        };
+        assert_eq!(
+            lab.store.change(transfer).err().unwrap().1,
+            "ADDRESS_COOLING"
+        );
+        lab.store.change(|db| {
+            db.execute("UPDATE reservation SET until_ms=?", [now() - 1])?;
+            Ok(())
+        })?;
+        assert_eq!(lab.store.change(transfer)?.address, ip);
+    }
+    Ok(())
+}
+
+#[test]
+fn registration_rejects_unusable_endpoints_before_consuming_the_key() -> Result<()> {
+    let lab = Lab::new("10.121.0.0/29")?;
+    let key = lab.key(1, "setup")?;
+    let keys = Keys::generate()?;
+    for endpoint in [
+        "0.0.0.0:31000",
+        "[::]:31000",
+        "224.0.0.1:31000",
+        "[ff02::1]:31000",
+        "192.0.2.1:0",
+    ] {
+        let intent = Intent {
+            tenant: lab.admin.tenant.clone(),
+            request: id(),
+            name: "client".into(),
+            os: "linux".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            endpoint: Some(endpoint.parse()?),
+            data_key: keys.public.clone(),
+            csr: keys.csr.clone(),
+            rotation: None,
+        };
+        let challenge = enroll::challenge(&lab.store, &lab.ca)?;
+        let proof = Proof::create(intent, key.clone(), challenge, &keys, None)?;
+        let fault = enroll::register(&lab.store, &lab.ca, proof).err().unwrap();
+        assert_eq!(fault.0, 400, "{endpoint}");
+        assert_eq!(fault.1, "INVALID_ENDPOINT");
+    }
+    lab.register(&key, &keys, "client")?;
     Ok(())
 }
 
@@ -89,7 +184,7 @@ fn same_intent_is_idempotent_and_key_rotation_preserves_the_address() -> Result<
                 request: id(),
                 name: kind.into(),
                 os: "linux".into(),
-                version: "0.2.0".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
                 endpoint: None,
                 data_key: fresh.public.clone(),
                 csr: fresh.csr.clone(),
@@ -139,6 +234,70 @@ fn forced_approval_and_device_limit_apply_at_commit() -> Result<()> {
             .1,
         "DEVICE_LIMIT"
     );
+    Ok(())
+}
+
+#[test]
+fn two_members_cannot_claim_the_last_group_slot_together() -> Result<()> {
+    let lab = Lab::new("10.2.0.0/24")?;
+    lab.store.change(|db| {
+        db.execute(
+            "INSERT INTO group_policy VALUES (?,'staff',?)",
+            params![lab.admin.tenant, r#"{"group_limit":1,"approval":"manual"}"#],
+        )?;
+        Ok(())
+    })?;
+    for name in ["lin", "zhou"] {
+        let owner = auth::add_user(
+            &lab.store,
+            &lab.admin,
+            serde_json::from_value(serde_json::json!({
+                "login":name,"role":"member","password":id(),"groups":["staff"]
+            }))?,
+        )?;
+        let key = lab.store.change(|db| {
+            enroll::issue_key(
+                db,
+                &lab.admin,
+                &enroll::KeyInput {
+                    owner: owner.id,
+                    uses: 1,
+                    kind: "one_time".into(),
+                    networks: [lab.network.clone()].into(),
+                    expires: now() + 60_000,
+                    manual: false,
+                },
+            )
+        })?;
+        assert_eq!(
+            lab.register(&key, &Keys::generate()?, name)?.status,
+            "pending"
+        );
+    }
+    let barrier = std::sync::Barrier::new(2);
+    let approve = |name| {
+        barrier.wait();
+        enroll::approve(&lab.store, &lab.ca, &lab.admin, name)
+    };
+    let results = std::thread::scope(|scope| {
+        let lin = scope.spawn(|| approve("lin"));
+        let zhou = scope.spawn(|| approve("zhou"));
+        [lin.join().unwrap(), zhou.join().unwrap()]
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        results.into_iter().find_map(Result::err).unwrap().1,
+        "GROUP_DEVICE_LIMIT"
+    );
+    lab.store.read(|db| {
+        let (devices, remaining): (u32, u32) = db.query_row(
+            "SELECT (SELECT count(*) FROM device), sum(remaining) FROM enrollment_key",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!((devices, remaining), (1, 1));
+        Ok(())
+    })?;
     Ok(())
 }
 

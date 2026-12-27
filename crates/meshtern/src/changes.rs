@@ -49,9 +49,23 @@ pub struct Progress {
 pub struct Delivery {
     pub device_id: String,
     pub network_id: String,
+    #[serde(skip)]
+    pub session: u64,
     pub view_seq: Option<u64>,
+    pub last_applied_seq: u64,
+    pub lease_not_after: Option<i64>,
+    pub state: DeliveryState,
     pub applied_at: Option<i64>,
     pub reason: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryState {
+    Applied,
+    Pending,
+    Offline,
+    Failed,
 }
 
 fn affected(before: &Compiled, after: &Compiled) -> BTreeSet<Target> {
@@ -59,15 +73,19 @@ fn affected(before: &Compiled, after: &Compiled) -> BTreeSet<Target> {
         .views
         .keys()
         .chain(after.views.keys())
-        .filter(|key| {
-            let old = before.views.get(*key).map(|v| (&v.incoming, &v.transit));
-            let new = after.views.get(*key).map(|v| (&v.incoming, &v.transit));
-            match (old, new) {
-                (Some(old), Some(current)) => old != current,
-                (Some((a, b)), None) | (None, Some((a, b))) => !a.is_empty() || !b.is_empty(),
+        .filter(
+            |key| match (before.views.get(*key), after.views.get(*key)) {
+                (Some(old), Some(current)) => {
+                    old.incoming != current.incoming
+                        || old.transit != current.transit
+                        || old.local.transports != current.local.transports
+                }
+                (Some(v), None) | (None, Some(v)) => {
+                    !v.incoming.is_empty() || !v.transit.is_empty()
+                }
                 _ => false,
-            }
-        })
+            },
+        )
         .cloned()
         .collect()
 }
@@ -99,7 +117,12 @@ impl Batch {
                 }
                 Change::RemoveResource { resource_id } => {
                     actor.ensure_admin()?;
-                    if p.rules.values().any(|r| r.resource == *resource_id) {
+                    if p.rules.values().any(|r| r.resource == *resource_id)
+                        || p.requires_exit(resource_id)
+                        || p.resources
+                            .values()
+                            .any(|r| r.dns_subnets.contains(resource_id))
+                    {
                         return Err(conflict("RESOURCE_IN_USE"));
                     }
                     p.resources.remove(resource_id).ok_or(MISSING)?;
@@ -157,6 +180,24 @@ impl Batch {
                 }
             }
         }
+        for resolver in p.resources.values().filter(|r| !r.dns_subnets.is_empty()) {
+            let mut ranges = Vec::new();
+            for id in &resolver.dns_subnets {
+                let subnet = p
+                    .resources
+                    .get(id)
+                    .filter(|r| r.kind == Kind::Subnet && r.network == resolver.network)
+                    .ok_or(invalid("INVALID_DNS_SUBNET"))?;
+                let backend = subnet.backend.unwrap();
+                if ranges
+                    .iter()
+                    .any(|&net| crate::mapping::overlaps(net, backend))
+                {
+                    return Err(invalid("AMBIGUOUS_DNS_SUBNET"));
+                }
+                ranges.push(backend);
+            }
+        }
         Ok(())
     }
 
@@ -209,6 +250,7 @@ pub fn preview(db: &Connection, actor: &Actor, batch: &Batch) -> Result<Preview>
     let old = policy.compile(at)?;
     batch.apply(db, actor, &mut policy)?;
     let new = policy.compile(at)?;
+    new.check_changes(&old)?;
     let mut preview = Preview {
         base_policy_rev: policy.rev,
         gained: vec![],
@@ -256,8 +298,26 @@ pub fn status(db: &Connection, a: &Actor, operation: &str) -> Result<Progress> {
     if creator != a.id && !matches!(a.role, Role::Admin | Role::Auditor) {
         return Err(MISSING);
     }
-    let targets=db.prepare_cached("SELECT device,network,seq,applied,reason FROM delivery WHERE tenant=? AND operation=? ORDER BY device,network")?
-        .query_map(params![t,operation],|r|Ok(Delivery{device_id:r.get(0)?,network_id:r.get(1)?,view_seq:r.get(2)?,applied_at:r.get(3)?,reason:r.get(4)?}))?
+    let targets=db.prepare_cached(
+        "SELECT x.device,x.network,x.seq,x.applied,x.reason,d.session,coalesce(c.applied,0),x.lease_not_after
+         FROM delivery x JOIN device d ON (d.tenant,d.id)=(x.tenant,x.device)
+         LEFT JOIN cursor c ON (c.tenant,c.device,c.network)=(x.tenant,x.device,x.network)
+         WHERE x.tenant=? AND x.operation=? ORDER BY x.device,x.network")?
+        .query_map(params![t,operation],|r| {
+            let applied_at = r.get(3)?;
+            let reason = r.get(4)?;
+            Ok(Delivery {
+                device_id:r.get(0)?, network_id:r.get(1)?, view_seq:r.get(2)?,
+                session:r.get(5)?, last_applied_seq:r.get(6)?,
+                lease_not_after:r.get(7)?,
+                state:match (&applied_at, &reason) {
+                    (Some(_), _) => DeliveryState::Applied,
+                    (_, Some(_)) => DeliveryState::Failed,
+                    _ => DeliveryState::Pending,
+                },
+                applied_at, reason,
+            })
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if targets.iter().any(|v| !a.can_read(&v.network_id)) {
         return Err(MISSING);
@@ -282,6 +342,74 @@ pub fn status(db: &Connection, a: &Actor, operation: &str) -> Result<Progress> {
 pub enum Mutation {
     Policy(Batch, u64),
     Revoke(String),
+}
+
+pub fn track(
+    store: &Store,
+    a: &Actor,
+    change: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<Progress> {
+    a.ensure_admin()?;
+    store.change(|db| {
+        let (op, ()) = track_in_transaction(db, a, change)?;
+        status(db, a, &op)
+    })
+}
+
+pub(crate) fn track_in_transaction<T>(
+    db: &Connection,
+    a: &Actor,
+    change: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<(String, T)> {
+    let at = now();
+    let old = Policy::load(db, &a.tenant)?.compile(at)?;
+    let result = change(db)?;
+    let policy = Policy::load(db, &a.tenant)?;
+    let op = id();
+    db.execute(
+        "INSERT INTO operation VALUES(?,?,?,?,?,?,?)",
+        params![a.tenant, op, a.id, op, op, policy.rev, at],
+    )?;
+    deliveries(db, &a.tenant, &op, &old, &policy.compile(at)?, at)?;
+    Ok((op, result))
+}
+
+fn deliveries(
+    db: &Connection,
+    tenant: &str,
+    op: &str,
+    old: &Compiled,
+    current: &Compiled,
+    at: i64,
+) -> Result<()> {
+    for key in affected(old, current) {
+        let new = current.views.get(&key);
+        let cutoff = old.views.get(&key).and_then(|v| {
+            let previous = new.filter(|current| current.local.transports == v.local.transports);
+            let incoming = v
+                .incoming
+                .iter()
+                .filter(|i| previous.is_none_or(|view| !view.incoming.contains(i)))
+                .map(|i| &i.grant.limit);
+            let transit = v
+                .transit
+                .iter()
+                .filter(|r| previous.is_none_or(|view| !view.transit.contains(r)))
+                .map(|r| &r.limit);
+            incoming
+                .chain(transit)
+                .map(|limit| {
+                    let bound = at + i64::from(limit.seconds) * 1000;
+                    limit.end.map_or(bound, |end| end.min(bound))
+                })
+                .max()
+        });
+        db.execute(
+            "INSERT INTO delivery(tenant,operation,device,network,lease_not_after) VALUES(?,?,?,?,?)",
+            params![tenant, op, key.0, key.1, cutoff],
+        )?;
+    }
+    Ok(())
 }
 
 pub fn submit(store: &Store, a: &Actor, idem: &str, action: Mutation, at: i64) -> Result<Progress> {
@@ -310,6 +438,7 @@ pub fn submit(store: &Store, a: &Actor, idem: &str, action: Mutation, at: i64) -
         }
         let mut p = Policy::load(db, t)?;
         let old = p.compile(at)?;
+        let policy_edit = matches!(action, Mutation::Policy(..));
         let rev = match action {
             Mutation::Policy(b, base) => {
                 if p.rev != base {
@@ -326,18 +455,16 @@ pub fn submit(store: &Store, a: &Actor, idem: &str, action: Mutation, at: i64) -
             }
         };
         let current = p.compile(at)?;
+        if policy_edit {
+            current.check_changes(&old)?;
+        }
         let operation = id();
         db.execute(
             "INSERT INTO operation VALUES(?,?,?,?,?,?,?)",
             params![t, operation, a.id, idem, signature, rev, at],
         )?;
-        for (d, n) in affected(&old, &current) {
-            db.execute(
-                "INSERT INTO delivery(tenant,operation,device,network) VALUES(?,?,?,?)",
-                params![t, operation, d, n],
-            )?;
-        }
         audit(db, t, &a.id, "policy.changed", &operation)?;
+        deliveries(db, t, &operation, &old, &current, at)?;
         status(db, a, &operation)
     })
 }

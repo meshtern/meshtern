@@ -95,7 +95,7 @@ fn lin_and_zhou_only_receive_permitted_cross_network_services() -> Result<()> {
     let permit = |id: &str, target: &str, groups: &[&str], port: u16| {
         json!({"action":"put_rule","rule":{
             "id":id,"network":lab.network,"resource":target,
-            "subjects":{"all_groups":groups,"compliant":true,"minimum_version":"0.2.0","systems":["linux"]},
+            "subjects":{"all_groups":groups,"compliant":true,"minimum_version":env!("CARGO_PKG_VERSION"),"systems":["linux"]},
             "services":[{"protocol":"tcp","port":port}],"expires":at+6_000
         }})
     };
@@ -187,6 +187,275 @@ fn lin_and_zhou_only_receive_permitted_cross_network_services() -> Result<()> {
 }
 
 #[test]
+fn mapped_ipv6_prefix_cannot_cover_the_local_virtual_address() -> Result<()> {
+    let lab = Lab::new("100.70.0.0/24")?;
+    let key = lab.key(2, "setup")?;
+    let source = lab.register(&key, &Keys::generate()?, "source")?;
+    let gateway = lab.register(&key, &Keys::generate()?, "gateway")?;
+    let batch = serde_json::from_value(json!({"changes":[
+        {"action":"put_resource","resource":{
+            "id":"site","name":"site","network":lab.network,"kind":"subnet",
+            "executors":[gateway.device],"mapped":"fd77:4d54::/96","backend":"2001:db8::/96"
+        }},
+        {"action":"put_rule","rule":{
+            "id":"access","network":lab.network,"resource":"site","subjects":{"devices":[source.device]},
+            "services":[{"protocol":"tcp","port":443}]
+        }}
+    ]}))?;
+    lab.store.change(|db| {
+        db.execute(
+            "UPDATE device SET tags='[\"gateway\"]' WHERE id=?",
+            [&gateway.device],
+        )?;
+        Ok(())
+    })?;
+    let fault = lab
+        .store
+        .read(|db| changes::preview(db, &lab.admin, &batch))
+        .err()
+        .unwrap();
+    assert_eq!(fault.1, "LOCAL_ADDRESS_CONFLICT");
+    Ok(())
+}
+
+#[test]
+fn scheduled_conflicts_withdraw_only_ambiguous_grants_and_can_be_repaired() -> Result<()> {
+    let lab = Lab::new("100.70.0.0/24")?;
+    let t = &lab.admin.tenant;
+    let key = lab.key(5, "setup")?;
+    let register = |name: &str| -> Result<String> {
+        Ok(lab
+            .register(&key, &Keys::generate()?, name)?
+            .device
+            .unwrap())
+    };
+    let source = register("source")?;
+    let target = register("target")?;
+    let second = register("second")?;
+    let third = register("third")?;
+    let relay = register("relay")?;
+    let rev = lab.store.change(|db| {
+        db.execute("UPDATE device SET tags='[\"relay\"]' WHERE id=?", [&relay])?;
+        Ok(Policy::load(db, t)?.rev)
+    })?;
+    let resource = |id: &str, device: &str, mapped: &str| {
+        json!({"action":"put_resource","resource":{
+            "id":id,"name":id,"network":lab.network,"executors":[device],"mapped":mapped
+        }})
+    };
+    let permit = |id: &str, start: i64| {
+        json!({"action":"put_rule","rule":{
+            "id":id,"network":lab.network,"resource":id,"starts":start,"subjects":{"devices":[source]},
+            "services":[{"protocol":"tcp","port":443}],
+            "via":{"hops":[relay],"max_hops":1,"bytes_per_second":1000,"quota_bytes":3000}
+        }})
+    };
+    let at = now();
+    let batch = |start| -> Batch {
+        serde_json::from_value(json!({"changes":[
+            resource("first",&target,"10.220.0.1/32"), resource("second",&second,"10.220.0.1/32"),
+            resource("third",&third,"10.220.0.2/32"), permit("first",at-100),
+            permit("second",start), permit("third",at-100)
+        ]}))
+        .unwrap()
+    };
+    let err = lab
+        .store
+        .read(|db| changes::preview(db, &lab.admin, &batch(at)))
+        .err()
+        .unwrap();
+    assert_eq!(err.1, "AMBIGUOUS_DESTINATION");
+    changes::submit(
+        &lab.store,
+        &lab.admin,
+        "stage",
+        Mutation::Policy(batch(at), rev),
+        at - 1,
+    )?;
+    let p = lab.store.read(|db| Policy::load(db, t))?;
+    let before = p.compile(at - 1)?;
+    assert_eq!(before.transition, Some(at));
+    assert_eq!(before.reasons.len(), 2);
+    let during = p.compile(at)?;
+    assert_eq!(during.reasons.len(), 1);
+    assert_eq!(
+        during.views[&(source, lab.network.clone())].outgoing[0]
+            .grant
+            .resource,
+        "third"
+    );
+    assert!(
+        during.views[&(target, lab.network.clone())]
+            .incoming
+            .is_empty()
+    );
+    assert!(
+        during.views[&(second, lab.network.clone())]
+            .incoming
+            .is_empty()
+    );
+    assert_eq!(
+        during.views[&(third, lab.network.clone())].incoming.len(),
+        1
+    );
+    assert_eq!(during.views[&(relay, lab.network.clone())].transit.len(), 1);
+    let remove =
+        serde_json::from_value(json!({"changes":[{"action":"remove_rule","rule_id":"second"}]}))?;
+    let preview = lab
+        .store
+        .read(|db| changes::preview(db, &lab.admin, &remove))?;
+    assert_eq!(preview.gained.len(), 1);
+    changes::submit(
+        &lab.store,
+        &lab.admin,
+        "repair",
+        Mutation::Policy(remove, preview.base_policy_rev),
+        now(),
+    )?;
+    assert_eq!(
+        lab.store
+            .read(|db| Policy::load(db, t)?.compile(now()))?
+            .reasons
+            .len(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn exit_only_discloses_authorized_ranges_and_rejects_duplicate_cross_network_sources() -> Result<()>
+{
+    let lab = Lab::new("100.70.0.0/24")?;
+    let t = &lab.admin.tenant;
+    let key = lab.key(3, "setup")?;
+    let device = |name| -> Result<String> {
+        Ok(lab
+            .register(&key, &Keys::generate()?, name)?
+            .device
+            .unwrap())
+    };
+    let first = device("first")?;
+    let other = device("other")?;
+    let exit = device("exit")?;
+    let second = lab.store.change(|db| {
+        let network = network::create(
+            db,
+            &lab.admin,
+            serde_json::from_value(json!({
+                "name":"second","pool":{"cidr":"100.70.0.0/24"}
+            }))?,
+        )?;
+        network::create(
+            db,
+            &lab.admin,
+            serde_json::from_value(json!({
+                "name":"private","pool":{"cidr":"10.99.0.0/16"}
+            }))?,
+        )?;
+        network::leave(db, t, &lab.network, &other)?;
+        network::join(db, t, &network, &other, None)?;
+        db.execute(
+            "UPDATE device SET tags='[\"exit\",\"gateway\"]' WHERE id=?",
+            [&exit],
+        )?;
+        Ok(network)
+    })?;
+    let permit = |net: &str, id: &str| {
+        json!({"action":"put_rule","rule":{
+            "id":id,"network":net,"resource":"internet","subjects":{"devices":[id]},
+            "services":[{"protocol":"tcp","port":443}]
+        }})
+    };
+    let batch = serde_json::from_value(json!({"changes":[
+        {"action":"put_resource","resource":{"name":"secret","id":"secret","network":lab.network,
+        "kind":"subnet","executors":[exit],"mapped":"10.91.0.1/32","backend":"10.92.0.1/32"}},
+        {"action":"put_resource","resource":{"name":"internet","id":"internet","network":lab.network,
+        "kind":"exit","executors":[exit],"mapped":"0.0.0.0/0"}},
+        permit(&lab.network,&first)
+    ]}))?;
+    let preview = lab
+        .store
+        .read(|db| changes::preview(db, &lab.admin, &batch))?;
+    changes::submit(
+        &lab.store,
+        &lab.admin,
+        "exit",
+        Mutation::Policy(batch, preview.base_policy_rev),
+        now(),
+    )?;
+    let compiled = lab.store.read(|db| Policy::load(db, t)?.compile(now()))?;
+    let client = (first.clone(), lab.network.clone());
+    let executor = (exit.clone(), lab.network.clone());
+    let source = &compiled.views[&client];
+    let gateway = &compiled.views[&executor];
+    for private in ["10.99.0.0/16", "10.91.0.1/32", "10.92.0.1/32"] {
+        assert!(!serde_json::to_string(source)?.contains(private));
+        assert!(
+            gateway.incoming[0]
+                .grant
+                .excluded
+                .contains(&private.parse()?)
+        );
+    }
+    let duplicate = serde_json::from_value(json!({"changes":[permit(&second,&other)]}))?;
+    let err = lab
+        .store
+        .read(|db| changes::preview(db, &lab.admin, &duplicate))
+        .err()
+        .unwrap();
+    assert_eq!(err.1, "AMBIGUOUS_SOURCE");
+    lab.store.change(|db| {
+        db.execute(
+            "INSERT INTO group_policy VALUES(?,'all',?)",
+            params![t, r#"{"force_exit":"internet"}"#],
+        )?;
+        db.execute("UPDATE account SET groups_json='[\"all\"]'", [])?;
+        Ok(())
+    })?;
+    let all_members = || {
+        lab.store.read(|db| {
+            let mut policy = Policy::load(db, t)?;
+            policy.rules.get_mut(&first).unwrap().subjects = Default::default();
+            policy.resources.get_mut("internet").unwrap().mandatory = true;
+            Ok(policy)
+        })
+    };
+    let active = all_members()?.compile(now())?;
+    assert_eq!(
+        active.views[&client].restrictions.force_exit.as_deref(),
+        Some("internet")
+    );
+    assert!(
+        active.views[&client]
+            .enforced
+            .contains(&"0.0.0.0/0".parse()?)
+    );
+    assert!(active.views[&executor].restrictions.force_exit.is_none());
+    assert!(active.views[&executor].enforced.is_empty());
+    lab.store.change(|db| {
+        db.execute("UPDATE device SET os='windows' WHERE id=?", [&exit])?;
+        Ok(())
+    })?;
+    let windows = all_members()?;
+    for name in ["internet", "secret"] {
+        assert_eq!(
+            windows
+                .check_resource(&windows.resources[name])
+                .unwrap_err()
+                .1,
+            "UNSUPPORTED_EXECUTOR_PLATFORM"
+        );
+    }
+    let unavailable = windows.compile(now())?;
+    assert!(unavailable.views[&client].outgoing.is_empty());
+    assert_eq!(
+        unavailable.views[&client].enforced,
+        active.views[&client].enforced
+    );
+    Ok(())
+}
+
+#[test]
 fn delegated_edits_check_both_old_and_new_scope() -> Result<()> {
     let lab = Lab::new("100.64.0.0/24")?;
     let key = lab.key(2, "setup")?;
@@ -234,6 +503,35 @@ fn delegated_edits_check_both_old_and_new_scope() -> Result<()> {
     assert!(check(&actor, "new").is_err());
     actor.role = Role::Auditor;
     assert!(check(&actor, "new").is_err());
+    Ok(())
+}
+
+#[test]
+fn weekly_windows_follow_local_weekdays_and_repeated_hours() -> Result<()> {
+    let window = |zone: &str, day: u8, start: u16, end: u16| -> Result<Rule> {
+        let rule: Rule = serde_json::from_value(json!({
+            "id":"hours","network":"staff","resource":"files","subjects":{},
+            "services":[{"protocol":"tcp","port":443}],
+            "schedule":{"zone":zone,"days":[day],"start_minute":start,"end_minute":end}
+        }))?;
+        rule.validate()?;
+        Ok(rule)
+    };
+    let monday = window("Asia/Shanghai", 1, 0, 30)?;
+    let start = chrono::DateTime::parse_from_rfc3339("2026-12-27T16:00:00Z")?.timestamp_millis();
+    assert!(!monday.scheduled(start - 1));
+    assert!(monday.scheduled(start));
+    assert!(monday.scheduled(start + 30 * 60_000 - 1));
+    assert!(!monday.scheduled(start + 30 * 60_000));
+    assert!(!monday.scheduled(start + 86_400_000));
+    assert!(monday.scheduled(start + 7 * 86_400_000));
+
+    let sunday = window("America/New_York", 7, 60, 75)?;
+    for utc in ["2026-11-01T05:00:00Z", "2026-11-01T06:00:00Z"] {
+        let hour = chrono::DateTime::parse_from_rfc3339(utc)?.timestamp_millis();
+        assert!(sunday.scheduled(hour));
+        assert!(!sunday.scheduled(hour + 15 * 60_000));
+    }
     Ok(())
 }
 

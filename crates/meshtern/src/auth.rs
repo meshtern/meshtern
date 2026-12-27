@@ -93,6 +93,23 @@ impl Actor {
         }
         Ok(())
     }
+
+    pub fn can_enroll<'a>(
+        &self,
+        owner: &str,
+        role: &str,
+        groups: impl Iterator<Item = &'a str>,
+    ) -> bool {
+        if self.role == Role::Admin {
+            return role != Role::Auditor.name();
+        }
+        let mut groups = groups.peekable();
+        matches!(self.role, Role::GroupAdmin | Role::Support)
+            && self.id != owner
+            && role == Role::Member.name()
+            && groups.peek().is_some()
+            && groups.all(|g| self.can_read(g))
+    }
 }
 
 #[derive(Deserialize)]
@@ -229,15 +246,21 @@ pub fn create_tenant(store: &Store, input: TenantInput, idem: &str) -> Result<Ac
     let signature = digest(serde_json::to_vec(&(&input.name, &input.login))?);
     let hash = password_hash(&input.password)?;
     store.change(|db| {
-        if let Some((tenant, request)) = db
+        if let Some((tenant, request, deleted)) = db
             .query_row(
-                "SELECT id,digest FROM tenant WHERE creation=?",
+                "SELECT id,digest,status='deleted' FROM tenant WHERE creation=?",
                 [idem],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
             )
             .optional()?
         {
-            if request != signature {
+            if deleted || request != signature {
                 return Err(conflict("IDEMPOTENCY_CONFLICT"));
             }
             let owner: String = db.query_row(
@@ -342,16 +365,19 @@ pub fn issue_session(
     method: &str,
     code: Option<&str>,
 ) -> Result<Session> {
+    let key: Option<String> = db
+        .query_row(
+            "SELECT a.totp FROM account a JOIN tenant t ON t.id=a.tenant
+        WHERE t.status='active' AND a.tenant=? AND a.id=? AND a.active=1",
+            params![actor.tenant, actor.id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(UNAUTHENTICATED)?;
     let policies = group_policies(db, &actor)?;
     if method == "local" && policies.iter().any(|p| p.require_sso) {
         return Err(DENIED);
     }
-    let key: Option<String> = db.query_row(
-        "SELECT a.totp FROM account a JOIN tenant t ON t.id=a.tenant
-        WHERE t.status='active' AND a.tenant=? AND a.id=? AND a.active=1",
-        params![actor.tenant, actor.id],
-        |r| r.get(0),
-    )?;
     if policies.iter().any(|p| p.require_mfa) && key.is_none() {
         return Err(DENIED);
     }
@@ -384,6 +410,13 @@ pub fn issue_session(
     Ok(session)
 }
 
+pub(crate) fn login_account(db: &Connection, tenant: &str, owner: &str) -> Result<Actor> {
+    account(db, tenant, owner).map_err(|fault| match fault.1 {
+        code if code == MISSING.1 => UNAUTHENTICATED,
+        _ => fault,
+    })
+}
+
 pub fn login(store: &Store, login: Login) -> Result<Session> {
     let (owner,hash):(String,String)=store.read(|db|db.query_row(
         "SELECT id,password FROM account WHERE tenant=? AND login=? AND password IS NOT NULL AND active=1",
@@ -395,7 +428,7 @@ pub fn login(store: &Store, login: Login) -> Result<Session> {
     store.write(|db| {
         issue_session(
             db,
-            account(db, &login.tenant, &owner)?,
+            login_account(db, &login.tenant, &owner)?,
             "local",
             login.code.as_deref(),
         )

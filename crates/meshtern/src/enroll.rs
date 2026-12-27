@@ -7,7 +7,7 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, net::SocketAddr};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -66,8 +66,11 @@ pub fn issue_key(db: &Connection, actor: &Actor, k: &KeyInput) -> Result<String>
         )?;
     }
     if !self_service
-        && actor.role != Role::Admin
-        && (actor.id == k.owner || !owner.groups.iter().any(|g| actor.can_read(g)))
+        && !actor.can_enroll(
+            &owner.id,
+            owner.role.name(),
+            owner.groups.iter().map(String::as_str),
+        )
     {
         return Err(DENIED);
     }
@@ -156,13 +159,30 @@ struct Credential {
     manual: bool,
 }
 
-fn eligible(db: &Connection, i: &Intent, hash: &str) -> Result<Credential> {
+fn eligible(
+    db: &Connection,
+    i: &Intent,
+    hash: &str,
+    approver: Option<&Actor>,
+) -> Result<Credential> {
     let mut k=db.query_row("SELECT k.owner,k.networks,k.manual,k.kind FROM enrollment_key k
         JOIN tenant t ON t.id=k.tenant WHERE t.id=? AND t.status='active' AND k.digest=? AND k.expires>?
         AND k.remaining>0 AND k.disabled=0",params![i.tenant,hash,now()],|r| Ok(Credential {
             owner:r.get(0)?,networks:json_column(r,1)?,manual:r.get(2)?,kind:r.get(3)?
-        })).optional()?.ok_or(UNAUTHENTICATED)?;
+        })).optional()?.ok_or(match approver {
+            Some(_) => MISSING,
+            None => UNAUTHENTICATED,
+        })?;
     let actor = account(db, &i.tenant, &k.owner)?;
+    if let Some(a) = approver
+        && (!a.can_enroll(
+            &actor.id,
+            actor.role.name(),
+            actor.groups.iter().map(String::as_str),
+        ) || k.networks.iter().any(|n| !a.can_read(n)))
+    {
+        return Err(MISSING);
+    }
     if k.kind == "employee" && actor.role != Role::Admin {
         let allowed = group_policies(db, &actor)?
             .into_iter()
@@ -258,12 +278,19 @@ fn activate(
     Ok(d)
 }
 
+pub(crate) fn invalid_endpoint(addr: SocketAddr) -> bool {
+    addr.ip().is_unspecified() || addr.ip().is_multicast() || addr.port() == 0
+}
+
 pub fn register(store: &Store, ca: &Issuer, proof: Proof) -> Result<Registration> {
     let i = &proof.intent;
     label(&i.request)?;
     label(&i.name)?;
     label(&i.os)?;
     label(&i.version)?;
+    if i.endpoint.is_some_and(invalid_endpoint) {
+        return Err(invalid("INVALID_ENDPOINT"));
+    }
     if i.rotation.is_some() {
         return Err(DENIED);
     }
@@ -277,10 +304,10 @@ pub fn register(store: &Store, ca: &Issuer, proof: Proof) -> Result<Registration
         if let Some((key,intent,device,status))=original {
             if key!=hash || intent!=*i {return Err(conflict("IDEMPOTENCY_CONFLICT"))}
             if status=="cancelled" {return Err(DENIED)}
-            if status=="pending" { eligible(db,i,&hash)?; }
+            if status=="pending" { eligible(db,i,&hash,None)?; }
             return result(db,ca,store.epoch,i,device)
         }
-        let k=eligible(db,i,&hash)?;
+        let k=eligible(db,i,&hash,None)?;
         db.execute("INSERT INTO enrollment(tenant,request,credential,intent,status) VALUES(?,?,?,?,'pending')",
             params![i.tenant,i.request,hash,serde_json::to_string(i)?])?;
         if k.manual {
@@ -293,16 +320,12 @@ pub fn register(store: &Store, ca: &Issuer, proof: Proof) -> Result<Registration
 }
 
 pub fn approve(store: &Store, ca: &Issuer, actor: &Actor, request: &str) -> Result<String> {
-    let (i,hash):(Intent,String)=store.read(|db| Ok(db.query_row(
-        "SELECT intent,credential FROM enrollment WHERE tenant=? AND request=? AND status='pending'",
-        params![actor.tenant,request],|r|Ok((json_column(r,0)?,r.get(1)?)))?))?;
-    let cert = signed(ca, &i, id())?;
     store.change(|db| {
-        let k=eligible(db,&i,&hash)?;
-        for n in &k.networks {actor.manage(n)?;}
-        if actor.role!=Role::Admin && (actor.id==k.owner || !account(db,&actor.tenant,&k.owner)?.groups.iter().any(|g|actor.can_read(g))) {
-            return Err(DENIED)
-        }
+        let (i,hash):(Intent,String)=db.query_row(
+            "SELECT intent,credential FROM enrollment WHERE tenant=? AND request=? AND status='pending'",
+            params![actor.tenant,request],|r|Ok((json_column(r,0)?,r.get(1)?)))?;
+        let k=eligible(db,&i,&hash,Some(actor))?;
+        let cert = signed(ca, &i, id())?;
         if db.execute("UPDATE enrollment SET status='approving' WHERE tenant=? AND request=? AND status='pending'",
             params![actor.tenant,request])?!=1 {return Err(conflict("ALREADY_DECIDED"))}
         activate(db,&i,&hash,k,cert,&actor.id)
@@ -323,9 +346,13 @@ pub fn rotate(store: &Store, ca: &Issuer, proof: Proof, peer_cert: &str) -> Resu
     let cert = signed(ca, i, device.into())?;
     store.change(|db| {
         consume_nonce(db,&proof,store.epoch)?;
-        if db.execute("UPDATE device SET csr=?,cert=?,fingerprint=?,data_key=?,binding=binding+1,session=session+1
-            WHERE tenant=? AND id=? AND fingerprint=? AND status='active'",
-            params![i.csr,cert.cert,cert.fingerprint,i.data_key,i.tenant,device,peer_cert])?!=1 {return Err(DENIED)}
+        let owner: String = db.query_row(
+            "UPDATE device SET csr=?,cert=?,fingerprint=?,data_key=?,binding=binding+1,session=session+1
+            WHERE tenant=? AND id=? AND fingerprint=? AND status='active' RETURNING owner",
+            params![i.csr,cert.cert,cert.fingerprint,i.data_key,i.tenant,device,peer_cert],
+            |row| row.get(0),
+        )?;
+        account(db, &i.tenant, &owner)?;
         audit(db,&i.tenant,device,"binding.rotated",device)?;
         advance(db,&i.tenant)?;
         result(db,ca,store.epoch,i,Some(device.into()))
@@ -341,7 +368,7 @@ pub fn set_status(db: &Connection, a: &Actor, d: &str, status: &str) -> Result<(
     if db.execute("UPDATE device SET status=?1,session=session+1,binding=binding+(?1 IN ('revoked','deleted'))
         WHERE tenant=?2 AND id=?3 AND status!='deleted' AND (status!='revoked' OR ?1='deleted')",
         params![status,t,d])?!=1 {return Err(MISSING)}
-    if status == "deleted" {
+    if matches!(status, "revoked" | "deleted") {
         for member in network::memberships(db, t, d)? {
             network::leave(db, t, &member.network, d)?;
         }

@@ -14,6 +14,7 @@ pub const DENIED: Fault = Fault(StatusCode::FORBIDDEN, "OPERATION_LOCKED");
 pub const MISSING: Fault = Fault(StatusCode::NOT_FOUND, "RESOURCE_NOT_FOUND");
 pub const UNAUTHENTICATED: Fault = Fault(StatusCode::UNAUTHORIZED, "SESSION_EXPIRED");
 pub const UNAVAILABLE: Fault = Fault(StatusCode::SERVICE_UNAVAILABLE, "AUTHORITY_UNAVAILABLE");
+pub const RATE_LIMITED: Fault = Fault(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED");
 
 pub fn invalid(code: &'static str) -> Fault {
     Fault(StatusCode::BAD_REQUEST, code)

@@ -200,14 +200,18 @@ pub async fn sync(
     state: &State,
     install: impl Fn(&Networks) -> Result<()>,
 ) -> Result<()> {
-    stream(profile.channel().await?, profile, state, install).await
+    stream(profile.channel().await?, profile, state, None, |nets, _| {
+        install(nets)
+    })
+    .await
 }
 
 pub async fn stream(
     mut rpc: ControlClient<Channel>,
     profile: &Profile,
     state: &State,
-    install: impl Fn(&Networks) -> Result<()>,
+    discovery: Option<(&tokio::net::UdpSocket, SocketAddr)>,
+    install: impl Fn(&Networks, Option<&str>) -> Result<()>,
 ) -> Result<()> {
     let (tx, rx) = mpsc::channel(64);
     let mut stream =
@@ -235,8 +239,7 @@ pub async fn stream(
                     });
                     ensure!(empty || online || at.tick - joined < 3000, "All control probes timed out");
                     guard.by_id.values_mut()
-                        .filter(|net| Some(net.scope.session_epoch) == session
-                            && net.current.as_ref().is_some_and(|view| !view.suspended))
+                        .filter(|net| Some(net.scope.session_epoch) == session)
                         .map(|net| (net.scope.clone(), net.probe(at)))
                         .collect::<Vec<_>>()
                 };
@@ -257,22 +260,70 @@ pub async fn stream(
         );
         let event = frame.event.context("Missing event")?;
         if let Received::Welcome(w) = event {
+            // The initial join sends a probe. Start periodic probes one interval later.
+            if session.is_none() {
+                tick.reset();
+            }
             session = Some(scope.session_epoch);
             joined = Time::sample().tick;
             let joins = state.write().welcome(&scope, &w.networks)?;
-            install(&state.read())?;
+            install(&state.read(), w.tunnel_certificate.as_deref())?;
+            for withdrawal in w.withdrawals {
+                ensure!(
+                    !w.networks.contains(&withdrawal.network_id),
+                    "Conflicting membership update"
+                );
+                let removed = Scope {
+                    network_id: withdrawal.network_id,
+                    ..scope.clone()
+                };
+                for operation_id in withdrawal.operation_ids {
+                    let ack = Applied {
+                        view_seq: withdrawal.view_seq,
+                        operation_id,
+                        result: Outcome::Applied.into(),
+                        ..Default::default()
+                    };
+                    send(&tx, &removed, Event::Applied(ack)).await?;
+                }
+            }
             for s in joins {
-                let last_applied_seq = state.read().by_id[&s.network_id].last_seq;
+                let probe = state
+                    .write()
+                    .by_id
+                    .get_mut(&s.network_id)
+                    .unwrap()
+                    .probe(Time::sample());
+                let last_applied_seq = probe.last_applied_seq;
+                send(&tx, &s, Event::Probe(probe)).await?;
+                let mut capabilities = vec!["signed-view-v1".into()];
+                if discovery.is_some() {
+                    capabilities.push("udp-discovery-v1".into());
+                }
                 send(
                     &tx,
                     &s,
                     Event::Resume(Resume {
                         last_applied_seq,
                         require_snapshot: true,
-                        capabilities: vec!["signed-view-v1".into()],
+                        capabilities,
                     }),
                 )
                 .await?;
+            }
+            continue;
+        }
+        if let Received::UdpChallenge(token) = event {
+            if let Some((socket, addr)) = discovery
+                && token.len() == 32
+                && state
+                    .read()
+                    .by_id
+                    .get(&scope.network_id)
+                    .is_some_and(|net| net.scope == scope)
+            {
+                // Send from the tunnel socket. The TCP source port is unrelated.
+                let _ = socket.send_to(&token, addr).await;
             }
             continue;
         }
@@ -292,7 +343,7 @@ pub async fn stream(
                     let result = net.install(&u, &reg.verify_key, Time::sample());
                     let mut outcome = result;
                     if result == Outcome::Applied
-                        && let Err(err) = install(&guard)
+                        && let Err(err) = install(&guard, None)
                     {
                         eprintln!("Network installation failed: {err:#}");
                         guard
@@ -307,7 +358,7 @@ pub async fn stream(
                     }
                     (outcome, u)
                 }
-                Received::Welcome(_) => unreachable!(),
+                Received::Welcome(_) | Received::UdpChallenge(_) => unreachable!(),
             }
         };
         let mut operations = update.operation_ids;

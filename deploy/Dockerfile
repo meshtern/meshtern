@@ -4,6 +4,6 @@ COPY meshtern /usr/local/bin/meshtern
 RUN chmod 755 /usr/local/bin/meshtern
 USER 65532:65532
 ENV MESHTERN_HOME=/var/lib/meshtern
-EXPOSE 8443 8444
+EXPOSE 8443 8444 8444/udp
 ENTRYPOINT ["/usr/local/bin/meshtern"]
 CMD ["serve", "--https", "0.0.0.0:8443", "--grpc", "0.0.0.0:8444"]

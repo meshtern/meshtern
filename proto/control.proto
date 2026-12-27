@@ -36,11 +36,20 @@ message CenterFrame {
     ViewUpdate update = 2;
     Confirmation confirmation = 3;
     Welcome welcome = 4;
+    bytes udp_challenge = 5;
   }
 }
 
 message Welcome {
   repeated string networks = 1;
+  optional string tunnel_certificate = 2;
+  repeated Withdrawal withdrawals = 3;
+}
+
+message Withdrawal {
+  string network_id = 1;
+  uint64 view_seq = 2;
+  repeated string operation_ids = 3;
 }
 
 message Resume {

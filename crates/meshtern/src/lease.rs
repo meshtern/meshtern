@@ -1,6 +1,6 @@
 use crate::{
     control::Snapshot,
-    policy::{Grade, Limit, View},
+    policy::{Grade, Limit, ObservedEndpoint, View},
     store::{digest, now},
     wire::{Confirmation, Probe, Scope, ViewUpdate, applied::Result as Outcome},
 };
@@ -24,7 +24,10 @@ impl Time {
             let t = clock_gettime(ClockId::Boottime);
             t.tv_sec * 1000 + t.tv_nsec / 1_000_000
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        let tick =
+            unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } as i64;
+        #[cfg(not(any(windows, target_os = "linux")))]
         let tick = {
             use std::{sync::OnceLock, time::Instant};
             static BOOT: OnceLock<Instant> = OnceLock::new();
@@ -37,6 +40,7 @@ impl Time {
 #[derive(Debug)]
 pub struct Live {
     pub view: View,
+    pub observed_endpoints: BTreeMap<String, ObservedEndpoint>,
     pub seq: u64,
     pub rev: u64,
     pub issued: i64,
@@ -44,37 +48,42 @@ pub struct Live {
     pub last_confirmed: Option<i64>,
     pub disconnected: Option<i64>,
     pub suspended: bool,
+    pub resuming: bool,
     signature: String,
-    latest_offset: AtomicI64,
+    initial_offset: i64,
+    server_offset: AtomicI64,
 }
 
 impl Live {
-    fn time_stable(&self, time: Time) -> bool {
-        let offset = time.wall - time.tick;
-        let prior = self.latest_offset.fetch_max(offset, Ordering::Relaxed);
-        time.tick >= self.received.tick && offset >= prior - 500
-    }
-
     pub fn online(&self, at: Time) -> bool {
         self.disconnected.is_none()
+            && !self.resuming
             && !self.suspended
-            && self.time_stable(at)
             && self
                 .last_confirmed
-                .is_some_and(|tick| at.tick < tick + 3000)
+                .is_some_and(|tick| at.tick >= tick && at.tick < tick + 3000)
     }
 
     pub fn valid(&self, limit: &Limit, at: Time) -> bool {
         self.deadline(limit, at).is_some()
     }
 
+    pub fn server_time(&self, at: Time) -> i64 {
+        // A wall-clock correction may also appear in a center probe. Count it once
+        // and keep the tightest deadline even if the wall clock moves back.
+        let shift = (at.wall - self.received.wall) - (at.tick - self.received.tick);
+        let projected = self.initial_offset + shift;
+        let previous = self.server_offset.fetch_max(projected, Ordering::Relaxed);
+        at.tick + previous.max(projected)
+    }
+
     pub fn deadline(&self, limit: &Limit, at: Time) -> Option<i64> {
-        if self.suspended || !self.time_stable(at) {
+        if self.suspended || at.tick < self.received.tick || at.wall < self.received.wall {
             return None;
         }
         let hard = self.issued + i64::from(limit.seconds) * 1000;
-        let mut cutoff = limit.end.map_or(hard, |end| end.min(hard))
-            - self.latest_offset.load(Ordering::Relaxed);
+        let mut cutoff =
+            at.tick + limit.end.map_or(hard, |end| end.min(hard)) - self.server_time(at);
         if limit.grade == Grade::Critical {
             let lost = self.last_confirmed? + 3000;
             let stop = self.disconnected.map_or(lost, |t| t.min(lost));
@@ -93,6 +102,7 @@ pub struct Network {
     pub probes: u64,
     pub confirmations: u64,
     confirmed: Option<i64>,
+    server_offset: Option<i64>,
 }
 
 impl Network {
@@ -110,8 +120,9 @@ impl Network {
         self.scope = s;
         self.probe_times.clear();
         self.confirmed = None;
+        self.server_offset = None;
         if let Some(view) = &mut self.current {
-            view.suspended = true;
+            view.resuming = true;
         }
         Ok(())
     }
@@ -138,19 +149,31 @@ impl Network {
         let Some(tick) = self.probe_times.remove(&c.nonce) else {
             return;
         };
-        if c.required_seq != self.last_seq
+        if at.tick < tick
             || tick + 3000 <= at.tick
             || self.confirmed.is_some_and(|last| tick <= last)
-            || c.server_time_ms > at.wall + 500
         {
+            return;
+        }
+        // The request started at m0. Time spent in flight cannot extend a signed lease.
+        let offset = c.server_time_ms - tick;
+        self.server_offset = Some(offset);
+        if c.required_seq != self.last_seq {
+            if c.required_seq > self.last_seq
+                && let Some(live) = &mut self.current
+            {
+                live.suspended = true;
+            }
             return;
         }
         self.confirmed = Some(tick);
         self.confirmations += 1;
         if let Some(live) = &mut self.current
             && live.disconnected.is_none()
+            && !live.resuming
         {
             live.last_confirmed = Some(tick);
+            live.server_offset.fetch_max(offset, Ordering::Relaxed);
         }
     }
 
@@ -174,24 +197,28 @@ impl Network {
                 return Outcome::ResyncRequired;
             }
         }
-        if at.wall < s.issued - 500 || at.wall >= s.issued + 300_000 {
+        let Some(offset) = self.server_offset else {
+            return Outcome::Failed;
+        };
+        if at.tick + offset >= s.issued + 300_000 {
             return Outcome::Failed;
         }
         self.last_seq = s.seq;
+        let initial_offset = offset.max(s.issued - at.tick);
         self.current = Some(Live {
             view: s.view,
+            observed_endpoints: s.observed_endpoints,
             seq: s.seq,
             rev: s.rev,
             issued: s.issued,
-            received: Time {
-                wall: at.wall.max(s.issued),
-                tick: at.tick,
-            },
+            received: at,
             last_confirmed: self.confirmed,
             disconnected: None,
             suspended: false,
+            resuming: false,
             signature,
-            latest_offset: AtomicI64::new(at.wall.max(s.issued) - at.tick),
+            initial_offset,
+            server_offset: AtomicI64::new(initial_offset),
         });
         Outcome::Applied
     }

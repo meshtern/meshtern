@@ -65,7 +65,7 @@ async fn control(
                 .await?;
                 announced = true;
             }
-            client::stream(rpc, &profile, &shared.state, |nets| {
+            client::stream(rpc, &profile, &shared.state, None, |nets, _| {
                 let mut node = shared.node.lock();
                 node.reconcile(nets, Time::sample())?;
                 node.last_error = None;

@@ -214,22 +214,36 @@ pub async fn complete(store: &Store, auth: Authorization) -> Result<Session> {
                 |r| r.get(0),
             )
             .map_err(|_| UNAUTHENTICATED)?;
-        let mut actor = auth::account(db, t, &owner)?;
+        let mut actor = auth::login_account(db, t, &owner)?;
         if !p.group_mapping.is_empty() {
             let mapped = claims
                 .groups
                 .iter()
                 .filter_map(|g| p.group_mapping.get(g))
-                .cloned()
                 .collect::<BTreeSet<_>>();
             let managed = p.group_mapping.values().collect::<BTreeSet<_>>();
-            actor.groups.retain(|g| !managed.contains(g));
-            actor.groups.extend(mapped);
-            db.execute(
-                "UPDATE account SET groups_json=? WHERE tenant=? AND id=?",
-                params![serde_json::to_string(&actor.groups)?, t, owner],
-            )?;
-            advance(db, t)?;
+            let previous = actor
+                .groups
+                .iter()
+                .filter(|g| managed.contains(g))
+                .collect::<BTreeSet<_>>();
+            if previous != mapped {
+                actor.groups.retain(|g| !managed.contains(g));
+                actor.groups.extend(mapped.into_iter().cloned());
+                let (operation, ()) = crate::changes::track_in_transaction(db, &actor, |db| {
+                    db.execute(
+                        "UPDATE account SET groups_json=? WHERE tenant=? AND id=?",
+                        params![serde_json::to_string(&actor.groups)?, t, owner],
+                    )?;
+                    db.execute(
+                        "UPDATE enrollment_key SET disabled=1 WHERE tenant=? AND owner=?",
+                        params![t, owner],
+                    )?;
+                    advance(db, t)?;
+                    Ok(())
+                })?;
+                audit(db, t, &owner, "oidc.groups_changed", &operation)?;
+            }
         }
         auth::issue_session(db, actor, "oidc", auth.mfa.as_deref())
     })

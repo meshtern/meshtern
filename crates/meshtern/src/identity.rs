@@ -20,6 +20,10 @@ pub fn noise() -> Builder<'static> {
     )
 }
 
+pub fn tunnel_host(device: &str) -> String {
+    format!("{device}.meshtern.invalid")
+}
+
 fn params(name: &str, hosts: Vec<String>) -> Result<CertificateParams> {
     let mut p = CertificateParams::new(hosts)?;
     p.distinguished_name = DistinguishedName::new();
@@ -102,6 +106,14 @@ impl Issuer {
         request.params = leaf;
         let cert = request.signed_by(&self.ca, &self.ca_key)?;
         Ok((cert.pem(), digest(cert.der())))
+    }
+
+    pub fn tunnel_certificate(&self, csr: &str, device: &str) -> Result<String> {
+        let mut request = CertificateSigningRequestParams::from_pem(csr)?;
+        let mut leaf = params(device, vec![tunnel_host(device)])?;
+        leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        request.params = leaf;
+        Ok(request.signed_by(&self.ca, &self.ca_key)?.pem())
     }
 
     pub fn verify(&self, proof: &Proof, previous: Option<(&str, &str)>) -> Result<()> {

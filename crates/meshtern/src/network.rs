@@ -39,13 +39,24 @@ pub fn create(db: &Connection, actor: &Actor, input: NetworkInput) -> Result<Str
         "INSERT INTO network VALUES(?,?,?)",
         params![actor.tenant, network, input.name],
     )?;
-    pool(db, actor, &network, input.pool)?;
+    store_pool(db, actor, &network, input.pool)?;
     Ok(network)
 }
 
 pub fn pool(db: &Connection, actor: &Actor, network: &str, p: PoolInput) -> Result<()> {
-    actor.manage(network)?;
+    actor.ensure_admin()?;
+    store_pool(db, actor, network, p)
+}
+
+fn store_pool(db: &Connection, actor: &Actor, network: &str, p: PoolInput) -> Result<()> {
     let t = &actor.tenant;
+    if !p.group.is_empty() {
+        db.query_row(
+            "SELECT 1 FROM group_policy WHERE tenant=? AND name=?",
+            params![t, p.group],
+            |_| Ok(()),
+        )?;
+    }
     if p.cidr.network() != p.cidr.addr()
         || p.cidr.addr().is_multicast()
         || p.cidr.addr().is_unspecified()
@@ -162,7 +173,9 @@ pub fn join(
                         || (*ip != pool.cidr.network() && *ip != pool.cidr.broadcast()))
                     && !busy.contains(&u32::from(*ip))
             }),
-            None => hosts.find(|ip| !busy.contains(&u32::from(*ip))),
+            None => hosts.find(|ip| {
+                !busy.contains(&u32::from(*ip)) && existing.iter().all(|m| m.address != *ip)
+            }),
         };
         if pick.is_some() {
             selected = pick;

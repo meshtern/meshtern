@@ -1,7 +1,7 @@
-use crate::policy::{Peer, Protocol};
+use crate::policy::Protocol;
 use etherparse::{IpNumber, Ipv4Slice, Ipv6Slice, TcpHeaderSlice, UdpSlice};
 use ipnet::IpNet;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Flow {
@@ -36,26 +36,6 @@ impl Flow {
         };
         let dst = crate::mapping::translate(self.dst, range)?;
         Some(Flow { dst, ..self })
-    }
-}
-
-impl Peer {
-    pub fn ip(&self, v6: bool) -> IpAddr {
-        if !v6 {
-            return self.address.into();
-        }
-        let [a, b, c, d] = self.address.octets();
-        Ipv6Addr::new(
-            0xfd77,
-            0x4d54,
-            0,
-            0,
-            0,
-            0,
-            u16::from_be_bytes([a, b]),
-            u16::from_be_bytes([c, d]),
-        )
-        .into()
     }
 }
 

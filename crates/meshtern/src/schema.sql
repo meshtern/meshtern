@@ -118,6 +118,7 @@ CREATE TABLE device (
     version TEXT NOT NULL,
     compliant INTEGER NOT NULL DEFAULT 0,
     tags TEXT NOT NULL DEFAULT '[]',
+    transports TEXT NOT NULL DEFAULT '["udp","tcp","wss"]',
     data_key TEXT NOT NULL,
     csr TEXT NOT NULL,
     cert TEXT NOT NULL,
@@ -189,6 +190,7 @@ CREATE TABLE delivery (
     seq INTEGER,
     applied INTEGER,
     reason TEXT,
+    lease_not_after INTEGER,
     PRIMARY KEY(tenant,operation,device,network),
     FOREIGN KEY(tenant,operation) REFERENCES operation(tenant,id),
     FOREIGN KEY(tenant,device) REFERENCES device(tenant,id)
@@ -211,4 +213,6 @@ CREATE TABLE audit (
     object TEXT NOT NULL,
     at_ms INTEGER NOT NULL
 );
-PRAGMA user_version = 1;
+CREATE INDEX audit_object ON audit(tenant,action,object,actor);
+CREATE INDEX audit_feed ON audit(tenant,id);
+PRAGMA user_version = 4;

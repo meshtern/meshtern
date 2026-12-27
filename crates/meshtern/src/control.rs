@@ -1,9 +1,13 @@
+mod discovery;
+
 use crate::{
+    changes::{DeliveryState, Progress},
     enroll,
-    error::{DENIED, Fault, Result, UNAVAILABLE, invalid},
+    error::{DENIED, Fault, RATE_LIMITED, Result, UNAVAILABLE, invalid},
     identity::Issuer,
-    policy::{Compiled, Policy, View},
-    store::{Store, advance, digest, now},
+    limits::Limits,
+    policy::{Compiled, ObservedEndpoint, Policy, Transport, View},
+    store::{Store, advance, audit, digest, now},
     wire::{
         self, AgentFrame, Applied, CenterFrame, Confirmation, Scope, ViewUpdate, Welcome,
         agent_frame::Event as AgentEvent, applied::Result as Outcome,
@@ -12,7 +16,7 @@ use crate::{
 };
 use jsonwebtoken::{Algorithm, DecodingKey, Header, Validation, decode, encode};
 use parking_lot::Mutex;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
@@ -40,13 +44,26 @@ pub async fn listen(
     let tls = ServerTlsConfig::new()
         .identity(Identity::from_pem(read("server.pem")?, read("server.key")?))
         .client_ca_root(Certificate::from_pem(read("ca.pem")?));
+    let discovery = center.discovery.clone();
+    let udp = tokio::net::UdpSocket::bind(socket.local_addr()?).await;
     let service = wire::control_server::ControlServer::new(center)
         .max_encoding_message_size(16 * 1024 * 1024);
-    Server::builder()
+    let server = Server::builder()
         .tls_config(tls)?
         .add_service(service)
-        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(socket))
-        .await?;
+        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(socket));
+    tokio::pin!(server);
+    let result = match udp {
+        Ok(socket) => tokio::select! {
+            result = &mut server => return Ok(result?),
+            result = discovery.listen(socket) => result,
+        },
+        Err(err) => Err(err),
+    };
+    if let Err(err) = result {
+        eprintln!("UDP endpoint discovery unavailable: {err}");
+    }
+    server.await?;
     Ok(())
 }
 
@@ -58,6 +75,8 @@ pub struct Snapshot {
     pub operations: Vec<String>,
     pub issued: i64,
     pub view: View,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub observed_endpoints: BTreeMap<String, ObservedEndpoint>,
     purpose: String,
     issuer: String,
 }
@@ -114,13 +133,32 @@ struct Catalog {
     networks: BTreeMap<String, Vec<String>>,
 }
 
-type Observations = BTreeMap<(String, String, String), (u64, i64)>;
+impl Catalog {
+    fn memberships(&self, device: &str) -> &[String] {
+        self.networks
+            .get(device)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Default)]
+struct Observation {
+    session: u64,
+    probe: Option<i64>,
+    applied: u64,
+}
+
+type Observations = BTreeMap<(String, String, String), Observation>;
 #[derive(Clone)]
 pub struct Center {
     pub store: Store,
     pub ca: Arc<Issuer>,
+    pub(crate) limits: Arc<Limits>,
+    sessions: Arc<Mutex<BTreeMap<String, u64>>>,
     policies: Arc<Mutex<BTreeMap<String, Arc<Catalog>>>>,
     probes: Arc<Mutex<Observations>>,
+    discovery: Arc<discovery::Directory>,
 }
 
 fn check(db: &Connection, scope: &Scope) -> Result<u64> {
@@ -150,7 +188,25 @@ fn certificate<T>(request: &Request<T>) -> std::result::Result<String, Status> {
         .ok_or_else(|| Status::unauthenticated("Device certificate required"))
 }
 
+fn inactive_certificate(db: &Connection, fingerprint: &str) -> Fault {
+    match db
+        .query_row(
+            "SELECT status FROM device WHERE fingerprint=?",
+            [fingerprint],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+    {
+        Ok(Some(status)) if status == "disabled" => DENIED,
+        Ok(_) => Fault(DENIED.0, "DEVICE_REVOKED"),
+        Err(_) => UNAVAILABLE,
+    }
+}
+
 fn status(err: Fault) -> Status {
+    if err.0 == RATE_LIMITED.0 {
+        return Status::resource_exhausted(err.1);
+    }
     if err.0 == UNAVAILABLE.0 {
         return Status::unavailable(err.1);
     }
@@ -162,9 +218,18 @@ impl Center {
         Self {
             store,
             ca: Arc::new(issuer),
+            limits: Default::default(),
+            sessions: Default::default(),
             policies: Default::default(),
             probes: Default::default(),
+            discovery: Default::default(),
         }
+    }
+
+    pub(crate) fn forget_tenant(&self, tenant: &str) {
+        self.discovery.forget(tenant);
+        self.policies.lock().remove(tenant);
+        self.probes.lock().retain(|(t, _, _), _| t != tenant);
     }
 
     pub fn last_probe(
@@ -177,8 +242,31 @@ impl Center {
         self.probes
             .lock()
             .get(&(tenant.into(), device.into(), network.into()))
-            .filter(|(s, _)| *s == session)
-            .map(|(_, at)| *at)
+            .filter(|o| o.session == session)
+            .and_then(|o| o.probe)
+    }
+
+    pub fn progress(&self, tenant: &str, mut progress: Progress) -> Progress {
+        let probes = self.probes.lock();
+        let at = now();
+        for target in &mut progress.targets {
+            let latest = probes.get(&(
+                tenant.into(),
+                target.device_id.clone(),
+                target.network_id.clone(),
+            ));
+            if let Some(o) = latest {
+                target.last_applied_seq = target.last_applied_seq.max(o.applied);
+            }
+            if matches!(target.state, DeliveryState::Pending)
+                && !latest.is_some_and(|o| {
+                    o.session == target.session && o.probe.is_some_and(|last| last > at - 3000)
+                })
+            {
+                target.state = DeliveryState::Offline;
+            }
+        }
+        progress
     }
 
     fn catalog(&self, db: &Connection, s: &Scope, at: i64) -> Result<Arc<Catalog>> {
@@ -204,26 +292,82 @@ impl Center {
         Ok(catalog)
     }
 
-    fn open(&self, cert: &str) -> Result<Scope> {
-        self.store.write(|db| {
-            let s = db.query_row(
-                "UPDATE device SET session=session+1 WHERE fingerprint=? AND status='active'
-                RETURNING tenant,id,binding,session",
-                [cert],
-                |r| {
-                    Ok(Scope {
-                        tenant_id: r.get(0)?,
-                        network_id: String::new(),
-                        device_id: r.get(1)?,
-                        binding_ver: r.get(2)?,
-                        recovery_epoch: self.store.epoch,
-                        session_epoch: r.get(3)?,
-                    })
-                },
-            )?;
+    fn open(&self, cert: &str) -> Result<(Scope, String)> {
+        self.limits.sync.take(cert.to_owned())?;
+        let mut sessions = self.sessions.lock();
+        let concurrent = sessions.contains_key(cert);
+        let (scope, csr) = self.store.write(|db| {
+            let (s, csr) = db
+                .query_row(
+                    "UPDATE device SET session=session+1 WHERE fingerprint=? AND status='active'
+                RETURNING tenant,id,binding,session,csr",
+                    [cert],
+                    |r| {
+                        Ok((
+                            Scope {
+                                tenant_id: r.get(0)?,
+                                network_id: String::new(),
+                                device_id: r.get(1)?,
+                                binding_ver: r.get(2)?,
+                                recovery_epoch: self.store.epoch,
+                                session_epoch: r.get(3)?,
+                            },
+                            r.get(4)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .ok_or_else(|| inactive_certificate(db, cert))?;
             check(db, &s)?;
-            Ok(s)
-        })
+            if concurrent {
+                audit(
+                    db,
+                    &s.tenant_id,
+                    &s.device_id,
+                    "device.concurrent_login",
+                    &s.device_id,
+                )?;
+            }
+            Ok((s, csr))
+        })?;
+        sessions.insert(cert.to_owned(), scope.session_epoch);
+        if concurrent {
+            eprintln!(
+                "Concurrent control login for device {} in tenant {}",
+                scope.device_id, scope.tenant_id
+            );
+        }
+        Ok((scope, csr))
+    }
+
+    fn reserve(db: &Connection, s: &Scope) -> Result<(u64, Vec<String>)> {
+        let reserved = db.query_row(
+                "INSERT INTO cursor(tenant,network,device,seq) VALUES(?,?,?,?)
+                ON CONFLICT(tenant,network,device) DO UPDATE SET seq=seq+excluded.seq RETURNING seq",
+                params![s.tenant_id, s.network_id, s.device_id, SEQUENCE_BLOCK],
+                |r| r.get::<_, u64>(0),
+            )?;
+        let seq = reserved - SEQUENCE_BLOCK + 1;
+        let mut operations = db
+            .prepare_cached(
+                "UPDATE delivery SET epoch=?,binding=?,session=?,seq=?,reason=NULL
+                WHERE tenant=? AND device=? AND network=? AND applied IS NULL RETURNING operation",
+            )?
+            .query_map(
+                params![
+                    s.recovery_epoch,
+                    s.binding_ver,
+                    s.session_epoch,
+                    seq,
+                    s.tenant_id,
+                    s.device_id,
+                    s.network_id
+                ],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        operations.sort();
+        Ok((seq, operations))
     }
 
     fn snapshot(
@@ -246,40 +390,17 @@ impl Center {
                 .as_ref()
                 .is_some_and(|old| old.incoming == view.incoming && old.transit == view.transit);
         let (seq, operations) = match sub.use_reserved {
-            true => (sub.seq+1,Vec::new()),
-            false => self.store.write(|db| {
-            if check(db, s)? != catalog.rev {
-                return Err(invalid("STALE_COMPILE"));
+            true => (sub.seq + 1, Vec::new()),
+            false => {
+                let (seq, operations) = self.store.write(|db| {
+                    if check(db, s)? != catalog.rev {
+                        return Err(invalid("STALE_COMPILE"));
+                    }
+                    Self::reserve(db, s)
+                })?;
+                sub.reserved = seq + SEQUENCE_BLOCK - 1;
+                (seq, operations)
             }
-            let reserved = db.query_row(
-                "INSERT INTO cursor(tenant,network,device,seq) VALUES(?,?,?,?)
-                ON CONFLICT(tenant,network,device) DO UPDATE SET seq=seq+excluded.seq RETURNING seq",
-                params![s.tenant_id, s.network_id, s.device_id, SEQUENCE_BLOCK],
-                |r| r.get::<_, u64>(0),
-            )?;
-            let seq = reserved - SEQUENCE_BLOCK + 1;
-            let mut operations = db
-                .prepare_cached(
-                    "UPDATE delivery SET epoch=?,binding=?,session=?,seq=?,reason=NULL
-                WHERE tenant=? AND device=? AND network=? AND applied IS NULL RETURNING operation",
-                )?
-                .query_map(
-                    params![
-                        s.recovery_epoch,
-                        s.binding_ver,
-                        s.session_epoch,
-                        seq,
-                        s.tenant_id,
-                        s.device_id,
-                        s.network_id
-                    ],
-                    |r| r.get(0),
-                )?
-                .collect::<rusqlite::Result<Vec<String>>>()?;
-            operations.sort();
-            sub.reserved = reserved;
-            Ok((seq, operations))
-        })?,
         };
         Snapshot {
             scope: scope.clone(),
@@ -288,6 +409,7 @@ impl Center {
             operations,
             issued: at,
             view: view.clone(),
+            observed_endpoints: sub.observed_endpoints.clone(),
             purpose: PURPOSE.into(),
             issuer: digest(&self.ca.verify_key),
         }
@@ -319,6 +441,7 @@ impl Center {
 #[derive(Default)]
 struct Subscription {
     view: Option<View>,
+    observed_endpoints: BTreeMap<String, ObservedEndpoint>,
     reserved: u64,
     acknowledged: bool,
     use_reserved: bool,
@@ -345,34 +468,65 @@ impl Center {
     async fn serve_device(
         &self,
         s: Scope,
+        csr: String,
+        remote: Option<SocketAddr>,
         mut input: Streaming<AgentFrame>,
         tx: &Output,
     ) -> Result<()> {
+        let mut tunnel_certificate = Some(
+            self.ca
+                .tunnel_certificate(&csr, &s.device_id)
+                .map_err(|_| UNAVAILABLE)?,
+        );
         let mut changed = self.store.changed.subscribe();
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_check = 0;
         let mut subscriptions = BTreeMap::<String, Subscription>::new();
-        let mut previous = None;
+        let mut withdrawals = Vec::new();
+        let mut previous: Option<Vec<String>> = None;
         let mut refresh = true;
+        let mut discover = None;
+        let mut next_discovery = 0;
         loop {
             let frame = match refresh {
                 true => None,
                 false => tokio::select! {
                     incoming=input.message()=>Some(incoming.map_err(|_|DENIED)?.ok_or(DENIED)?),
-                    _=tick.tick()=>None,
+                    _=tokio::time::sleep(Duration::from_millis((next_check-now()).max(0) as u64))=>None,
                     _=changed.changed()=>None,
                     _=tx.closed()=>return Ok(()),
                 },
             };
             refresh = false;
             let at = now();
-            let catalog = self.store.read(|db| self.catalog(db, &s, at))?;
-            let networks = catalog
-                .networks
-                .get(&s.device_id)
-                .cloned()
-                .unwrap_or_default();
-            if previous.as_ref() != Some(&networks) {
+            let mut catalog = self.store.read(|db| self.catalog(db, &s, at))?;
+            if previous.as_deref() != Some(catalog.memberships(&s.device_id)) {
+                // Membership and every pending withdrawal must come from the same revision.
+                (catalog, withdrawals) = self.store.write(|db| {
+                    let current = self.catalog(db, &s, at)?;
+                    let networks = current.memberships(&s.device_id);
+                    let outstanding = db.prepare_cached(
+                        "SELECT DISTINCT network FROM delivery WHERE tenant=? AND device=? AND applied IS NULL",
+                    )?.query_map(params![s.tenant_id, s.device_id], |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<String>>>()?;
+                    let mut pending = Vec::new();
+                    for network_id in outstanding {
+                        if networks.contains(&network_id) {
+                            continue;
+                        }
+                        let scope = Scope {
+                            network_id,
+                            ..s.clone()
+                        };
+                        let (view_seq, operation_ids) = Self::reserve(db, &scope)?;
+                        pending.push(wire::Withdrawal {
+                            network_id: scope.network_id,
+                            view_seq,
+                            operation_ids,
+                        });
+                    }
+                    Ok((current, pending))
+                })?;
+                let networks = catalog.memberships(&s.device_id).to_vec();
                 subscriptions.retain(|n, _| networks.contains(n));
                 for n in &networks {
                     subscriptions.entry(n.clone()).or_default();
@@ -382,11 +536,14 @@ impl Center {
                     &s,
                     CenterEvent::Welcome(Welcome {
                         networks: networks.clone(),
+                        tunnel_certificate: tunnel_certificate.take(),
+                        withdrawals: withdrawals.clone(),
                     }),
                 )
                 .await?;
                 previous = Some(networks);
             }
+            next_check = (at + 1250).min(catalog.compiled.transition.unwrap_or(i64::MAX));
             let mut probe = None;
             if let Some(frame) = frame {
                 let scope = frame.scope.ok_or(DENIED)?;
@@ -400,10 +557,26 @@ impl Center {
                     return Err(DENIED);
                 }
                 let Some(sub) = subscriptions.get_mut(&n) else {
+                    if let Some(AgentEvent::Applied(ack)) = frame.event
+                        && withdrawals.iter().any(|w| {
+                            w.network_id == n
+                                && w.view_seq == ack.view_seq
+                                && w.operation_ids.contains(&ack.operation_id)
+                        })
+                    {
+                        self.applied(&scope, &ack)?;
+                    }
                     continue;
                 };
                 match frame.event.ok_or(DENIED)? {
-                    AgentEvent::Resume(_) => {
+                    AgentEvent::Resume(resume) => {
+                        discover.get_or_insert_with(|| {
+                            let automatic =
+                                resume.capabilities.iter().any(|c| c == "udp-discovery-v1");
+                            self.discovery
+                                .resume(&s, remote.filter(|_| automatic).map(|r| r.ip()));
+                            automatic
+                        });
                         sub.resumed = true;
                         sub.renew = 0;
                     }
@@ -420,24 +593,46 @@ impl Center {
                             self.applied(&scope, &ack)?;
                         }
                         if ack.result() == Outcome::Applied {
+                            let mut probes = self.probes.lock();
+                            let obs = probes
+                                .entry((s.tenant_id.clone(), s.device_id.clone(), n))
+                                .or_default();
+                            obs.applied = obs.applied.max(ack.view_seq);
                             sub.operations.retain(|op| op != &ack.operation_id);
                             sub.acknowledged = sub.operations.is_empty();
                         }
-                        if ack.result() == Outcome::ResyncRequired {
-                            sub.renew = 0
+                        match ack.result() {
+                            Outcome::ResyncRequired => sub.renew = 0,
+                            Outcome::Failed => sub.renew = at + 1_000,
+                            _ => {}
                         }
                     }
                     AgentEvent::Probe(p) => {
-                        if !sub.resumed || p.nonce.len() != 16 {
+                        if p.nonce.len() != 16 {
+                            continue;
+                        }
+                        if !sub.resumed {
+                            send(
+                                tx,
+                                &scope,
+                                CenterEvent::Confirmation(Confirmation {
+                                    nonce: p.nonce,
+                                    required_seq: p.last_applied_seq,
+                                    server_time_ms: at,
+                                }),
+                            )
+                            .await?;
                             continue;
                         }
                         if p.last_applied_seq != sub.seq && at - sub.sent_at >= 2_000 {
                             sub.renew = 0
                         }
-                        self.probes.lock().insert(
-                            (s.tenant_id.clone(), s.device_id.clone(), n),
-                            (s.session_epoch, at),
-                        );
+                        let mut probes = self.probes.lock();
+                        let obs = probes
+                            .entry((s.tenant_id.clone(), s.device_id.clone(), n))
+                            .or_default();
+                        obs.session = s.session_epoch;
+                        obs.probe = Some(at);
                         probe = Some((scope, p.nonce));
                     }
                 }
@@ -449,6 +644,19 @@ impl Center {
                     ..s.clone()
                 };
                 let view = &catalog.compiled.views[&(s.device_id.clone(), network.clone())];
+                if discover == Some(true)
+                    && at >= next_discovery
+                    && view.local.transports.contains(&Transport::Udp)
+                    && let Some(remote) = remote
+                    && view
+                        .neighbors()
+                        .any(|(p, _)| p.transports.contains(&Transport::Udp))
+                    && let Some(challenge) = self.discovery.issue(&s, remote.ip())
+                {
+                    send(tx, &scope, CenterEvent::UdpChallenge(challenge.to_vec())).await?;
+                    next_discovery = at + 12_000;
+                }
+                let candidates = self.discovery.candidates(&s, view, remote);
                 let pending = sub.rev != catalog.rev && self.store.read(|db| {
                     if check(db, &scope)? != catalog.rev {
                         return Ok(true);
@@ -457,10 +665,16 @@ impl Center {
                         "SELECT EXISTS(SELECT 1 FROM delivery WHERE tenant=? AND device=? AND network=? AND applied IS NULL)"
                     )?.query_row(params![s.tenant_id, s.device_id, network], |r| r.get::<_, bool>(0))?)
                 })?;
-                if !pending && sub.renew > at && sub.view.as_ref() == Some(view) {
+                if !pending
+                    && sub.renew > at
+                    && sub.view.as_ref() == Some(view)
+                    && sub.observed_endpoints == candidates
+                {
                     sub.rev = catalog.rev;
+                    next_check = next_check.min(sub.renew);
                     continue;
                 }
+                sub.observed_endpoints = candidates;
                 let update = match self.snapshot(&scope, &catalog, view, at, sub, pending) {
                     Ok(u) => u,
                     Err(e) if e.1 == "STALE_COMPILE" => {
@@ -487,6 +701,7 @@ impl Center {
                 {
                     sub.renew = i64::MAX;
                 }
+                next_check = next_check.min(sub.renew);
                 send(tx, &scope, CenterEvent::Update(update)).await?;
             }
             if let Some((scope, nonce)) = probe
@@ -516,11 +731,28 @@ impl Control for Center {
         &self,
         request: Request<Streaming<AgentFrame>>,
     ) -> std::result::Result<Response<Self::SyncStream>, Status> {
-        let scope = self.open(&certificate(&request)?).map_err(status)?;
+        let cert = certificate(&request)?;
+        let (scope, csr) = self.open(&cert).map_err(status)?;
         let (tx, rx) = mpsc::channel(32);
         let center = self.clone();
         tokio::spawn(async move {
-            if let Err(err) = center.serve_device(scope, request.into_inner(), &tx).await {
+            let result = center
+                .serve_device(
+                    scope.clone(),
+                    csr,
+                    request.remote_addr(),
+                    request.into_inner(),
+                    &tx,
+                )
+                .await;
+            center.discovery.disconnect(&scope);
+            {
+                let mut sessions = center.sessions.lock();
+                if sessions.get(&cert) == Some(&scope.session_epoch) {
+                    sessions.remove(&cert);
+                }
+            }
+            if let Err(err) = result {
                 let _ = tx.send(Err(status(err))).await;
             }
         });
@@ -551,13 +783,22 @@ impl Control for Center {
             .socket
             .parse::<SocketAddr>()
             .map_err(|_| Status::invalid_argument("Invalid socket"))?;
-        if addr.ip().is_unspecified() || addr.ip().is_multicast() || addr.port() == 0 {
+        if enroll::invalid_endpoint(addr) {
             return Err(Status::invalid_argument("Invalid endpoint"));
         }
-        let rev=self.store.change(|db|{
-            let t:String=db.query_row("UPDATE device SET endpoint=? WHERE fingerprint=? AND status='active' RETURNING tenant",
-                params![addr.to_string(),cert],|r|r.get(0))?;
-            advance(db,&t)
+        let rev = self.store.change(|db| {
+            let (tenant, owner, rev, current): (String, String, u64, Option<String>) = db.query_row(
+                "SELECT d.tenant,d.owner,t.rev,d.endpoint FROM device d JOIN tenant t ON t.id=d.tenant
+                 WHERE d.fingerprint=? AND d.status='active' AND t.status='active'",
+                [&cert], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).optional()?.ok_or_else(|| inactive_certificate(db, &cert))?;
+            crate::auth::account(db, &tenant, &owner)?;
+            let endpoint = addr.to_string();
+            if current.as_ref() == Some(&endpoint) {
+                return Ok(rev);
+            }
+            db.execute("UPDATE device SET endpoint=? WHERE fingerprint=?", params![endpoint,cert])?;
+            advance(db, &tenant)
         }).map_err(status)?;
         Ok(Response::new(wire::Accepted { policy_rev: rev }))
     }
