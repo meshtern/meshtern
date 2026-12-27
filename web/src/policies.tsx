@@ -12,17 +12,17 @@ function sourceText(rule: Rule, data: Inventory, t: Text) {
   const match = rule.subjects;
   const expressions = [
     match.all_groups.join(" + "),
-    match.any_groups.join(t(" 或 ", " or ")),
+    match.any_groups.join(t("or")),
     match.users.map(id => data.accounts.find(user => user.id === id)?.login ?? id).join(", "),
     match.devices.map(id => data.devices.find(device => device.id === id)?.name ?? id).join(", "),
     match.tags.join(" + "), match.systems.join(", "),
     match.minimum_version ? "≥ " + match.minimum_version : "",
-    match.compliant ? t("合规设备", "Compliant") : "",
+    match.compliant ? t("compliant") : "",
   ].filter(Boolean);
-  return expressions.join(" · ") || t("全体成员", "All members");
+  return expressions.join(" · ") || t("allMembers");
 }
 
-function TargetIcon({ target, rule }: { target: Resource; rule: Rule }) {
+function TargetIcon({ target, rule }: { target: Pick<Resource, "id" | "name" | "kind">; rule: Rule }) {
   if (target.kind === "exit" || target.kind === "dns") return <Globe2 />;
   if (rule.services.some(item => item.port === 22)) return <SquareTerminal />;
   if (rule.services.some(item => item.port === 445)) return <Server />;
@@ -34,7 +34,7 @@ function TargetIcon({ target, rule }: { target: Resource; rule: Rule }) {
 interface Row {
   rule: Rule;
   source: string;
-  target: Resource;
+  target: Pick<Resource, "id" | "name" | "kind">;
   service: string;
   active: boolean;
   allowed: boolean;
@@ -63,11 +63,11 @@ function Graph({ rows, inspect }: { rows: Row[]; inspect: (row: Row) => void }) 
       {subtitle && <text className="sub" x="113" y="16">{subtitle.slice(0, 25)}</text>}
     </g>;
   }
-  return <div className="graph" role="region" aria-label={t("访问关系图", "Access graph")}>
+  return <div className="graph" role="region" aria-label={t("accessGraph")}>
     <svg viewBox={`0 0 1000 ${height}`} width="1000" height={height}>
       <defs>
         <marker id="tip" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-          <path d="M0 0L8 4L0 8Z" fill="#03836d" />
+          <path d="M0 0L8 4L0 8Z" fill="var(--brand-primary)" />
         </marker>
       </defs>
       {rows.map((row, index) => <g key={row.rule.id}
@@ -95,7 +95,7 @@ function Graph({ rows, inspect }: { rows: Row[]; inspect: (row: Row) => void }) 
 }
 
 export function Policies() {
-  const { data, preview, show } = useBoard();
+  const { data, preview, show, delegated, can } = useBoard();
   const t = useText();
   const [expanded, expand] = useState<string | null>(null);
   const [query, search] = useState("");
@@ -108,16 +108,19 @@ export function Policies() {
   const [editing, edit] = useState<Rule | "new">();
   const [menu, open] = useState<string>();
   const { actor } = data;
-  const writable = actor.role !== "auditor";
+  const writable = delegated || can("policies:write");
+  const removable = delegated || can("policies:admin");
+  const scoped = delegated || !!actor.resource_scopes.groups.length;
   const targets = new Map(data.resources.map(target => [target.id, target]));
   const scheduled = new Set(data.scheduled_rules);
   const rows = data.rules.map(rule => {
     const groups = [...rule.subjects.any_groups, ...rule.subjects.all_groups];
-    const allowed = actor.role === "admin" || (writable && groups.length > 0 &&
-      groups.every(group => actor.scope.includes(group) && !actor.groups.includes(group)) &&
-      !rule.subjects.users.length && !rule.subjects.devices.length && !rule.via);
+    const inScope = !scoped || groups.length > 0 &&
+      groups.every(group => data.groups.some(item => item.name === group) && !actor.groups.includes(group)) &&
+      !rule.subjects.users.length && !rule.subjects.devices.length && !rule.via;
     return {
-      rule, allowed, source: sourceText(rule, data, t), target: targets.get(rule.resource)!,
+      rule, allowed: writable && inScope, removable: removable && inScope,
+      source: sourceText(rule, data, t), target: targets.get(rule.resource) ?? { id: rule.resource, name: rule.resource, kind: "device" as const },
       service: rule.services.map(serviceText).join(", "), active: scheduled.has(rule.id),
     };
   }).filter(row => {
@@ -141,64 +144,66 @@ export function Policies() {
       ? { action: "remove_rule", rule_id: rule.id }
       : { action: "put_rule", rule: { ...rule, disabled: action === "pause" } });
     const title = {
-      pause: t("预览停用影响", "Preview disabling policies"),
-      resume: t("预览启用影响", "Preview enabling policies"),
-      delete: t("预览删除影响", "Preview deletion"),
+      pause: t("previewDisablingPolicies"),
+      resume: t("previewEnablingPolicies"),
+      delete: t("previewDeletion"),
     }[action];
     await preview(changes, title, inspect);
     open(undefined);
   }
-  const active = (row: Row) => row.active ? t("生效中", "Active")
-    : row.rule.disabled ? t("已停用", "Disabled") : t("有效期外", "Outside schedule");
+  const active = (row: Row) => row.active ? t("active")
+    : row.rule.disabled ? t("disabled") : t("outsideSchedule");
   return <>
     <div className="page-title">
-      <h1>{t("访问策略", "Access policies")}</h1>
+      <h1>{t("policies")}</h1>
       <div className="tabs">
-        <button aria-pressed={!graph} onClick={() => setGraph(false)}>{t("列表", "List")}</button>
+        <button aria-pressed={!graph} onClick={() => setGraph(false)}>{t("list")}</button>
         <button aria-pressed={graph} onClick={() => { select(false); setGraph(true); }}>
-          {t("关系图", "Graph")}
+          {t("graph")}
         </button>
       </div>
       {writable && <button className="primary push" onClick={() => edit("new")}>
-        <Plus />{t("新建策略", "New policy")}
+        <Plus />{t("newPolicy")}
       </button>}
     </div>
     <div className="toolbar">
-      <Query value={query} change={search} label={t("查找策略、成员组或资源", "Find policies, groups or resources")} />
+      <Query value={query} change={search} label={t("findPoliciesGroupsOrResources")} />
       <button onClick={() => filters(!filter)} aria-expanded={filter} aria-pressed={!!(network || state)}>
-        <Filter />{t("筛选", "Filter")}</button>
+        <Filter />{t("filter")}</button>
       {writable && <button onClick={() => select(!batch)} aria-pressed={batch}>
-        <Layers3 />{batch ? t("退出批量", "Done") : t("批量管理", "Bulk actions")}</button>}
+        <Layers3 />{batch ? t("done") : t("bulkActions")}</button>}
     </div>
     {filter && <div className="filter-bar">
-      <select aria-label={t("所属网络", "Network")} value={network} onChange={event => setNetwork(event.target.value)}>
-        <option value="">{t("全部网络", "All networks")}</option>
+      <select aria-label={t("policyNetwork")} value={network} onChange={event => setNetwork(event.target.value)}>
+        <option value="">{t("allNetworks")}</option>
         {data.networks.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
       </select>
-      <select aria-label={t("状态", "Status")} value={state} onChange={event => setState(event.target.value)}>
-        <option value="">{t("全部状态", "All statuses")}</option>
-        <option value="active">{t("生效中", "Active")}</option>
-        <option value="outside">{t("有效期外", "Outside schedule")}</option>
-        <option value="paused">{t("已停用", "Disabled")}</option>
+      <select aria-label={t("status")} value={state} onChange={event => setState(event.target.value)}>
+        <option value="">{t("allStatuses")}</option>
+        <option value="active">{t("active")}</option>
+        <option value="outside">{t("outsideSchedule")}</option>
+        <option value="paused">{t("disabled")}</option>
       </select>
-      <button className="link" onClick={() => { setNetwork(""); setState(""); search(""); }}>{t("重置", "Reset")}</button>
+      <button className="link" onClick={() => { setNetwork(""); setState(""); search(""); }}>{t("reset")}</button>
     </div>}
     {batch && <div className="filter-bar">
       <label className="check"><input type="checkbox" disabled={!editable.length}
         checked={!!selected.length && selected.length === editable.length}
         onChange={event => check(event.target.checked ? editable.map(row => row.rule.id) : [])} />
-        {t("全选", "Select all")} · {selected.length}
+        {t("selectAll")} · {selected.length}
       </label>
       <Action disabled={!selected.some(row => row.rule.disabled)}
-        run={() => change(selected.filter(row => row.rule.disabled), "resume")}><Play />{t("启用", "Enable")}</Action>
+        run={() => change(selected.filter(row => row.rule.disabled), "resume")}><Play />{t("enable")}</Action>
       <Action disabled={!selected.some(row => !row.rule.disabled)}
-        run={() => change(selected.filter(row => !row.rule.disabled), "pause")}><Pause />{t("停用", "Disable")}</Action>
-      <Action disabled={!selected.length} run={() => change(selected, "delete")}><Trash2 />{t("删除", "Delete")}</Action>
+        run={() => change(selected.filter(row => !row.rule.disabled), "pause")}><Pause />{t("disable")}</Action>
+      {removable && <Action disabled={!selected.length} run={() => change(selected, "delete")}><Trash2 />{t("delete")}</Action>}
     </div>}
-    {!rows.length && <Empty title={data.rules.length ? t("没有匹配的策略", "No matching policies")
-      : t("暂无访问策略", "No policies yet")}>
-      {!data.resources.length && actor.role === "admin" && <button onClick={() => show(data.networks.length ? "resources" : "networks")}>
-        {data.networks.length ? t("添加资源", "Add a resource") : t("创建网络", "Create a network")}
+    {!rows.length && <Empty title={data.rules.length ? t("noMatchingPolicies")
+      : t("noPoliciesYet")}>
+      {!data.resources.length && (data.networks.length
+        ? can("resources:read") && can("resources:write")
+        : can("networks:read") && can("networks:write", true)) && <button onClick={() => show(data.networks.length ? "resources" : "networks")}>
+        {data.networks.length ? t("addAResource") : t("createANetwork")}
       </button>}
     </Empty>}
     {graph && rows.length > 0 && <Graph rows={rows} inspect={row => {
@@ -239,22 +244,22 @@ export function Policies() {
             </button>
             {opened && allowed && <div className="policy-actions">
               <Action className="link" run={() => change([row], rule.disabled ? "resume" : "pause", true)}>
-                {t("预览影响", "Preview impact")}</Action>
-              <button className="link" onClick={() => edit(rule)}>{t("编辑策略", "Edit policy")}</button>
+                {t("previewImpact")}</Action>
+              <button className="link" onClick={() => edit(rule)}>{t("editPolicy")}</button>
             </div>}
-            {!batch && <button className="icon more" aria-label={t("更多操作 ", "More actions ") + rule.id}
+            {!batch && <button className="icon more" aria-label={t("moreActions") + rule.id}
               onClick={() => open(rule.id)}><Ellipsis /></button>}
           </header>
           {opened && <div className="policy-body">
             <AccessPath source={source} target={target.name} />
             <dl>
-              <dt>{t("所属网络", "Network")}</dt><dd>{networkName}</dd>
-              <dt>{t("访问方向", "Direction")}</dt><dd>{t("单向", "One way")}</dd>
-              <dt>{t("授权租约", "Lease")}</dt><dd>{seconds % 60 === 0
-                ? seconds / 60 + t(" 分钟", " min") : seconds + t(" 秒", " s")}</dd>
-              {rule.host && <><dt>{t("指定主机", "Host")}</dt><dd>{rule.host}</dd></>}
-              {rule.via && <><dt>{t("中继", "Relay")}</dt>
-                <dd>{rule.via.hops.length} {t("跳", "hop(s)")}</dd></>}
+              <dt>{t("policyNetwork")}</dt><dd>{networkName}</dd>
+              <dt>{t("direction")}</dt><dd>{t("oneWay")}</dd>
+              <dt>{t("lease")}</dt><dd>{seconds % 60 === 0
+                ? seconds / 60 + t("min") : seconds + t("s")}</dd>
+              {rule.host && <><dt>{t("host")}</dt><dd>{rule.host}</dd></>}
+              {rule.via && <><dt>{t("relayPath")}</dt>
+                <dd>{rule.via.hops.length} {t("hopS")}</dd></>}
             </dl>
           </div>}
         </article>;
@@ -265,16 +270,16 @@ export function Policies() {
       <p>{active(current)}</p>
       <div className="records">
         <button className="quiet" onClick={() => { edit(current.rule); open(undefined); }}>
-          {current.allowed ? t("编辑策略", "Edit policy") : t("查看详情", "View details")}</button>
+          {current.allowed ? t("editPolicy") : t("viewDetails")}</button>
         {current.allowed && <>
           <Action className="quiet" run={() => change([current], current.rule.disabled ? "resume" : "pause", true)}>
-            {t("预览影响", "Preview impact")}</Action>
+            {t("previewImpact")}</Action>
           <Action className="quiet" run={() => change([current], current.rule.disabled ? "resume" : "pause")}>
             {current.rule.disabled ? <Play /> : <Pause />}
-            {current.rule.disabled ? t("启用策略", "Enable policy") : t("停用策略", "Disable policy")}</Action>
-          <Action className="quiet delete" run={() => change([current], "delete")}>
-            <Trash2 />{t("删除策略", "Delete policy")}</Action>
+            {current.rule.disabled ? t("enablePolicy") : t("disablePolicy")}</Action>
         </>}
+        {current.removable && <Action className="quiet delete" run={() => change([current], "delete")}>
+          <Trash2 />{t("deletePolicy")}</Action>}
       </div>
     </Modal>}
     {editing && <RuleEditor existing={editing === "new" ? undefined : editing}

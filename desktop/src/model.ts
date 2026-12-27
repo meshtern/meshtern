@@ -1,18 +1,7 @@
+import { describe } from "./i18n";
 import { batch, Clipboard, computed, openUrl, signal } from "nsh";
 import { Rejection, type Command, type Diagnostic, type Reply, type Status } from "./service";
 import { t } from "./language";
-
-function describe(code: number) {
-  switch (code) {
-    case 401: return t("请检查组织、账号和验证码后重新登录。", "Check your organization and credentials, then sign in again.");
-    case 403: return t("当前策略不允许此操作。", "Your policy prevents this action.");
-    case 409: return t("登录状态已改变，请重试。", "Your session changed. Try again.");
-    case 422: return t("未能加入网络，请检查准入规则和设备状态。", "Cannot join. Check device status and admission rules.");
-    case 502: return t("无法连接控制中心。", "Control server unavailable.");
-    case 503: return t("网络服务已停止，重新连接可恢复当前账号。", "The network service stopped. Reconnect to resume this account.");
-    default: return t("无法完成此操作。", "The action failed.");
-  }
-}
 
 export function createModel(request: (command: Command) => Promise<Reply>) {
   const status = signal<Status>();
@@ -60,7 +49,7 @@ export function createModel(request: (command: Command) => Promise<Reply>) {
   async function copy(text: string) {
     const result = await Clipboard.writeText(text).catch(() => "failed");
     fault.set(0);
-    message.set(result === "failed" ? t("无法复制", "Copy failed") : t("已复制", "Copied"));
+    message.set(result === "failed" ? t("copyFailed") : t("copied"));
     clearTimeout(toast);
     toast = setTimeout(() => message.set(""), 1800);
   }

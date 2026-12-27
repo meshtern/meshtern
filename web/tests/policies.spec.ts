@@ -5,10 +5,11 @@ import { writeFileSync } from "node:fs";
 test("policy overview, graph and responsive keyboard controls", async ({ center, page }) => {
   await center.seed();
   await center.signIn(page);
+  await page.getByRole("navigation").getByText("访问策略").click();
   await expect(page.locator(".policy")).toHaveCount(5);
   await expect(page.locator(".expanded")).toContainText("研发文件共享");
   await expect(page.locator(".expanded")).toContainText("5 分钟");
-  await page.locator(".scene-people").evaluate((image: HTMLImageElement) => image.decode());
+  await expect(page.locator(".scene")).toContainText("研发组");
   await page.screenshot({ path: resolve("../out/MeshTern-Policies.png"), fullPage: true });
   await page.getByRole("button", { name: "关系图", exact: true }).click();
   await page.screenshot({ path: resolve("../out/MeshTern-Graph.png"), fullPage: true });
@@ -32,7 +33,6 @@ test("policy overview, graph and responsive keyboard controls", async ({ center,
       items.filter(item => item.scrollWidth > item.clientWidth + 1).map(item => item.textContent))).toEqual([]);
     if (width === 390) await page.screenshot({ path: resolve("../out/MeshTern-Mobile.png"), fullPage: true });
   }
-  await page.getByRole("button", { name: "林晨" }).click();
   await page.getByRole("button", { name: "English" }).click();
   await page.keyboard.press("Escape");
   await expect(page.getByRole("heading", { name: "Access policies" })).toBeVisible();
@@ -42,10 +42,10 @@ test("policy overview, graph and responsive keyboard controls", async ({ center,
 test("zoom keeps English and Chinese navigation, paths and policy actions distinct", async ({ center, page }) => {
   await center.seed();
   await center.signIn(page);
+  await page.getByRole("navigation").getByText("访问策略").click();
   const browser = await page.context().newCDPSession(page);
   for (const language of ["zh", "en"]) {
     if (language === "en") {
-      await page.getByRole("button", { name: "林晨" }).click();
       await page.getByRole("button", { name: "English" }).click();
       await page.keyboard.press("Escape");
     }
@@ -98,6 +98,7 @@ test("T33 group administrators can preview and submit only delegated batches", a
     role: "group_admin", scope: [center.network, "研发组"], login: "组长", password: center.password,
   });
   await center.signIn(page, "组长");
+  await page.getByRole("navigation").getByText("访问策略").click();
   await page.getByRole("button", { name: "批量管理" }).click();
   await expect(page.getByRole("checkbox", { name: "设计素材" })).toBeDisabled();
   await page.getByRole("checkbox", { name: "全选" }).check();
@@ -131,6 +132,7 @@ test("T33 auditor sees policy details and audit events without edit actions", as
   await center.seed();
   await center.scoped("POST", "/accounts", { role: "auditor", login: "审计员", password: center.password });
   await center.signIn(page, "审计员");
+  await page.getByRole("navigation").getByText("访问策略").click();
   await expect(page.getByRole("button", { name: /编辑策略|批量管理|新建策略/ })).toHaveCount(0);
   await page.getByRole("button", { name: "更多操作 研发文件共享" }).click();
   await page.getByRole("button", { name: "查看详情" }).click();

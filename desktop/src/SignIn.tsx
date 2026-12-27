@@ -34,30 +34,30 @@ export function SignIn(props: { model: Model }) {
           <View class="items-center pb-1 gap-1">
             <Image src={tern} class="size-12" />
             <Text class="font-semibold text-foreground text-2xl">
-              {model.sso() ? t("完成单点登录", "Complete sign-in") : t("登录组织", "Sign in to your organization")}
+              {model.sso() ? t("completeSignIn") : t("signInToYourOrganization")}
             </Text>
           </View>
           <If when={!model.sso()}>
-            <Field label={t("账号", "Account")} value={login} />
-            <Field label={t("密码", "Password")} masked value={password} onSubmit={submit} />
+            <Field label={t("account")} value={login} />
+            <Field label={t("password")} masked value={password} onSubmit={submit} />
           </If>
           <If when={model.sso()}>
-            <Field label={t("浏览器返回的一次性授权码", "One-time code from your browser")} masked value={code} onSubmit={submit} />
+            <Field label={t("oneTimeCodeFromYourBrowser")} masked value={code} onSubmit={submit} />
           </If>
-          <Field label={t("动态验证码（如已启用）", "Authenticator code (if enabled)")} value={mfa} onSubmit={submit} />
-          <Action label={t("登录", "Sign in")} variant="primary" disabled={incomplete()} busy={model.busy()} onPress={submit} />
+          <Field label={t("authenticatorCodeIfEnabled")} value={mfa} onSubmit={submit} />
+          <Action label={t("signIn")} variant="primary" disabled={incomplete()} busy={model.busy()} onPress={submit} />
           <If when={!model.sso()}>
-            <Action label={t("企业单点登录", "Use single sign-on")} disabled={model.busy()}
+            <Action label={t("useSingleSignOn")} disabled={model.busy()}
               onPress={() => model.send({ action: "start_sso" })} />
           </If>
           <If when={model.sso()}>
-            <Action label={t("取消", "Cancel")} disabled={model.busy()} onPress={() => {
+            <Action label={t("cancel")} disabled={model.busy()} onPress={() => {
               code.set("");
               mfa.set("");
               return model.send({ action: "sign_out" });
             }} />
           </If>
-          <Action variant="quiet" label={t("English", "简体中文")} onPress={changeLanguage} />
+          <Action variant="quiet" label={t("languageShort")} onPress={changeLanguage} />
         </View>
       </View>
     </Scroll>
@@ -69,12 +69,12 @@ export function ChooseNetwork(props: { model: Model; account: Choosing }) {
   return (
     <Scroll class="flex-1">
       <View class="gap-4 p-6">
-        <Title title={t("选择网络", "Choose a network")}>
-          <Action variant="quiet" label={t("退出账号", "Sign out")} onPress={() => model.send({ action: "sign_out" })} />
+        <Title title={t("chooseANetwork")}>
+          <Action variant="quiet" label={t("signOut")} onPress={() => model.send({ action: "sign_out" })} />
         </Title>
         <Text class="text-[15px] text-muted-foreground">{props.account.organization} / {props.account.login}</Text>
         <If when={!props.account.networks.length}>
-          <Text class="text-foreground text-sm">{t("暂无可加入的网络，请联系管理员。", "Ask the administrator for access to a network.")}</Text>
+          <Text class="text-foreground text-sm">{t("noAvailableNetworks")}</Text>
         </If>
         <Each of={props.account.networks} key={network => network.id}>
           {network => (
@@ -83,14 +83,14 @@ export function ChooseNetwork(props: { model: Model; account: Choosing }) {
               <Icon name="globe" color="primary" size={21} />
               <Text class="text-base flex-1 font-medium text-foreground">{network().name}</Text>
               <Text class="text-primary text-sm">
-                {model.pending() === network().id ? t("查看审批结果", "Check approval") : t("加入", "Join")}
+                {model.pending() === network().id ? t("checkApproval") : t("join")}
               </Text>
               <Icon name="next" color="primary" />
             </Button>
           )}
         </Each>
         <If when={model.pending()}>
-          <Text class="text-muted-foreground text-sm">{t("等待管理员批准入网申请。", "Your request is waiting for approval.")}</Text>
+          <Text class="text-muted-foreground text-sm">{t("yourRequestIsWaitingForApproval")}</Text>
         </If>
       </View>
     </Scroll>

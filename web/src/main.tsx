@@ -1,144 +1,217 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  Bell, BookOpen, ChevronDown, CircleHelp, Globe2, KeyRound, Laptop, Layers3, LogOut,
-  Network, RefreshCw, ScrollText, Settings, ShieldCheck, UsersRound,
+  Bell, ChevronDown, CircleHelp, Globe2, KeyRound, Laptop, Layers3, LayoutDashboard, LogOut, Moon,
+  Network, PanelLeft, RefreshCw, Satellite, ScrollText, Search, Settings, ShieldCheck,
+  Sun, UsersRound,
 } from "lucide-react";
-import { client, Failure, type Inventory, type Progress, type Request, type Session } from "./api";
-import {
-  Action, Alert, Brand, dateTime, Empty, errorText, Language, Modal,
-  useText, Workspace, type Page, type Text,
-} from "./ui";
+import { client, Failure, type Delivery, type Inventory, type Progress, type Request, type Session } from "./api";
+import { Action, Alert, Brand, dateTime, Empty, errorText, Language, Modal, useText, Workspace, type Page } from "./ui";
+import { translator } from "./i18n";
+import { Command } from "./components/ui/command";
 import { SignIn } from "./auth";
 import { ReviewDialog, Operation, type Review } from "./changes";
 import { Policies } from "./policies";
+import { RuleEditor } from "./rule-editor";
 import { Resources } from "./resources";
 import { Devices, Networks } from "./devices";
-import { Admission, People } from "./people";
+import { Admission, IssueKey } from "./people";
 import { AuditLog, OrganizationSettings } from "./settings";
+import { Dashboard } from "./dashboard";
+import { Satellites, DeploySatellite } from "./satellites";
+import { Rbac } from "./rbac";
 import "./style.css";
 
 const pages = {
-  devices: [Laptop, Devices, "设备", "Devices"],
-  people: [UsersRound, People, "成员", "Members"],
-  networks: [Network, Networks, "网络", "Networks"],
-  resources: [Layers3, Resources, "资源", "Resources"],
-  policies: [ShieldCheck, Policies, "访问策略", "Access policies"],
-  admission: [KeyRound, Admission, "入网规则", "Admission"],
-  audit: [ScrollText, AuditLog, "审计", "Audit"],
-  settings: [Settings, OrganizationSettings, "设置", "Settings"],
+  dashboard: [LayoutDashboard, Dashboard],
+  satellites: [Satellite, Satellites],
+  devices: [Laptop, Devices],
+  networks: [Network, Networks],
+  resources: [Layers3, Resources],
+  policies: [ShieldCheck, Policies],
+  rbac: [UsersRound, Rbac],
+  admission: [KeyRound, Admission],
+  audit: [ScrollText, AuditLog],
+  settings: [Settings, OrganizationSettings],
 } as const;
+
+const groups = [
+  ["overview", ["dashboard"]],
+  ["network", ["satellites", "devices", "networks", "resources"]],
+  ["security", ["policies", "rbac", "admission"]],
+  ["system", ["audit", "settings"]],
+] as const;
 
 function Console({ data, request, refresh, language, signOut }: {
   data: Inventory; request: Request; refresh: () => Promise<void>; language: () => void; signOut: () => void;
 }) {
-  const [page, show] = useState<Page>("policies");
+  const [page, setPage] = useState<Page>("dashboard");
+  const [collapsed, collapse] = useState(() => window.innerWidth < 960);
+  useEffect(() => {
+    const compact = matchMedia("(max-width: 960px)");
+    const adapt = () => collapse(compact.matches);
+    compact.addEventListener("change", adapt);
+    return () => compact.removeEventListener("change", adapt);
+  }, []);
+  const [dark, setDark] = useState(() => localStorage.theme === "dark");
   const [panel, open] = useState("");
   const [review, setReview] = useState<Review>();
   const [progress, setProgress] = useState<Progress>();
-  const [history, setHistory] = useState<{ id: string; rev: number; accepted: number }[]>([]);
+  const [history, setHistory] = useState<Delivery[]>([]);
   const t = useText();
   const actor = data.actor;
-  const authorized = actor.role === "admin" || actor.role === "auditor";
+  const delegated = actor.role === "support" || actor.role === "group_admin";
+  const scopes = actor.resource_scopes;
+  const restricted = delegated || Object.values(scopes).some(ids => ids.length);
+  function can(permission: string, global = false) {
+    if (global && restricted) return false;
+    if (actor.role === "support") return ["devices:read", "networks:read", "resources:read", "policies:read"].includes(permission);
+    return actor.permissions.includes(permission);
+  }
+  const canEnroll = data.accounts.some(account => account.active && account.can_enroll);
+  const canDeploy = can("satellites:deploy") && !scopes.satellites.length &&
+    (!scopes.groups.length || !!actor.groups.length && actor.groups.every(group => scopes.groups.includes(group)));
+  const visible = {
+    dashboard: true, satellites: can("satellites:read"), devices: can("devices:read"),
+    networks: can("networks:read"), resources: can("resources:read"), policies: can("policies:read"),
+    rbac: !!data.roles || can("settings:read"),
+    admission: can("members:read") || canEnroll || !!data.credentials,
+    audit: can("audit:read", true), settings: can("settings:read"),
+  };
   const Content = pages[page][1];
+  const close = () => open("");
+  function show(next: Page) {
+    close();
+    setPage(next);
+    document.querySelector(".inset")?.scrollTo(0, 0);
+    if (innerWidth < 760) collapse(true);
+  }
   useEffect(() => {
-    document.title = t(pages[page][2], pages[page][3]) + " · MeshTern";
+    document.title = t(page) + " · MeshTern";
   }, [page, t]);
+  useEffect(() => {
+    function search(event: KeyboardEvent) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        if (!document.querySelector("dialog[open]")) open("search");
+      }
+    }
+    window.addEventListener("keydown", search);
+    return () => window.removeEventListener("keydown", search);
+  }, []);
   function track(operation: Progress) {
-    open("");
+    close();
     setReview(undefined);
     setProgress(operation);
     void refresh();
   }
-  const close = () => open("");
   return <Workspace.Provider value={{
-    data, request, refresh, show, track,
+    data, request, refresh, show, track, can, delegated, canDeploy, canEnroll,
+    deploy: () => open("deploy"), enroll: () => open("enroll"), newPolicy: () => open("policy"),
     preview: async (changes, title, inspect = false) => {
       const result = await request<Review["result"]>("/policy/preview", { body: { changes } });
       if (result.base_policy_rev !== data.policy_rev) await refresh();
-      setReview({ result, changes, title, inspect, key: crypto.randomUUID() });
+      const publish = delegated || changes.every(change =>
+        can(change.action.endsWith("rule") ? "policies:deploy" : "resources:deploy"));
+      setReview({ result, changes, title, inspect: inspect || !publish, key: crypto.randomUUID() });
     },
   }}>
-    <a className="skip" href="#main">{t("跳到主要内容", "Skip to content")}</a>
-    <header className="mast">
-      <div className="bounds">
+    <a className="skip" href="#main">{t("skipToContent")}</a>
+    <div className={collapsed ? "shell collapsed" : "shell"}>
+      <aside>
         <Brand />
-        <strong className="org truncate">{data.organization}</strong>
-        <div className="spacer" />
-        <button className="quiet help" onClick={() => open("help")} aria-label={t("在线帮助", "Help")}>
-          <CircleHelp /><span>{t("在线帮助", "Help")}</span>
-        </button>
-        <Action className="quiet bell" aria-label={t("最近下发", "Recent deliveries")} run={async () => {
-          setHistory(await request<typeof history>("/operations"));
-          open("history");
-        }}><Bell /></Action>
-        <button className="quiet account" onClick={() => open("account")} aria-label={actor.login}>
-          <span className="avatar" aria-hidden="true">{actor.login.slice(0, 1).toUpperCase()}</span>
-          <span className="truncate">{actor.login}</span><ChevronDown />
-        </button>
-      </div>
-    </header>
-    <nav aria-label={t("管理", "Management")}>
-      <div className="bounds">
-        {(Object.keys(pages) as Page[]).map(key => {
-          if (!authorized && key === "audit") return null;
-          const [Icon, , zh, en] = pages[key];
-          return <button key={key} aria-current={key === page ? "page" : undefined}
-            onClick={event => {
-              show(key);
-              event.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
-            }}><Icon />{t(zh, en)}</button>;
-        })}
-      </div>
-    </nav>
-    <main className="bounds" id="main" tabIndex={-1}>
-      {actor.role === "support" && <div className="notice">
-        {t("限时代维", "Delegated support")} · {data.organization}
-        <button className="link" onClick={signOut}>{t("退出代维", "End session")}</button>
-      </div>}
-      <Content />
-    </main>
+        <nav aria-label={t("management")}>
+          {groups.map(([title, keys]) => keys.some(key => visible[key]) && <section key={title}>
+            <small>{t(title)}</small>
+            {keys.map(key => {
+              if (!visible[key]) return null;
+              const Icon = pages[key][0];
+              return <button key={key} title={t(key)} aria-label={t(key)} aria-current={key === page ? "page" : undefined}
+                onClick={() => show(key)}><Icon /><span>{t(key)}</span></button>;
+            })}
+          </section>)}
+        </nav>
+        <small className="edition">{t("communityEdition")}</small>
+      </aside>
+      <section className="inset">
+        <header className="mast">
+          <button className="icon" aria-label={t("toggleSidebar")} aria-expanded={!collapsed}
+            onClick={() => collapse(!collapsed)}><PanelLeft /></button>
+          <div className="crumb"><span className="truncate">{data.organization}</span> / <strong>{t(page)}</strong></div>
+          <button className="palette push" onClick={() => open("search")} aria-label={t("quickSearch")}>
+            <Search /><span>{t("quickSearch")}</span><kbd>⌘K</kbd>
+          </button>
+          <button className="icon" aria-label={dark ? t("lightMode") : t("darkMode")}
+            onClick={() => {
+              localStorage.theme = dark ? "light" : "dark";
+              document.documentElement.dataset.theme = localStorage.theme;
+              setDark(!dark);
+            }}>{dark ? <Sun /> : <Moon />}</button>
+          <button className="quiet language" onClick={language} aria-label={t("language")}>
+            <Globe2 /><span>{t("languageShort")}</span>
+          </button>
+          <Action className="icon" aria-label={t("recentDeliveries")} run={async () => {
+            setHistory(await request<Delivery[]>("/operations"));
+            open("history");
+          }}><Bell /></Action>
+          <button className="quiet account" onClick={() => open("account")} aria-label={actor.login}>
+            <span className="avatar">{actor.login.slice(0, 1).toUpperCase()}</span><ChevronDown />
+          </button>
+        </header>
+        <main id="main" tabIndex={-1}>
+          {actor.role === "support" && <div className="notice">
+            {t("delegatedSupport")} · {data.organization}
+            <button className="link" onClick={signOut}>{t("endSession")}</button>
+          </div>}
+          <Content />
+        </main>
+      </section>
+    </div>
+    {panel === "search" && <Command close={close} items={(Object.keys(pages) as Page[]).filter(key => visible[key])
+      .map(key => ({ label: t(key), icon: pages[key][0], run: () => show(key) }))} />}
     {panel === "account" && <Modal title={actor.login} close={close}>
       <div className="records">
-        <button onClick={language} className="quiet"><Globe2 />{t("English", "中文")}</button>
         <Action className="quiet" run={async () => { await refresh(); close(); }}>
-          <RefreshCw />{t("刷新数据", "Refresh data")}
+          <RefreshCw />{t("refreshData")}
         </Action>
-        <button className="quiet" onClick={signOut}><LogOut />{t("退出账号", "Sign out")}</button>
+        <button className="quiet" onClick={() => open("help")}><CircleHelp />{t("help")}</button>
+        <button className="quiet" onClick={signOut}><LogOut />{t("signOut")}</button>
       </div>
     </Modal>}
-    {panel === "history" && <Modal title={t("最近下发", "Recent deliveries")} close={close}>
+    {panel === "help" && <Modal title={t("help")} close={close}>
+      <h3>{t("gettingStarted")}</h3>
+      <p>{t("gettingStartedHint")}</p>
+      <h3>{t("grantPolicy")}</h3>
+      <p>{t("grantHint")}</p>
+      <p>{t("graphHint")}</p>
+    </Modal>}
+    {panel === "history" && <Modal title={t("recentDeliveries")} close={close}>
       <div className="records">
         {history.map(item => <Action run={async () => track(await request<Progress>(`/operations/${item.id}`))}
           key={item.id} className="quiet">
-          {t("策略版本 ", "Revision ")}{item.rev}<small>{dateTime(item.accepted)}</small></Action>)}
-        {!history.length && <Empty title={t("暂无下发记录", "No deliveries")} />}
+          {t("revision")}{item.rev}<small>{dateTime(item.accepted)}</small></Action>)}
+        {!history.length && <Empty title={t("noDeliveries")} />}
       </div>
     </Modal>}
-    {panel === "help" && <Modal title={t("在线帮助", "Help")} close={close}>
-      <h3><BookOpen />{t("接入组织", "Onboarding")}</h3>
-      <p>{t("先建立网络并配置组的入网规则，再将成员加入组。匹配自动准入条件的员工登录后即可加入网络。",
-        "Create a network, configure admission for a group, then add members. Employees who meet the automatic admission rules can join after sign-in.")}</p>
-      <h3>{t("授权访问", "Grant access")}</h3>
-      <p>{t("在资源中选择目标设备，创建访问策略并指定来源和服务。提交后在铃铛菜单中按设备核对下发结果。",
-        "Choose a destination device under Resources. Add a policy with a source and service. Use the bell menu to check delivery to each device.")}</p>
-      <p>{t("关系图显示规则的授权方向。实际访问还受设备状态、有效期和其他条件限制。",
-        "The graph shows policy direction. Device status, dates and other conditions determine effective access.")}</p>
-    </Modal>}
+    {panel === "deploy" && <DeploySatellite close={close} />}
+    {panel === "enroll" && <IssueKey close={close} />}
+    {panel === "policy" && <RuleEditor close={close} readOnly={false} />}
     {review && <ReviewDialog key={review.key} review={review} close={() => setReview(undefined)} />}
     {progress && <Operation initial={progress} close={() => setProgress(undefined)} />}
   </Workspace.Provider>;
 }
 
+document.documentElement.dataset.theme = localStorage.theme ?? "light";
+
 function App() {
   const [zh, setChinese] = useState(() => (localStorage.getItem("language") ?? navigator.language).startsWith("zh"));
-  const t = useCallback<Text>((chinese, english) => zh ? chinese : english, [zh]);
+  const t = useMemo(() => translator(zh), [zh]);
   const [auth, setAuth] = useState<Session>();
   const [view, setView] = useState<Inventory>();
   const [message, setMessage] = useState("");
   const request = useMemo(() => client(auth), [auth]);
   const inFlight = useRef<AbortController | null>(null);
-  useEffect(() => { document.documentElement.lang = zh ? "zh-CN" : "en"; }, [zh]);
+  useEffect(() => { document.documentElement.lang = zh ? "zh-CN" : "en-US"; }, [zh]);
   function language() {
     localStorage.setItem("language", zh ? "en" : "zh");
     setChinese(!zh);

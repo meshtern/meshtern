@@ -40,7 +40,7 @@ export function Action(props: {
       <If when={props.variant !== "icon"}>
         <Text class={"font-medium text-[15px] " + (filled() ? "text-primary-foreground" :
           props.variant === "danger" ? "text-destructive" : "text-foreground")}>
-          {props.busy ? t("处理中…", "Working…") : props.label}
+          {props.busy ? t("working") : props.label}
         </Text>
       </If>
     </Button>
@@ -103,7 +103,7 @@ export function Title(props: { title: string; onBack?: () => void; children?: JS
   return (
     <View class="flex-row gap-2 items-center min-h-10">
       <If when={props.onBack}>{(back) =>
-        <Action icon="back" variant="icon" label={t("返回", "Back")} onPress={() => back()()} />
+        <Action icon="back" variant="icon" label={t("back")} onPress={() => back()()} />
       }</If>
       <Text class="flex-1 text-xl text-foreground font-semibold truncate">{props.title}</Text>
       {props.children}
