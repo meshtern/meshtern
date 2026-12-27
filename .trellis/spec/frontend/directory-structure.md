@@ -1,54 +1,20 @@
-# Directory Structure
+# Frontend directory structure
 
-> How frontend code is organized in this project.
+[DESIGN.md](../../../DESIGN.md) defines the visual conventions for the browser console and the Windows client. Each app owns its UI components and translations.
 
----
+## Web console
 
-## Overview
+- [web/src/main.tsx](../../../web/src/main.tsx) mounts React and composes the console pages. Feature modules such as `satellites.tsx`, `rbac.tsx` and `policies.tsx` live beside it.
+- `web/src/api.ts` owns the management HTTP client and response types. `changes.tsx` handles change review and operation progress.
+- `web/src/components/ui/` contains reusable primitives. `ui.tsx` composes shared application controls and `style.css` defines the Tailwind theme.
+- `npm run build --prefix web` type-checks and builds `web/dist/`. The Rust server reads these files with `--web` or embeds them with the `console` feature. Playwright tests under `web/tests/` use `center.ts` to start a temporary server.
 
-<!--
-Document your project's frontend directory structure here.
+## Windows desktop
 
-Questions to answer:
-- Where do components live?
-- How are features/modules organized?
-- Where are shared utilities?
-- How are assets organized?
--->
+- [desktop/nsh.json](../../../desktop/nsh.json) declares the NSH application, version and capabilities. `desktop/App.tsx` creates the model and mounts `Employee.tsx`, which owns the window and tray.
+- `desktop/src/model.ts` manages employee state. `service.ts` calls the local service. `SignIn.tsx`, `Home.tsx` and `Details.tsx` compose native controls from `src/ui/` using `desktop/theme.json`.
+- Run `nsh check`, `nsh build` and `nsh test App.test.tsx` in `desktop/`.
 
-(To be filled by the team)
+## Translations
 
----
-
-## Directory Layout
-
-```
-<!-- Replace with your actual structure -->
-src/
-├── ...
-└── ...
-```
-
----
-
-## Module Organization
-
-<!-- How should new features be organized? -->
-
-(To be filled by the team)
-
----
-
-## Naming Conventions
-
-<!-- File and folder naming rules -->
-
-(To be filled by the team)
-
----
-
-## Examples
-
-<!-- Link to well-organized modules as examples -->
-
-(To be filled by the team)
+Each app has `src/i18n/index.ts` for translation and status mapping. Add the same key and named placeholders to `zh-CN.ts` and `en-US.ts`. Use `t("nodeDetails", { name })` for parameterized Web copy. Run `python3 tools/preflight.py` to check both dictionaries and detect legacy two-string calls.

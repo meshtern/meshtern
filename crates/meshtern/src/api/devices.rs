@@ -1,0 +1,251 @@
+use super::{Created, Reply, Status, Tenant, idem};
+use crate::{
+    changes::{self, Mutation},
+    control::Center,
+    enroll::{self, KeyInput},
+    error::{DENIED, Result, invalid},
+    identity::Proof,
+    network::{self, NetworkInput, PoolInput},
+    policy::Transport,
+    satellites,
+    store::{advance, audit, changed, digest, now},
+};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+};
+use rusqlite::params;
+use serde::Deserialize;
+use serde_json::json;
+use std::{collections::BTreeSet, net::Ipv4Addr};
+
+pub(super) async fn challenge(State(c): State<Center>) -> Reply {
+    Ok(Json(json!(enroll::challenge(&c.store, &c.ca)?)))
+}
+
+pub(super) async fn enroll(State(c): State<Center>, Json(proof): Json<Proof>) -> Reply {
+    Ok(Json(json!(enroll::register(&c.store, &c.ca, proof)?)))
+}
+
+pub(super) async fn key(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Json(input): Json<KeyInput>,
+) -> Created {
+    let token = c.store.change(|db| enroll::issue_key(db, &a, &input))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"key":token,"id":digest(&token)})),
+    ))
+}
+
+pub(super) async fn disable_key(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((t, k)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    a.require_global("devices:admin")?;
+    c.store.change(|db| {
+        changed(db.execute(
+            "UPDATE enrollment_key SET disabled=1 WHERE tenant=? AND digest=?",
+            params![t, k],
+        )?)?;
+        audit(db, &t, &a.id, "credential.disabled", &k)
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn approve(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((_, request)): Path<(String, String)>,
+) -> Created {
+    let d = enroll::approve(&c.store, &c.ca, &a, &request)?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"device_id":d,"request":request})),
+    ))
+}
+
+pub(super) async fn reject(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((t, request)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    a.require_global("devices:admin")?;
+    c.store.change(|db| {
+        changed(db.execute(
+            "UPDATE enrollment SET status='cancelled' WHERE tenant=? AND request=? AND status='pending'",
+            params![t, request],
+        )?)?;
+        audit(db, &t, &a.id, "enrollment.rejected", &request)
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn network(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Json(input): Json<NetworkInput>,
+) -> Created {
+    let network = c.store.change(|db| network::create(db, &a, input))?;
+    Ok((StatusCode::CREATED, Json(json!({"id":network}))))
+}
+
+pub(super) async fn pool(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((_, network)): Path<(String, String)>,
+    Json(input): Json<PoolInput>,
+) -> Reply {
+    c.store
+        .change(|db| network::pool(db, &a, &network, input))?;
+    Ok(Json(json!({"network":network})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Join {
+    address: Option<Ipv4Addr>,
+}
+
+type MembershipReply = Result<([(&'static str, String); 1], Json<network::Membership>)>;
+
+pub(super) async fn join(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((t, n, d)): Path<(String, String, String)>,
+    Json(body): Json<Join>,
+) -> MembershipReply {
+    a.require("networks:write")?;
+    if !a.can_network(&n) {
+        return Err(DENIED);
+    }
+    c.store.change(|db| {
+        satellites::target(db, &a, &d)?;
+        let (op, member) = changes::track_in_transaction(db, &a, |db| {
+            let member = network::join(db, &t, &n, &d, body.address)?;
+            advance(db, &t)?;
+            audit(db, &t, &a.id, "member.joined", &member.id)?;
+            Ok(member)
+        })?;
+        Ok(([("x-operation-id", op)], Json(member)))
+    })
+}
+
+type Tracked = Result<(StatusCode, [(&'static str, String); 1])>;
+
+pub(super) async fn leave(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((t, n, d)): Path<(String, String, String)>,
+) -> Tracked {
+    let progress = changes::track(&c.store, &a, |db| {
+        a.require("networks:write")?;
+        if !a.can_network(&n) {
+            return Err(DENIED);
+        }
+        satellites::target(db, &a, &d)?;
+        network::leave(db, &t, &n, &d)?;
+        advance(db, &t)?;
+        audit(db, &t, &a.id, "member.left", &format!("{n}/{d}"))
+    })?;
+    Ok((
+        StatusCode::NO_CONTENT,
+        [("x-operation-id", progress.operation_id)],
+    ))
+}
+
+#[derive(Deserialize)]
+pub(super) struct Migration {
+    address: Ipv4Addr,
+    previous: String,
+    replacement: String,
+}
+
+pub(super) async fn migrate(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((_, n)): Path<(String, String)>,
+    Json(body): Json<Migration>,
+) -> MembershipReply {
+    c.store.change(|db| {
+        let (op, member) = changes::track_in_transaction(db, &a, |db| {
+            network::migrate(db, &a, &n, body.address, &body.previous, &body.replacement)
+        })?;
+        Ok(([("x-operation-id", op)], Json(member)))
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Posture {
+    compliant: bool,
+    tags: Vec<String>,
+    transports: Option<BTreeSet<Transport>>,
+}
+
+pub(super) async fn posture(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((t, d)): Path<(String, String)>,
+    Json(input): Json<Posture>,
+) -> Reply {
+    let progress = changes::track(&c.store, &a, |db| {
+        a.require("devices:write")?;
+        let target = satellites::target(db, &a, &d)?;
+        let caps = satellites::Capabilities::from_tags(&input.tags);
+        if target.satellite || caps != satellites::Capabilities::default() {
+            a.require("satellites:write")?;
+            if !a.can_satellite(&d) {
+                return Err(DENIED);
+            }
+            db.execute(
+                "UPDATE satellite_meta SET p2p_assist=?,updated_at=? WHERE tenant=? AND device=?",
+                params![caps.p2p, now(), t, d],
+            )?;
+        }
+        changed(db.execute(
+            "UPDATE device SET compliant=?,tags=?,transports=coalesce(?,transports)
+             WHERE tenant=? AND id=? AND status='active'",
+            params![input.compliant, serde_json::to_string(&input.tags)?,
+                input.transports.as_ref().map(serde_json::to_string).transpose()?, t, d],
+        )?)?;
+        audit(db, &t, &a.id, "device.posture", &d)?;
+        advance(db, &t)?;
+        Ok(())
+    })?;
+    Ok(Json(json!(c.progress(&t, progress))))
+}
+
+pub(super) async fn set_status(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((_, d)): Path<(String, String)>,
+    Json(input): Json<Status>,
+) -> Tracked {
+    if input.status == "revoked" {
+        return Err(invalid("USE_REVOKE_OPERATION"));
+    }
+    let progress = changes::track(&c.store, &a, |db| {
+        enroll::set_status(db, &a, &d, &input.status)
+    })?;
+    Ok((
+        StatusCode::NO_CONTENT,
+        [("x-operation-id", progress.operation_id)],
+    ))
+}
+
+pub(super) async fn revoke(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((_, d)): Path<(String, String)>,
+    h: HeaderMap,
+) -> Created {
+    let result = changes::submit(&c.store, &a, idem(&h)?, Mutation::Revoke(d), now())?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!(c.progress(&a.tenant, result))),
+    ))
+}
