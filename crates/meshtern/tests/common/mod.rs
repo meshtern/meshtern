@@ -82,7 +82,7 @@ impl Lab {
             request: request.into(),
             name: request.into(),
             os: "linux".into(),
-            version: "0.2.0".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
             endpoint: None,
             data_key: keys.public.clone(),
             csr: keys.csr.clone(),

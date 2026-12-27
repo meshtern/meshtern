@@ -1,7 +1,7 @@
 {
   "name": "MeshTern",
   "id": "org.meshtern.employee",
-  "version": "0.2.0",
+  "version": "0.0.1-beta.1",
   "build": 1,
   "singleInstance": true,
   "theme": "theme.json",
