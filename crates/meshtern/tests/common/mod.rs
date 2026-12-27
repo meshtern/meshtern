@@ -78,7 +78,7 @@ impl Lab {
 
     pub fn register(&self, key: &str, keys: &Keys, request: &str) -> Result<Registration> {
         let body = Intent {
-            tenant: self.admin.tenant.clone(),
+            tenant: Some(self.admin.tenant.clone()),
             request: request.into(),
             name: request.into(),
             os: "linux".into(),

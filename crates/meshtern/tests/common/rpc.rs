@@ -36,7 +36,7 @@ impl Lab {
         let keys = Keys::generate()?;
         let registration = self.register(key, &keys, name)?;
         let intent = Intent {
-            tenant: self.admin.tenant.clone(),
+            tenant: Some(self.admin.tenant.clone()),
             name: name.into(),
             os: "linux".into(),
             version: env!("CARGO_PKG_VERSION").into(),

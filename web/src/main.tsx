@@ -4,12 +4,12 @@ import {
   Bell, BookOpen, ChevronDown, CircleHelp, Globe2, KeyRound, Laptop, Layers3, LogOut,
   Network, RefreshCw, ScrollText, Settings, ShieldCheck, UsersRound,
 } from "lucide-react";
-import { client, Failure, type Inventory, type Platform, type Progress, type Request, type Session } from "./api";
+import { client, Failure, type Inventory, type Progress, type Request, type Session } from "./api";
 import {
   Action, Alert, Brand, dateTime, Empty, errorText, Language, Modal,
   useText, Workspace, type Page, type Text,
 } from "./ui";
-import { SignIn, CopyValue, PlatformAdmin } from "./auth";
+import { SignIn } from "./auth";
 import { ReviewDialog, Operation, type Review } from "./changes";
 import { Policies } from "./policies";
 import { Resources } from "./resources";
@@ -63,9 +63,7 @@ function Console({ data, request, refresh, language, signOut }: {
     <header className="mast">
       <div className="bounds">
         <Brand />
-        <button className="quiet org" onClick={() => open("org")}>
-          <span className="truncate">{data.organization}</span><ChevronDown />
-        </button>
+        <strong className="org truncate">{data.organization}</strong>
         <div className="spacer" />
         <button className="quiet help" onClick={() => open("help")} aria-label={t("在线帮助", "Help")}>
           <CircleHelp /><span>{t("在线帮助", "Help")}</span>
@@ -109,11 +107,6 @@ function Console({ data, request, refresh, language, signOut }: {
         <button className="quiet" onClick={signOut}><LogOut />{t("退出账号", "Sign out")}</button>
       </div>
     </Modal>}
-    {panel === "org" && <Modal title={data.organization} close={close}>
-      <p>{t("组织 ID", "Organization ID")}</p>
-      <CopyValue text={actor.tenant} />
-      <button onClick={signOut}>{t("切换组织", "Switch organization")}</button>
-    </Modal>}
     {panel === "history" && <Modal title={t("最近下发", "Recent deliveries")} close={close}>
       <div className="records">
         {history.map(item => <Action run={async () => track(await request<Progress>(`/operations/${item.id}`))}
@@ -137,13 +130,11 @@ function Console({ data, request, refresh, language, signOut }: {
   </Workspace.Provider>;
 }
 
-type View = { platform: Platform } | { inventory: Inventory };
-
 function App() {
   const [zh, setChinese] = useState(() => (localStorage.getItem("language") ?? navigator.language).startsWith("zh"));
   const t = useCallback<Text>((chinese, english) => zh ? chinese : english, [zh]);
   const [auth, setAuth] = useState<Session>();
-  const [view, setView] = useState<View>();
+  const [view, setView] = useState<Inventory>();
   const [message, setMessage] = useState("");
   const request = useMemo(() => client(auth), [auth]);
   const inFlight = useRef<AbortController | null>(null);
@@ -153,10 +144,7 @@ function App() {
     setChinese(!zh);
   }
   async function enter(session: Session) {
-    const call = client(session);
-    const next = session.tenant
-      ? { inventory: await call<Inventory>("/inventory") }
-      : { platform: await call<Platform>("/tenants") };
+    const next = await client(session)<Inventory>("/inventory");
     inFlight.current?.abort();
     setAuth(session);
     setView(next);
@@ -169,16 +157,14 @@ function App() {
     inFlight.current = controller;
     const { signal } = controller;
     try {
-      const next = auth.tenant
-        ? { inventory: await request<Inventory>("/inventory", { signal }) }
-        : { platform: await request<Platform>("/tenants", { signal }) };
+      const next = await request<Inventory>("/inventory", { signal });
       if (!signal.aborted) {
         setView(next);
         setMessage("");
       }
     } catch (failure) {
       if (signal.aborted) return;
-      if (auth.delegation || (failure instanceof Failure && [401, 403, 404].includes(failure.status))) {
+      if (failure instanceof Failure && [401, 403, 404].includes(failure.status)) {
         setAuth(undefined);
         setView(undefined);
       }
@@ -187,7 +173,7 @@ function App() {
   }, [auth, request, t]);
   useEffect(() => {
     if (!auth) return;
-    const timer = setInterval(refresh, auth.delegation ? 2500 : 15000);
+    const timer = setInterval(refresh, 15000);
     window.addEventListener("focus", refresh);
     return () => {
       clearInterval(timer);
@@ -197,7 +183,7 @@ function App() {
   }, [auth, refresh]);
   function signOut() {
     inFlight.current?.abort();
-    if (auth?.tenant && !auth.delegation) {
+    if (auth) {
       void client({ token: auth.token })("/logout", { method: "POST" })
         .catch(failure => setMessage(errorText(t, failure)));
     }
@@ -209,10 +195,7 @@ function App() {
   return <Language.Provider value={t}>
     {!view && <SignIn enter={enter} language={language} message={message} />}
     {view && <Alert message={message} />}
-    {view && "platform" in view && <PlatformAdmin data={view.platform} request={request}
-      refresh={refresh} language={language} signOut={signOut}
-      delegate={(tenant, delegation) => enter({ token: auth!.token, tenant, delegation })} />}
-    {view && "inventory" in view && <Console data={view.inventory} request={request}
+    {view && <Console data={view} request={request}
       language={language} refresh={refresh} signOut={signOut} />}
   </Language.Provider>;
 }

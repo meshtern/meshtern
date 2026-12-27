@@ -137,7 +137,7 @@ pub struct TenantInput {
 
 #[derive(Deserialize)]
 pub struct Login {
-    pub tenant: String,
+    pub tenant: Option<String>,
     pub login: String,
     pub password: String,
     pub code: Option<String>,
@@ -147,7 +147,46 @@ pub struct Login {
 pub struct Session {
     pub token: String,
     pub actor: Actor,
+    pub organization: String,
     pub expires: i64,
+}
+
+pub struct Organization {
+    pub tenant: String,
+    pub name: String,
+    pub oidc: bool,
+}
+
+pub fn single_organization(db: &Connection) -> Result<Option<Organization>> {
+    let mut query = db.prepare_cached(
+        "SELECT id,name,EXISTS(SELECT 1 FROM provider WHERE tenant=t.id)
+         FROM tenant t WHERE status='active' LIMIT 2",
+    )?;
+    let mut rows = query.query_map([], |row| {
+        Ok(Organization {
+            tenant: row.get(0)?,
+            name: row.get(1)?,
+            oidc: row.get(2)?,
+        })
+    })?;
+    let first = rows.next().transpose()?;
+    if rows.next().transpose()?.is_some() {
+        return Err(conflict("MULTIPLE_ACTIVE_TENANTS"));
+    }
+    Ok(first)
+}
+
+pub fn default_tenant(db: &Connection) -> Result<String> {
+    single_organization(db)?
+        .map(|org| org.tenant)
+        .ok_or(conflict("NO_ACTIVE_TENANT"))
+}
+
+pub fn resolve_tenant(store: &Store, tenant: Option<String>) -> Result<String> {
+    match tenant {
+        Some(tenant) => Ok(tenant),
+        None => store.read(default_tenant),
+    }
 }
 
 pub fn label(value: &str) -> Result<()> {
@@ -278,28 +317,62 @@ pub fn create_tenant(store: &Store, input: TenantInput, idem: &str) -> Result<Ac
         if count >= 3 {
             return Err(conflict("TENANT_LIMIT"));
         }
-        let tenant = id();
-        db.execute(
-            "INSERT INTO tenant(id,name,creation,digest) VALUES(?,?,?,?)",
-            params![tenant, input.name, idem, signature],
-        )?;
-        let actor = create_account(
-            db,
-            &tenant,
-            &AccountInput {
-                login: input.login,
-                password: None,
-                role: Role::Admin,
-                groups: vec![],
-                scope: vec![],
-                totp: None,
-                issuer: None,
-                subject: None,
-            },
-            Some(&hash),
-        )?;
-        audit(db, &tenant, "platform", "tenant.created", &actor.id)?;
-        Ok(actor)
+        insert_tenant(db, input, idem, &signature, &hash, None)
+    })
+}
+
+fn insert_tenant(
+    db: &Connection,
+    input: TenantInput,
+    idem: &str,
+    signature: &str,
+    hash: &str,
+    totp: Option<String>,
+) -> Result<Actor> {
+    let tenant = id();
+    db.execute(
+        "INSERT INTO tenant(id,name,creation,digest) VALUES(?,?,?,?)",
+        params![tenant, input.name, idem, signature],
+    )?;
+    let actor = create_account(
+        db,
+        &tenant,
+        &AccountInput {
+            login: input.login,
+            password: None,
+            role: Role::Admin,
+            groups: vec![],
+            scope: vec![],
+            totp,
+            issuer: None,
+            subject: None,
+        },
+        Some(hash),
+    )?;
+    audit(db, &tenant, "platform", "tenant.created", &actor.id)?;
+    Ok(actor)
+}
+
+pub fn bootstrap(
+    db: &Connection,
+    input: TenantInput,
+    totp: Option<String>,
+) -> Result<Option<Actor>> {
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM tenant)", [], |row| {
+        row.get::<_, bool>(0)
+    })? {
+        return Ok(None);
+    }
+    label(&input.name)?;
+    let hash = password_hash(&input.password)?;
+    let signature = digest(serde_json::to_vec(&(&input.name, &input.login))?);
+    insert_tenant(db, input, &id(), &signature, &hash, totp).map(Some)
+}
+
+pub fn setup(store: &Store, input: TenantInput, totp: Option<String>) -> Result<Session> {
+    store.change(|db| {
+        let actor = bootstrap(db, input, totp)?.ok_or(conflict("ALREADY_INITIALIZED"))?;
+        new_session(db, actor, "setup", false)
     })
 }
 
@@ -384,7 +457,14 @@ pub fn issue_session(
     if let Some(key) = &key {
         verify_mfa(db, &actor, key, code.ok_or(invalid("MFA_REQUIRED"))?)?;
     }
+    new_session(db, actor, method, key.is_some())
+}
+
+fn new_session(db: &Connection, actor: Actor, method: &str, mfa: bool) -> Result<Session> {
     let session = Session {
+        organization: db.query_row("SELECT name FROM tenant WHERE id=?", [&actor.tenant], |r| {
+            r.get(0)
+        })?,
         token: secret(),
         actor,
         expires: now() + 8 * 3_600_000,
@@ -397,7 +477,7 @@ pub fn issue_session(
             session.actor.id,
             session.expires,
             method,
-            key.is_some()
+            mfa
         ],
     )?;
     audit(
@@ -417,10 +497,10 @@ pub(crate) fn login_account(db: &Connection, tenant: &str, owner: &str) -> Resul
     })
 }
 
-pub fn login(store: &Store, login: Login) -> Result<Session> {
+pub fn login(store: &Store, tenant: &str, login: Login) -> Result<Session> {
     let (owner,hash):(String,String)=store.read(|db|db.query_row(
         "SELECT id,password FROM account WHERE tenant=? AND login=? AND password IS NOT NULL AND active=1",
-        params![login.tenant,login.login],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|UNAUTHENTICATED))?;
+        params![tenant,login.login],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|UNAUTHENTICATED))?;
     let parsed = PasswordHash::new(&hash).map_err(|_| UNAUTHENTICATED)?;
     Argon2::default()
         .verify_password(login.password.as_bytes(), &parsed)
@@ -428,7 +508,7 @@ pub fn login(store: &Store, login: Login) -> Result<Session> {
     store.write(|db| {
         issue_session(
             db,
-            login_account(db, &login.tenant, &owner)?,
+            login_account(db, tenant, &owner)?,
             "local",
             login.code.as_deref(),
         )

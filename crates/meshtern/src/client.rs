@@ -74,7 +74,7 @@ impl Profile {
     pub async fn enroll(
         home: &Path,
         remote: Remote,
-        tenant: String,
+        tenant: Option<String>,
         name: String,
         endpoint: Option<SocketAddr>,
         credential: String,
@@ -85,9 +85,13 @@ impl Profile {
             "Already registered. Rotate or use a new device directory"
         );
         let pending = home.join("pending.json");
-        let (intent, keys) = match pending.is_file() {
+        let (mut intent, keys) = match pending.is_file() {
             true => {
-                let (intent, keys): (Intent, Keys) = serde_json::from_slice(&fs::read(&pending)?)?;
+                let (mut intent, keys): (Intent, Keys) =
+                    serde_json::from_slice(&fs::read(&pending)?)?;
+                if intent.tenant.is_none() {
+                    intent.tenant.clone_from(&tenant);
+                }
                 ensure!(
                     intent.tenant == tenant && intent.name == name && intent.endpoint == endpoint,
                     "Pending registration differs"
@@ -115,6 +119,9 @@ impl Profile {
         let proof = Proof::create(intent.clone(), credential, challenge, &keys, None)?;
         let registration: Registration = remote.post("enroll", proof).await?;
         if registration.device.is_some() {
+            intent
+                .tenant
+                .get_or_insert_with(|| registration.tenant.clone());
             Self {
                 remote,
                 intent,
@@ -250,7 +257,7 @@ pub async fn stream(
         };
         let scope = frame.scope.context("Missing scope")?;
         ensure!(
-            scope.tenant_id == profile.intent.tenant
+            Some(&scope.tenant_id) == profile.intent.tenant.as_ref()
                 && reg.device.as_ref() == Some(&scope.device_id)
                 && reg.binding == scope.binding_ver
                 && reg.epoch == scope.recovery_epoch

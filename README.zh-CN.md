@@ -83,17 +83,24 @@ flowchart LR
 
 Compose 默认仅监听回环地址。管理服务默认使用 HTTPS 3001，在 TLS 反向代理后设置 `MESHTERN_PLAIN_HTTP=true` 可切换为 HTTP 3000。控制流和端点发现共用 28444（TCP 和 UDP）。如需[接入远程设备](docs/deployment.md#remote-access)，请在初始化前设置 `MESHTERN_LISTEN` 并调整 `--hosts`。
 
-在仓库根目录执行以下命令。数据卷**只需初始化一次**，最后一条命令会显示平台令牌，请妥善保管。
+**1. 启动控制中心。** 在仓库根目录执行以下命令，数据卷只需初始化一次。
 
 ```sh
 docker compose -f deploy/compose.yaml pull center
 docker compose -f deploy/compose.yaml run --rm center init --hosts localhost,127.0.0.1
 docker compose -f deploy/compose.yaml up -d
+```
+
+**2. 获取证书和初始化口令。** 在客户端信任 `ca.pem`，妥善保管 `operator.token` 的内容。
+
+```sh
 docker compose -f deploy/compose.yaml cp center:/var/lib/meshtern/ca.pem ./ca.pem
 docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator.token
 ```
 
-在客户端信任 `ca.pem`，打开 [https://localhost:3001/](https://localhost:3001/)，选择**平台管理**并输入平台令牌。新建组织并保存组织 ID，退出后用该组织的管理员账号登录。
+**3. 创建组织。** 打开 [https://localhost:3001/](https://localhost:3001/)，粘贴初始化口令，填写组织名称、管理员账号和密码。点击**创建并登录**即可进入控制台。以后直接用账号密码或已配置的单点登录，无需输入组织 ID。
+
+无人值守部署可[通过环境变量设置首个管理员](docs/deployment.md#first-run-setup)。
 
 [接入首批设备](docs/deployment.md#first-network) · [本地构建容器镜像](docs/deployment.md#build-locally)
 
@@ -124,7 +131,7 @@ target/debug/meshtern init --hosts localhost,127.0.0.1
 target/debug/meshtern serve
 ```
 
-限制其他用户访问 `$MESHTERN_HOME`。信任其中的 `ca.pem`，打开 [https://localhost:3001/](https://localhost:3001/)，用 `operator.token` [登录控制台](docs/deployment.md#first-network)。再次启动时，使用同一数据目录直接运行 `serve`，跳过 `init`。
+限制其他用户访问 `$MESHTERN_HOME`。信任其中的 `ca.pem`，打开 [https://localhost:3001/](https://localhost:3001/)，用 `operator.token` [完成首次设置](docs/deployment.md#first-run-setup)。再次启动时，使用同一数据目录直接运行 `serve`，跳过 `init`。
 
 ## 文档
 

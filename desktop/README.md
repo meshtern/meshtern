@@ -38,7 +38,7 @@ The script refuses an existing deployment and supports `-WhatIf`. It creates an 
 
 If Windows stores ProgramData outside `C:\ProgramData`, extract the desktop package before installation. By default the installer uses the bundle's `desktop` directory. Pass `-Desktop D:\Apps\MeshTern` to select a different extracted desktop directory. The installer updates the packaged NSH file permission to read only the local `MeshTern\ipc` directory.
 
-Extract the entire ZIP. Run `MeshTern.exe` under the employee account, sign in using the organization ID, then choose a network. An approval request can be checked again from the same window. For OIDC, paste the short-lived code from the browser into the app.
+Extract the entire ZIP. Run `MeshTern.exe` under the employee account, sign in with your account and password or single sign-on, then choose a network. An approval request can be checked again from the same window. For OIDC, paste the short-lived code from the browser into the app.
 
 To inspect the same instance from the command line, run the following as the employee.
 

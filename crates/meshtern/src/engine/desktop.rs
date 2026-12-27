@@ -32,13 +32,13 @@ enum Request {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Account {
     SignIn {
-        tenant: String,
+        tenant: Option<String>,
         login: String,
         password: String,
         code: Option<String>,
     },
     StartSso {
-        tenant: String,
+        tenant: Option<String>,
     },
     FinishSso {
         code: String,
@@ -192,7 +192,7 @@ impl Desktop {
             let remote = &self.config.remote;
             let pending = home.join("registration.token");
             let key = match pending.is_file() {
-                true => fs::read_to_string(&pending)?,
+                true => fs::read_to_string(&pending)?.trim().to_owned(),
                 false => {
                     #[derive(Deserialize)]
                     struct Issued {
@@ -215,14 +215,14 @@ impl Desktop {
                         .json()
                         .await?;
                     directory(&home)?;
-                    write_file(&pending, &issued.key)?;
+                    write_file(&pending, format!("{}\n", issued.key))?;
                     issued.key
                 }
             };
             let registration = Profile::enroll(
                 &home,
                 remote.clone(),
-                actor.tenant.clone(),
+                Some(actor.tenant.clone()),
                 self.config.name.clone(),
                 self.config.advertise,
                 key,
@@ -350,6 +350,7 @@ impl Desktop {
                 #[derive(Deserialize)]
                 struct Redirect {
                     url: String,
+                    tenant: String,
                 }
                 let redirect: Redirect = remote
                     .post("oidc/start", json!({"tenant":tenant}))
@@ -362,7 +363,7 @@ impl Desktop {
                     .find(|(k, _)| k == "state")
                     .map(|(_, v)| v.into_owned())
                     .ok_or(StatusCode::BAD_GATEWAY)?;
-                self.sso = Some((tenant, state));
+                self.sso = Some((redirect.tenant, state));
                 return Ok(Some(json!({"state":"sso","url":redirect.url.as_str()})));
             }
             Account::FinishSso { code, mfa } => {

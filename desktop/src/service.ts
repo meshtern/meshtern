@@ -67,8 +67,8 @@ export type Diagnostic = {
 
 export type Command =
   | { action: "status" | "connect" | "disconnect" | "sign_out" }
-  | { action: "sign_in"; tenant: string; login: string; password: string; code?: string }
-  | { action: "start_sso"; tenant: string }
+  | { action: "sign_in"; tenant?: string; login: string; password: string; code?: string }
+  | { action: "start_sso"; tenant?: string }
   | { action: "finish_sso"; code: string; mfa?: string }
   | { action: "join"; network: string }
   | { action: "auto_connect"; enabled: boolean }

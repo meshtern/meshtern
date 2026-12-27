@@ -3,7 +3,10 @@ use crate::{
     changes::{self, Batch, Mutation},
     control::Center,
     enroll::{self, KeyInput},
-    error::{DENIED, Fault, MISSING, RATE_LIMITED, Result, UNAUTHENTICATED, UNAVAILABLE, invalid},
+    error::{
+        DENIED, Fault, INVALID_PLATFORM_TOKEN, INVALID_SETUP_TOKEN, MISSING, RATE_LIMITED, Result,
+        UNAUTHENTICATED, UNAVAILABLE, invalid,
+    },
     identity::Proof,
     network::{self, NetworkInput, PoolInput},
     oidc::{self, Provider},
@@ -108,19 +111,31 @@ fn console(directory: Option<&std::path::Path>) -> anyhow::Result<Router> {
     Ok(routes)
 }
 
-fn bearer(h: &HeaderMap) -> Result<&str> {
+pub(crate) fn bearer(h: &HeaderMap) -> Result<&str> {
     h.get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
+        .and_then(|s| s.trim_start().strip_prefix("Bearer "))
+        .map(str::trim)
         .ok_or(UNAUTHENTICATED)
 }
 
 fn platform(c: &Center, h: &HeaderMap) -> Result<String> {
-    let hash = digest(bearer(h)?);
-    if !bool::from(c.ca.operator_hash.as_bytes().ct_eq(hash.as_bytes())) {
+    let token = bearer(h).map_err(|_| INVALID_PLATFORM_TOKEN)?;
+    let hash = digest(token);
+    if bool::from(c.ca.operator_hash.as_bytes().ct_eq(hash.as_bytes())) {
+        return Ok(hash);
+    }
+    let signed_in = c.store.read(|db| {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session WHERE digest=? AND expires>?)",
+            params![hash, now()],
+            |row| row.get::<_, bool>(0),
+        )?)
+    })?;
+    if signed_in {
         return Err(DENIED);
     }
-    Ok(hash)
+    Err(INVALID_PLATFORM_TOKEN)
 }
 
 fn idem(h: &HeaderMap) -> Result<&str> {
@@ -236,10 +251,47 @@ async fn limit_public(
     Ok(next.run(request).await)
 }
 
-async fn login(State(c): State<Center>, Json(input): Json<auth::Login>) -> Reply {
+async fn bootstrap_status(State(c): State<Center>) -> Reply {
+    let org = c.store.read(auth::single_organization)?;
+    Ok(Json(json!({
+        "initialized": org.is_some(),
+        "organization": org.as_ref().map(|org| &org.name),
+        "tenant": org.as_ref().map(|org| &org.tenant),
+        "oidc": org.is_some_and(|org| org.oidc),
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Setup {
+    setup_token: String,
+    organization: String,
+    login: String,
+    password: String,
+    totp: Option<String>,
+}
+
+async fn bootstrap_init(State(c): State<Center>, Json(input): Json<Setup>) -> Created {
+    let hash = digest(input.setup_token.trim());
+    if !bool::from(c.ca.operator_hash.as_bytes().ct_eq(hash.as_bytes())) {
+        return Err(INVALID_SETUP_TOKEN);
+    }
+    let tenant = auth::TenantInput {
+        name: input.organization,
+        login: input.login,
+        password: input.password,
+    };
+    let session = tokio::task::spawn_blocking(move || auth::setup(&c.store, tenant, input.totp))
+        .await
+        .map_err(|_| UNAVAILABLE)??;
+    Ok((StatusCode::CREATED, Json(json!(session))))
+}
+
+async fn login(State(c): State<Center>, Json(mut input): Json<auth::Login>) -> Reply {
+    let tenant = auth::resolve_tenant(&c.store, input.tenant.take())?;
     c.limits
         .login
-        .take(digest(serde_json::to_vec(&(&input.tenant, &input.login))?))?;
+        .take(digest(serde_json::to_vec(&(&tenant, &input.login))?))?;
     let permit = c
         .limits
         .passwords
@@ -248,7 +300,7 @@ async fn login(State(c): State<Center>, Json(input): Json<auth::Login>) -> Reply
         .map_err(|_| RATE_LIMITED)?;
     let s = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        auth::login(&c.store, input)
+        auth::login(&c.store, &tenant, input)
     })
     .await
     .map_err(|_| UNAVAILABLE)??;
@@ -264,11 +316,14 @@ async fn logout(State(c): State<Center>, h: HeaderMap) -> Result<StatusCode> {
 
 #[derive(Deserialize)]
 struct TenantId {
-    tenant: String,
+    tenant: Option<String>,
 }
 
 async fn begin_oidc(State(c): State<Center>, Json(input): Json<TenantId>) -> Reply {
-    Ok(Json(json!({"url":oidc::start(&c.store,&input.tenant)?})))
+    let tenant = auth::resolve_tenant(&c.store, input.tenant)?;
+    Ok(Json(
+        json!({"url":oidc::start(&c.store,&tenant)?, "tenant": tenant}),
+    ))
 }
 
 async fn finish_oidc(State(c): State<Center>, Json(input): Json<oidc::Authorization>) -> Reply {
@@ -1008,6 +1063,8 @@ pub fn router(c: Center) -> Router {
         .route("/delegations", post(delegate))
         .route("/delegations/{k}", delete(undelegate));
     let public = Router::new()
+        .route("/bootstrap/status", get(bootstrap_status))
+        .route("/bootstrap/init", post(bootstrap_init))
         .route("/login", post(login))
         .route("/oidc/start", post(begin_oidc))
         .route("/oidc/complete", post(finish_oidc))

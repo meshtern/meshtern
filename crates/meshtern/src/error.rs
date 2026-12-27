@@ -10,8 +10,10 @@ use uuid::Uuid;
 pub struct Fault(pub StatusCode, pub &'static str);
 
 pub type Result<T> = std::result::Result<T, Fault>;
-pub const DENIED: Fault = Fault(StatusCode::FORBIDDEN, "OPERATION_LOCKED");
+pub const DENIED: Fault = Fault(StatusCode::FORBIDDEN, "DENIED");
 pub const MISSING: Fault = Fault(StatusCode::NOT_FOUND, "RESOURCE_NOT_FOUND");
+pub const INVALID_PLATFORM_TOKEN: Fault = Fault(StatusCode::UNAUTHORIZED, "INVALID_PLATFORM_TOKEN");
+pub const INVALID_SETUP_TOKEN: Fault = Fault(StatusCode::UNAUTHORIZED, "INVALID_SETUP_TOKEN");
 pub const UNAUTHENTICATED: Fault = Fault(StatusCode::UNAUTHORIZED, "SESSION_EXPIRED");
 pub const UNAVAILABLE: Fault = Fault(StatusCode::SERVICE_UNAVAILABLE, "AUTHORITY_UNAVAILABLE");
 pub const RATE_LIMITED: Fault = Fault(StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED");

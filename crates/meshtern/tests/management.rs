@@ -27,6 +27,40 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, sync::Arc};
 
 #[tokio::test]
+async fn enrollment_without_a_tenant_binds_the_device_to_the_only_active_organization() -> Result<()>
+{
+    let lab = Lab::new("100.64.0.0/24")?;
+    let remote = lab.start().await?;
+    let home = tempfile::tempdir()?;
+    let key = lab.key(1, "setup")?;
+    let enroll = |dir| {
+        meshtern::client::Profile::enroll(
+            dir,
+            remote.clone(),
+            None,
+            "laptop".into(),
+            None,
+            key.clone(),
+        )
+    };
+    let registration = enroll(home.path()).await?;
+    assert_eq!(registration.status, "active");
+    let profile = meshtern::client::Profile::load(home.path())?;
+    assert_eq!(profile.intent.tenant.as_ref(), Some(&lab.admin.tenant));
+    profile.rotate(home.path()).await?;
+    Lab::organization(
+        lab.store.clone(),
+        lab._dir.clone(),
+        "Other",
+        "100.65.0.0/24",
+    )?;
+    let other = tempfile::tempdir()?;
+    let error = enroll(other.path()).await.err().unwrap();
+    assert!(error.to_string().contains("MULTIPLE_ACTIVE_TENANTS"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn management_login_works_over_https_and_plain_http_behind_a_proxy() -> Result<()> {
     let lab = Lab::new("100.64.0.0/24")?;
     let password = id();
@@ -140,7 +174,9 @@ async fn only_the_operator_can_delete_a_tenant_and_reuse_its_name() -> Result<()
         .store
         .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?
         .token;
-    let operator = fs::read_to_string(lab._dir.path().join("operator.token"))?;
+    let operator = fs::read_to_string(lab._dir.path().join("operator.token"))?
+        .trim()
+        .to_owned();
     let device = lab.profile(&remote, &lab.key(1, "setup")?, "gateway")?;
     let remove = |actor: &str, name: &str| {
         client
@@ -227,7 +263,9 @@ async fn delegated_access_is_bounded_and_rechecked_on_every_request() -> Result<
         .store
         .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?
         .token;
-    let operator = fs::read_to_string(lab._dir.path().join("operator.token"))?;
+    let operator = fs::read_to_string(lab._dir.path().join("operator.token"))?
+        .trim()
+        .to_owned();
     let device = lab.profile(&remote, &lab.key(1, "setup")?, "nas")?;
     assert!(device.registration.device.is_some());
     let second = client
@@ -269,6 +307,21 @@ async fn delegated_access_is_bounded_and_rechecked_on_every_request() -> Result<
         .error_for_status()?
         .json::<Value>()
         .await?;
+    for (path, body) in [
+        ("login", json!({"login":"owner", "password":id()})),
+        ("oidc/start", json!({})),
+    ] {
+        let response = client
+            .post(format!("{api}/{path}"))
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(response.status(), 409);
+        assert_eq!(
+            response.json::<Value>().await?["code"],
+            "MULTIPLE_ACTIVE_TENANTS"
+        );
+    }
     let url = format!(
         "{api}/tenants/{}/inventory",
         other["tenant"].as_str().unwrap()
@@ -328,7 +381,9 @@ async fn delegated_enrollment_needs_the_entire_membership_scope() -> Result<()> 
         .store
         .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?
         .token;
-    let operator = fs::read_to_string(lab._dir.path().join("operator.token"))?;
+    let operator = fs::read_to_string(lab._dir.path().join("operator.token"))?
+        .trim()
+        .to_owned();
     for group in ["team", "other"] {
         http.put(format!("{base}/groups/{group}"))
             .bearer_auth(&admin)
@@ -629,6 +684,14 @@ async fn oidc_binds_pkce_nonce_issuer_subject_and_trusted_groups() -> Result<()>
         "redirect_uri":format!("{}/",remote.https),"token_endpoint":format!("{issuer}/token"),
         "client_id":"lab","jwks_uri":format!("{issuer}/keys"),"ca":remote.ca,"group_mapping":{"enterprise":"managed"}
     })).send().await?.error_for_status()?;
+    let status = http
+        .get(format!("{}/api/v1/bootstrap/status", remote.https))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(status["oidc"], true);
     let user = http
         .post(format!("{api}/accounts"))
         .bearer_auth(&admin)
@@ -711,9 +774,12 @@ async fn oidc_binds_pkce_nonce_issuer_subject_and_trusted_groups() -> Result<()>
         "restored",
         "expired",
     ] {
-        let start: Value = remote
-            .post("oidc/start", json!({"tenant":lab.admin.tenant}))
-            .await?;
+        let input = match mode {
+            "valid" => json!({}),
+            _ => json!({"tenant":lab.admin.tenant}),
+        };
+        let start: Value = remote.post("oidc/start", input).await?;
+        assert_eq!(start["tenant"], lab.admin.tenant);
         let url = Url::parse(start["url"].as_str().unwrap())?;
         let mut q = url.query_pairs().into_owned().collect::<BTreeMap<_, _>>();
         assert_eq!(q["code_challenge_method"], "S256");

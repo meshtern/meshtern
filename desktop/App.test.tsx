@@ -51,7 +51,7 @@ test("employee login, connection, filtering and account isolation", async () => 
   });
   await app.waitFor("登录组织");
   await app.keyboard.press("Tab");
-  await app.type("id:组织 ID", "a");
+  expect(app.texts().includes("组织 ID")).toBe(false);
   await app.type("id:账号", "lin");
   await app.type("id:密码", "example");
   await app.press("label:登录");
@@ -156,7 +156,7 @@ test("cancelling single sign-on returns to the password form", async () => {
     } },
   });
   await app.waitFor("Sign in to your organization");
-  await app.type("id:Organization ID", "engineering");
+  expect(app.texts().includes("Organization ID")).toBe(false);
   await app.press("Use single sign-on");
   await app.waitFor("Complete sign-in");
   await app.press("Cancel");
