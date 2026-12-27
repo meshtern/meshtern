@@ -1,4 +1,4 @@
-use super::transport::{Business, Hop, Kind};
+use super::transport::{Business, Hop, Kind, ReplayWindow};
 use crate::{
     identity::noise,
     policy::{Peer, Transit},
@@ -14,7 +14,7 @@ pub struct EndToEnd {
     pending: Option<HandshakeState>,
     cipher: Option<StatelessTransportState>,
     sent: u64,
-    received: u64,
+    received: ReplayWindow,
     last_rx: i64,
     pub(super) last_tx: i64,
 }
@@ -85,7 +85,7 @@ impl EndToEnd {
 
     fn install(&mut self, ik: HandshakeState, tick: i64) -> Result<()> {
         self.cipher = Some(ik.into_stateless_transport_mode()?);
-        self.received = 0;
+        self.received = ReplayWindow::default();
         self.sent = 0;
         self.last_rx = tick;
         self.last_tx = tick;
@@ -115,13 +115,12 @@ impl EndToEnd {
     }
 
     pub fn open(&mut self, hop: &Hop, tick: i64) -> Result<Business> {
-        ensure!(hop.nonce > self.received, "Stale relay datagram");
         let cipher = self.cipher.as_ref().context("No end-to-end state")?;
         let mut buf = vec![0; hop.payload.len()];
         let n = cipher.read_message(hop.nonce, &hop.payload, &mut buf)?;
         let body = Business::decode(&buf[..n])?;
         ensure!(body.reply == hop.reverse, "Direction mismatch");
-        self.received = hop.nonce;
+        ensure!(self.received.accept(hop.nonce), "Stale relay datagram");
         self.last_rx = tick;
         Ok(body)
     }

@@ -2,7 +2,15 @@
 
 **本方案仅适用于开源社区版。** P0 先验证 EasyTier 改造路线，社区版发布时公开对应的引擎源码和改动。商业版（企业版）另行自研网络引擎，不复用这里的 EasyTier 实现或补丁。两版的源码范围见[版本与授权](editions.md)。
 
-目标是在保留可用传输能力的同时，把身份、拓扑、授权和连接生命周期交给 MeshTern。先做可重复的 P0 实验，验证这条路线，随后再扩展子网和出口。
+## P4 实际集成范围
+
+两个开发仓库目前均为私有。社区版使用 [MeshTern-EasyTier 固定提交](https://github.com/r1172464137/MeshTern-EasyTier/tree/4a2eb158abc4cd9096dc6f7efc23c7dd3ac8a2c4)。引擎仓库保留上游基线及其历史，随后分别提交 UDP 会话来源过滤、仅生成 Rust 库和接收队列扩容至 1,024 项。主仓的 [Cargo 依赖](../crates/meshtern/Cargo.toml)与[锁文件](../Cargo.lock)固定到同一版本。构建时直接从 Git 取源，无需改写上游文件。
+
+- [UDP](../crates/meshtern/src/engine/transport.rs) 使用 EasyTier 的会话层、隧道升级与分包接口。候选地址由 MeshTern 的受管视图提供。
+- [TCP 和 WSS](../crates/meshtern/src/engine/streams.rs) 共用一个 TCP 监听端口。TCP 使用 EasyTier 的分帧读写器，WSS 使用 Rustls 和 Tokio Tungstenite。两者接入与 UDP 相同的隧道接口。
+- 身份绑定、逐跳认证、端到端中继、授权执行、选路、DNS 和出口保护由 MeshTern 实现。进程不启动上游完整节点、管理面、路由广播或公共中继。QUIC 属于[后续计划](roadmap.md)。
+
+## 上游基线与改造设计
 
 上游基线为 [EasyTier f7186de73ef4](https://github.com/EasyTier/EasyTier/tree/f7186de73ef4fbd63f1c0b778fbd56919977058a)。本页所有行号固定到这个提交。以下“现状”是源码观察，“改造”是计划。[P0 原型](p0-validation.md)在构建缓存中应用补丁，已验证 UDP 会话层和隧道的最小嵌入路径。
 
@@ -11,7 +19,7 @@
 | 领域 | 处理方式 | 验证重点 |
 |---|---|---|
 | Rust 实例与事件 | 嵌入库，封装生命周期 | 服务启动和退出可观测 |
-| TUN、TCP、UDP、QUIC | 按目标平台保留 | 可独立启停，系统设置可恢复 |
+| TUN、TCP、UDP、WSS | 按目标平台集成 | 可独立启停，系统设置可恢复 |
 | NAT 探测、STUN、打洞 | 保留算法，改造候选及协商 | 关闭对等路由同步仍能直连 |
 | 加密通道 | 保留成熟的会话实现 | 对端身份受中心绑定约束 |
 | 网络共享密钥 | 移除其在受管模式下的授权作用 | 无共享秘密即可注册、认证和吊销 |

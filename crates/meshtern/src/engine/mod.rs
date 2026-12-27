@@ -10,6 +10,7 @@ mod node;
 mod packet;
 mod relay;
 mod routes;
+mod streams;
 mod transport;
 #[cfg(windows)]
 mod windows;
@@ -33,7 +34,12 @@ use easytier_core::socket::udp::UdpSessionLayer;
 use node::Node;
 use packet::Packet;
 use parking_lot::Mutex;
-use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     net::{UdpSocket, lookup_host},
     sync::mpsc,
@@ -48,34 +54,163 @@ struct Shared {
     node: Arc<Mutex<Node>>,
 }
 
+struct ControlHost {
+    url: reqwest::Url,
+    file: std::path::PathBuf,
+    authority: String,
+    verified: Option<SocketAddr>,
+}
+
+impl ControlHost {
+    async fn resolve(&self, ipv4: bool, protected: bool) -> Option<SocketAddr> {
+        // Persistent exit guards can block DNS even on startup. TLS still verifies the original name.
+        if protected && self.verified.is_some() {
+            return self.verified;
+        }
+        let host = self.url.host_str()?.trim_matches(['[', ']']);
+        let port = self.url.port_or_known_default()?;
+        let lookup = tokio::time::timeout(Duration::from_secs(2), lookup_host((host, port))).await;
+        let mut addresses = lookup
+            .ok()
+            .and_then(Result::ok)
+            .into_iter()
+            .flatten()
+            .peekable();
+        let first = addresses.peek().copied();
+        addresses
+            .find(|a| a.is_ipv4() == ipv4)
+            .or(first)
+            .or(self.verified)
+    }
+}
+
 async fn control(
     shared: Shared,
     profile: Profile,
-    uplink: routes::Uplink,
+    socket: Arc<Socket>,
     advertise: Option<SocketAddr>,
+    mut host: ControlHost,
+    mut first_peer: Option<SocketAddr>,
 ) {
-    let mut announced = advertise.is_none();
+    let mut announced = None;
+    let mut refresh = false;
     loop {
         let attempt = async {
+            let address = socket.udp.local_addr()?;
+            let protected = !shared.node.lock().tun.applied.protected.is_empty();
+            let grpc = match first_peer.take() {
+                Some(addr) => Some(addr),
+                None => {
+                    host.resolve(
+                        address.is_ipv4() || socket.dual_stack,
+                        protected && !refresh,
+                    )
+                    .await
+                }
+            }
+            .context("Cannot resolve the control host")?;
+            refresh = true;
+            let uplink = routes::Uplink::new(grpc, &shared.node.lock().tun)?;
+
+            let pin_v6 = address.is_ipv6() && (!socket.dual_stack || grpc.is_ipv6());
+            uplink.pin(&socket.udp, pin_v6)?;
+            {
+                let mut node = shared.node.lock();
+                if node.local.streams.update_uplink(uplink, pin_v6)? {
+                    node.links.clear();
+                }
+            }
+            let endpoint = match (advertise, profile.intent.endpoint) {
+                (Some(a), _) => Some(a),
+                (None, Some(_)) => None,
+                (None, None) if !address.ip().is_unspecified() => Some(address),
+                (None, None) => {
+                    let bind = match grpc {
+                        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                        SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                    };
+                    let probe = UdpSocket::bind(SocketAddr::new(bind, 0)).await?;
+                    uplink.pin(&probe, grpc.is_ipv6())?;
+                    probe.connect(grpc).await?;
+                    Some(SocketAddr::new(probe.local_addr()?.ip(), address.port()))
+                }
+            };
+
             let mut rpc = routes::channel(&profile, uplink).await?;
-            if !announced && let Some(addr) = advertise {
+            refresh = false;
+            if host.url.domain().is_some() && host.verified != Some(grpc) {
+                let data = serde_json::to_vec(&(&host.authority, grpc))?;
+                crate::store::write_file(&host.file, data)?;
+                host.verified = Some(grpc);
+            }
+            if let Some(addr) = endpoint
+                && announced != Some(addr)
+            {
                 rpc.announce(wire::Endpoint {
                     socket: addr.to_string(),
                 })
                 .await?;
-                announced = true;
+                announced = Some(addr);
             }
-            client::stream(rpc, &profile, &shared.state, None, |nets, _| {
-                let mut node = shared.node.lock();
-                node.reconcile(nets, Time::sample())?;
-                node.last_error = None;
-                Ok(())
-            })
-            .await
+            let discovery = (advertise.is_none() && profile.intent.endpoint.is_none())
+                .then_some((&socket.udp, socket.destination(grpc)));
+            let stream = client::stream(
+                rpc,
+                &profile,
+                &shared.state,
+                discovery,
+                |nets, certificate| {
+                    let mut node = shared.node.lock();
+                    if let Some(pem) = certificate {
+                        node.local.streams.configure(pem, &profile.keys.control)?;
+                    }
+                    node.reconcile(nets, Time::sample())?;
+                    node.last_error = None;
+                    Ok(())
+                },
+            );
+            #[cfg(windows)]
+            {
+                tokio::select! {
+                    result = stream => result,
+                    result = async {
+                        loop {
+                            sleep(Duration::from_secs(2)).await;
+                            let current = routes::Uplink::new(grpc, &shared.node.lock().tun)?;
+                            if current != uplink {
+                                anyhow::bail!("Physical uplink changed");
+                            }
+                        }
+                    } => result
+                }
+            }
+            #[cfg(not(windows))]
+            stream.await
         }
         .await;
-        shared.state.write().disconnect(Time::sample());
-        shared.node.lock().last_error = Some("control_unavailable".into());
+        let revoked = attempt.as_ref().is_err_and(|err| {
+            err.downcast_ref::<tonic::Status>().is_some_and(|status| {
+                status.code() == tonic::Code::PermissionDenied
+                    && status.message() == "DEVICE_REVOKED"
+            })
+        });
+        {
+            let mut nets = shared.state.write();
+            nets.disconnect(Time::sample());
+            let mut node = shared.node.lock();
+            if revoked {
+                for live in nets.by_id.values_mut().filter_map(|n| n.current.as_mut()) {
+                    live.suspended = true;
+                }
+                node.last_error = Some("device_revoked".into());
+            }
+            if !revoked {
+                node.last_error = Some("control_unavailable".into());
+            }
+        }
+        if revoked {
+            std::future::pending::<()>().await;
+        }
         if let Err(err) = attempt
             && std::env::var_os("MESHTERN_TRACE").is_some()
         {
@@ -93,7 +228,7 @@ struct Instance {
 async fn start(
     home: &Path,
     name: &str,
-    listen: SocketAddr,
+    mut listen: SocketAddr,
     advertise: Option<SocketAddr>,
     connected: bool,
 ) -> Result<Instance> {
@@ -104,43 +239,48 @@ async fn start(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ExitPref::default(),
         Err(e) => return Err(e.into()),
     };
-    let url = reqwest::Url::parse(&profile.remote.grpc)?;
-    let host = url
-        .host_str()
-        .context("Missing control host")?
-        .trim_matches(['[', ']']);
-    let addresses = lookup_host((
-        host,
-        url.port_or_known_default()
-            .context("Missing control port")?,
-    ))
-    .await?
-    .collect::<Vec<_>>();
-    let grpc = addresses
-        .iter()
-        .find(|a| a.is_ipv4() == listen.is_ipv4())
-        .or(addresses.first())
-        .copied()
-        .context("Cannot resolve the control host")?;
-    let uplink = routes::Uplink::new(grpc)?;
-    let udp = UdpSocket::bind(listen).await?;
+    let tun = routes::Interface::new(name)?;
+    let file = home.join("control-address.json");
+    let authority = crate::store::digest(format!("{}\n{}", profile.remote.grpc, profile.remote.ca));
+    let verified = std::fs::read(&file)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<(String, SocketAddr)>(&data).ok())
+        .filter(|(key, _)| key == &authority)
+        .map(|(_, addr)| addr);
+    let host = ControlHost {
+        url: reqwest::Url::parse(&profile.remote.grpc)?,
+        file,
+        authority,
+        verified,
+    };
+    let auto = listen.ip() == Ipv4Addr::UNSPECIFIED
+        && advertise.is_none()
+        && profile.intent.endpoint.is_none();
+    let first_peer = match auto {
+        true => host.resolve(true, !tun.applied.protected.is_empty()).await,
+        false => None,
+    };
+    // DNS may recover after the listeners have started. Keep both families available until then.
+    let dual_stack = auto && first_peer.is_none();
+    if dual_stack || first_peer.is_some_and(|addr| addr.is_ipv6()) {
+        listen.set_ip(Ipv6Addr::UNSPECIFIED.into());
+    }
+    let udp = match dual_stack {
+        true => {
+            let udp = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)?;
+            udp.set_only_v6(false)?;
+            udp.set_nonblocking(true)?;
+            udp.bind(&listen.into())?;
+            UdpSocket::from_std(udp.into())?
+        }
+        false => UdpSocket::bind(listen).await?,
+    };
     // A shared relay receives bursts from many peers through this one socket.
     socket2::SockRef::from(&udp).set_recv_buffer_size(2 * 1024 * 1024)?;
-    uplink.pin(&udp, listen.is_ipv6())?;
     let address = udp.local_addr()?;
-    let endpoint = match (advertise, profile.intent.endpoint) {
-        (Some(a), _) => Some(a),
-        (None, Some(_)) => None,
-        (None, None) if !address.ip().is_unspecified() => Some(address),
-        (None, None) => {
-            let probe = UdpSocket::bind(SocketAddr::new(address.ip(), 0)).await?;
-            uplink.pin(&probe, address.is_ipv6())?;
-            probe.connect(grpc).await?;
-            Some(SocketAddr::new(probe.local_addr()?.ip(), address.port()))
-        }
-    };
     let socket = Arc::new(Socket {
         udp,
+        dual_stack,
         candidates: Default::default(),
     });
     let state = State::default();
@@ -153,29 +293,56 @@ async fn start(
             .context("Device missing")?,
         binding: profile.registration.binding,
         private: URL_SAFE_NO_PAD.decode(&profile.keys.data)?,
+        streams: streams::Streams::bind(
+            address,
+            dual_stack,
+            &profile.remote.ca,
+            &profile.keys.public,
+        )
+        .await?,
         layer: UdpSessionLayer::new(socket.clone()),
-        socket,
+        socket: socket.clone(),
         state: state.clone(),
         #[cfg(all(feature = "lab", debug_assertions))]
         observer: Default::default(),
     });
-    let tun = routes::Interface::new(name)?;
     let dev = tun.dev.clone();
     let (incoming, mut rx) = mpsc::channel(1024);
     let (resolver, upstream) = mpsc::channel(128);
+    let dns = match dns::Server::bind().await {
+        Ok(server) => Some(server),
+        Err(error)
+            if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                )
+            }) =>
+        {
+            eprintln!("Local split DNS unavailable: {error}");
+            None
+        }
+        Err(error) => return Err(error),
+    };
     let node = Arc::new(Mutex::new(Node {
+        session: 0,
         resolver,
+        dns_available: dns.is_some(),
         requests: Default::default(),
         local: local.clone(),
         tun,
         incoming,
         peers: Default::default(),
+        ambiguous: Default::default(),
+        reverse_after: Default::default(),
         links: Default::default(),
         relay: Default::default(),
         meters: Default::default(),
         permits: Default::default(),
         flows: Default::default(),
         forwarding: Default::default(),
+        #[cfg(target_os = "linux")]
+        destinations: Default::default(),
         conflicts: Default::default(),
         reports: Default::default(),
         checked: 0,
@@ -194,16 +361,19 @@ async fn start(
         node: node.clone(),
     };
     let mut workers = JoinSet::new();
+    workers.spawn(streams::serve(shared.clone(), local.clone()));
     #[cfg(target_os = "linux")]
     workers.spawn(gateway::monitor(shared.clone(), name.into()));
-    let dns = dns::Server::bind().await?;
-    workers.spawn(dns.serve(shared.clone(), upstream));
+    workers.spawn(dns::forwarder(shared.clone(), upstream));
+    if let Some(dns) = dns {
+        workers.spawn(dns.serve(shared.clone()));
+    }
     let controller = shared.clone();
     workers.spawn(async move {
-        control(controller, profile, uplink, endpoint).await;
+        control(controller, profile, socket, advertise, host, first_peer).await;
         Ok(())
     });
-    eprintln!("MeshTern agent {name} UDP {address}");
+    eprintln!("MeshTern agent {name} UDP/TCP/WSS {address}");
     workers.spawn(async move {
     let mut tick = interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -244,8 +414,19 @@ pub async fn run(
 ) -> Result<()> {
     let mut agent = start(home, name, listen, advertise, true).await?;
     let (server, router) = ipc::open(home, ipc::agent(agent.shared.clone())).await?;
+    #[cfg(target_os = "linux")]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let stopping = async {
+        #[cfg(target_os = "linux")]
+        tokio::select! {
+            result=tokio::signal::ctrl_c()=>result,
+            _=terminate.recv()=>Ok(()),
+        }
+        #[cfg(windows)]
+        tokio::signal::ctrl_c().await
+    };
     let result = tokio::select! {
-        r=tokio::signal::ctrl_c()=>r.map_err(Into::into),
+        r=stopping=>r.map_err(Into::into),
         r=axum::serve(server, router).into_future()=>r.map_err(Into::into),
         r=agent.workers.join_next()=>r.context("No agent workers")?.context("Agent worker stopped")?,
     };

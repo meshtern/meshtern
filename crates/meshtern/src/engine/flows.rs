@@ -3,11 +3,9 @@ use crate::{
     lease::{Live, Networks, Time},
     policy::{Grant, Protocol},
 };
-use std::{
-    collections::{HashMap, HashSet},
-    net::IpAddr,
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
+
+const UDP_IDLE_MS: i64 = 120_000;
 
 pub fn covers(g: &Grant, flow: Flow) -> bool {
     g.destination.contains(&flow.dst)
@@ -32,7 +30,7 @@ pub fn service_deadline<'a>(
     for g in grants.filter(|g| {
         g.resource == grant.resource && g.peer.device == grant.peer.device && covers(g, f)
     }) {
-        if g.limit.end.is_some_and(|end| end <= at.wall) {
+        if g.limit.end.is_some_and(|end| end <= live.server_time(at)) {
             continue;
         }
         deadline = deadline.min(live.deadline(&g.limit, at)?);
@@ -51,13 +49,21 @@ pub struct Path {
 }
 
 impl Path {
-    pub fn matches(&self, g: &Grant) -> bool {
-        g.generation == self.generation
-            && g.peer.device == self.peer
+    fn same_peer(&self, g: &Grant) -> bool {
+        g.peer.device == self.peer
             && g.peer.membership == self.membership
             && g.peer.binding == self.binding
-            && match &self.route {
-                Some(route) => g.path.as_ref().is_some_and(|p| p.route == *route),
+    }
+
+    pub fn matches(&self, g: &Grant) -> bool {
+        self.matches_grant(g, &self.generation, self.route.as_deref())
+    }
+
+    fn matches_grant(&self, g: &Grant, generation: &str, route: Option<&str>) -> bool {
+        g.generation == generation
+            && self.same_peer(g)
+            && match route {
+                Some(r) => g.path.as_ref().is_some_and(|p| p.route == r),
                 None => g.path.as_ref().is_none_or(|p| !p.required),
             }
     }
@@ -65,55 +71,119 @@ impl Path {
 
 pub struct Session {
     pub original: Flow,
+    pub socket_source: std::net::IpAddr,
     pub path: Path,
     pub id: u64,
     pub permit: Arc<()>,
     pub used: i64,
+    view_seq: u64,
+    alternatives: Vec<(String, Option<String>)>,
 }
 
 impl Session {
     pub fn new(original: Flow, path: Path, id: u64, tick: i64) -> Self {
         Self {
             original,
+            socket_source: original.src,
             path,
             id,
             permit: Arc::new(()),
             used: tick,
+            view_seq: 0,
+            alternatives: Vec::new(),
         }
     }
 
-    pub fn current(&self, networks: &Networks, incoming: bool, at: Time) -> bool {
+    // Only a generation already covering this TCP flow may carry it across a withdrawal.
+    // A grant created after revocation must require a fresh SYN.
+    pub fn remember<'a>(
+        &mut self,
+        live: &Live,
+        grants: impl Iterator<Item = &'a Grant>,
+        selected: &Grant,
+        at: Time,
+    ) {
+        self.view_seq = live.seq;
+        if self.original.protocol != Protocol::Tcp {
+            return;
+        }
+        self.alternatives.clear();
+        for g in grants {
+            if g.generation == selected.generation
+                || g.resource != selected.resource
+                || !self.path.same_peer(g)
+                || !covers(g, self.original)
+                || !live.valid(&g.limit, at)
+            {
+                continue;
+            }
+            let route = g
+                .path
+                .as_ref()
+                .filter(|p| p.required || self.path.route.is_some())
+                .map(|p| p.route.clone());
+            self.alternatives.push((g.generation.clone(), route));
+        }
+    }
+
+    fn grant<'a>(
+        &mut self,
+        live: &Live,
+        grants: impl Iterator<Item = &'a Grant> + Clone,
+        at: Time,
+    ) -> Option<(&'a Grant, i64)> {
+        if let Some(g) = grants.clone().find(|g| self.path.matches(g))
+            && let Some(end) = service_deadline(live, grants.clone(), g, self.original, at)
+        {
+            if self.view_seq != live.seq {
+                self.remember(live, grants, g, at);
+            }
+            return Some((g, end));
+        }
+        let (g, end, route) = self.alternatives.iter().find_map(|(generation, route)| {
+            let g = grants
+                .clone()
+                .find(|g| self.path.matches_grant(g, generation, route.as_deref()))?;
+            let end = service_deadline(live, grants.clone(), g, self.original, at)?;
+            Some((g, end, route))
+        })?;
+        self.path.generation.clone_from(&g.generation);
+        self.path.route.clone_from(route);
+        self.permit = Arc::new(());
+        self.remember(live, grants, g, at);
+        Some((g, end))
+    }
+
+    pub fn authorized<'a>(
+        &mut self,
+        networks: &'a Networks,
+        incoming: bool,
+        at: Time,
+    ) -> Option<(&'a Grant, i64)> {
         let idle = match self.original.protocol {
             Protocol::Tcp => 7_200_000,
-            Protocol::Udp => 120_000,
+            Protocol::Udp => UDP_IDLE_MS,
             _ => 15_000,
         };
         if at.tick - self.used >= idle {
-            return false;
+            return None;
         }
-        let Some(live) = networks
-            .by_id
-            .get(&self.path.network)
-            .and_then(|s| s.current.as_ref())
-        else {
-            return false;
-        };
+        let live = networks.by_id.get(&self.path.network)?.current.as_ref()?;
         if incoming {
-            let grants = live.view.incoming.iter().map(|r| &r.grant);
-            return grants
-                .clone()
-                .find(|g| self.path.matches(g))
-                .is_some_and(|g| service_deadline(live, grants, g, self.original, at).is_some());
+            return self.grant(live, live.view.incoming.iter().map(|r| &r.grant), at);
         }
-        let grants = live.view.outgoing.iter().map(|r| &r.grant);
-        grants
-            .clone()
-            .find(|g| self.path.matches(g))
-            .is_some_and(|g| service_deadline(live, grants, g, self.original, at).is_some())
+        self.grant(live, live.view.outgoing.iter().map(|r| &r.grant), at)
     }
 
     pub fn starts(packet: &Packet) -> bool {
         packet.flow.protocol == Protocol::Udp || packet.opening
+    }
+
+    pub fn restore_destination(&self, packet: &mut Packet) -> Option<()> {
+        if self.socket_source != packet.flow.dst {
+            packet.translate(packet.flow.src, self.socket_source)?;
+        }
+        Some(())
     }
 }
 
@@ -121,14 +191,91 @@ impl Session {
 pub struct Flows {
     pub outgoing: HashMap<Flow, Session>,
     pub replies: HashMap<Flow, Session>,
-    pub protected: HashSet<(IpAddr, IpAddr, Protocol, u16)>,
+    retired_udp: HashMap<Flow, i64>,
 }
 
 impl Flows {
+    pub fn protect_reply(&mut self, flow: Flow, tick: i64) {
+        if flow.protocol == Protocol::Udp {
+            self.retired_udp.insert(flow, tick + UDP_IDLE_MS);
+        }
+    }
+
+    pub fn protected(&self, flow: &Flow, tick: i64) -> bool {
+        self.retired_udp
+            .get(flow)
+            .is_some_and(|until| tick < *until)
+    }
+
     pub fn prune(&mut self, networks: &Networks, at: Time) -> usize {
         let count = self.outgoing.len() + self.replies.len();
-        self.outgoing.retain(|_, s| s.current(networks, false, at));
-        self.replies.retain(|_, s| s.current(networks, true, at));
+        self.outgoing
+            .retain(|_, s| s.authorized(networks, false, at).is_some());
+        self.retired_udp.retain(|_, until| at.tick < *until);
+        self.replies.retain(|flow, s| {
+            if s.authorized(networks, true, at).is_some() {
+                return true;
+            }
+            if flow.protocol == Protocol::Udp {
+                self.retired_udp.insert(*flow, at.tick + UDP_IDLE_MS);
+            }
+            false
+        });
         count - self.outgoing.len() - self.replies.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::routes::Desired;
+    use etherparse::PacketBuilder;
+
+    #[test]
+    fn windows_multihoming_uses_the_route_identity_and_restores_socket_replies() {
+        let socket = [100, 72, 0, 1];
+        let network = [100, 80, 0, 1];
+        let site = [10, 201, 0, 10];
+        let routes = Desired {
+            addresses: [socket.into(), network.into()].into(),
+            routes: [
+                ("0.0.0.0/1".parse().unwrap(), socket.into()),
+                ("10.201.0.0/24".parse().unwrap(), network.into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let make = |src, dst, sport, port| {
+            let mut bytes = Vec::new();
+            PacketBuilder::ipv4(src, dst, 64)
+                .udp(sport, port)
+                .write(&mut bytes, b"data")
+                .unwrap();
+            Packet::parse(bytes).unwrap()
+        };
+        let mut request = make(socket, site, 58000, 53);
+        let src = routes
+            .windows_source(request.flow.src, request.flow.dst)
+            .unwrap();
+        assert!(
+            routes
+                .windows_source([10, 0, 0, 2].into(), site.into())
+                .is_none()
+        );
+        request.translate(src, request.flow.dst).unwrap();
+        assert_eq!(request.bytes, make(network, site, 58000, 53).bytes);
+        let path = Path {
+            network: "second".into(),
+            generation: "rule".into(),
+            peer: "router".into(),
+            membership: "member".into(),
+            binding: 1,
+            route: None,
+        };
+        let mut session = Session::new(request.flow, path, 1, 0);
+        session.socket_source = socket.into();
+        let mut reply = make(site, network, 53, 58000);
+        session.restore_destination(&mut reply).unwrap();
+        assert_eq!(reply.bytes, make(site, socket, 53, 58000).bytes);
     }
 }

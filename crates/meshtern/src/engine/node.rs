@@ -4,13 +4,13 @@ use super::{
     packet::{Flow, Packet},
     relay::{EndToEnd, Meter},
     routes::{Desired, Interface},
-    transport::{Business, Hop, Incoming, Kind as Frame, Link, Local, Queued},
+    transport::{Business, Established, Hop, Incoming, Kind as Frame, Link, Local, Queued, Start},
 };
 use crate::{
     lease::{Live, Networks, Time},
-    policy::{Balance, Grant, Kind, Outbound, Peer},
+    policy::{Balance, Grant, Kind, Outbound, Peer, Transport},
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use easytier_core::socket::udp::{UdpSession, UdpSessionSocket};
 use prost::Message;
 use std::{
@@ -31,18 +31,24 @@ pub struct Counters {
 }
 
 pub struct Node {
+    pub session: u64,
     pub local: Arc<Local>,
     pub resolver: mpsc::Sender<super::dns::Forward>,
+    pub dns_available: bool,
     pub requests: HashMap<u64, super::dns::Pending>,
     pub tun: Interface,
     pub incoming: mpsc::Sender<Incoming>,
     pub peers: HashMap<String, Peer>,
+    pub ambiguous: HashSet<std::net::SocketAddr>,
+    pub reverse_after: HashMap<String, i64>,
     pub links: HashMap<String, Link>,
     pub relay: HashMap<String, EndToEnd>,
     pub meters: HashMap<String, Meter>,
     pub permits: HashMap<String, Arc<()>>,
     pub flows: Flows,
     pub forwarding: HashSet<String>,
+    #[cfg(target_os = "linux")]
+    pub(super) destinations: super::gateway::Destinations,
     pub conflicts: HashSet<String>,
     pub reports: HashMap<String, HashMap<String, (bool, i64)>>,
     pub checked: i64,
@@ -58,6 +64,10 @@ pub struct Node {
 }
 
 pub fn live_views(nets: &Networks) -> impl Iterator<Item = &Live> {
+    installed_views(nets).filter(|live| !live.resuming)
+}
+
+fn installed_views(nets: &Networks) -> impl Iterator<Item = &Live> {
     nets.by_id
         .values()
         .filter_map(|n| n.current.as_ref())
@@ -128,8 +138,9 @@ impl Node {
     }
 
     pub fn reconcile(&mut self, nets: &Networks, at: Time) -> Result<()> {
+        self.session = nets.session;
         let mut desired = Desired::default();
-        let mut subnets = live_views(nets)
+        let mut subnets = installed_views(nets)
             .flat_map(|l| &l.view.outgoing)
             .map(|o| &o.grant)
             .filter(|g| g.kind == Kind::Subnet)
@@ -153,7 +164,7 @@ impl Node {
             || nets
                 .by_id
                 .values()
-                .any(|n| n.current.as_ref().is_none_or(|v| v.suspended));
+                .any(|n| n.current.as_ref().is_none_or(|v| v.suspended || v.resuming));
         if waiting {
             desired.protected = self.tun.applied.protected.clone();
         }
@@ -163,11 +174,13 @@ impl Node {
         let mut selected_allowed = false;
         let mut selected_range = self.preferences.range;
         let mut allow_fallback = !waiting;
-        for live in live_views(nets) {
+        let mut personal_locked = false;
+        for live in installed_views(nets) {
             let v = &live.view;
             let r = &v.restrictions;
             desired.protected.extend(&v.enforced);
             allow_fallback &= r.allow_fallback && live.online(at);
+            personal_locked |= r.exit != crate::auth::ExitControl::Choose;
             forced |= r.conflict || r.force_exit.is_some();
             let ready = |o: &Outbound| {
                 self.connected
@@ -205,6 +218,18 @@ impl Node {
                 selected_ready |= ready(o);
             }
         }
+        if self.preferences.selected.is_some()
+            && !waiting
+            && (personal_locked || (!selected_allowed && allow_fallback))
+            && installed_views(nets).all(|live| live.online(at))
+        {
+            let cleared = ExitPref::default();
+            crate::store::write_file(&self.preference_file, serde_json::to_vec(&cleared)?)?;
+            self.preferences = cleared;
+            selected_range = None;
+            selected_ready = false;
+            selected_allowed = false;
+        }
         let fallback = !forced && selected_allowed && !selected_ready && allow_fallback;
         if let Some(net) = selected_range
             && !fallback
@@ -225,11 +250,23 @@ impl Node {
             _ if !desired.protected.is_empty() => "managed",
             _ => "local",
         };
+        if !self.meters.is_empty() {
+            let routes: HashSet<_> = nets
+                .by_id
+                .values()
+                .filter_map(|net| net.current.as_ref())
+                .flat_map(|live| &live.view.transit)
+                .map(|t| &t.route)
+                .collect();
+            self.meters.retain(|key, _| routes.contains(key));
+        }
         if !self.connected {
             self.links.clear();
             self.permits.clear();
             self.relay.clear();
             self.peers.clear();
+            self.ambiguous.clear();
+            self.reverse_after.clear();
             self.reports.clear();
             self.requests.clear();
             self.local.socket.candidates.write().clear();
@@ -238,21 +275,25 @@ impl Node {
         }
         let mut peers = HashMap::<String, Peer>::new();
         let mut permits = HashSet::new();
-        let mut add_peer = |p: &Peer| {
-            if p.endpoint.is_some() {
-                peers.insert(p.device.clone(), p.clone());
-            }
-        };
-        for live in live_views(nets) {
+        for live in installed_views(nets) {
             let view = &live.view;
             let local = &view.local;
+            for (p, limit) in view.neighbors() {
+                if p.endpoint.is_none() || !live.valid(limit, at) {
+                    continue;
+                }
+                let peer = peers.entry(p.device.clone()).or_insert_with(|| p.clone());
+                if let Some(endpoint) = live.observed_endpoints.get(&p.device) {
+                    peer.observed = Some(*endpoint);
+                }
+                peer.transports
+                    .retain(|t| local.transports.contains(t) && p.transports.contains(t));
+            }
             desired.addresses.extend([local.ip(false), local.ip(true)]);
             for r in &view.transit {
                 if !live.valid(&r.limit, at) {
                     continue;
                 }
-                add_peer(&r.previous);
-                add_peer(&r.next);
                 permits.insert(r.route.clone());
             }
             for g in view
@@ -267,11 +308,7 @@ impl Node {
                 if g.kind != Kind::Device {
                     permits.insert(g.generation.clone());
                 }
-                if g.path.as_ref().is_none_or(|path| !path.required) {
-                    add_peer(&g.peer);
-                }
                 if let Some(path) = &g.path {
-                    add_peer(&path.adjacent);
                     permits.insert(path.route.clone());
                 }
             }
@@ -296,7 +333,7 @@ impl Node {
                 {
                     continue;
                 }
-                if !live.valid(&g.limit, at) {
+                if self.conflicts.contains(&g.generation) || !live.valid(&g.limit, at) {
                     continue;
                 }
                 desired
@@ -304,21 +341,46 @@ impl Node {
                     .insert(g.destination, local.ip(g.destination.addr().is_ipv6()));
             }
         }
-        let allowed = peers
+        let mut endpoints = HashSet::new();
+        self.ambiguous.clear();
+        for addr in peers
             .values()
-            .filter_map(|peer| peer.endpoint)
-            .collect::<HashSet<_>>();
-        ensure!(allowed.len() == peers.len(), "Ambiguous UDP peer endpoint");
+            .filter(|p| p.transports.contains(&Transport::Udp))
+            .filter_map(Peer::udp_endpoint)
+        {
+            if !endpoints.insert(addr) {
+                self.ambiguous.insert(addr);
+            }
+        }
+        if !self.ambiguous.is_empty() {
+            // A duplicate UDP tuple cannot identify a peer. TCP and WSS authenticate each stream.
+            for peer in peers.values_mut() {
+                if peer
+                    .udp_endpoint()
+                    .is_some_and(|addr| self.ambiguous.contains(&addr))
+                {
+                    peer.transports.remove(&Transport::Udp);
+                }
+            }
+        }
         self.links.retain(|d, l| {
             !l.finished()
                 && peers.get(d).is_some_and(|p| {
                     p.binding == l.peer.binding
                         && p.data_key == l.peer.data_key
                         && p.endpoint == l.peer.endpoint
+                        && (p.udp_endpoint() == l.peer.udp_endpoint()
+                            || matches!(l.protocol.get(), Some(Transport::Tcp | Transport::Wss)))
+                        && p.transports == l.peer.transports
                 })
         });
         self.peers = peers;
-        *self.local.socket.candidates.write() = allowed;
+        *self.local.socket.candidates.write() = self
+            .peers
+            .values()
+            .filter(|p| p.transports.contains(&Transport::Udp))
+            .filter_map(Peer::udp_endpoint)
+            .collect();
         self.requests.retain(|_, pending| {
             !pending.answer.is_closed() && permits.contains(&pending.generation)
         });
@@ -335,15 +397,12 @@ impl Node {
         self.tun.apply(desired)
     }
 
-    fn link(&mut self, p: Peer, session: Option<UdpSession>) {
-        if self.links.get(&p.device).is_some_and(|l| !l.finished()) {
-            return;
-        }
+    fn link(&mut self, p: Peer, start: Start) {
         self.serial += 1;
         let link = Link::start(
             self.local.clone(),
             p.clone(),
-            session,
+            start,
             self.serial,
             self.incoming.clone(),
         );
@@ -357,12 +416,38 @@ impl Node {
         let Some(peer) = self
             .peers
             .values()
-            .find(|p| p.endpoint == Some(addr) && p.device < self.local.device)
+            .find(|p| {
+                p.udp_endpoint() == Some(addr)
+                    && p.device < self.local.device
+                    && p.transports.contains(&Transport::Udp)
+            })
             .cloned()
         else {
             return;
         };
-        self.link(peer, Some(session))
+        if self
+            .links
+            .get(&peer.device)
+            .is_some_and(|link| !link.finished())
+        {
+            return;
+        }
+        self.link(peer, Start::Udp(Box::new(session)))
+    }
+
+    pub(super) fn accept_stream(&mut self, peer: Peer, ready: Established) {
+        // Authorization may have changed while TLS or Noise was in progress.
+        if self.peers.get(&peer.device) != Some(&peer) {
+            return;
+        }
+        // If both dials succeeded, prefer the connection initiated by the lower ID.
+        if let Some(link) = self.links.get(&peer.device)
+            && link.available(Time::sample())
+            && !(link.dialed && self.local.device > peer.device)
+        {
+            return;
+        }
+        self.link(peer, Start::Stream(Box::new(ready)));
     }
 
     fn queue(&mut self, device: &str, hop: Hop, permit: &Arc<()>, until: i64) {
@@ -372,6 +457,7 @@ impl Node {
         if link
             .tx
             .try_send(Queued {
+                session: self.session,
                 hop,
                 until,
                 permit: Arc::downgrade(permit),
@@ -397,21 +483,40 @@ impl Node {
             return Ok(());
         }
         self.last_attempt = at.tick;
+        self.reverse_after
+            .retain(|id, _| self.peers.contains_key(id) && !self.links.contains_key(id));
         let missing = self
             .peers
             .values()
-            .filter(|p| !self.links.contains_key(&p.device))
+            .filter(|p| !p.transports.is_empty() && !self.links.contains_key(&p.device))
             .cloned()
             .collect::<Vec<_>>();
         for p in missing {
-            let _ = self
-                .local
-                .socket
-                .udp
-                .try_send_to(b"MeshTern", p.endpoint.unwrap());
-            if self.local.device < p.device {
-                self.link(p, None);
+            if p.transports.contains(&Transport::Udp) {
+                let socket = &self.local.socket;
+                let _ = socket
+                    .udp
+                    .try_send_to(b"MeshTern", socket.destination(p.udp_endpoint().unwrap()));
             }
+            if self.local.device > p.device {
+                // Only the other endpoint may accept inbound TCP. Give the usual
+                // direction its UDP handshake window before dialing back.
+                if !p.transports.iter().any(|t| *t != Transport::Udp) {
+                    continue;
+                }
+                let delay = match p.transports.contains(&Transport::Udp) {
+                    true => 3500,
+                    false => 500,
+                };
+                let start = self
+                    .reverse_after
+                    .entry(p.device.clone())
+                    .or_insert(at.tick + delay);
+                if at.tick < *start {
+                    continue;
+                }
+            }
+            self.link(p, Start::Dial);
         }
         let mut probes = Vec::new();
         let mut handshakes = Vec::new();
@@ -493,11 +598,7 @@ impl Node {
                 if rank < priority {
                     continue;
                 }
-                if rank > priority {
-                    options.clear();
-                    priority = rank;
-                }
-                if flow.src != view.local.ip(flow.dst.is_ipv6()) || !covers(g, flow) {
+                if flow.src != view.local.ip(flow.dst.is_ipv6()) {
                     continue;
                 }
                 let Some(end) =
@@ -508,6 +609,10 @@ impl Node {
                 let Some(route) = self.choose(g, at) else {
                     continue;
                 };
+                if rank > priority {
+                    options.clear();
+                    priority = rank;
+                }
                 let path = Path {
                     network: view.local.network.clone(),
                     generation: g.generation.clone(),
@@ -590,54 +695,86 @@ impl Node {
     }
 
     pub fn outbound(&mut self, nets: &Networks, mut packet: Packet, at: Time) -> Option<()> {
-        let f = packet.flow;
-        if let Some(mut session) = self.flows.replies.remove(&f) {
-            if packet.opening {
+        let socket_source = packet.flow.src;
+        if cfg!(windows) && !self.flows.replies.contains_key(&packet.flow) {
+            if self.flows.protected(&packet.flow, at.tick) {
                 return None;
             }
-            let live = nets.by_id.get(&session.path.network)?.current.as_ref()?;
-            let grants = live.view.incoming.iter().map(|i| &i.grant);
-            let g = grants.clone().find(|g| session.path.matches(g))?;
-            let end = service_deadline(live, grants, g, session.original, at)?;
-            packet.translate(session.original.dst, session.original.src)?;
-            session.used = at.tick;
-            self.transmit(g, &session, packet, true, end, at)?;
-            self.flows.replies.insert(f, session);
-            return Some(());
+            let src = self
+                .tun
+                .applied
+                .windows_source(socket_source, packet.flow.dst)?;
+            if src != socket_source {
+                packet.translate(src, packet.flow.dst)?;
+                if self.flows.replies.contains_key(&packet.flow) {
+                    return None;
+                }
+            }
         }
+        let f = packet.flow;
         if self
             .flows
-            .protected
-            .contains(&(f.src, f.dst, f.protocol, f.sport))
-            && !packet.opening
+            .outgoing
+            .get(&f)
+            .is_some_and(|s| s.socket_source != socket_source)
         {
             return None;
         }
-        if let Some(mut s) = self.flows.outgoing.remove(&f) {
-            let existing = live_views(nets)
-                .find(|l| l.view.local.network == s.path.network)
-                .and_then(|live| {
-                    let grants = live.view.outgoing.iter().map(|o| &o.grant);
-                    let g = grants.clone().find(|g| s.path.matches(g))?;
-                    let end = service_deadline(live, grants, g, f, at)?;
-                    let up = match &s.path.route {
-                        None => self.healthy(&s.path.peer, at),
-                        Some(r) => self.relay.get(r).is_some_and(|e| e.available(at.tick)),
-                    };
-                    (up && self.ready(g, at)).then_some((g, end))
-                });
-            if let Some((g, end)) = existing {
+        if let Some(session) = self
+            .flows
+            .replies
+            .get(&f)
+            .or_else(|| self.flows.outgoing.get(&f))
+            && nets
+                .by_id
+                .get(&session.path.network)?
+                .current
+                .as_ref()?
+                .resuming
+        {
+            return None;
+        }
+        if let Some(mut session) = self.flows.replies.remove(&f) {
+            self.flows.protect_reply(f, at.tick);
+            if packet.opening {
+                return None;
+            }
+            let (g, end) = session.authorized(nets, true, at)?;
+            packet.translate(session.original.dst, session.original.src)?;
+            session.used = at.tick;
+            // The replacement relay may still be handshaking when the peer replies first.
+            let sent = self.transmit(g, &session, packet, true, end, at);
+            self.flows.replies.insert(f, session);
+            return sent;
+        }
+        if self.flows.protected(&f, at.tick) {
+            return None;
+        }
+        if let Some(mut s) = self.flows.outgoing.remove(&f)
+            && let Some((g, end)) = s.authorized(nets, false, at)
+        {
+            let up = match &s.path.route {
+                None => self.healthy(&s.path.peer, at),
+                Some(r) => self.relay.get(r).is_some_and(|e| e.available(at.tick)),
+            };
+            if up && self.ready(g, at) {
                 s.used = at.tick;
-                self.transmit(g, &s, packet, false, end, at)?;
+                let sent = self.transmit(g, &s, packet, false, end, at);
                 self.flows.outgoing.insert(f, s);
-                return Some(());
+                return sent;
+            }
+            if !Session::starts(&packet) {
+                self.flows.outgoing.insert(f, s);
+                return None;
             }
         }
         if !Session::starts(&packet) {
             return None;
         }
-        let (_, g, path, end) = self.select(nets, f, at)?;
-        let s = Session::new(f, path, rand::random(), at.tick);
+        let (live, g, path, end) = self.select(nets, f, at)?;
+        let mut s = Session::new(f, path, rand::random(), at.tick);
+        s.remember(live, live.view.outgoing.iter().map(|o| &o.grant), g, at);
+        s.socket_source = socket_source;
         self.transmit(g, &s, packet, false, end, at)?;
         self.flows.outgoing.insert(f, s);
         Some(())
@@ -688,13 +825,15 @@ impl Node {
             }
             let s = self.flows.outgoing.get_mut(&f.reverse())?;
             if s.id != body.flow
-                || s.path.generation != body.generation
                 || s.path.peer != remote
+                || nets.by_id.get(&s.path.network)?.current.as_ref()?.resuming
+                || s.authorized(nets, false, at).is_none()
+                || s.path.generation != body.generation
                 || s.path.route.as_deref() != route
-                || !s.current(nets, false, at)
             {
                 return None;
             }
+            s.restore_destination(&mut packet)?;
             s.used = at.tick;
         }
         if !body.reply {
@@ -733,11 +872,25 @@ impl Node {
             if grant.kind == Kind::Dns {
                 return None;
             }
+            #[cfg(target_os = "linux")]
+            if matches!(grant.kind, Kind::Subnet | Kind::Exit)
+                && !self.destinations.allows(grant.kind, target.dst)
+            {
+                return None;
+            }
             packet.translate(target.src, target.dst)?;
             let reverse = target.reverse();
-            let same = self.flows.replies.get(&reverse).is_some_and(|s| {
+            let existing = self.flows.replies.get_mut(&reverse);
+            if existing
+                .as_ref()
+                .is_some_and(|s| s.path.membership != grant.peer.membership)
+            {
+                return None;
+            }
+            let same = existing.is_some_and(|s| {
                 s.id == body.flow
                     && s.path.peer == remote
+                    && s.authorized(nets, true, at).is_some()
                     && s.path.generation == body.generation
                     && s.path.route.as_deref() == route
             });
@@ -753,15 +906,9 @@ impl Node {
                     binding: grant.peer.binding,
                     route: route.map(str::to_owned),
                 };
-                self.flows
-                    .replies
-                    .insert(reverse, Session::new(f, path, body.flow, at.tick));
-                self.flows.protected.insert((
-                    reverse.src,
-                    reverse.dst,
-                    reverse.protocol,
-                    reverse.sport,
-                ));
+                let mut session = Session::new(f, path, body.flow, at.tick);
+                session.remember(live, live.view.incoming.iter().map(|i| &i.grant), grant, at);
+                self.flows.replies.insert(reverse, session);
             }
             self.flows.replies.get_mut(&reverse)?.used = at.tick;
         }

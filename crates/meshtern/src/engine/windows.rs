@@ -13,7 +13,10 @@ use windows_sys::{
     Win32::{
         Foundation::{FWP_E_SUBLAYER_NOT_FOUND, HANDLE},
         NetworkManagement::{
-            IpHelper::{ConvertInterfaceAliasToLuid, GetBestInterfaceEx},
+            IpHelper::{
+                ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex, FreeMibTable,
+                GetBestInterfaceEx, GetIpForwardTable2, GetIpInterfaceEntry, MIB_IPINTERFACE_ROW,
+            },
             WindowsFilteringPlatform::*,
         },
         Networking::WinSock::*,
@@ -29,13 +32,61 @@ fn check(code: u32) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(code as i32))
 }
 
-pub fn physical_interface(destination: SocketAddr) -> io::Result<u32> {
+pub fn interface_index(name: &str) -> io::Result<u32> {
+    let alias = wide(OsStr::new(name));
+    let mut luid = Default::default();
+    let mut index = 0;
+    unsafe {
+        check(ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid))?;
+        check(ConvertInterfaceLuidToIndex(&luid, &mut index))?;
+    }
+    Ok(index)
+}
+
+pub fn physical_interface(destination: SocketAddr, tunnel: u32) -> io::Result<u32> {
     let addr = socket2::SockAddr::from(destination);
     let mut index = 0;
     unsafe {
         check(GetBestInterfaceEx(addr.as_ptr().cast(), &mut index))?;
+        if index != tunnel {
+            return Ok(index);
+        }
+        // MeshTern's split default routes can outrank the real default on reconnect.
+        let family = match destination {
+            SocketAddr::V4(_) => AF_INET,
+            SocketAddr::V6(_) => AF_INET6,
+        };
+        let mut table = null_mut();
+        check(GetIpForwardTable2(family, &mut table))?;
+        let routes =
+            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        let best = routes
+            .iter()
+            .filter(|r| {
+                r.InterfaceIndex != tunnel && r.DestinationPrefix.PrefixLength == 0 && !r.Loopback
+            })
+            .filter_map(|r| {
+                let mut interface = MIB_IPINTERFACE_ROW {
+                    Family: family,
+                    InterfaceLuid: r.InterfaceLuid,
+                    ..Default::default()
+                };
+                if GetIpInterfaceEntry(&mut interface) != 0
+                    || !interface.Connected
+                    || interface.DisableDefaultRoutes
+                {
+                    return None;
+                }
+                Some((
+                    u64::from(r.Metric) + u64::from(interface.Metric),
+                    r.InterfaceIndex,
+                ))
+            })
+            .min();
+        FreeMibTable(table.cast());
+        best.map(|(_, index)| index)
+            .ok_or(io::ErrorKind::NetworkUnreachable.into())
     }
-    Ok(index)
 }
 
 pub fn pin(socket: &impl AsRawSocket, index: u32, v6: bool) -> io::Result<()> {

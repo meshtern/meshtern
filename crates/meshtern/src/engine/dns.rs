@@ -12,12 +12,12 @@ use anyhow::{Result, ensure};
 use hickory_proto::{
     op::{Message, MessageType, OpCode, Query, ResponseCode},
     rr::{
-        DNSClass, RData, Record, RecordType,
+        DNSClass, Name, RData, Record, RecordType,
         rdata::{A, AAAA},
     },
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -102,23 +102,27 @@ fn reply(
         .set_recursion_available(true)
         .set_response_code(code)
         .add_query(q.clone());
-    for ip in ips.into_iter().take(8) {
-        let data = match (ip, q.query_type()) {
-            (IpAddr::V4(v), RecordType::A) => RData::A(A(v)),
-            (IpAddr::V6(v), RecordType::AAAA) => RData::AAAA(AAAA(v)),
-            _ => continue,
-        };
+    let records = ips.into_iter().filter_map(|ip| match (ip, q.query_type()) {
+        (IpAddr::V4(v), RecordType::A) => Some(RData::A(A(v))),
+        (IpAddr::V6(v), RecordType::AAAA) => Some(RData::AAAA(AAAA(v))),
+        _ => None,
+    });
+    for data in records.take(8) {
         response.add_answer(Record::from_rdata(q.name().clone(), 0, data));
     }
     Ok(response.to_vec()?)
 }
 
-fn addresses<'a>(answer: &'a Message, q: &'a Query) -> impl Iterator<Item = IpAddr> + 'a {
+fn addresses<'a>(
+    answer: &'a Message,
+    owner: &'a Name,
+    kind: RecordType,
+) -> impl Iterator<Item = IpAddr> + 'a {
     answer
         .answers()
         .iter()
-        .filter(move |r| r.name() == q.name() && r.dns_class() == DNSClass::IN)
-        .filter_map(move |r| match (r.data(), q.query_type()) {
+        .filter(move |r| r.name() == owner && r.dns_class() == DNSClass::IN)
+        .filter_map(move |r| match (r.data(), kind) {
             (RData::A(v), RecordType::A) => Some(IpAddr::V4(v.0)),
             (RData::AAAA(v), RecordType::AAAA) => Some(IpAddr::V6(v.0)),
             _ => None,
@@ -231,7 +235,7 @@ fn plan(shared: &Shared, name: &str) -> Plan {
                 specific = length;
                 plan.servers.clear();
             }
-            if length == specific && node.choose(g, at).is_some() {
+            if length == specific {
                 plan.servers.push(Resolver {
                     priority,
                     resource: g.resource.clone(),
@@ -287,6 +291,29 @@ fn send_query(
     Some(rx)
 }
 
+async fn ask(shared: &Shared, server: &Resolver, id: u16, q: &Query) -> Option<Message> {
+    let request = Message::new()
+        .set_id(id)
+        .add_query(q.clone())
+        .to_vec()
+        .ok()?;
+    let answer = send_query(shared, server, &request)?;
+    let data = timeout(Duration::from_millis(1700), answer)
+        .await
+        .ok()?
+        .ok()?;
+    let message = Message::from_vec(&data).ok()?;
+    (message.id() == id
+        && message.message_type() == MessageType::Response
+        && message.queries() == std::slice::from_ref(q)
+        && !message.truncated()
+        && matches!(
+            message.response_code(),
+            ResponseCode::NoError | ResponseCode::NXDomain
+        ))
+    .then_some(message)
+}
+
 async fn resolve(shared: &Shared, raw: &[u8]) -> Result<Vec<u8>> {
     let Some((id, q)) = query(raw) else {
         let input = Message::from_vec(raw)?;
@@ -304,41 +331,53 @@ async fn resolve(shared: &Shared, raw: &[u8]) -> Result<Vec<u8>> {
     if plan.servers.is_empty() {
         return reply(id, &q, ResponseCode::NXDomain, []);
     }
-    let request = Message::new().set_id(id).add_query(q.clone()).to_vec()?;
     for server in plan.servers {
-        let Some(answer) = send_query(shared, &server, &request) else {
+        let Some(mut message) = ask(shared, &server, id, &q).await else {
             continue;
         };
-        let Ok(Ok(data)) = timeout(Duration::from_millis(1700), answer).await else {
-            continue;
-        };
-        let message = Message::from_vec(&data)?;
-        if message.id() != id
-            || message.message_type() != MessageType::Response
-            || message.query() != Some(&q)
-        {
-            continue;
+        // Only acknowledge an empty record set if the other family proves the name is visible.
+        let mut verified = q.clone();
+        if message.response_code() == ResponseCode::NoError && message.answers().is_empty() {
+            verified.set_query_type(match q.query_type() {
+                RecordType::AAAA => RecordType::A,
+                _ => RecordType::AAAA,
+            });
+            let Some(other) = ask(shared, &server, id, &verified).await else {
+                continue;
+            };
+            message = other;
         }
-        let rc = message.response_code();
-        if !matches!(rc, ResponseCode::NoError | ResponseCode::NXDomain) {
-            continue;
+        if message.response_code() == ResponseCode::NXDomain {
+            return reply(id, &q, ResponseCode::NXDomain, []);
         }
         let state = shared.state.read();
         let at = Time::sample();
         let node = shared.node.lock();
-        let allowed = addresses(&message, &q).filter(|ip| {
-            live_views(&state).any(|v| {
-                v.view.outgoing.iter().any(|o| {
+        let Some((live, dns)) = live_views(&state).find_map(|live| {
+            let dns = live.view.outgoing.iter().find(|o| {
+                o.grant.generation == server.generation
+                    && o.grant.peer.device == server.peer
+                    && live.valid(&o.grant.limit, at)
+            })?;
+            Some((live, dns))
+        }) else {
+            continue;
+        };
+        let mut allowed = addresses(&message, verified.name(), verified.query_type())
+            .filter(|ip| {
+                live.view.outgoing.iter().any(|o| {
                     let g = &o.grant;
-                    g.kind == Kind::Subnet
+                    dns.dns_subnets.contains(&g.resource)
                         && !node.conflicts.contains(&g.generation)
-                        && g.peer.device == server.peer
                         && g.destination.contains(ip)
-                        && v.valid(&g.limit, at)
+                        && live.valid(&g.limit, at)
                 })
             })
-        });
-        return reply(id, &q, rc, allowed);
+            .peekable();
+        if allowed.peek().is_none() {
+            return reply(id, &q, ResponseCode::NXDomain, []);
+        }
+        return reply(id, &q, ResponseCode::NoError, allowed);
     }
     reply(id, &q, ResponseCode::ServFail, [])
 }
@@ -356,7 +395,7 @@ async fn write_frame(socket: &mut TcpStream, raw: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn lookup(address: SocketAddr, q: &Query, tcp: bool) -> Result<Message> {
+async fn lookup(address: SocketAddr, q: &Query, tcp: bool) -> Result<(ResponseCode, Vec<IpAddr>)> {
     let id = rand::random();
     let bytes = Message::new()
         .set_id(id)
@@ -391,7 +430,29 @@ async fn lookup(address: SocketAddr, q: &Query, tcp: bool) -> Result<Message> {
             && !response.truncated(),
         "Mismatched DNS response"
     );
-    Ok(response)
+    // Follow only the chain returned for this question. Never query an alias outside the zone.
+    let mut aliases = BTreeMap::new();
+    for record in response.answers() {
+        if record.dns_class() == DNSClass::IN
+            && let RData::CNAME(target) = record.data()
+        {
+            ensure!(
+                aliases.insert(record.name(), &target.0).is_none(),
+                "Ambiguous DNS alias"
+            );
+        }
+    }
+    let mut owner = q.name();
+    let mut remaining = aliases.len();
+    while let Some(&next) = aliases.get(owner) {
+        ensure!(remaining > 0, "Cyclic DNS alias");
+        remaining -= 1;
+        owner = next;
+    }
+    Ok((
+        response.response_code(),
+        addresses(&response, owner, q.query_type()).collect(),
+    ))
 }
 
 async fn forward(shared: Shared, request: Forward) -> Option<()> {
@@ -438,44 +499,32 @@ async fn forward(shared: Shared, request: Forward) -> Option<()> {
     }
     let state = shared.state.read();
     let at = Time::sample();
-    let (live, grant, until) = live_views(&state).find_map(|live| {
-        let g = &live
-            .view
-            .incoming
-            .iter()
-            .find(|i| {
-                authenticated(
-                    &i.grant,
-                    &request.peer,
-                    &request.generation,
-                    request.route.as_deref(),
-                )
-            })?
-            .grant;
-        Some((live, g, live.deadline(&g.limit, at)?))
+    let (live, entry, until) = live_views(&state).find_map(|live| {
+        let entry = live.view.incoming.iter().find(|i| {
+            authenticated(
+                &i.grant,
+                &request.peer,
+                &request.generation,
+                request.route.as_deref(),
+            )
+        })?;
+        Some((live, entry, live.deadline(&entry.grant.limit, at)?))
     })?;
+    let grant = &entry.grant;
     let mut allowed = BTreeSet::new();
     let mut code = ResponseCode::ServFail;
-    if let Some(answer) = result {
-        code = answer.response_code();
-        for raw in addresses(&answer, &request.query) {
-            for entry in &live.view.incoming {
-                let g = &entry.grant;
-                if g.kind != Kind::Subnet
-                    || g.peer.membership != grant.peer.membership
-                    || !live.valid(&g.limit, at)
-                {
+    if let Some((response, ips)) = result {
+        code = response;
+        for &raw in &ips {
+            for mapping in &entry.dns_mappings {
+                if !mapping.backend.contains(&raw) || !live.valid(&mapping.limit, at) {
                     continue;
                 }
-                let backend = entry.backend?;
-                if !backend.contains(&raw) {
-                    continue;
-                }
-                let ip = mapping::translate(raw, g.destination)?;
-                if mapping::translate(ip, backend) == Some(raw) {
-                    allowed.insert(ip);
-                }
+                allowed.insert(mapping::translate(raw, mapping.destination)?);
             }
+        }
+        if code == ResponseCode::NoError && !ips.is_empty() && allowed.is_empty() {
+            code = ResponseCode::NXDomain;
         }
     }
     let bytes = reply(request.dns_id, &request.query, code, allowed).ok()?;
@@ -489,6 +538,18 @@ async fn forward(shared: Shared, request: Forward) -> Option<()> {
     let mut node = shared.node.lock();
     let permit = node.permits.get(&grant.generation)?.clone();
     node.send_business(grant, request.route.as_deref(), body, &permit, until, at)
+}
+
+pub async fn forwarder(shared: Shared, mut upstream: mpsc::Receiver<Forward>) -> Result<()> {
+    let mut jobs = JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(request) = upstream.recv(), if jobs.len() < 128 => {
+                jobs.spawn(forward(shared.clone(), request));
+            }
+            Some(done) = jobs.join_next(), if !jobs.is_empty() => {done?;}
+        }
+    }
 }
 
 impl Server {
@@ -505,7 +566,7 @@ impl Server {
         Ok(Self { udp, tcp })
     }
 
-    pub async fn serve(self, shared: Shared, mut upstream: mpsc::Receiver<Forward>) -> Result<()> {
+    pub async fn serve(self, shared: Shared) -> Result<()> {
         let mut jobs = JoinSet::new();
         let mut buf = [0; 4096];
         loop {
@@ -531,10 +592,6 @@ impl Server {
                             write_frame(&mut socket,&raw).await
                         }).await;
                     });
-                }
-                Some(request)=upstream.recv(), if jobs.len()<128 =>{
-                    let state=shared.clone();
-                    jobs.spawn(async move {forward(state,request).await;});
                 }
                 Some(done)=jobs.join_next(), if !jobs.is_empty()=>{done?;}
             }

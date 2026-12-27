@@ -5,7 +5,7 @@ use super::{
 use crate::{
     auth::ExitControl,
     lease::{Networks, Time},
-    policy::{Kind, Protocol},
+    policy::{Kind, Protocol, Transport},
     store::{secret, write_file},
 };
 use anyhow::{Context, Result, ensure};
@@ -108,7 +108,7 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
         let view = &live.view;
         networks.push(json!({"id":view.local.network,"address":view.local.address,
             "online":live.online(at),"revision":live.rev,"sequence":live.seq,
-            "issued_ms":live.issued,"snapshot_age_ms":at.wall-live.issued,
+            "issued_ms":live.issued,"snapshot_age_ms":live.server_time(at)-live.issued,
             "confirmation_age_ms":live.last_confirmed.map(|tick|at.tick-tick),
             "disconnected_for_ms":live.disconnected.map(|tick|at.tick-tick)}));
         for target in &view.outgoing {
@@ -130,11 +130,16 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
             {
                 continue;
             }
-            let latency = node
-                .links
-                .get(&g.peer.device)
-                .filter(|l| l.available(at))
-                .map(|l| l.latency.load(Ordering::Relaxed));
+            let link = match &choice {
+                Some(None) => node.links.get(&g.peer.device),
+                Some(Some(_)) => g
+                    .path
+                    .as_ref()
+                    .and_then(|p| node.links.get(&p.adjacent.device)),
+                None => None,
+            };
+            let latency = link.map(|l| l.latency.load(Ordering::Relaxed));
+            let transport = link.and_then(|l| l.protocol.get());
             let healthy = view
                 .outgoing
                 .iter()
@@ -146,14 +151,15 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
             services.insert(key,json!({"id":g.resource,"name":target.name,"kind":g.kind,
                 "healthy_executors":healthy,
                 "names":target.names,"address":g.destination,"services":g.services,"reachable":choice.is_some(),
-                "path":path,"latency_ms":latency,"active":node.exit_active(live,target),"mandatory":target.mandatory}));
+                "path":path,"transport":transport,"latency_ms":latency,"active":node.exit_active(live,target),"mandatory":target.mandatory}));
         }
     }
     let online = networks.iter().any(|v| v["online"] == true);
     json!({"connected":node.connected,"control_online":online,"tenant":node.local.tenant,
         "device":node.local.device,"networks":networks,"services":services.into_values().collect::<Vec<_>>(),
         "exit_control":control,"selected_exit":node.preferences.selected.as_ref().filter(|_|control==ExitControl::Choose),
-        "exit_status":node.exit_status,"managed_unavailable":node.managed_down,"error":node.last_error})
+        "exit_status":node.exit_status,"managed_unavailable":node.managed_down,
+        "dns_available":node.dns_available,"error":node.last_error})
 }
 
 fn diagnostics(
@@ -163,12 +169,18 @@ fn diagnostics(
     at: Time,
 ) -> (Value, Option<SocketAddr>) {
     let stats = &node.stats;
+    let mut transports = BTreeMap::new();
+    for link in node.links.values().filter(|l| l.available(at)) {
+        if let Some(protocol) = link.protocol.get() {
+            *transports.entry(protocol).or_insert(0u32) += 1;
+        }
+    }
     let mut summary = json!({"control_online":live_views(nets).any(|v|v.online(at)),
-        "connected":node.connected,"delivered":stats.delivered,"denied":stats.denied,
+        "connected":node.connected,"transports":transports,"delivered":stats.delivered,"denied":stats.denied,
         "retired":stats.retired,"relay_forwarded":stats.relayed,"relay_rejected":stats.rejected_hops,
         "queue_drops":stats.queue_drops,"links":node.links.values().filter(|l|l.available(at)).count(),
         "session_count":node.flows.outgoing.len()+node.flows.replies.len(),
-        "error":node.last_error,"status":"no_target"});
+        "dns_available":node.dns_available,"error":node.last_error,"status":"no_target"});
     #[cfg(all(feature = "lab", debug_assertions))]
     {
         summary["lab"] = node.local.observer.report(node.relay.len());
@@ -192,6 +204,27 @@ fn diagnostics(
                 continue;
             }
             if node.choose(g, at).is_none() {
+                let adjacent = g
+                    .path
+                    .as_ref()
+                    .filter(|p| p.required)
+                    .map_or(&g.peer, |p| &p.adjacent);
+                if live.view.local.transports.is_disjoint(&adjacent.transports) {
+                    summary["status"] = json!("no_common_transport");
+                    continue;
+                }
+                if adjacent.transports.contains(&Transport::Udp)
+                    && live.view.local.transports.contains(&Transport::Udp)
+                    && live
+                        .observed_endpoints
+                        .get(&adjacent.device)
+                        .and_then(|endpoint| endpoint.udp())
+                        .or(adjacent.endpoint)
+                        .is_some_and(|ep| node.ambiguous.contains(&ep))
+                {
+                    summary["status"] = json!("endpoint_conflict");
+                    continue;
+                }
                 if node.path(g, at).is_some() {
                     summary["status"] = json!("subnet_unavailable");
                 }

@@ -20,9 +20,31 @@ pub struct Desired {
     pub protected: BTreeSet<IpNet>,
 }
 
+impl Desired {
+    // Windows routes choose the Wintun interface, not a source address on it.
+    pub fn windows_source(&self, src: IpAddr, dst: IpAddr) -> Option<IpAddr> {
+        if !self.addresses.contains(&src) {
+            return None;
+        }
+        self.routes
+            .iter()
+            .filter(|(net, _)| net.contains(&dst))
+            .max_by_key(|(net, _)| net.prefix_len())
+            .map(|(_, source)| *source)
+    }
+}
+
 pub struct Interface {
     pub dev: Arc<AsyncDevice>,
     name: String,
+    #[cfg(windows)]
+    index: u32,
+    #[cfg(target_os = "linux")]
+    tables: BTreeSet<bool>,
+    #[cfg(target_os = "linux")]
+    neighbors: BTreeSet<IpNet>,
+    #[cfg(target_os = "linux")]
+    guard_check: std::time::Instant,
     pub(super) applied: Desired,
 }
 
@@ -72,6 +94,14 @@ impl Interface {
         Ok(Self {
             dev,
             name: name.into(),
+            #[cfg(windows)]
+            index: super::windows::interface_index(name)?,
+            #[cfg(target_os = "linux")]
+            tables: BTreeSet::new(),
+            #[cfg(target_os = "linux")]
+            neighbors: BTreeSet::new(),
+            #[cfg(target_os = "linux")]
+            guard_check: std::time::Instant::now(),
             applied,
         })
     }
@@ -81,10 +111,10 @@ impl Interface {
         let mut ranges = Vec::new();
         for interface in getifaddrs()? {
             #[cfg(windows)]
-            let name = &interface.description;
+            let own = interface.index == Some(self.index);
             #[cfg(target_os = "linux")]
-            let name = &interface.name;
-            if *name == self.name
+            let own = interface.name == self.name;
+            if own
                 || !interface.flags.contains(InterfaceFlags::UP)
                 || interface.flags.contains(InterfaceFlags::LOOPBACK)
             {
@@ -93,7 +123,7 @@ impl Interface {
             if let (Some(ip), Some(mask)) =
                 (interface.address.ip_addr(), interface.address.netmask())
             {
-                ranges.push(IpNet::with_netmask(ip, mask)?.trunc());
+                ranges.push(IpNet::with_netmask(ip, mask)?);
             }
         }
         Ok(ranges)
@@ -113,10 +143,15 @@ impl Interface {
             }
             Desired { routes, ..desired }
         };
-        if self.applied == desired {
-            return Ok(());
+        #[cfg(target_os = "linux")]
+        if !self.applied.protected.is_empty()
+            && self.guard_check.elapsed().as_secs() >= 1
+            && Self::installed_guards(&self.name)? != self.applied.protected
+        {
+            self.protect(&self.applied.protected)?;
         }
-
+        #[cfg(target_os = "linux")]
+        self.release_unused_tables()?;
         let protected = self
             .applied
             .protected
@@ -127,10 +162,21 @@ impl Interface {
             self.protect(&protected)?;
             self.applied.protected = protected;
         }
-        for &addr in desired.addresses.difference(&self.applied.addresses) {
-            self.address(addr, true)?;
+        #[cfg(target_os = "linux")]
+        if self.applied.routes != desired.routes || self.guard_check.elapsed().as_secs() >= 1 {
+            self.sync_neighbors(&desired.routes)?;
+            self.guard_check = std::time::Instant::now();
         }
-        self.applied.addresses.extend(&desired.addresses);
+        if self.applied == desired {
+            return Ok(());
+        }
+        for &addr in &desired.addresses {
+            if self.applied.addresses.contains(&addr) {
+                continue;
+            }
+            self.address(addr, true)?;
+            self.applied.addresses.insert(addr);
+        }
         let obsolete = self
             .applied
             .routes
@@ -149,13 +195,22 @@ impl Interface {
             self.route(net, source, true)?;
             self.applied.routes.insert(net, source);
         }
+        #[cfg(target_os = "linux")]
+        self.release_unused_tables()?;
         if self.applied.protected != desired.protected {
             self.protect(&desired.protected)?;
+            self.applied.protected = desired.protected;
         }
-        for &addr in self.applied.addresses.difference(&desired.addresses) {
+        let removed = self
+            .applied
+            .addresses
+            .difference(&desired.addresses)
+            .copied()
+            .collect::<Vec<_>>();
+        for addr in removed {
             self.address(addr, false)?;
+            self.applied.addresses.remove(&addr);
         }
-        self.applied = desired;
         Ok(())
     }
 }
@@ -245,11 +300,74 @@ impl Interface {
         run(cmd)
     }
 
+    // With arp_filter=1 Linux checks the reverse route from the physical IP.
+    // Keep that lookup on-link. Exit guards still block unmarked physical traffic.
+    fn sync_neighbors(&mut self, routes: &BTreeMap<IpNet, IpAddr>) -> Result<()> {
+        let mut needed = BTreeSet::new();
+        if routes
+            .keys()
+            .any(|net| net.addr().is_ipv4() && net.prefix_len() < 32)
+        {
+            for lan in self.local_subnets()? {
+                if lan.addr().is_ipv4()
+                    && lan.prefix_len() < 32
+                    && routes.keys().any(|net| net.contains(&lan))
+                {
+                    needed.insert(lan);
+                }
+            }
+        }
+        let changes = self
+            .neighbors
+            .symmetric_difference(&needed)
+            .copied()
+            .collect::<Vec<_>>();
+        for lan in changes {
+            let add = needed.contains(&lan);
+            let mut cmd = self.ip(false);
+            cmd.args([
+                "rule",
+                match add {
+                    true => "add",
+                    false => "del",
+                },
+                "pref",
+                "12431",
+                "from",
+                &lan.addr().to_string(),
+                "to",
+                &lan.trunc().to_string(),
+                "lookup",
+                "main",
+                "protocol",
+                "242",
+            ]);
+            run(cmd)?;
+            if add {
+                self.neighbors.insert(lan);
+                continue;
+            }
+            self.neighbors.remove(&lan);
+        }
+        Ok(())
+    }
+
+    // The routing policy is shared by all agents in this network namespace.
+    fn lock_tables() -> Result<std::fs::File> {
+        let namespace = std::fs::File::open("/proc/self/ns/net")?;
+        namespace.lock()?;
+        Ok(namespace)
+    }
+
     fn table(&self, v6: bool) -> Result<()> {
         let rules = self
             .ip(v6)
             .args(["rule", "show", "pref", "12432"])
             .output()?;
+        ensure!(
+            rules.status.success(),
+            "Cannot inspect policy routing rules"
+        );
         let current = String::from_utf8(rules.stdout)?;
         if !current.is_empty() {
             ensure!(
@@ -267,11 +385,50 @@ impl Interface {
         run(command)
     }
 
-    fn route(&self, net: IpNet, addr: IpAddr, add: bool) -> Result<()> {
-        if add {
-            self.table(net.addr().is_ipv6())?
+    fn release_unused_tables(&mut self) -> Result<()> {
+        for v6 in [false, true] {
+            if !self.tables.contains(&v6)
+                || self.applied.routes.keys().any(|n| n.addr().is_ipv6() == v6)
+            {
+                continue;
+            }
+            let _lock = Self::lock_tables()?;
+            let routes = self
+                .ip(v6)
+                .args(["-j", "route", "show", "table", "all"])
+                .output()?;
+            ensure!(routes.status.success(), "Cannot inspect policy routes");
+            let routes: Vec<serde_json::Value> = serde_json::from_slice(&routes.stdout)?;
+            let mut managed = routes
+                .iter()
+                .filter(|r| r["table"] == "53191" || r["table"] == 53191);
+            if managed.clone().any(|r| r["dev"] == self.name) {
+                let mut cmd = self.ip(v6);
+                cmd.args([
+                    "route", "flush", "table", "53191", "dev", &self.name, "proto", "186",
+                ]);
+                run(cmd)?;
+            }
+            if !managed.any(|r| r["dev"] != self.name) {
+                let mut cmd = self.ip(v6);
+                cmd.args([
+                    "rule", "del", "pref", "12432", "not", "fwmark", "0x4d54", "table", "53191",
+                ]);
+                run(cmd)?;
+            }
+            self.tables.remove(&v6);
         }
-        let mut cmd = self.ip(net.addr().is_ipv6());
+        Ok(())
+    }
+
+    fn route(&mut self, net: IpNet, addr: IpAddr, add: bool) -> Result<()> {
+        let v6 = net.addr().is_ipv6();
+        let _lock = Self::lock_tables()?;
+        if add && !self.tables.contains(&v6) {
+            self.table(v6)?;
+            self.tables.insert(v6);
+        }
+        let mut cmd = self.ip(v6);
         cmd.args([
             "route",
             match add {
@@ -297,10 +454,7 @@ impl Interface {
     fn protect(&self, ranges: &BTreeSet<IpNet>) -> Result<()> {
         use std::{io::Write, process::Stdio};
         let table = format!("meshtern_{}", self.name);
-        let mut batch = String::new();
-        if !self.applied.protected.is_empty() {
-            batch.push_str(&format!("delete table inet {table}\n"));
-        }
+        let mut batch = format!("add table inet {table}\ndelete table inet {table}\n");
         if !ranges.is_empty() {
             batch.push_str(&format!(
                 r#"table inet {table} {{
@@ -341,16 +495,12 @@ impl Interface {
 #[cfg(target_os = "linux")]
 impl Drop for Interface {
     fn drop(&mut self) {
-        for v6 in [false, true] {
-            if !self.applied.routes.keys().any(|n| n.addr().is_ipv6() == v6) {
-                continue;
-            }
-            let _ = self
-                .ip(v6)
-                .args([
-                    "rule", "del", "pref", "12432", "not", "fwmark", "0x4d54", "table", "53191",
-                ])
-                .output();
+        self.applied.routes.clear();
+        if let Err(error) = self.release_unused_tables() {
+            eprintln!("Cannot release routing policy: {error:#}");
+        }
+        if let Err(error) = self.sync_neighbors(&BTreeMap::new()) {
+            eprintln!("Cannot remove neighbor rules: {error:#}");
         }
     }
 }
@@ -395,7 +545,7 @@ impl Interface {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Uplink {
     addr: SocketAddr,
     #[cfg(windows)]
@@ -403,11 +553,11 @@ pub struct Uplink {
 }
 
 impl Uplink {
-    pub fn new(addr: SocketAddr) -> Result<Self> {
+    pub fn new(addr: SocketAddr, _tun: &Interface) -> Result<Self> {
         Ok(Self {
             addr,
             #[cfg(windows)]
-            index: super::windows::physical_interface(addr)?,
+            index: super::windows::physical_interface(addr, _tun.index)?,
         })
     }
 
