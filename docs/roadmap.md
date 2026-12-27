@@ -251,7 +251,11 @@ P3 至 P5 每次变更授权、传输或持久层后，至少复跑对应正向�
 
 ## 首轮之后
 
-### 已发布 `v0.0.1-beta.2`
+### 版本成熟度分期
+
+发布严格遵循四阶段成熟度演进：**`Alpha`（`-alpha.N`，早期预览与体验/架构快速迭代）→ `Beta`（`-beta.N`，全平台实机稳定与零门槛开箱体验达标）→ `RC`（`-rc.N`，功能冻结与封板验收）→ `Stable Release`（`vX.Y.Z`，正式稳定版）**。既有早期预发布版本统一归档为 `v0.0.1-alpha.1`、`v0.0.1-alpha.2` 与 `v0.0.1-alpha.3`。
+
+### 已发布 `v0.0.1-alpha.2`
 
 **端到端用户体验提升（本版核心目标）**
 
@@ -263,7 +267,7 @@ P3 至 P5 每次变更授权、传输或持久层后，至少复跑对应正向�
 
 - 调整控制中心默认端口：**管理口默认 HTTP `3000`、HTTPS `3001`**；**mTLS gRPC 控制流与 UDP 发现（原 `8444`）迁移至固定高位端口**（避开 `8443`/`8444` 等常见端口冲突）。
 - 为控制中心 `serve` 和容器部署（`deploy/Dockerfile`、`deploy/compose.yaml`）提供完整的环境变量配置，无需改启动参数或重建镜像即可自定义 HTTP、HTTPS、控制流和 UDP 发现的监听及宿主机映射端口。
-- 同步更新 CLI 默认值、Docker 配置、部署文档和回归测试，并在发布说明中提供从 `v0.0.1-beta.1` 升级的新旧端口对照与迁移步骤。
+- 同步更新 CLI 默认值、Docker 配置、部署文档和回归测试，并在发布说明中提供从 `v0.0.1-alpha.1` 升级的新旧端口对照与迁移步骤。
 
 **管理口反代 HTTP 友好与公网根证书支持**
 
@@ -309,7 +313,7 @@ P3 至 P5 每次变更授权、传输或持久层后，至少复跑对应正向�
 - 按 `.trellis/spec/` 中的目录和代码规范清理临时脚本与冗余产物路径，修正文档中过时的引用，方便新贡献者和协作模型定位各模块入口。
 - 在 `tools/preflight.py` 中检查必需文件、目录边界和文档链接，通过 `.github/workflows/ci.yml` 自动执行这些基础检查。重构前后运行现有测试套件，确认行为一致。
 
-### 当前版本 `v0.0.1-beta.3`
+### 当前版本 `v0.0.1-alpha.3`
 
 **普通设备子网代理（Subnet Router）与卫星分工**
 
@@ -332,7 +336,7 @@ P3 至 P5 每次变更授权、传输或持久层后，至少复跑对应正向�
 
 **Web 控制台正宗 shadcn/ui 质感与排版精修**
 
-- 彻底清理 `apps/web/src/app/style.css` 中沿用自 `beta.1` 的裸全局 `button / input / select` 强制样式，全面采用标准 **Tailwind CSS v4 + 正宗 shadcn/ui 组件变体**（按钮 `default/secondary/outline/ghost/destructive`、以 Radix `Select` 替换浏览器原生下拉框、统一 `shadow-xs/sm` 柔和表面层次与聚焦/悬停微反馈）。
+- 彻底清理 `apps/web/src/app/style.css` 中沿用自 `alpha.1` 的裸全局 `button / input / select` 强制样式，全面采用标准 **Tailwind CSS v4 + 正宗 shadcn/ui 组件变体**（按钮 `default/secondary/outline/ghost/destructive`、以 Radix `Select` 替换浏览器原生下拉框、统一 `shadow-xs/sm` 柔和表面层次与聚焦/悬停微反馈）。
 - 修复中文界面在 Windows 下的排版与字体观感：消除 `font-weight: 550 / 650` 在微软雅黑下触发的“假粗体”发虚发黑问题，统一采用标准 `400 / 500 / 600` 字重、细腻灰阶对比、合理的字号阶梯与留白节奏。
 - 重做登录页与首次初始化向导构图：将 Logo 与组织名作为居中卡片内的主视觉层级（不再把 Logo 孤立甩在左上角、不再出现“登录组织大、组织名小”的倒置层级），补齐输入框提示文案与视觉平衡。
 - 全量页面按 `pbakaus/impeccable` 审校标准（`/critique` + `/polish`）逐页精修，对标 New API / AxonHub / Tailscale 的真实生产质感。
@@ -360,7 +364,38 @@ P3 至 P5 每次变更授权、传输或持久层后，至少复跑对应正向�
 - 总览展示 P2P 直连率、直连与卫星中转连接数趋势。卫星详情展示邻居时延与队列负载，图表支持 `24h / 7d / 30d` 时间窗和采样明细。
 - 设备、网络、资源与成员列表支持分页、搜索和组合筛选。
 
-### 规划版本 `v0.0.1-beta.4`
+### 规划版本 `v0.0.1-alpha.4`
+
+**数据面与客户端关键 Bug 修复（实机验收暴露）**
+
+- **NAT / 反代 `MASQUERADE` / 分流场景 TCP 入站握手修复**：移除 [streams.rs](../crates/meshtern/src/engine/streams.rs) 对入站 TCP/WSS 源 IP 与控制面观测 IP 的强绑定校验，改由 `data_key` 索引与严格的 **Noise_IK 双向公钥认证**（配合现有并发槽与握手超时限流）完成鉴权，解决国内分流、双线、CGNAT 与反代 `MASQUERADE` 下卫星秒回 `TCP RST` 的问题。
+- **Android 端点击「断开」无响应修复**：修复 [MainActivity.kt](../apps/android/app/src/main/java/com/meshtern/android/MainActivity.kt) 与 [MeshTernVpnService.kt](../apps/android/app/src/main/java/com/meshtern/android/MeshTernVpnService.kt) 中系统持有 `VpnService` 绑定时 `stopService()` 不触发 `onDestroy()` 的问题，改为通过显式 `ACTION_DISCONNECT` Intent 立即停止隧道、释放 TUN 描述符、移除前台通知并重置服务状态。
+- **中转卫星默认自动兜底（免每条规则手填 `via`）**：同一网络内在线的 `relay` 卫星默认作为该网络策略的加密中转兜底路径（仍坚持 **P2P 直连优先**），无需管理员在每条访问策略里重复勾选 `via`。
+
+**全端极简入网体验与桌面/移动端重构**
+
+- **单地址自动发现 + 扫码入网（Android / Windows / OpenWrt）**：扩展公开引导接口 `/api/v1/bootstrap/status`，在公网受信任 HTTPS 下自动下发 `public_grpc` 与公开控制面 `ca.pem`；客户端首屏仅需输入管理地址（例如 `https://vpn.example.org`）或扫描控制台生成的二维码即可自动完成配置，手动导入 CA 折叠进「高级选项」（仅自签名内网场景需要）。
+- **Windows 客户端完整体验重构**：
+  - 登录页改为与 Web/Android 一致的**两步式 2FA**（默认隐藏动态码输入框，返回 `mfa_required` 后再展示）；新增管理地址可视化配置入口；
+  - 提供真正的 **Windows 一键安装程序（`.exe` / `.msi`）**，静默注册后台服务（消除黑框 Shell 窗口）、合规内置官方 `wintun.dll` 及许可声明，下载双击即用；
+  - 桌面端与 Android 界面直接以自然语言展示真实诊断原因（如控制流不通、未配置放行策略、已拦截包数）并提供一键复制诊断信息、一键复制虚拟 IP / 内网域名与快捷测延迟。
+- **Windows 普通设备子网代理（Subnet Router）**：将普通设备子网代理能力从 Linux / OpenWrt 扩展至 Windows 节点，支持在控制台直接开启并由服务侧自动管理转发与 NAT。
+- **Android 正式签名 APK**：在 GitHub Actions 接入固定 Release 签名密钥，支持跨版本无损覆盖升级。
+
+**Web 控制台易用性与会话持久化重构**
+
+- **会话持久化（告别刷新退登录）**：后端登录签发 `HttpOnly + SameSite=Strict` 会话 Cookie，修复 `apps/web/src/app/main.tsx` 仅将 Session 存于内存导致 F5 刷新即跳回登录页的问题。
+- **交互细节补全**：所有弹窗（Modal）与右侧抽屉（Sheet）支持点击空白遮罩关闭（存在未保存表单时防误触）。
+- **策略与上手路径降维简化**：在保留底层零信任默认拒绝的前提下，引入**新手引导条、策略快捷预设模板**（如一键放行同网络基础互通 / `Ping (ICMP)` / `SSH` / `RDP` / 常用端口），支持在策略页直接选目标设备（后台自动关联资源）与中文规则名称（自动生成唯一 ID）；普通新增规则一键下发，仅在高危删改权限时强制弹窗预览影响。
+
+**可选 Redis 缓存与会话层**
+
+- 新增可选 Redis 支持（`MESHTERN_REDIS_URL`，未配置时保持零依赖内存/SQLite 优雅降级，同步在 `deploy/compose.yaml` 提供可选 `redis` profile），承载登录会话、图形验证码与 2FA 一次性挑战、分布式登录/API 限流计数、遥测时序窗口与节点在线心跳状态缓存，为后续多实例高可用打基础。
+
+**Alpine 轻量 Docker 镜像与发行包瘦身**
+
+- 将 `deploy/Dockerfile` 从 `ubuntu:24.04`（326 MB）切换为 **静态 musl 二进制 + `alpine` 基底**（含 `ca-certificates`、`tzdata`），目标体积压缩至 **~25–30 MB**，保持只读根文件系统、非 root 运行与多架构（`linux/amd64` + `linux/arm64`）发布。
+- 精简 Windows 与 Linux 发行压缩包结构：清理 `.github/scripts/build-center.sh`，仅保留对应平台运行所需的二进制文件、安装脚本及合规必需的 `LICENSE`、`NOTICE`、`third-party/`，移除夹带进发行包的仓库 `docs/`、`apps/`、`tools/`、`Cargo.lock` 与 `DESIGN.md`。
 
 **中转吞吐与批量操作**
 

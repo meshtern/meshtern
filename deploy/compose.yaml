@@ -1,6 +1,6 @@
 services:
   center:
-    image: ${MESHTERN_IMAGE:-ghcr.io/r1172464137/meshtern:0.0.1-beta.3}
+    image: ${MESHTERN_IMAGE:-ghcr.io/r1172464137/meshtern:0.0.1-alpha.3}
     pull_policy: missing
     build:
       context: ../out/container

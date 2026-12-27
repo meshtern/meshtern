@@ -1,6 +1,6 @@
 # MeshTern Design Contract (`DESIGN.md`)
 
-本文件是 MeshTern `v0.0.1-beta.2` 及后续版本的界面设计与交互契约。所有 `apps/web/` 与 `apps/desktop/` 的视觉和组件改动必须遵循本文件，禁止在业务页面里随意发明裸色值、圆角或装饰元素。
+本文件是 MeshTern `v0.0.1-alpha.2` 及后续版本的界面设计与交互契约。所有 `apps/web/` 与 `apps/desktop/` 的视觉和组件改动必须遵循本文件，禁止在业务页面里随意发明裸色值、圆角或装饰元素。
 
 ---
 
