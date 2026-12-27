@@ -4,6 +4,8 @@ On OpenWrt 23.05 and 24.10 the agent runs under procd. The optional LuCI app add
 
 ## Install
 
+`v0.0.1-beta.3` provides verified prebuilt agent `.ipk` packages for `x86_64` and `aarch64` (`aarch64_generic`). To build for a different ARM64 package architecture, set `OPENWRT_ARM_ARCH` when building with the router SDK. The Rust Tier 3 targets `mips` and `mipsel` lack prebuilt standard libraries. They remain future community targets requiring a custom toolchain.
+
 Run `opkg print-architecture` on the router. Copy one matching agent package and the `all` LuCI package from `out/openwrt/` to the router's `/tmp/`. On a router with LuCI and working package feeds, run the following over SSH.
 
 ```sh

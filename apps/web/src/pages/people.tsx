@@ -22,7 +22,8 @@ export function IssueKey({ close }: { close: () => void }) {
   const urls = enrollmentUrls(data.endpoints);
   const [grpc, setGrpc] = useState(urls.grpc);
   const quote = (text: string) => `'${text.replaceAll("'", "'\"'\"'")}'`;
-  const [expiration] = useState(() => localDate(Date.now() + 3600000));
+  const [issuedAt] = useState(Date.now);
+  const limit = data.settings.max_enrollment_key_ttl_secs;
   const owners = data.accounts.filter(user => user.active && user.can_enroll);
   async function create(form: FormData) {
     const response = await request<{ key: string }>("/enrollment-keys", { body: {
@@ -48,7 +49,8 @@ export function IssueKey({ close }: { close: () => void }) {
         { id: "setup", name: t("bulkDeployment") },
       ]} /></Label>
       {kind === "setup" && <Label>{t("uses")}<Input name="uses" type="number" required min={1} defaultValue={1} /></Label>}
-      <Label>{t("expiration")}<Input name="expires" type="datetime-local" defaultValue={expiration} required /></Label>
+      <Label>{t("expiration")}<Input name="expires" type="datetime-local" required
+        defaultValue={localDate(issuedAt + Math.min(limit, 3600) * 1000)} max={localDate(issuedAt + limit * 1000)} /></Label>
       <Label className="check"><Checkbox name="manual" />{t("alsoRequireManualApproval")}</Label>
     </ActionForm>}
   </Modal>;

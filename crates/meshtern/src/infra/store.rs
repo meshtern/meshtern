@@ -86,7 +86,7 @@ struct Inner {
 pub struct Store {
     inner: Arc<Mutex<Inner>>,
     pub epoch: u64,
-    home: PathBuf,
+    pub(crate) home: PathBuf,
     pub changed: watch::Sender<u64>,
 }
 
@@ -176,6 +176,14 @@ impl Store {
             for tenant in tenants.query_map([], |row| row.get::<_, String>(0))? {
                 crate::rbac::seed(&tx, &tenant?)?;
             }
+        }
+        if version == 6 {
+            tx.execute_batch(
+                "ALTER TABLE settings ADD COLUMN default_timezone TEXT NOT NULL DEFAULT 'UTC';
+                 ALTER TABLE settings ADD COLUMN max_enrollment_key_ttl_secs INTEGER NOT NULL DEFAULT 604800;
+                 ALTER TABLE settings ADD COLUMN login_rate_per_min INTEGER NOT NULL DEFAULT 20;
+                 PRAGMA user_version=7;",
+            )?;
         }
         tx.commit()?;
         Ok(Self {

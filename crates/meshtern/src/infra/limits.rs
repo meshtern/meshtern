@@ -1,7 +1,7 @@
 use crate::error::{RATE_LIMITED, Result};
 use parking_lot::Mutex;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     hash::Hash,
     net::IpAddr,
     sync::Arc,
@@ -12,7 +12,8 @@ use tokio::sync::Semaphore;
 pub(crate) struct Limits {
     pub source: RateLimit<IpAddr>,
     pub public: RateLimit<()>,
-    pub login: RateLimit<String>,
+    login: Mutex<HashMap<String, VecDeque<Instant>>>,
+    pub mfa: RateLimit<IpAddr>,
     pub passwords: Arc<Semaphore>,
     pub sync: RateLimit<String>,
 }
@@ -22,10 +23,30 @@ impl Default for Limits {
         Self {
             source: RateLimit::new(60, Duration::from_millis(250)),
             public: RateLimit::new(256, Duration::from_millis(10)),
-            login: RateLimit::new(8, Duration::from_secs(10)),
+            login: Mutex::default(),
+            mfa: RateLimit::new(8, Duration::from_secs(10)),
             passwords: Arc::new(Semaphore::new(8)),
             sync: RateLimit::new(6, Duration::from_secs(2)),
         }
+    }
+}
+
+impl Limits {
+    pub fn take_login(&self, tenant: &str, per_minute: u32) -> Result<()> {
+        let mut logins = self.login.lock();
+        let attempts = logins.entry(tenant.to_owned()).or_default();
+        let now = Instant::now();
+        while attempts
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
+        {
+            attempts.pop_front();
+        }
+        if attempts.len() >= per_minute as usize {
+            return Err(RATE_LIMITED);
+        }
+        attempts.push_back(now);
+        Ok(())
     }
 }
 

@@ -256,10 +256,13 @@ CREATE TABLE IF NOT EXISTS settings (
     max_lease_secs INTEGER NOT NULL DEFAULT 86400,
     default_approval TEXT NOT NULL DEFAULT 'manual',
     default_language TEXT NOT NULL DEFAULT 'zh-CN',
+    default_timezone TEXT NOT NULL DEFAULT 'UTC',
+    max_enrollment_key_ttl_secs INTEGER NOT NULL DEFAULT 604800,
+    login_rate_per_min INTEGER NOT NULL DEFAULT 20,
     oidc_enabled INTEGER NOT NULL DEFAULT 1,
     updated_at INTEGER NOT NULL
 );
 CREATE TRIGGER IF NOT EXISTS tenant_settings AFTER INSERT ON tenant BEGIN
     INSERT INTO settings(tenant,updated_at) VALUES(NEW.id,0);
 END;
-PRAGMA user_version = 6;
+PRAGMA user_version = 7;

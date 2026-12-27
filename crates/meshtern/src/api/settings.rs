@@ -52,7 +52,7 @@ pub(super) async fn backup(State(c): State<Center>, Tenant(a): Tenant) -> Downlo
         builder.prefix("meshtern-");
         #[cfg(unix)]
         builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-        let temp = builder.tempdir().map_err(|_| UNAVAILABLE)?;
+        let temp = builder.tempdir_in(&c.store.home).map_err(|_| UNAVAILABLE)?;
         let path = temp.path().join("backup.db");
         c.store.backup(&path).map_err(|_| UNAVAILABLE)?;
         // A legacy database can contain other organizations. Check the exported snapshot.

@@ -2,6 +2,7 @@ package com.meshtern.android
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
@@ -27,6 +28,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 
@@ -56,6 +58,9 @@ private fun message(code: String) = when (code) {
     "ORG_UNAVAILABLE" -> R.string.org_unavailable
     "SIGN_IN_FAILED" -> R.string.login_failed
     "CAPTCHA_REQUIRED" -> R.string.captcha_required
+    "SSO_REQUIRED" -> R.string.sso_required
+    "MFA_REQUIRED" -> R.string.sso_mfa_required
+    "BROWSER_UNAVAILABLE" -> R.string.browser_unavailable
     "RATE_LIMITED" -> R.string.limited
     "MANAGED_EXIT", "ACTION_DENIED" -> R.string.not_authorized
     "VPN_PERMISSION" -> R.string.vpn_permission
@@ -85,6 +90,14 @@ class MainActivity : ComponentActivity() {
     private fun MeshTern(model: MeshViewModel = viewModel()) {
         val status by NativeBridge.status.collectAsStateWithLifecycle()
         val error by NativeBridge.error.collectAsStateWithLifecycle()
+        LaunchedEffect(model.sso.authorizationUrl) {
+            val url = model.sso.takeUrl() ?: return@LaunchedEffect
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, url.toUri()).addCategory(Intent.CATEGORY_BROWSABLE))
+            } catch (_: ActivityNotFoundException) {
+                NativeBridge.error.value = "BROWSER_UNAVAILABLE"
+            }
+        }
         val permission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
             when (it.resultCode) {
                 Activity.RESULT_OK -> startVpn()
@@ -118,7 +131,7 @@ class MainActivity : ComponentActivity() {
                     if (current != null && current.state != "signed_out" && !current.locked) {
                         TextButton(onClick = model::signOut, enabled = !model.busy) {
                             val label = when (current.state) {
-                                "password", "mfa_required" -> R.string.change_server
+                                "password", "mfa_required", "sso" -> R.string.change_server
                                 else -> R.string.sign_out
                             }
                             Text(stringResource(label))
@@ -139,7 +152,7 @@ class MainActivity : ComponentActivity() {
                     }
                     return@Column
                 }
-                SignIn(current, model)
+                SignIn(current, model, error)
             }
         }
     }

@@ -95,10 +95,12 @@ flowchart TB
 | --- | --- | --- |
 | Linux amd64 | 控制中心、CLI、节点和卫星 | 在 WSL2 中完成生命周期和网络命名空间测试 |
 | Linux arm64 | 控制中心、CLI、节点和卫星 | 在 QEMU 下完成生命周期测试，尚未验证物理机 |
-| [OpenWrt 23.05 / 24.10](apps/openwrt/README.md) | procd 管理 `meshtern-agent`，可选装 LuCI 设置页和状态页 | 已核验 `x86_64`、`aarch64_generic` 节点的 `.ipk` 安装包和架构无关的 LuCI 插件包 |
+| [OpenWrt 23.05 / 24.10](apps/openwrt/README.md) | procd 管理 `meshtern-agent`，可选装 LuCI 设置页和状态页 | `v0.0.1-beta.3` 提供已验证的 `x86_64` 和 `aarch64`（`aarch64_generic`）预编译 `.ipk` 包及架构无关的 LuCI 插件包 |
 | [Android 8.0+](apps/android/README.md) | Kotlin 与 Jetpack Compose 客户端，前台 `VpnService` 通过 JNI 将 TUN 文件描述符交给 Rust 引擎 | 已核验调试版 APK 包含 `arm64-v8a` 和 `x86_64` 两套 JNI 库 |
 | Windows x64 | 控制中心、CLI、NSH 应用和后台服务 | 已测试界面和未启用隧道的前台服务。Wintun 通信、WFP 策略执行和 SCM 服务安装仍待物理机验证 |
 | Docker | 内嵌 Web 控制台 v3 的控制中心 | 本地构建的 amd64 和 QEMU 模拟的 arm64 镜像均通过 HTTPS、反代 HTTP 和首次设置检查 |
+
+从源码构建 ARM64 包时，可将 `OPENWRT_ARM_ARCH` 设为路由器报告的包架构。后续社区适配 `mips` 和 `mipsel` 需要自定义 Rust 工具链。
 
 ## 快速开始
 

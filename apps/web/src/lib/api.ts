@@ -16,8 +16,10 @@ export interface BootstrapStatus {
   organization: string | null;
   tenant: string | null;
   oidc: boolean;
+  oidc_enabled: boolean;
   captcha_mode: Settings["captcha_mode"];
   captcha_required: boolean;
+  captcha_url: string;
 }
 
 export interface Captcha {
@@ -35,15 +37,18 @@ export interface Settings {
   public_url: string | null;
   public_grpc: string | null;
   default_language: "zh-CN" | "en-US";
+  default_timezone: string;
   captcha_mode: "off" | "on_failure" | "always";
   captcha_threshold: number;
   require_admin_mfa: boolean;
   min_password_len: number;
   session_ttl_hours: number;
+  login_rate_per_min: number;
   trusted_proxies: string;
   default_transports: Device["transports"];
   default_approval: Group["policy"]["approval"];
   max_lease_secs: number;
+  max_enrollment_key_ttl_secs: number;
   oidc_enabled: boolean;
   oidc_configured: boolean;
   updated_at: number;
@@ -229,7 +234,8 @@ export interface Delivery {
 
 export interface Inventory {
   endpoints: { control_port: number; public_grpc: string | null; public_url: string | null };
-  settings: Pick<Settings, "default_transports" | "default_language" | "default_approval" | "max_lease_secs">;
+  settings: Pick<Settings, "default_transports" | "default_language" | "default_timezone" |
+    "default_approval" | "max_lease_secs" | "max_enrollment_key_ttl_secs">;
   telemetry?: { fleet: FleetReading; satellites: Record<string, SatelliteReading> };
   satellites: Satellite[];
   roles?: Role[];

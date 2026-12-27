@@ -47,10 +47,11 @@ fun PrimaryButton(label: String, enabled: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-fun SignIn(status: Status, model: MeshViewModel) {
+fun SignIn(status: Status, model: MeshViewModel, error: String?) {
     val ready = !model.busy
     val title = when (status.state) {
         "password" -> R.string.sign_in
+        "sso" -> R.string.sso_complete
         "mfa_required" -> R.string.verification
         "choose" -> R.string.choose_network
         else -> R.string.server_title
@@ -98,6 +99,27 @@ fun SignIn(status: Status, model: MeshViewModel) {
                     (!status.captchaRequired || (model.captcha != null && answer.isNotBlank()))) {
                 model.login(password, answer)
                 password = ""
+            }
+            if (status.canStartSso(error)) {
+                OutlinedButton(
+                    onClick = model::startSso,
+                    enabled = ready,
+                    shape = corners,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                ) {
+                    Text(stringResource(R.string.sso_sign_in))
+                }
+            }
+        }
+        "sso" -> {
+            val form = model.sso
+            Field(R.string.sso_code, form.code, KeyboardType.Password) { form.code = it }
+            Field(R.string.sso_totp, form.mfa, KeyboardType.Number) {
+                form.mfa = it.filter { digit -> digit in '0'..'9' }.take(6)
+            }
+            PrimaryButton(stringResource(R.string.sign_in), ready && form.canSubmit, model::finishSso)
+            TextButton(onClick = model::cancelSso, enabled = ready, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.cancel))
             }
         }
         "mfa_required" -> {

@@ -39,6 +39,7 @@ pub(super) async fn telemetry(
 }
 
 pub(super) async fn me(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
+    let settings = c.tenant_settings(&a.tenant)?;
     c.store.read(|db| {
         let mut allowed = auth::group_policies(db, &a)?
             .into_iter()
@@ -67,7 +68,8 @@ pub(super) async fn me(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
             .collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(Json(
             json!({"actor":a,"organization":organization,"networks":networks,
-                "recovery_epoch":c.store.epoch,"invalidated":invalidated}),
+                "recovery_epoch":c.store.epoch,"invalidated":invalidated,
+                "max_enrollment_key_ttl_secs":settings.max_enrollment_key_ttl_secs}),
         ))
     })
 }

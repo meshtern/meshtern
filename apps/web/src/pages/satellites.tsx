@@ -69,6 +69,7 @@ export function DeploySatellite({ node, close }: { node?: Satellite; close: () =
   const { data, request, refresh, show, can } = useBoard();
   const t = useText();
   const [plan, setPlan] = useState<DeployPlan>();
+  const ttl = data.settings.max_enrollment_key_ttl_secs;
   const urls = enrollmentUrls(data.endpoints);
   const [options, setOptions] = useState<Pick<Satellite, "capabilities" | "transports">>({
     capabilities: node?.capabilities ?? defaults,
@@ -77,16 +78,15 @@ export function DeploySatellite({ node, close }: { node?: Satellite; close: () =
   async function generate(form: FormData) {
     const result = await request<DeployPlan>("/satellites/deploy-plan", { body: {
       ...options, name: value(form, "name"), region: value(form, "region"), network: value(form, "network"),
-      create_key: form.has("key"), server_url: value(form, "server"), grpc_url: value(form, "grpc"),
+      create_key: true, server_url: value(form, "server"), grpc_url: value(form, "grpc"),
       listen: value(form, "listen"), advertise: value(form, "advertise") || undefined,
     } });
     setPlan(result);
-    if (result.expires_at) await refresh();
+    await refresh();
   }
   return <Modal title={t("deploySatellite")} close={close} wide>
     {plan ? <>
-      <p>{plan.expires_at ? t("keyExpiry", { time: dateTime(plan.expires_at) })
-        : t("deploymentWithoutKey")}</p>
+      <p>{t("keyExpiry", { time: dateTime(plan.expires_at) })}</p>
       <h3>Docker Compose YAML</h3><CopyValue text={plan.compose_yaml} />
       <h3>Linux CLI</h3><CopyValue text={plan.cli_command} />
     </> : !data.networks.length ? <Empty title={t("deploymentNeedsNetwork")}>
@@ -102,8 +102,9 @@ export function DeploySatellite({ node, close }: { node?: Satellite; close: () =
         <Label>{t("advertiseEndpoint")}<Input name="advertise" placeholder="203.0.113.10:31000" /></Label>
       </div>
       <Options initial={options} change={setOptions} />
-      <Label className="check"><Checkbox name="key" defaultChecked />
-        {t("issueNodeKey")}</Label>
+      <p className="text-sm text-secondary-foreground">
+        {t("satelliteKeyNote", { duration: ttl >= 3600 ? t("oneHour") : t("countSeconds", { count: ttl }) })}
+      </p>
     </ActionForm>}
   </Modal>;
 }

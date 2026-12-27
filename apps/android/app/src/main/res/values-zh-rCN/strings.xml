@@ -8,6 +8,14 @@
     <string name="replace_ca">更换 CA 证书</string>
     <string name="continue_label">继续</string>
     <string name="sign_in">登录</string>
+    <string name="sso_sign_in">使用单点登录</string>
+    <string name="sso_complete">完成单点登录</string>
+    <string name="sso_code">浏览器返回的一次性授权码</string>
+    <string name="sso_totp">6 位动态验证码（如已启用）</string>
+    <string name="cancel">取消</string>
+    <string name="sso_required">你的组织要求使用单点登录。</string>
+    <string name="sso_mfa_required">请重新发起单点登录，输入新的浏览器授权码和动态验证码。</string>
+    <string name="browser_unavailable">未找到可用的浏览器，请安装浏览器后重新登录。</string>
     <string name="login">用户名</string>
     <string name="password">密码</string>
     <string name="verification">两步验证</string>

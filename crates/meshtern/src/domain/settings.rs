@@ -44,6 +44,9 @@ pub(crate) struct Settings {
     max_lease_secs: u32,
     default_approval: String,
     default_language: String,
+    default_timezone: String,
+    pub max_enrollment_key_ttl_secs: u32,
+    pub login_rate_per_min: u32,
     pub oidc_enabled: bool,
     updated_at: i64,
 }
@@ -55,7 +58,8 @@ impl Center {
         let mut query = db.prepare_cached(
             "SELECT tenant,public_url,public_grpc,trusted_proxies,captcha_mode,captcha_threshold,
                     require_admin_mfa,min_password_len,session_ttl_hours,default_transports,
-                    max_lease_secs,default_approval,default_language,oidc_enabled,updated_at
+                    max_lease_secs,default_approval,default_language,oidc_enabled,updated_at,
+                    default_timezone,max_enrollment_key_ttl_secs,login_rate_per_min
              FROM settings",
         )?;
         let mut rows = query.query([])?;
@@ -88,6 +92,9 @@ impl Center {
                 default_language: row.get(12)?,
                 oidc_enabled: row.get(13)?,
                 updated_at: row.get(14)?,
+                default_timezone: row.get(15)?,
+                max_enrollment_key_ttl_secs: row.get(16)?,
+                login_rate_per_min: row.get(17)?,
             };
             result.insert(row.get(0)?, Arc::new(settings));
         }
@@ -143,6 +150,8 @@ impl Settings {
             "max_lease_secs": self.max_lease_secs,
             "default_approval": self.default_approval,
             "default_language": self.default_language,
+            "default_timezone": self.default_timezone,
+            "max_enrollment_key_ttl_secs": self.max_enrollment_key_ttl_secs,
         })
     }
 
@@ -162,6 +171,7 @@ impl Settings {
             "require_admin_mfa": self.require_admin_mfa,
             "min_password_len": self.min_password_len,
             "session_ttl_hours": self.session_ttl_hours,
+            "login_rate_per_min": self.login_rate_per_min,
             "oidc_enabled": self.oidc_enabled,
             "updated_at": self.updated_at,
         });
@@ -193,6 +203,9 @@ pub(crate) struct Update {
     max_lease_secs: Option<u32>,
     default_approval: Option<String>,
     default_language: Option<String>,
+    default_timezone: Option<String>,
+    max_enrollment_key_ttl_secs: Option<u32>,
+    login_rate_per_min: Option<u32>,
     oidc_enabled: Option<bool>,
 }
 
@@ -232,6 +245,16 @@ impl Update {
                 .default_language
                 .as_deref()
                 .is_some_and(|v| !matches!(v, "zh-CN" | "en-US"))
+            || self
+                .default_timezone
+                .as_ref()
+                .is_some_and(|v| v.parse::<chrono_tz::Tz>().is_err())
+            || self
+                .max_enrollment_key_ttl_secs
+                .is_some_and(|v| !(300..=2_592_000).contains(&v))
+            || self
+                .login_rate_per_min
+                .is_some_and(|v| !(5..=300).contains(&v))
         {
             return Err(invalid("INVALID_SETTINGS"));
         }
@@ -276,12 +299,16 @@ impl Update {
              session_ttl_hours=coalesce(?,session_ttl_hours),default_transports=coalesce(?,default_transports),
              max_lease_secs=coalesce(?,max_lease_secs),default_approval=coalesce(?,default_approval),
              default_language=coalesce(?,default_language),oidc_enabled=coalesce(?,oidc_enabled),
+             default_timezone=coalesce(?,default_timezone),
+             max_enrollment_key_ttl_secs=coalesce(?,max_enrollment_key_ttl_secs),
+             login_rate_per_min=coalesce(?,login_rate_per_min),
              updated_at=? WHERE tenant=?",
             params![
                 self.public_url, self.public_grpc, proxies.as_deref().map(serde_json::to_string).transpose()?,
                 self.captcha_mode, self.captcha_threshold, self.require_admin_mfa, self.min_password_len,
                 self.session_ttl_hours, self.default_transports.map(|v| serde_json::to_string(&v)).transpose()?,
-                self.max_lease_secs, self.default_approval, self.default_language, self.oidc_enabled, now(), t,
+                self.max_lease_secs, self.default_approval, self.default_language, self.oidc_enabled,
+                self.default_timezone, self.max_enrollment_key_ttl_secs, self.login_rate_per_min, now(), t,
             ],
         )?;
         audit(db, t, &actor.id, "settings.updated", t)

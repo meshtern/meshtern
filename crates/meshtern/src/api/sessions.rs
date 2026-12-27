@@ -97,14 +97,18 @@ pub(super) async fn bootstrap_status(
                 .lock()
                 .required(settings, &format!("{}/{ip}", org.tenant))
         });
+    let oidc_enabled = org.as_ref().is_some_and(|org| !org.suspended && org.oidc)
+        && settings.as_ref().is_some_and(|s| s.oidc_enabled);
     Ok(Json(json!({
         "initialized": initialized,
         "suspended": org.as_ref().is_some_and(|org| org.suspended),
         "organization": org.as_ref().map(|org| &org.name),
         "tenant": org.as_ref().map(|org| &org.tenant),
-        "oidc": org.is_some_and(|org| !org.suspended && org.oidc) && settings.as_ref().is_some_and(|s| s.oidc_enabled),
+        "oidc": oidc_enabled,
+        "oidc_enabled": oidc_enabled,
         "captcha_mode": settings.as_ref().map_or("on_failure", |s| s.captcha_mode.as_str()),
         "captcha_required": captcha_required,
+        "captcha_url": crate::infra::captcha::URL,
     })))
 }
 
@@ -149,9 +153,9 @@ pub(super) async fn login(
     Json(mut input): Json<auth::Login>,
 ) -> Reply {
     let tenant = auth::resolve_tenant(&c.store, input.tenant.take())?;
-    let keys = failure_keys(&tenant, ip, &input.login)?;
-    c.limits.login.take(keys[1].clone())?;
     let settings = c.runtime()?.get(&tenant).cloned().ok_or(UNAUTHENTICATED)?;
+    c.limits.take_login(&tenant, settings.login_rate_per_min)?;
+    let keys = failure_keys(&tenant, ip, &input.login)?;
     if settings.captcha_mode != "off" {
         let mut captcha = c.captcha.lock();
         if input.captcha_id.is_some() || keys.iter().any(|key| captcha.required(&settings, key)) {
@@ -191,7 +195,7 @@ pub(super) async fn login_mfa(
     Extension(ip): Extension<IpAddr>,
     Json(input): Json<Mfa>,
 ) -> Reply {
-    c.limits.login.take(format!("mfa/{ip}"))?;
+    c.limits.mfa.take(ip)?;
     let (tenant, owner, login) = auth::consume_mfa(&c.store, &input.mfa_token)?;
     let result = auth::finish_mfa(&c.store, &tenant, &owner, &input.code);
     if c.tenant_settings(&tenant)?.captcha_mode == "on_failure" {

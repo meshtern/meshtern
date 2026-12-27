@@ -144,6 +144,7 @@ impl Server {
                     match result {
                         Ok(value) => Response::builder()
                             .header(CONTENT_TYPE, "application/json")
+                            .header(hyper::header::CACHE_CONTROL, "no-store")
                             .body(Full::new(Bytes::from(value.to_string()))),
                         Err(status) => Response::builder().status(status).body(Full::default()),
                     }

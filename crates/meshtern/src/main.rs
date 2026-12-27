@@ -8,6 +8,7 @@ use ipnet::IpNet;
 use meshtern::engine;
 use meshtern::{
     api, auth,
+    client::{Captcha, Login, Rejection},
     control::{self, Center, parse_proxies},
     identity::Issuer,
     store::{Store, id, write_file},
@@ -15,7 +16,7 @@ use meshtern::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Read,
+    io::{self, IsTerminal, Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -175,6 +176,14 @@ enum Command {
         connection: Connection,
         #[command(flatten)]
         account: Account,
+        /// One-time authenticator code.
+        #[arg(long, env = "MESHTERN_OTP", hide_env_values = true)]
+        code: Option<String>,
+        /// Challenge ID from GET /api/v1/captcha.
+        #[arg(long, requires = "captcha_answer")]
+        captcha_id: Option<String>,
+        #[arg(long, requires = "captcha_id")]
+        captcha_answer: Option<String>,
     },
     #[command(flatten)]
     Edge(edge::Command),
@@ -206,6 +215,15 @@ fn listen_address(address: Option<SocketAddr>, ports: &[&str], default: u16) -> 
 
 fn password() -> Result<String> {
     std::env::var("MESHTERN_PASSWORD").context("Set MESHTERN_PASSWORD")
+}
+
+fn prompt(label: &str) -> Result<String> {
+    eprint!("{label} ");
+    io::stderr().flush()?;
+    let mut value = String::new();
+    io::stdin().read_line(&mut value)?;
+    ensure!(!value.trim().is_empty(), "No input supplied");
+    Ok(value.trim().to_owned())
 }
 
 fn main() -> Result<()> {
@@ -380,17 +398,66 @@ async fn run(options: Options) -> Result<()> {
         Command::Login {
             connection,
             account,
+            code,
+            captcha_id,
+            captcha_answer,
         } => {
             let (tenant, login) = account.into_parts();
             let remote = connection.load(&home)?;
-            let session: auth::Session = remote
-                .post(
-                    "login",
-                    json!({"tenant":tenant,"login":login,"password":password()?,
-                "code":std::env::var("MESHTERN_OTP").ok()}),
-                )
-                .await?;
             meshtern::store::directory(&home)?;
+            let mut credentials = json!({
+                "tenant":tenant,"login":login,"password":password()?,"code":code,
+                "captcha_id":captcha_id,"captcha_answer":captcha_answer
+            });
+            let result: Login<auth::Session> = match remote.post("login", &credentials).await {
+                Err(error)
+                    if captcha_answer.is_none()
+                        && error
+                            .downcast_ref::<Rejection>()
+                            .is_some_and(|e| e.code == "CAPTCHA_REQUIRED") =>
+                {
+                    let captcha: Captcha = remote.get("captcha").await?;
+                    let mut file = tempfile::Builder::new()
+                        .prefix("captcha-")
+                        .suffix(".svg")
+                        .tempfile_in(&home)?;
+                    file.write_all(captcha.svg.as_bytes())?;
+                    file.flush()?;
+                    eprintln!("Open the captcha image at {}", file.path().display());
+                    if !io::stdin().is_terminal() {
+                        file.keep()?;
+                        bail!(
+                            "CAPTCHA_REQUIRED. Run login again with --captcha-id {} --captcha-answer <answer>",
+                            captcha.id
+                        );
+                    }
+                    credentials["captcha_id"] = json!(captcha.id);
+                    credentials["captcha_answer"] = json!(prompt("Captcha answer:")?);
+                    remote.post("login", &credentials).await?
+                }
+                result => result?,
+            };
+            let session = match result {
+                Login::SignedIn(session) => session,
+                Login::Challenge {
+                    mfa_required: true,
+                    mfa_token,
+                } => {
+                    ensure!(
+                        io::stdin().is_terminal(),
+                        "MFA_REQUIRED. Supply --code or MESHTERN_OTP"
+                    );
+                    remote
+                        .post(
+                            "login/mfa",
+                            json!({
+                                "mfa_token":mfa_token,"code":prompt("Authenticator code:")?
+                            }),
+                        )
+                        .await?
+                }
+                Login::Challenge { .. } => bail!("Invalid MFA challenge"),
+            };
             write_file(&home.join("session.token"), format!("{}\n", session.token))?;
             print_json(session.actor)
         }

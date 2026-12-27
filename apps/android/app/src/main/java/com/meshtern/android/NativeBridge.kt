@@ -36,6 +36,10 @@ object NativeBridge {
         call("login", JSONObject().put("login", login).put("password", password).put("answer", answer.ifBlank { null }))
 
     fun loginMfa(code: String) = call("login_mfa", JSONObject().put("code", code))
+    fun startSso() = call("start_sso").getString("url")
+    fun finishSso(code: String, mfa: String) =
+        call("finish_sso", JSONObject().put("code", code).put("mfa", mfa.ifBlank { null }))
+    fun cancelSso() = call("cancel_sso")
     fun enroll(network: String) = call("enroll", JSONObject().put("name", Build.MODEL).put("network", network))
     fun prepareTunnel(network: JSONObject) = call("prepare_tunnel", network)
     fun reconnectNetwork(network: JSONObject) = call("reconnect_network", network)

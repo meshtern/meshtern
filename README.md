@@ -95,10 +95,12 @@ Device gRPC trusts only the deployment CA. Application traffic flows directly or
 | --- | --- | --- |
 | Linux amd64 | Center, CLI, agent and Satellites | Lifecycle and network namespace tests on WSL2 |
 | Linux arm64 | Center, CLI, agent and Satellites | Lifecycle tested under QEMU. Physical hardware pending |
-| [OpenWrt 23.05 / 24.10](apps/openwrt/README.md) | `meshtern-agent` under procd with optional LuCI settings and status pages | Verified `x86_64` and `aarch64_generic` agent `.ipk` packages and the architecture-independent LuCI package |
+| [OpenWrt 23.05 / 24.10](apps/openwrt/README.md) | `meshtern-agent` under procd with optional LuCI settings and status pages | `v0.0.1-beta.3` provides verified prebuilt `.ipk` packages for `x86_64` and `aarch64` (`aarch64_generic`) and an architecture-independent LuCI package |
 | [Android 8.0+](apps/android/README.md) | Kotlin and Jetpack Compose. A foreground `VpnService` passes the TUN file descriptor to Rust through JNI | Verified that the debug APK includes `arm64-v8a` and `x86_64` JNI libraries |
 | Windows x64 | Center, CLI, NSH app and service | UI and foreground service tested without a tunnel. Wintun traffic, WFP enforcement and SCM installation await bare-metal testing |
 | Docker | Center with embedded Web Console v3 | Local amd64 and emulated arm64 builds passed HTTPS, proxy-mode HTTP and first-run checks |
+
+For an ARM64 source build, set `OPENWRT_ARM_ARCH` to the architecture reported by the router. Future community builds for `mips` and `mipsel` will need a custom Rust toolchain.
 
 ## Quick Start
 

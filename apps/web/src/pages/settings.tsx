@@ -267,6 +267,7 @@ export function OrganizationSettings() {
     public_url: value(form, "public_url") || null,
     public_grpc: value(form, "public_grpc") || null,
     default_language: value(form, "default_language") as Settings["default_language"],
+    default_timezone: value(form, "default_timezone"),
   })}>
     <Label>{t("organizationName")}
       <Input name="organization" required defaultValue={config.organization} />
@@ -282,6 +283,14 @@ export function OrganizationSettings() {
         { id: "zh-CN", name: "简体中文" }, { id: "en-US", name: "English" },
       ]} />
     </Label>
+    <Label>{t("defaultTimezone")}
+      <Input name="default_timezone" required defaultValue={config.default_timezone}
+        list="timezones" placeholder="Asia/Shanghai" />
+    </Label>
+    <datalist id="timezones">
+      <option value="UTC" />
+      {Intl.supportedValuesOf("timeZone").map(zone => <option key={zone} value={zone} />)}
+    </datalist>
   </SettingsForm>;
 
   const security = <SettingsForm title={t("signInPolicy")} description={t("signInPolicyHint")} run={form => save({
@@ -290,9 +299,13 @@ export function OrganizationSettings() {
     require_admin_mfa: form.has("require_admin_mfa"),
     min_password_len: Number(form.get("min_password_len")),
     session_ttl_hours: Number(form.get("session_ttl_hours")),
+    login_rate_per_min: Number(form.get("login_rate_per_min")),
     trusted_proxies: list(form, "trusted_proxies").join(","),
   })}>
     <CaptchaPolicy config={config} />
+    <Label>{t("loginRatePerMin")}
+      <Input type="number" name="login_rate_per_min" min={5} max={300} required defaultValue={config.login_rate_per_min} />
+    </Label>
     <Label>
       <span>{t("enforceAdminMfa")}<small id="mfa-hint">{t("adminMfaHint")}</small></span>
       <Switch name="require_admin_mfa" aria-label={t("enforceAdminMfa")} aria-describedby="mfa-hint" defaultChecked={config.require_admin_mfa} />
@@ -313,6 +326,7 @@ export function OrganizationSettings() {
     default_transports: changedProtocols(form, config.default_transports),
     default_approval: value(form, "approval") as Settings["default_approval"],
     max_lease_secs: Number(form.get("max_lease_secs")),
+    max_enrollment_key_ttl_secs: Number(form.get("max_enrollment_key_ttl_secs")),
   })}>
     <fieldset className="flex flex-wrap items-center justify-between gap-2 py-4">
       <legend className="float-left mr-4 font-medium">{t("defaultProtocols")}</legend>
@@ -326,6 +340,10 @@ export function OrganizationSettings() {
     </Label>
     <Label>{t("maxLeaseSeconds")}
       <Input type="number" name="max_lease_secs" min={1} max={2592000} required defaultValue={config.max_lease_secs} />
+    </Label>
+    <Label>{t("maxEnrollmentKeySeconds")}
+      <Input type="number" name="max_enrollment_key_ttl_secs" min={300} max={2592000} required
+        defaultValue={config.max_enrollment_key_ttl_secs} />
     </Label>
   </SettingsForm>;
 

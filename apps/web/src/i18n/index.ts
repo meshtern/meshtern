@@ -18,6 +18,7 @@ export const useText = () => useContext(Language);
 const errors: Record<string, MessageKey> = {
   COPY_FAILED: "errorCopy",
   SESSION_EXPIRED: "errorSessionExpired",
+  SSO_REQUIRED: "errorSsoRequired",
   CAPTCHA_REQUIRED: "errorCaptchaRequired",
   INVALID_CAPTCHA: "errorInvalidCaptcha",
   INVALID_SETTINGS: "errorInvalidSettings",

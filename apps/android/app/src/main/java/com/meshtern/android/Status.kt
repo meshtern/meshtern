@@ -41,6 +41,7 @@ data class Status(
     val state: String,
     val organization: String,
     val captchaRequired: Boolean,
+    val oidcEnabled: Boolean,
     val networks: List<NetworkChoice>,
     val pending: String?,
     val network: String,
@@ -57,6 +58,7 @@ data class Status(
     val selectedExit: String?,
     val vpn: VpnConfig?
 ) {
+    fun canStartSso(error: String?) = state == "password" && (oidcEnabled || error == "SSO_REQUIRED")
     val exits get() = services.filter { it.kind == "exit" && !it.mandatory }.distinctBy { it.id }
     val canSelectExit get() = exitControl == "choose" && (exits.isNotEmpty() || selectedExit != null)
     val exitBlocked get() = managedUnavailable || exitStatus == "blocked" || exitStatus == "managed_unavailable"
@@ -68,6 +70,7 @@ data class Status(
                 state = state,
                 organization = optString("organization"),
                 captchaRequired = optBoolean("captcha_required"),
+                oidcEnabled = optBoolean("oidc_enabled"),
                 networks = when (state) {
                     "choose" -> objects("networks").map { NetworkChoice(it.getString("id"), it.getString("name")) }
                     else -> emptyList()
