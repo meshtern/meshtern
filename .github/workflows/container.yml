@@ -1,0 +1,75 @@
+name: Publish container
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v0.0.1-beta.2)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve image version and owner
+        id: meta
+        run: |
+          VERSION="${TAG#v}"
+          if [[ ! "$VERSION" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Release tag does not yield a valid container tag"
+            exit 1
+          fi
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "owner=$owner" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Download and verify Linux release bundles
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LC_ALL: C
+        run: |
+          mkdir -p out/container/linux-{amd64,arm64}
+          cd out
+          amd64="MeshTern-${TAG}-Linux-amd64.tar.gz"
+          arm64="MeshTern-${TAG}-Linux-arm64.tar.gz"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$amd64" --pattern "$arm64" --pattern SHA256SUMS.txt
+          sha256sum -c --ignore-missing SHA256SUMS.txt > verified
+          grep -Fx "$amd64: OK" verified
+          grep -Fx "$arm64: OK" verified
+          tar -xzf "$amd64" -C container/linux-amd64 meshtern
+          tar -xzf "$arm64" -C container/linux-arm64 meshtern
+          tar -xzf "$amd64" -C container --wildcards LICENSE NOTICE 'third-party/*'
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: out/container
+          file: deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: VERSION=${{ steps.meta.outputs.version }}
+          tags: ghcr.io/${{ steps.meta.outputs.owner }}/meshtern:${{ steps.meta.outputs.version }}
