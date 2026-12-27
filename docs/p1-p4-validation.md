@@ -2,13 +2,130 @@
 
 **2026-12-26 UTC · 0.2.0 · development builds.** The Linux namespace runs exercise real endpoints, relays, gateways, service traffic and the SQLite authority. The thousand-client test exercises control sessions in a single test process. The two datasets answer different questions. Windows coverage includes the client, foreground service and CLI. The privileged Windows network path still needs a physical lab. This report records engineering results for independent review. P5 remains deferred and release qualification is separate.
 
-## Test boundary
+## Targeted checks after the T48 and T49 baseline
+
+These development runs used the console-enabled binary and isolated Linux namespaces in WSL2. Timings are single-run observations. The Windows console tests ran against the rebuilt Windows x64 service binary.
+
+| Scenario | Observed result |
+| --- | --- |
+| R09, two NATs | Neither client enrolled with a public endpoint. Both listened on UDP 31000. Two independent routers translated that port to 42001 and 42002. The direct service became reachable in 400 ms from policy submission. Both routers counted direct traffic. An unrelated device had no link. |
+| R09, mandatory relay | The same mapping fixture established the required path in 821 ms. Neither router counted any direct peer packets. After control stream loss, both routing scenarios received a fresh signed snapshot and kept the established TCP session. |
+| T49, blocked UDP | With UDP blocked before startup on both NAT clients, a public relay accepted TCP on one hop and WSS on the other. TCP and UDP application traffic passed. The separate fixed-address fixture recovered from blocking active UDP tunnels in 7,443 ms over TCP and 7,603 ms over WSS. |
+| T46, independent DNS | The dedicated resolver ran with IPv4 forwarding disabled. Two sites shared a private address. The resolver only mapped the authorized host for its site. Failover took 655 ms directly and 658 ms through one relay. Subnet withdrawal received two and three executor receipts respectively. No private queries reached the public resolver. |
+| ED-02, Community limit | A suspended organization occupied its slot. A platform operator had to supply the exact name to delete it. The old ID and creation request could not restore access. A new organization could reuse the slot and name. Historical audit entries remained. |
+
+The targeted Rust tests covered the library, control, management and policy suites. The two console cases covered ED-02 and T46. Windows x64 and emulated Linux ARM64 ran CLI startup checks. These runs did not exercise arbitrary Internet NATs, privileged Windows networking, native ARM64 hardware or a sustained fleet load.
+
+## Community validation baseline with T48 and T49
+
+These measurements and binary hashes describe the T48/T49 build based on `69822ef`, before the subsequent policy, control, routing and desktop fixes. They do not certify later builds. Use the SHA256SUMS file distributed with each bundle for the current archive hashes. The [earlier baseline](#baseline-test-boundary) below retains the previous measurements, build method and historical failures. Reproduction commands at the end use the current sources.
+
+### Builds and platforms
+
+The [engine revision](https://github.com/r1172464137/MeshTern-EasyTier/tree/4a2eb158abc4cd9096dc6f7efc23c7dd3ac8a2c4) preserves 1,248 upstream commits through `f7186de7` and adds three commits for UDP source filtering, rlib packaging and receive capacity. The main workspace and lockfile pin the same revision. The Linux clean build used a separate source directory, fresh Cargo Git cache and existing registry cache. Git fetched the private dependency, the lockfile stayed byte-identical and all eight lifecycle checks completed. The same check completed after the desktop IPC change and again with the current heartbeat timer. The last rebuild compared the crates, protocol, embedded assets, build wrapper and lockfile with the working tree. Builds used huacnlee/cargo `0.103.0-6`.
+
+| Target or fixture | SHA-256 |
+| --- | --- |
+| Linux AMD64 console | `0442c7e343e958ab3196ebc0024eaafb9d1ce3cdf9ddf575b97c82e7ac55d694` |
+| Linux ARM64 console | `23a2791ff2c5b88c9896b1de3bd183d0417c24669169ea22a454d8913bc35d12` |
+| Windows x64 console | `2a503458d0772ff644b890527f67716b62a0d09e27aca05ea1330769ce3e1a6f` |
+| Linux AMD64 diagnostic | `d9a871be260fd6db76d23f78fdfea5fbafeb91293c6c6a239440f58fb44f0f26` |
+| Linux AMD64 before the timer change | `08cdef30f7ee06e3a3069291d5d2ca19b8e3314e1eb446d73ce170c5b8f38765` |
+| Linux ARM64 before the timer change | `4bc1c7ccb8471f41528846fb6587ebbdb4a2cf0900ee884a69f0a082bbe39c08` |
+| Windows x64 before the timer change | `fb117e4411839a923028c195337570db181d1dfd193e9975f63ce61ff715164d` |
+| NSH runner | `9ad4c96b18bbfe4dc448058571c50c206bbdcc363d5cf4ec6f1cc9af295663d0` |
+| NSH bytecode | `fc39afc019117daf2e317028d7c8ec38abbd7ecd067213c0fc6103cd28849fc5` |
+| Linux network tests before the IPC change | `584c2c525506c3cda66d3ed7bb9eebaca216763ae5792d6702f2a1fffc80d336` |
+| Corresponding Linux diagnostic build | `ed75c1bbb97ab06cf7830047dac0518902cf9e938a927e724d5888473fb0bdac` |
+
+The console builds include the Web assets. T40–T41, pre-aged lease runs, heartbeat-only renewal checks and gateway lease failover use the separate diagnostic variant. No evaluation archive includes the diagnostic binary.
+
+[Current platform records](evidence/p4-candidate-platform.jsonl) include all 21 Rust tests, 9 Edge tests against the embedded console, the 8 lifecycle checks on each target and on the isolated Linux rebuild, Docker replacement and recovery, and the Windows employee service. The last check used the portable NSH runner and `tun: false`. Linux ARM64 ran under QEMU. The Windows, Linux AMD64 and Linux ARM64 binaries embed the same console assets.
+
+### Control load with the current heartbeat timer
+
+The [600-second run](evidence/p4-scale.jsonl) maintained all 1,000 primary sessions and one comparison session in a different tenant with the same address. No session became unavailable, no snapshot expired and the comparison session received no grants. Each of the 61 samples reconciled the probe counters. The last sample counted 603,263 probes including the ramp, 603,262 confirmations and one probe still in flight. No probe went unanswered.
+
+The combined server and client process averaged 74.8% of one logical CPU, with 212.2 MiB peak sampled RSS and a zero-byte change in the process write counter during steady state. After the timed window, 100 replacement sessions were ready in 1,077 ms. The broad policy change matched all 1,000 views in 306 ms after local policy work. The one required executor acknowledged 413 ms after acceptance. The [earlier measurements](#control-sessions-reconnection-and-isolation) describe the two timing origins and resource counters.
+
+### Network tests with the current heartbeat timer
+
+The [network observations](evidence/p4-candidate-network.jsonl) cover direct links, port-preserving NAT, one and two relays, employee access, protected exits, private DNS, site overlaps and gateway selection. Existing TCP traffic survived control resumption on all four paths. The two missed withdrawals each received 1, 2 and 3 acknowledgements for the direct, single-relay and two-relay cases respectively.
+
+- The primary gateway failed over in 2,479 ms and the managed exit in 2,296 ms. The test observed no IPv4, IPv6 or DNS leak on exit failure. The private resolver failed over in 654 ms direct and 656 ms via a relay. Neither case sent a private query to the public resolver.
+- Withdrawal at both gateways and both exits took at most 202 ms and 502 ms respectively by the conservative rule. All 1,024 retained replies arrived. After the control link failed at signed age 22,005 ms the backup gateway answered at 29,376 ms and stopped between 29,979 and 30,079 ms. It did not renew the 30-second lease.
+- For an ordinary 300-second lease, the last good and first denied probes fell at ages 299,925–300,026 ms direct and 299,906–300,005 ms via relay. On both paths the guest wall clock advanced 18,994 ms relative to the boot clock during the test.
+- Dropping UDP at both receivers restored traffic over TCP in 7,434 ms and over WSS with TCP disabled in 7,375 ms. The five-second limit applies to withdrawal. The agent rejected mismatched WSS identities, disjoint and empty protocol sets. Both TCP and WSS worked with only one listener reachable. A required relay used TCP and WSS on different hops. All 96 datagrams arrived once on each reordered path with 15 and 16 adjacent inversions.
+
+Each protocol ran an ordinary withdrawal and a withdrawal with reciprocal authorization on both the direct and single-relay paths. All 18 receipts arrived across the 12 trials. Fresh reverse connections succeeded before and after withdrawal. No delayed reply on a withdrawn flow arrived.
+
+| Allowed tunnel | Maximum conservative bound, ordinary / reciprocal | Retained replies |
+| --- | ---: | ---: |
+| UDP | 205 / 204 ms | 1,024 / 1,024 |
+| TCP | 202 / 202 ms | 1,025 / 1,025 |
+| WSS | 202 / 202 ms | 1,025 / 1,025 |
+
+On TCP direct L02, a guest wall-clock adjustment of 1,477 ms separated two probes that were 100 ms apart on the boot clock. They bracketed the 30,000 ms signed cutoff at 29,587 and 31,163 ms. A separate run bracketed it at 29,900 and 30,000 ms. Both samples are included. In the diagnostic L01 cases the first two invocations hit the test runner's 95-second timeout before the intended fault at age 280 seconds. Those records count as interrupted attempts. Both paths used a 415-second runner limit for the full observation, without changing the lease or the fault time.
+
+The [60 single-target withdrawal rounds](evidence/p4-candidate-withdrawals.jsonl) used 30 targets on each path. Direct and single-relay conservative P50 / P95 / P99 / maximum bounds were 202 / 204 / 302 / 302 ms and 202 / 203 / 203 / 203 ms. The corresponding receipt delays were 14 / 20 / 90 / 90 ms and 10 / 12 / 15 / 15 ms. All 90 receipts and 15,368 retained replies arrived. The shortest observation after the conservative bound was 15,198 ms. The [100-target batches](#withdrawal-series-before-the-timer-change) used the preceding build. Those batches were not repeated after the timer change.
+
+### Earlier P4 measurements
+
+The desktop IPC change made the service's existing sign-out restriction visible to the desktop. Before the timer change, lifecycle checks, container tests, employee flows, reciprocal withdrawals, both 100-target runs and UI checks used that IPC build. Other network measurements and the support polling trial used the preceding build.
+
+[Platform records](evidence/p4-platform.jsonl) cover 21 Rust tests, 9 Edge tests with the embedded console, 7 headless and 7 Windows NSH tests, the live foreground service, the non-root Docker center and eight lifecycle checks per target. Native hosts were Linux AMD64 under WSL2 and Windows x64. Linux ARM64 ran in QEMU. Windows used `tun: false` and the portable prebuilt NSH runner. See [remaining qualification](#remaining-qualification) for privileged and physical checks.
+
+#### Isolation, recovery and employee access
+
+- The Rust tests exercise multi-group enrollment constraints for delegated actors, pool restrictions, address cooling including schema upgrade, restoration without a usable live database, independent network receipts, clock skew and reordered datagrams.
+- The [path records](evidence/p4-paths.jsonl) cover direct, port-preserving NAT, one relay and two relays. An established TCP connection survived control reconnection on all four paths. With two missed withdrawals on the direct, one-hop and two-hop paths, each operation received its own 1, 2 or 3 required acknowledgements. The unrelated service remained usable.
+- Offline startup, new enrollment after revocation, managed sign-out refusal and subsequent release ran through the employee service. A disconnected NAS retained a visible sequence and prior lease bound for both noncompliance and account disablement. After reconnection the operations received 1 of 1 and 2 of 2 acknowledgements.
+- A delegated support operator issued 361 inventory requests over 900 seconds. All seven audit checkpoints showed one first-use entry and the same policy update at the top. The next inventory request after revocation returned HTTP 404.
+- T42–T47 include overlapping sites, a real local subnet conflict, gateway selection, enforced exit, private DNS and withdrawal at both gateways and both exits. The largest conservative bound for those two withdrawals was 204 ms. All 1,024 retained replies arrived. The backup gateway answered at lease age 27,265 ms and stopped between 29,970 and 30,070 ms.
+- [Lease observations](evidence/p4-leases.jsonl) include L01–L07 direct and via one relay, ten diagnostic cases and L02/L04 on both additional transports and paths. On L01, WSL wall time advanced about 17.6 seconds relative to the boot clock. The last successful and first denied probes bracketed signed age 300,000 ms at 299,933–300,033 ms direct and 299,996–300,096 ms via relay. The test made no changes to host clocks.
+
+#### Tunnel protocol results
+
+[Transport records](evidence/p4-transports.jsonl) distinguish the outer tunnel from the application protocol. Each test withdrew TCP 18022 and UDP 18053 while retaining TCP 18443. Each row includes direct and one-relay trials. The reciprocal trials also allowed the target to initiate TCP and UDP to every port on the source. Fresh reverse connections worked before and after withdrawal. Delayed replies sent from the old TCP and UDP sockets after confirmation did not arrive.
+
+| Allowed tunnel | Maximum conservative bound, ordinary / reciprocal | Receipts | Retained replies |
+| --- | ---: | ---: | ---: |
+| UDP | 302 / 205 ms | 6 / 6 | 1,026 / 1,026 |
+| TCP | 205 / 302 ms | 6 / 6 | 1,024 / 1,024 |
+| WSS | 402 / 203 ms | 6 / 6 | 1,024 / 1,024 |
+
+Dropping outer UDP at both receivers restored application traffic in 7,226 ms over TCP and 7,385 ms over WSS with TCP disabled. These are path recovery times. The five-second requirement concerns withdrawal. An empty or disjoint protocol selection prevented a tunnel and reported `no_common_transport`. The API rejected an unknown protocol. Only one TCP listener needed to be reachable for either stream protocol. The WSS identity check rejected an incorrect device name. A mandatory relay carried TCP on its first hop and WSS on its second. The two peers sharing a conflicting endpoint lost connectivity while a third peer remained usable.
+
+With Linux netem delaying and reordering packets, all 96 numbered datagrams arrived once on each of the direct and relayed paths. The receiver observed 14 and 16 adjacent inversions respectively. This lab isolates reordering from sustained loss.
+
+#### Withdrawal series before the timer change
+
+[Per-target observations](evidence/p4-withdrawals.jsonl) use the [same conservative timing rule](#how-the-withdrawal-times-were-measured) as the baseline. Each distribution shows nearest-rank P50 / P95 / P99 / maximum in milliseconds. The control path was blocked only at each sender. The 100-target tests used separate runs with 101 and 102 agents, plus the authority. Both used tmpfs. The historical batch figures include a different storage setup, so timings cannot be attributed to one code change.
+
+| Path | Rounds | Observations | Receipts | Conservative bound | Receipt delay | Retained replies |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Direct, single | 30 | 30 | 30 | 202 / 302 / 311 / 311 | 17 / 23 / 38 / 38 | 7,683 |
+| One relay, single | 30 | 30 | 60 | 202 / 302 / 302 / 302 | 10 / 13 / 15 / 15 | 7,683 |
+| Direct, batch | 10 | 1,000 | 1,000 | 333 / 445 / 445 / 445 | 67 / 79 / 82 / 83 | 256,300 |
+| One relay, batch | 10 | 1,000 | 1,010 | 336 / 392 / 392 / 392 | 77 / 97 / 100 / 102 | 256,000 |
+
+All 2,100 required receipts arrived. No target missed the five-second cutoff. The shortest remaining observation after a conservative bound was 15,055 ms. All 527,666 retained replies arrived in sequence. None of the delayed UDP responses returned. After initial confirmation, the 100-target paths became ready in 724 ms direct and 5,894 ms through the shared relay. The smallest withdrawn-stream baseline counts on the relay were 98 TCP and 98 UDP. At the last sample the sender and relay recorded zero outgoing queue drops, TUN transmit drops and UDP receive buffer overflows. These counters cover only this namespace run.
+
+### Failures retained separately
+
+The [heartbeat trials](evidence/p4-scale-trials.jsonl) include a 600-second run with 1,000 online sessions and 118 unanswered probes. The initial join and the first periodic tick could send two probes in the same millisecond. Both responses arrived, but the second did not advance the confirmed tick. A 300-session diagnostic run counted 33 such pairs before reconnect and four during reconnect. The steady-state check rejected exactly 33. Starting the periodic timer one interval after the first welcome reduced both counts to zero on a second 300-session run. The client still sends the immediate join probe and requires a strictly newer tick for each confirmation.
+
+The [interrupted trials](evidence/p4-counterexamples.jsonl) also retain two lab precondition failures. An early snapshot-gap trial did not observe the required target-side denials. The repeat first checked that the retained service could actually exchange traffic after resynchronization. A site trial used a different gateway while the pair was still coming up. The repeat required both gateways healthy before checking the preferred source address. Both assertions remain in the harness.
+
+An earlier build lost routes during L01 and fourth-round withdrawals on both paths and during a direct WSS lease run. The pre-aged L01 checks also stopped. WSL clock corrections coincided with these failures. A separate deterministic test reproduced a 2,000 ms double deduction when the same forward correction was visible to a center probe and the local clock. The updated lease clock keeps the greatest projected server offset, charges the correction once and prevents backward corrections from extending the lease. Early one-way TCP setup also timed out when only the initial dialer's listener was reachable. The peer can now initiate a connection in the opposite direction. These attempts are excluded from completed series.
+
+## Baseline test boundary
 
 - The project [roadmap](roadmap.md) defines the case IDs. The [P0 report](p0-validation.md), source and evidence remain unchanged. The independent review recorded there covers P0. No independent P1–P4 sign-off is claimed here.
-- Community uses EasyTier `f7186de73ef4fbd63f1c0b778fbd56919977058a`, the [managed UDP patch](../p0/managed-udp.patch) and the [Community build wrapper](../tools/cargo.sh). The wrapper builds the Rust library and adjusts the receive ring for multiplexed UDP traffic. It pins huacnlee/cargo `0.103.0-6`. Rust was `1.100.1`. The full builds use the default engine and `console`. Engine instrumentation needs a debug build with `lab` and is excluded from the evaluation packages.
+- The baseline used EasyTier `f7186de73ef4fbd63f1c0b778fbd56919977058a`, the [managed UDP patch](../p0/managed-udp.patch) and the build wrapper at `69822ef`. That wrapper built the Rust library and adjusted the receive ring for multiplexed UDP traffic. It pinned huacnlee/cargo `0.103.0-6`. Rust was `1.100.1`. The full builds use the default engine and `console`. Engine instrumentation needs a debug build with `lab` and is excluded from the evaluation packages.
 - Linux ran on one AMD Ryzen 7 7700 host with Ubuntu 24.04.5 under WSL2, kernel `6.18.58.1-microsoft-standard-WSL2`, 16 logical CPUs, about 15.2 GiB of guest RAM and Python 3.12.3. Each network scenario used a disposable user/network namespace, distinct agent processes, Linux TUN, veth links, a bridge and local TCP and UDP listeners. The NAT fixture preserves the UDP port. No WAN rate limit, geographic latency or physical NIC speed was imposed.
 - A second tenant in the isolation load uses the same device name, address pool and first assigned address. It remains outside the tested tenant's session count. The authority, subscribers and load generator share one host, so resource figures include both sides. A device count in these runs is a process or protocol count. There were no 1,000-machine or 1,000-tunnel hardware trials.
-- Source landmarks include `a229716` for renewal persistence, `c5a05cd` for subnet conflicts, `346b894` for silent-stream recovery, `8635a99` for the first cross-platform candidate, `374ff69` for host resolver checks, `00a2535` for the comparison tenant and `02b766c` for missed withdrawals. `47ac80b` prioritizes live relay paths and increases the capacity of the shared uplink queues. `153e1c6` reuses reserved sequences on source-only changes. The final functional runs `qa12`, `paths12` and `t47e` used that change. Earlier runs are identified separately below. Trace labels are stable within a run. Numbers for local agents replace device IDs. Only test names, counters, synthetic configuration and sanitized outcomes are retained.
+- Source landmarks include `d96f063` for renewal persistence, `9f655ef` for subnet conflicts, `0841408` for silent-stream recovery, `59f4fd8` for the first cross-platform candidate, `a9ecb60` for host resolver checks, `4289665` for the comparison tenant and `25bf9fc` for missed withdrawals. `d2bdcdd` prioritizes live relay paths and increases the capacity of the shared uplink queues. `486016b` reuses reserved sequences on source-only changes. The final functional runs `qa12`, `paths12` and `t47e` used that change. Earlier runs are identified separately below. Trace labels are stable within a run. Numbers for local agents replace device IDs. Only test names, counters, synthetic configuration and sanitized outcomes are retained.
 
 ### Evaluated binaries
 
@@ -140,7 +257,7 @@ The [exception index](evidence/counterexamples.jsonl) retains completed rounds p
 
 - In `single30` the early probe logic could send a delayed return before the complete receipt set. `single30b` had too short a continuous denial window. The harness now waits for confirmation before the delayed reply and extends the observation window. `batch100` stopped after eight records and `batch100b` during setup with TLS timeouts. `sfinal` had one completed round followed by an authorization readiness timeout and slow center shutdown. `sfinal2` recorded acceptance and then an unexpected TLS EOF. The completed series above used new centers. An incomplete operation cannot be counted as successful.
 - The early lease fixtures `lease1` and `lease3` reused a populated namespace. The current fixture starts each case in a fresh one. `critical0` and `critical1` encountered route removal. The current observer records an unreachable route separately. `sites2` failed a transfer comparison and `backup1` assumed an initial primary without fixing affinity. The exit series `exit1` through `exit4` includes timeouts during development of uplink bypass, forwarding and filtering. The last of those timeouts has no established cause. `names60`, `names61` and `dnsdbg` used an invalid external DNS fixture response. `gap61` encountered a timeout after policy confirmation. The current exercise measures actual path readiness separately.
-- In the earlier 1,000-client runs `scale1k` stopped early, `scale1kb` reached a minimum of 7 online with 9,462 unanswered probes and `scale1kc` reached 0 with 40 unanswered. `scale1kd` ran successfully with memory-backed state. `scale1ke` ended before completion. `scale1kf` reached 0 online with 1,370 unanswered. Persistence changes in `a229716` coalesced durable writes and reserved sequence numbers in blocks of 128. A separate disk-backed run then completed for 1,800 seconds. These results show sensitivity to host load.
+- In the earlier 1,000-client runs `scale1k` stopped early, `scale1kb` reached a minimum of 7 online with 9,462 unanswered probes and `scale1kc` reached 0 with 40 unanswered. `scale1kd` ran successfully with memory-backed state. `scale1ke` ended before completion. `scale1kf` reached 0 online with 1,370 unanswered. Persistence changes in `d96f063` coalesced durable writes and reserved sequence numbers in blocks of 128. A separate disk-backed run then completed for 1,800 seconds. These results show sensitivity to host load.
 - A later comparison tenant went offline after the 530-second sample in `scale1kh`. The concurrent `lease60` and `lease61` runs encountered unreachable routes. `relay30` finished 19 rounds and timed out during the next round. High WSL I/O pressure was observed around these attempts. It does not establish a single cause. `scale1ki` was stopped to apply the requested 600-second duration from a fresh start. Its observations contribute no time to the completed run.
 - The first 600-second isolation run (`scale10m`) recorded 1,000 online and zero expired snapshots at all 61 printed samples. It then reached the broad change after reconnecting 100 sessions, but the full view comparison timed out after 45 seconds. This run failed. Its old harness emitted final counters only on success, so it has no final missed-probe count or reconnect latency. With progress reporting enabled, `dense11` reproduced a probe timeout 2,315 ms into propagation, with 588 matching clients and two stopped tasks. No extra timeout allowance was introduced.
 - The original center allocated a new range and persisted an acknowledgement even for source-only policy changes. Under a broad change this serialized writes for almost every subscriber. The revised center can spend a sequence number from an acknowledged session's previously committed range when no delivery is outstanding and the incoming and transit grants are identical. A changed executor view, a pending receipt, a new session or an exhausted range still uses the transactional path. `dense12` repeated the short experiment with all 1,000 views matched in 304 ms and zero stopped streams. Both short experiments used a 5-second steady period. The final 600-second retest separately requires online clients and a persisted executor receipt.
@@ -168,18 +285,29 @@ python3 lab/lifecycle.py "$device"
 bash lab/container.sh "$device"
 ```
 
-Use the host default temporary directory for ordinary disk measurements. For the in-memory variants only, prefix the relevant command with `TMPDIR=/dev/shm`. The relay load measurements used tmpfs. Use an open file limit high enough for the requested sockets and descriptors.
+Use the host default temporary directory for disk measurements. In the current series the single direct run used disk, the single relay run and both 100-target runs used tmpfs. The open file limit was 10,240. The protocol exercise needs `tc` with netem.
 
 ```bash
+ulimit -n 10240
+unshare -Urn -- python3 lab/transports.py "$device"
+unshare -Urn -- python3 lab/transports.py "$device" --nat
+unshare -Urn -- python3 lab/mesh.py "$device" 0 --nat-remap
+unshare -Urn -- python3 lab/mesh.py "$device" 1 --nat-remap
 for hops in 0 1
 do
     unshare -Urn -- python3 lab/mesh.py "$device" "$hops" --gap --recovery
     unshare -Urn -- python3 lab/names.py "$device" --hops "$hops"
-    unshare -Urn -- python3 lab/revocation.py "$device" --hops "$hops"
-    unshare -Urn -- python3 lab/revocation.py "$device" --hops "$hops" --targets 30 --single 30
-    unshare -Urn -- python3 lab/revocation.py "$device" --hops "$hops" --targets 100 --single 0 --batch 10
+    for protocol in udp tcp wss
+    do
+        unshare -Urn -- python3 lab/revocation.py "$device" --hops "$hops" --transport "$protocol"
+        unshare -Urn -- python3 lab/revocation.py "$device" --hops "$hops" --transport "$protocol" --reciprocal
+    done
+    temp=${TMPDIR:-/tmp}
+    if [[ $hops == 1 ]]; then temp=/dev/shm; fi
+    TMPDIR="$temp" unshare -Urn -- python3 lab/revocation.py "$device" --hops "$hops" --targets 30 --single 30
+    TMPDIR=/dev/shm unshare -Urn -- python3 lab/revocation.py "$device" --hops "$hops" --targets 100 --single 0 --batch 10
 done
-unshare -Urn -- python3 lab/mesh.py "$device" 2
+unshare -Urn -- python3 lab/mesh.py "$device" 2 --gap
 unshare -Urn -- python3 lab/mesh.py "$device" 0 --nat
 for scenario in employee sites exits
 do
@@ -196,6 +324,10 @@ do
     flags=()
     if [[ $path == relay ]]; then flags=(--relay); fi
     unshare -Urn -- python3 lab/leases.py "$device" "${flags[@]}"
+    for protocol in tcp wss
+    do
+        unshare -Urn -- python3 lab/leases.py "$device" L02 L04 --transport "$protocol" "${flags[@]}"
+    done
     unshare -Urn -- python3 lab/leases.py "$instrumented" L01 --at-ms 280000 "${flags[@]}"
     unshare -Urn -- python3 lab/leases.py "$instrumented" L02 --at-ms 22000 "${flags[@]}"
     unshare -Urn -- python3 lab/leases.py "$instrumented" L05 --at-ms 4000 "${flags[@]}"
@@ -204,7 +336,9 @@ do
 done
 ```
 
-The scale test uses real mTLS control streams. Keep cross-compilation out of its timed window. The 600-second comparison run was selected by the project owner. For the original 30-minute recipe set `MESHTERN_SECONDS=1800`. For the smaller comparison use 100 nodes and 60 seconds. The earlier 30-minute run in `scale1kg` used the harness from before the extra tenant was added.
+For the support polling trial, use a temporary center as in [the management tests](../crates/meshtern/tests/management.rs). Enroll two devices and delegate one network to the platform operator for 30 minutes. Fetch its inventory with the delegation header at time zero, then every 2.5 seconds through 900 seconds. After the first request have the tenant administrator grant a service between the two devices. Every 60 requests, check the administrator's audit feed for exactly one `delegation.used` entry and the same `policy.changed` operation at the top. Revoke the delegation and repeat the inventory request with its original credentials.
+
+The scale test uses real mTLS control streams. The current harness uses four Tokio worker threads and advances the comparison tenant's revision every second. The earlier 600-second run used six workers and an idle comparison tenant. For each sample, subtract `confirmations` and `in_flight` from `probes` to recover the number of unanswered probes. Use the steady-state result before the deliberate reconnect for the acceptance check. Keep cross-compilation out of its timed window. For the original 30-minute recipe set `MESHTERN_SECONDS=1800`. For the smaller comparison use 100 nodes and 60 seconds. The earlier 30-minute run in `scale1kg` used the harness from before the extra tenant was added.
 
 ```bash
 MESHTERN_NODES=1000 MESHTERN_SECONDS=600 bash tools/cargo.sh test --locked \

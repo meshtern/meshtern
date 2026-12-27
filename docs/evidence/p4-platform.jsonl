@@ -1,0 +1,59 @@
+{"run":"rust","event":"test","name":"engine::transport::permits_reordering_but_not_replay_across_window_edges","result":"ok"}
+{"run":"rust","event":"test","name":"rotation_requires_both_old_keys_and_both_new_keys","result":"ok"}
+{"run":"rust","event":"test","name":"failed_transaction_does_not_consume_a_tenant_slot","result":"ok"}
+{"run":"rust","event":"test","name":"reloading_an_old_database_fails_and_recovery_invalidates_access","result":"ok"}
+{"run":"rust","event":"test","name":"signatures_heartbeats_and_hard_deadlines_survive_replay","result":"ok"}
+{"run":"rust","event":"test","name":"unchanged_views_renew_without_writes_and_reconnect_skips_reserved_sequences","result":"ok"}
+{"run":"rust","event":"test","name":"source_changes_use_reserved_sequences_and_keep_executor_receipts","result":"ok"}
+{"run":"rust","event":"test","name":"one_stream_isolates_memberships_and_individual_receipts","result":"ok"}
+{"run":"rust","event":"test","name":"concurrent_registration_and_cooling_keep_the_last_ip_exclusive","result":"ok"}
+{"run":"rust","event":"test","name":"schema_upgrade_releases_revoked_members_into_cooling","result":"ok"}
+{"run":"rust","event":"test","name":"forced_approval_and_device_limit_apply_at_commit","result":"ok"}
+{"run":"rust","event":"test","name":"approved_migration_only_transfers_an_address_after_cooling","result":"ok"}
+{"run":"rust","event":"test","name":"same_intent_is_idempotent_and_key_rotation_preserves_the_address","result":"ok"}
+{"run":"rust","event":"test","name":"competing_tenants_cannot_exceed_the_community_quota","result":"ok"}
+{"run":"rust","event":"test","name":"delegated_access_is_bounded_and_rechecked_on_every_request","result":"ok"}
+{"run":"rust","event":"test","name":"oidc_binds_pkce_nonce_issuer_subject_and_trusted_groups","result":"ok"}
+{"run":"rust","event":"test","name":"local_mfa_is_single_use_and_adding_sso_closes_the_password_route","result":"ok"}
+{"run":"rust","event":"test","name":"delegated_enrollment_needs_the_entire_membership_scope","result":"ok"}
+{"run":"rust","event":"test","name":"leases_and_paths_must_stay_within_the_issued_bounds","result":"ok"}
+{"run":"rust","event":"test","name":"delegated_edits_check_both_old_and_new_scope","result":"ok"}
+{"run":"rust","event":"test","name":"lin_and_zhou_only_receive_permitted_cross_network_services","result":"ok"}
+{"run":"edge","event":"test","name":"T34 a tenant can restrict support to one network and end a live session","result":"ok"}
+{"run":"edge","event":"test","name":"T49 a device can be restricted to WSS without changing its tags","result":"ok"}
+{"run":"edge","event":"test","name":"ED-02 suspended tenants still occupy a Community slot","result":"ok"}
+{"run":"edge","event":"test","name":"a stale policy preview requires fresh consent before submission","result":"ok"}
+{"run":"edge","event":"test","name":"an administrator approves one pending device and rejects another","result":"ok"}
+{"run":"edge","event":"test","name":"policy overview, graph and responsive keyboard controls","result":"ok"}
+{"run":"edge","event":"test","name":"zoom keeps English and Chinese navigation, paths and policy actions distinct","result":"ok"}
+{"run":"edge","event":"test","name":"T33 group administrators can preview and submit only delegated batches","result":"ok"}
+{"run":"edge","event":"test","name":"T33 auditor sees policy details and audit events without edit actions","result":"ok"}
+{"run":"nsh-headless","event":"test","name":"employee login, connection, filtering and account isolation","result":"ok"}
+{"run":"nsh-headless","event":"test","name":"locked exits cannot be changed and hidden controls are absent","result":"ok"}
+{"run":"nsh-headless","event":"test","name":"zoom keeps actions separate and the resource list scrollable","result":"ok"}
+{"run":"nsh-headless","event":"test","name":"a revoked device offers reauthentication at high zoom","result":"ok"}
+{"run":"nsh-headless","event":"test","name":"a managed device keeps protection after revocation","result":"ok"}
+{"run":"nsh-headless","event":"test","name":"closing the window preserves live service state","result":"ok"}
+{"run":"nsh-headless","event":"test","name":"appearance and language change without losing the active account","result":"ok"}
+{"run":"nsh-windows","event":"test","name":"employee login, connection, filtering and account isolation","result":"ok"}
+{"run":"nsh-windows","event":"test","name":"locked exits cannot be changed and hidden controls are absent","result":"ok"}
+{"run":"nsh-windows","event":"test","name":"zoom keeps actions separate and the resource list scrollable","result":"ok"}
+{"run":"nsh-windows","event":"test","name":"a revoked device offers reauthentication at high zoom","result":"ok"}
+{"run":"nsh-windows","event":"test","name":"a managed device keeps protection after revocation","result":"ok"}
+{"run":"nsh-windows","event":"test","name":"closing the window preserves live service state","result":"ok"}
+{"run":"nsh-windows","event":"test","name":"appearance and language change without losing the active account","result":"ok"}
+{"event":"lifecycle","binary":"linux-amd64","run":"native-final","host":"Linux","arch":"x86_64","emulated":false,"checks":["init","login","enroll","rotate","old_cert","restart","offline_recovery","revoked_after_restore"],"result":"ok"}
+{"event":"lifecycle","binary":"linux-arm64","run":"qemu","host":"Linux","arch":"x86_64","emulated":true,"checks":["init","login","enroll","rotate","old_cert","restart","offline_recovery","revoked_after_restore"],"result":"ok"}
+{"event":"lifecycle","binary":"windows-x64","run":"windows","host":"Windows","arch":"AMD64","emulated":false,"checks":["init","login","enroll","rotate","old_cert","restart","offline_recovery","revoked_after_restore"],"result":"ok"}
+{"event":"lifecycle","binary":"linux-amd64","run":"clean","host":"Linux","arch":"x86_64","emulated":false,"checks":["init","login","enroll","rotate","old_cert","restart","offline_recovery","revoked_after_restore"],"result":"ok"}
+{"event":"lifecycle","binary":"linux-amd64","run":"rebuild","host":"Linux","arch":"x86_64","emulated":false,"checks":["init","login","enroll","rotate","old_cert","restart","offline_recovery","revoked_after_restore"],"result":"ok"}
+{"event":"container","run":"container-final","deployment":"docker","network":"none","checks":["init","create","replace","backup","recover","reopen"],"result":"ok"}
+{"event":"desktop","run":"windows-live","native_login":true,"manual_request":true,"hide":true,"single_instance_reopen":true,"tun":false}
+{"run":"automation-audit","event":"audit_poll","ms":64706820,"requests":1,"elapsed_seconds":0.2,"use_entries":1,"top":"policy.changed"}
+{"run":"automation-audit","event":"audit_poll","ms":64856716,"requests":61,"elapsed_seconds":150.1,"use_entries":1,"top":"policy.changed"}
+{"run":"automation-audit","event":"audit_poll","ms":65006716,"requests":121,"elapsed_seconds":300.1,"use_entries":1,"top":"policy.changed"}
+{"run":"automation-audit","event":"audit_poll","ms":65156716,"requests":181,"elapsed_seconds":450.1,"use_entries":1,"top":"policy.changed"}
+{"run":"automation-audit","event":"audit_poll","ms":65306716,"requests":241,"elapsed_seconds":600.1,"use_entries":1,"top":"policy.changed"}
+{"run":"automation-audit","event":"audit_poll","ms":65456721,"requests":301,"elapsed_seconds":750.1,"use_entries":1,"top":"policy.changed"}
+{"run":"automation-audit","event":"audit_poll","ms":65606712,"requests":361,"elapsed_seconds":900.1,"use_entries":1,"top":"policy.changed"}
+{"run":"automation-audit","event":"revoked_support","ms":65606808,"denied":true,"result":"ok"}
