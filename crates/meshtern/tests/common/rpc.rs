@@ -22,6 +22,7 @@ impl Lab {
             home.into(),
             http,
             None,
+            false,
         ));
         tokio::spawn(control::listen(center, home.into(), listener));
         Ok(Remote {

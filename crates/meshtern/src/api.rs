@@ -35,13 +35,20 @@ pub async fn listen(
     home: std::path::PathBuf,
     listener: tokio::net::TcpListener,
     web: Option<std::path::PathBuf>,
+    plain_http: bool,
 ) -> anyhow::Result<()> {
     use axum_server::tls_rustls::{RustlsConfig, from_tcp_rustls};
+    let service = router(center)
+        .merge(console(web.as_deref())?)
+        .into_make_service_with_connect_info::<SocketAddr>();
+    if plain_http {
+        axum::serve(listener, service).await?;
+        return Ok(());
+    }
     let config =
         RustlsConfig::from_pem_file(home.join("server.pem"), home.join("server.key")).await?;
-    let service = router(center).merge(console(web.as_deref())?);
     from_tcp_rustls(listener.into_std()?, config)?
-        .serve(service.into_make_service_with_connect_info::<SocketAddr>())
+        .serve(service)
         .await?;
     Ok(())
 }
