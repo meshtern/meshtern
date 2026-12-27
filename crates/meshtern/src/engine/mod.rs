@@ -1,3 +1,4 @@
+#[cfg(feature = "center")]
 pub mod desktop;
 mod dns;
 mod flows;
@@ -418,11 +419,11 @@ pub async fn run(
     advertise: Option<SocketAddr>,
 ) -> Result<()> {
     let mut agent = start(home, name, listen, advertise, true).await?;
-    let (server, router) = ipc::open(home, ipc::agent(agent.shared.clone())).await?;
-    #[cfg(target_os = "linux")]
+    let server = ipc::open(home).await?;
+    #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let stopping = async {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         tokio::select! {
             result=tokio::signal::ctrl_c()=>result,
             _=terminate.recv()=>Ok(()),
@@ -432,7 +433,7 @@ pub async fn run(
     };
     let result = tokio::select! {
         r=stopping=>r.map_err(Into::into),
-        r=axum::serve(server, router).into_future()=>r.map_err(Into::into),
+        r=server.serve(agent.shared, ipc::execute)=>r,
         r=agent.workers.join_next()=>r.context("No agent workers")?.context("Agent worker stopped")?,
     };
     agent.workers.shutdown().await;

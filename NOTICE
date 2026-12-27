@@ -19,16 +19,22 @@ Upstream baseline
 https://github.com/EasyTier/EasyTier/tree/f7186de73ef4fbd63f1c0b778fbd56919977058a
 
 MeshTern fork pinned in Cargo.lock
-https://github.com/r1172464137/MeshTern-EasyTier/tree/4a2eb158abc4cd9096dc6f7efc23c7dd3ac8a2c4
+https://github.com/r1172464137/MeshTern-EasyTier/tree/5676650b199793ac74c8e1e2cad790686d5cd778
 
-The fork makes three changes, described in docs/easytier-fork.md.
+The fork changes are described in docs/easytier-fork.md.
   - Filter UDP session sources before allocating a managed session.
   - Build easytier-core as a Rust library (rlib) only.
-  - Expand the multiplexed UDP receive queue to 1,024 entries.
+  - Expand the multiplexed UDP receive queue to 1,024 entries and test
+    reserved capacity against the receive queue size.
+  - Gate the node runtime, peer discovery, OSPF, RPC, gateways, FEC and
+    their dependencies behind the default node feature. Generate only
+    the transport protobuf types for the embedded build.
+  - Retain WireGuard, including UDP classification and the Linux kernel
+    WireGuard client integration in the fork.
 
 Binary packages include the upstream LGPL in third-party/EasyTier/LICENSE
 and the GNU GPL it incorporates in third-party/EasyTier/GPL-3.0.txt.
-The matching fork source archive is MeshTern-EasyTier-4a2eb158abc4.tar.gz.
+The matching fork source archive is MeshTern-EasyTier-5676650b1997.tar.gz.
 To rebuild with a modified library, use the matching Community sources
 from https://github.com/r1172464137/MeshTern, point easytier-core in
 crates/meshtern/Cargo.toml at the modified checkout's easytier-core directory,
@@ -47,5 +53,5 @@ Windows package. The Windows service requires a separately supplied Wintun
 DLL for tunnel operation. Wintun is available from https://www.wintun.net/
 under its own terms and is excluded from the package.
 
-The service includes SQLite through rusqlite. Cargo.lock records the Rust
+The control center includes SQLite through rusqlite. Cargo.lock records the Rust
 dependencies and source revisions. Each dependency retains its own license.

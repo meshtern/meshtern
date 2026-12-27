@@ -1,3 +1,4 @@
+pub use crate::client::Membership;
 use crate::{
     auth::{Actor, account, label},
     error::{DENIED, MISSING, Result, conflict, invalid},
@@ -22,13 +23,6 @@ pub struct PoolInput {
 pub struct NetworkInput {
     pub name: String,
     pub pool: PoolInput,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Membership {
-    pub id: String,
-    pub network: String,
-    pub address: Ipv4Addr,
 }
 
 pub fn create(db: &Connection, actor: &Actor, input: NetworkInput) -> Result<String> {

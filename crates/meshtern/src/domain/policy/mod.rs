@@ -2,10 +2,10 @@ mod compiler;
 mod rules;
 mod view;
 
-pub use rules::{Balance, Grade, Kind, Protocol, Resource, Rule, Schedule, Selector, Service, Via};
+pub use rules::{Resource, Rule, Schedule, Selector, Via};
 pub use view::{
-    DnsMapping, Grant, Inbound, Limit, ObservedEndpoint, Outbound, Peer, RelayPath, Restrictions,
-    Transit, Transport, View,
+    Balance, DnsMapping, ExitControl, Grade, Grant, Inbound, Kind, Limit, ObservedEndpoint,
+    Outbound, Peer, Protocol, RelayPath, Restrictions, Service, Transit, Transport, View,
 };
 
 use crate::{

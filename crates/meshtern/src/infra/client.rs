@@ -1,5 +1,4 @@
 use crate::{
-    enroll::Registration,
     identity::{Challenge, Intent, Keys, Proof},
     lease::{Live, Networks, Time},
     store::{directory, id, write_file},
@@ -11,10 +10,45 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{fs, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    fs,
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Membership {
+    pub id: String,
+    pub network: String,
+    pub address: Ipv4Addr,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Registration {
+    #[serde(default)]
+    pub tenant: String,
+    pub request: String,
+    pub status: String,
+    pub device: Option<String>,
+    pub certificate: Option<String>,
+    pub binding: u64,
+    pub epoch: u64,
+    pub verify_key: String,
+    pub memberships: Vec<Membership>,
+}
+
+#[allow(
+    deprecated,
+    reason = "Both TLS stacks in the cross-platform agent use the ring provider"
+)]
+pub fn configure_tls() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Remote {

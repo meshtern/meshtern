@@ -2,31 +2,15 @@ use super::{Catalog, Center, Subscription, check};
 use crate::{
     error::{Result, UNAVAILABLE, invalid},
     identity::Issuer,
-    policy::{ObservedEndpoint, View},
+    lease::{PURPOSE, Snapshot},
+    policy::View,
     store::{digest, now},
     wire::{Applied, Scope, ViewUpdate, applied::Result as Outcome},
 };
-use jsonwebtoken::{Algorithm, DecodingKey, Header, Validation, decode, encode};
+use jsonwebtoken::{Algorithm, Header, encode};
 use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
-const PURPOSE: &str = "meshtern.control.v1.snapshot";
 const SEQUENCE_BLOCK: u64 = 128;
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct Snapshot {
-    pub scope: Scope,
-    pub seq: u64,
-    pub rev: u64,
-    pub operations: Vec<String>,
-    pub issued: i64,
-    pub view: View,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub observed_endpoints: BTreeMap<String, ObservedEndpoint>,
-    purpose: String,
-    issuer: String,
-}
 
 impl Snapshot {
     fn issue(self, ca: &Issuer) -> Result<ViewUpdate> {
@@ -43,34 +27,6 @@ impl Snapshot {
             operation_ids: self.operations,
             signed_view,
         })
-    }
-
-    pub fn verify(update: &ViewUpdate, scope: &Scope, key: &str) -> anyhow::Result<Self> {
-        let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.required_spec_claims.clear();
-        validation.validate_exp = false;
-        let token = decode::<Self>(
-            std::str::from_utf8(&update.signed_view)?,
-            &DecodingKey::from_ed_pem(key.as_bytes())?,
-            &validation,
-        )?;
-        let s = token.claims;
-        anyhow::ensure!(
-            s.purpose == PURPOSE
-                && s.issuer == digest(key)
-                && token.header.kid.as_ref() == Some(&s.issuer)
-                && &s.scope == scope
-                && s.seq == update.view_seq
-                && s.rev == update.policy_rev
-                && update.full_snapshot
-                && update.base_seq == 0
-                && s.operations == update.operation_ids
-                && s.view.local.device == scope.device_id
-                && s.view.local.network == scope.network_id
-                && s.view.local.binding == scope.binding_ver,
-            "Snapshot does not match its signed audience or version"
-        );
-        Ok(s)
     }
 }
 

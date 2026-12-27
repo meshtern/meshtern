@@ -111,11 +111,7 @@ fn console(directory: Option<&std::path::Path>) -> anyhow::Result<Router> {
 }
 
 pub(crate) fn bearer(h: &HeaderMap) -> Result<&str> {
-    h.get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim_start().strip_prefix("Bearer "))
-        .map(str::trim)
-        .ok_or(UNAUTHENTICATED)
+    crate::infra::bearer(h).ok_or(UNAUTHENTICATED)
 }
 
 fn platform(c: &Center, h: &HeaderMap) -> Result<String> {

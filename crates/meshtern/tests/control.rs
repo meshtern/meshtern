@@ -651,6 +651,20 @@ async fn signatures_heartbeats_and_hard_deadlines_survive_replay() -> Result<()>
     net.enter(scope)?;
     let at = Time::sample();
     let signed = meshtern::control::Snapshot::verify(&u, &net.scope, key)?.issued;
+    let mut tampered = u.clone();
+    let signature = tampered
+        .signed_view
+        .rsplit_mut(|&b| b == b'.')
+        .next()
+        .unwrap();
+    signature[0] = match signature[0] {
+        b'A' => b'B',
+        _ => b'A',
+    };
+    assert!(meshtern::control::Snapshot::verify(&tampered, &net.scope, key).is_err());
+    let mut mismatched = u.clone();
+    mismatched.view_seq += 1;
+    assert!(meshtern::control::Snapshot::verify(&mismatched, &net.scope, key).is_err());
     assert_eq!(net.install(&u, key, at), Outcome::Failed);
     for skew in [-120_000, 120_000, 0] {
         let local = |ms| Time {

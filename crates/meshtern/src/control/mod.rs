@@ -3,8 +3,9 @@ mod snapshot;
 mod stream;
 pub(crate) mod telemetry;
 
+pub use crate::client::configure_tls;
 pub use crate::domain::settings::parse_proxies;
-pub use snapshot::Snapshot;
+pub use crate::lease::Snapshot;
 
 use crate::{
     changes::{DeliveryState, Progress},
@@ -23,14 +24,6 @@ use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
-
-#[allow(
-    deprecated,
-    reason = "Both TLS stacks in the cross-platform agent use the ring provider"
-)]
-pub fn configure_tls() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
 
 pub async fn listen(
     center: Center,

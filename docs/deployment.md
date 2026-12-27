@@ -207,7 +207,23 @@ docker buildx build --platform linux/amd64,linux/arm64 \
   -f deploy/Dockerfile -t meshtern:local --load out/container
 ```
 
-The [build wrapper](../tools/cargo.sh) pins [huacnlee/cargo](https://github.com/huacnlee/cargo) and protoc. Cargo fetches the engine revision in the [manifest](../crates/meshtern/Cargo.toml) via Git. Add `--no-default-features` for a control-only binary. To embed the UI, build the Web assets first and keep `--features console`.
+The [build wrapper](../tools/cargo.sh) pins [huacnlee/cargo](https://github.com/huacnlee/cargo) and protoc. Cargo fetches the engine revision in the [manifest](../crates/meshtern/Cargo.toml) via Git. For a control-only binary, use `--no-default-features --features center --bin meshtern`. To embed the UI, build the Web assets first and use `--features console`, which enables `center`.
+
+### Build the standalone agent
+
+The edge binary uses the same device home, enrollment flow and local commands as `meshtern`. This build excludes the control center, SQLite, Axum and the Web console.
+
+```sh
+bash tools/cargo.sh build --locked --profile release-lite \
+  --no-default-features --features engine --bin meshtern-agent
+target/release-lite/meshtern-agent --version
+```
+
+Use `meshtern-agent` in place of `meshtern` in the [Linux device instructions](#connect-a-linux-device). Supported commands are `enroll`, `agent`, `rotate`, `announce`, `status`, `connect`, `disconnect`, `exit` and `diagnose`.
+
+For an OpenWrt router, use a matching musl target such as `--target aarch64-unknown-linux-musl` or `--target x86_64-unknown-linux-musl`. Install the Rust target and configure its C compiler and linker before cross-compiling. The router needs TUN, iproute2 with JSON support and nftables.
+
+For the Android ARM64 CLI, use the Android NDK toolchain and `--target aarch64-linux-android`. Enrollment and key rotation run from a shell with a writable device home. Running the tunnel directly requires network administration privileges, access to `/dev/tun`, iproute2 and nftables. A regular Android app needs a separate `VpnService` integration.
 
 ## Backup and recovery
 

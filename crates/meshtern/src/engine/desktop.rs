@@ -5,7 +5,7 @@ use crate::{
     store::{digest, directory, now, write_file},
 };
 use anyhow::{Context, Result, ensure};
-use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fs, net::SocketAddr, path::PathBuf, sync::Arc};
@@ -281,16 +281,16 @@ impl Desktop {
             if !matches!(action, Action::Status) {
                 return Err(StatusCode::CONFLICT);
             }
-            return Ok(Json(
+            return Ok(
                 json!({"state":"choose","organization":user.directory.organization,
                 "login":user.session.actor.login,"networks":user.directory.networks}),
-            ));
+            );
         }
         let Some(selected) = &self.selected else {
             if !matches!(action, Action::Status) {
                 return Err(StatusCode::UNAUTHORIZED);
             }
-            return Ok(Json(json!({"state":"signed_out"})));
+            return Ok(json!({"state":"signed_out"}));
         };
         if self.agent.is_none() && matches!(action, Action::Connect) {
             self.agent = Some(self.start(selected, true).await.map_err(|error| {
@@ -305,7 +305,7 @@ impl Desktop {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         let diagnostic = matches!(action, Action::Diagnose { .. });
-        let mut response = ipc::execute(&agent.shared, action).await?;
+        let mut response = ipc::execute(agent.shared.clone(), action).await?;
         if !diagnostic {
             response["state"] = json!("active");
             response["organization"] = json!(selected.organization);
@@ -419,16 +419,13 @@ impl Desktop {
     }
 }
 
-async fn invoke(
-    State(service): State<Arc<Mutex<Desktop>>>,
-    Json(request): Json<Request>,
-) -> ipc::LocalResult {
+async fn invoke(service: Arc<Mutex<Desktop>>, request: Request) -> ipc::LocalResult {
     let mut desktop = service.lock().await;
     match request {
         Request::Agent(action) => desktop.command(action).await,
         Request::Account(action) => {
             if let Some(response) = desktop.account(action).await? {
-                return Ok(Json(response));
+                return Ok(response);
             }
             desktop.command(Action::Status).await
         }
@@ -459,15 +456,12 @@ pub async fn serve(
             desktop.selected = Some(selection);
         }
     }
+    let path = desktop.config.ipc.clone();
     let service = Arc::new(Mutex::new(desktop));
-    let router = Router::new()
-        .route("/local/v1", post(invoke))
-        .with_state(service.clone());
-    let path = service.lock().await.config.ipc.clone();
-    let (socket, router) = ipc::open(&path, router).await?;
+    let server = ipc::open(&path).await?;
     ready()?;
     tokio::select! {
-        r=axum::serve(socket,router).into_future()=>r?,
+        r=server.serve(service.clone(), invoke)=>r?,
         _=stop=>{},
     }
     fs::remove_file(path.join("service.json"))?;

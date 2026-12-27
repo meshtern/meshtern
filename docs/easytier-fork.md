@@ -2,9 +2,13 @@
 
 **本方案仅适用于开源社区版。** P0 先验证 EasyTier 改造路线，社区版发布时公开对应的引擎源码和改动。商业版（企业版）另行自研网络引擎，不复用这里的 EasyTier 实现或补丁。两版的源码范围见[版本与授权](editions.md)。
 
-## P4 实际集成范围
+## 社区版实际集成范围
 
-两个开发仓库目前均为私有。社区版使用 [MeshTern-EasyTier 固定提交](https://github.com/r1172464137/MeshTern-EasyTier/tree/4a2eb158abc4cd9096dc6f7efc23c7dd3ac8a2c4)。引擎仓库保留上游基线及其历史，随后分别提交 UDP 会话来源过滤、仅生成 Rust 库和接收队列扩容至 1,024 项。主仓的 [Cargo 依赖](../crates/meshtern/Cargo.toml)与[锁文件](../Cargo.lock)固定到同一版本。构建时直接从 Git 取源，无需改写上游文件。
+[Cargo 依赖](../crates/meshtern/Cargo.toml)与[锁文件](../Cargo.lock)固定到 MeshTern-EasyTier 的 [`5676650b199793ac74c8e1e2cad790686d5cd778`](https://github.com/r1172464137/MeshTern-EasyTier/tree/5676650b199793ac74c8e1e2cad790686d5cd778)。构建时 Cargo 直接从 Git 取源。引擎仓库保留上游历史和 LGPL-3.0 许可，以及 P4 的 UDP 会话来源过滤、仅构建 Rust 库和 1,024 项接收队列。接收队列测试使用同一个容量常量，检查拥塞时为控制报文保留的 4 个位置。
+
+MeshTern 对 `easytier-core` 关闭默认特性，只启用 `chacha20`。EasyTier 完整节点默认启用 `node`，包含实例生命周期、节点发现、OSPF、对等 RPC、网关、FEC 和相关配置。嵌入构建跳过这些模块，`easytier-proto` 只从上游定义生成 `Url`、`TunnelInfo` 和 `CompressionAlgoPb`。管理服务、DHCP 和 Web 客户端继续关闭。
+
+**保留 WireGuard 和内核 WireGuard。** 嵌入构建仍编译 UDP 会话分类与 WireGuard 分流。完整 EasyTier 保留 `wireguard` 特性、隧道和 VPN 门户，以及 Linux 内核 WireGuard 客户端的集成测试。MeshTern 不会因此自动启动 WireGuard。
 
 - [UDP](../crates/meshtern/src/engine/transport.rs) 使用 EasyTier 的会话层、隧道升级与分包接口。候选地址由 MeshTern 的受管视图提供。
 - [TCP 和 WSS](../crates/meshtern/src/engine/streams.rs) 共用一个 TCP 监听端口。TCP 使用 EasyTier 的分帧读写器，WSS 使用 Rustls 和 Tokio Tungstenite。两者接入与 UDP 相同的隧道接口。
