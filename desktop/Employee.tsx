@@ -25,17 +25,17 @@ function Content(props: { model: Model }) {
         <View class="flex-1 justify-center items-center gap-4 px-6">
           <Image src={tern} class="size-14" />
           <If when={model.fault() === 503}>
-            <Action label={t("重新连接", "Reconnect")} disabled={model.busy()} onPress={() => model.send({ action: "connect" })} />
+            <Action label={t("reconnect")} disabled={model.busy()} onPress={() => model.send({ action: "connect" })} />
           </If>
           <If when={model.offline()}>
-            <Text class="text-foreground text-lg font-medium">{t("无法连接 MeshTern 服务", "MeshTern service unavailable")}</Text>
+            <Text class="text-foreground text-lg font-medium">{t("meshternServiceUnavailable")}</Text>
             <Text class="text-muted-foreground text-sm text-center">
-              {t("请确认 Windows 服务正在运行，且当前用户有访问权限。", "Check that the Windows service is running and your account has access.")}
+              {t("windowsServiceHelp")}
             </Text>
-            <Action label={t("重试", "Retry")} onPress={() => model.send({ action: "status" })} />
+            <Action label={t("retry")} onPress={() => model.send({ action: "status" })} />
           </If>
           <If when={!model.offline() && !model.fault()}>
-            <Text class="text-sm text-muted-foreground">{t("正在读取连接状态…", "Reading connection status…")}</Text>
+            <Text class="text-sm text-muted-foreground">{t("readingConnectionStatus")}</Text>
           </If>
         </View>
       </If>
@@ -76,8 +76,8 @@ export function Employee(props: { model: Model }) {
   cleanup(Application.on("secondInstance", show));
   cleanup(Application.on("reopen", show));
   effect(() => {
-    const open = { label: t("打开 MeshTern", "Open MeshTern"), onSelect: show };
-    const quit = { label: t("退出客户端", "Quit client"), onSelect: () => Application.quit() };
+    const open = { label: t("openMeshtern"), onSelect: show };
+    const quit = { label: t("quitClient"), onSelect: () => Application.quit() };
     Tray.set({
       icon: tern,
       tooltip: "MeshTern",
@@ -86,7 +86,7 @@ export function Employee(props: { model: Model }) {
     });
     Menu.setApplicationMenu([
       { label: "MeshTern", submenu: [open, { role: "close" }, quit] },
-      { label: t("编辑", "Edit"), submenu: [
+      { label: t("edit"), submenu: [
         { role: "undo" }, { role: "redo" }, { role: "cut" }, { role: "copy" },
         { role: "paste" }, { role: "selectAll" },
       ] },

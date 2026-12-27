@@ -1,12 +1,10 @@
 import { setColorScheme, signal, Storage } from "nsh";
 
-type Theme = "system" | "light" | "dark";
-export const english = signal(false);
-export const theme = signal<Theme>("system");
+import { english } from "./i18n";
+export { english, t } from "./i18n";
 
-export function t(chinese: string, en: string) {
-  return english() ? en : chinese;
-}
+type Theme = "system" | "light" | "dark";
+export const theme = signal<Theme>("system");
 
 export async function restoreAppearance() {
   const language = await Storage.getItem("language");
@@ -26,5 +24,5 @@ export function changeTheme(value: Theme) {
 
 export function changeLanguage() {
   english.update(value => !value);
-  return Storage.setItem("language", t("zh", "en"));
+  return Storage.setItem("language", english() ? "en" : "zh");
 }

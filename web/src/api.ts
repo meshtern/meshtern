@@ -2,7 +2,10 @@ export interface Actor {
   id: string;
   tenant: string;
   login: string;
-  role: "admin" | "auditor" | "member" | "group_admin" | "support";
+  role: "admin" | "auditor" | "member" | "group_admin" | "support" | "satellite_ops";
+  permissions: string[];
+  role_id: string;
+  resource_scopes: Scopes;
   groups: string[];
   scope: string[];
 }
@@ -38,6 +41,9 @@ export interface Network {
 }
 
 export interface Account {
+  role_id: string;
+  scope: string[];
+  resource_scopes: Scopes;
   can_enroll: boolean;
   id: string;
   login: string;
@@ -119,7 +125,66 @@ export interface Rule {
   } | null;
 }
 
+export interface Scopes {
+  networks: string[];
+  groups: string[];
+  satellites: string[];
+}
+
+export interface Grant {
+  id: string;
+  name: string;
+  description: string;
+  permissions: string[];
+  resource_scopes: Scopes;
+}
+
+export interface Role extends Grant {
+  builtin: boolean;
+  member_count: number;
+  updated_at: number;
+}
+
+export interface Profile extends Grant {
+  max_ttl_secs: number;
+}
+
+export type Capability = "relay" | "p2p" | "gateway" | "exit";
+
+export interface Satellite extends Omit<Device, "owner" | "approver" | "binding" | "compliant"> {
+  region: string;
+  note: string;
+  endpoint: string;
+  capabilities: Record<Capability, boolean>;
+  compliant: boolean;
+}
+
+export interface DeployPlan {
+  compose_yaml: string;
+  cli_command: string;
+  expires_at: number | null;
+}
+
+export interface Delivery {
+  id: string;
+  rev: number;
+  accepted: number;
+}
+
 export interface Inventory {
+  satellites: Satellite[];
+  roles?: Role[];
+  permission_catalog: Record<string, string[]>;
+  summary: {
+    satellites_total: number;
+    satellites_online: number;
+    devices_total: number;
+    devices_online: number;
+    pending_enrollments: number;
+    networks_total: number;
+    resources_total: number;
+    rules_total: number;
+  };
   actor: Actor;
   organization: string;
   policy_rev: number;

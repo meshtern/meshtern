@@ -91,7 +91,7 @@ test("first visit sets up the organization and enters the console immediately", 
   await expect(page.getByRole("alert")).toContainText("初始化口令无效");
   await page.getByLabel("初始化口令").fill("  " + center.operator + "  ");
   await create.click();
-  await expect(page.getByRole("heading", { name: "访问策略" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "总览" })).toBeVisible();
   await page.getByRole("button", { name: "林晨" }).click();
   await page.getByRole("button", { name: "退出账号" }).click();
   await expect(page.getByRole("heading", { name: "登录组织" })).toBeVisible();
@@ -166,6 +166,7 @@ test("T46 only Linux devices can serve an independent DNS gateway", async ({ cen
 test("a stale policy preview requires fresh consent before submission", async ({ center, page }) => {
   await center.seed();
   await center.signIn(page);
+  await page.getByRole("navigation").getByText("访问策略").click();
   await page.getByRole("button", { name: "新建策略" }).click();
   const modal = page.getByRole("dialog");
   await modal.getByLabel("策略名称").fill("研发归档");
