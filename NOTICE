@@ -1,0 +1,51 @@
+MeshTern Community
+
+The MeshTern team's original Community code is licensed under the GNU Affero
+General Public License, version 3 (AGPL-3.0). See LICENSE for the full terms.
+Any separate commercial license is limited to code the team has the right to
+relicense. Third-party code and contributions without such rights retain
+their own terms. See docs/editions.md for the edition boundaries.
+
+EasyTier
+
+The Community engine links easytier-core and easytier-proto by the EasyTier
+authors and contributors. EasyTier and the MeshTern changes to it remain
+under the GNU Lesser General Public License, version 3 (LGPL-3.0), outside
+MeshTern's proprietary dual licensing. The upstream README specifies
+LGPL-3.0. Use a later version only where the copyright holders expressly
+permit it (LGPL-3.0-or-later).
+
+Upstream baseline
+https://github.com/EasyTier/EasyTier/tree/f7186de73ef4fbd63f1c0b778fbd56919977058a
+
+MeshTern fork pinned in Cargo.lock
+https://github.com/r1172464137/MeshTern-EasyTier/tree/4a2eb158abc4cd9096dc6f7efc23c7dd3ac8a2c4
+
+The fork makes three changes, described in docs/easytier-fork.md.
+  - Filter UDP session sources before allocating a managed session.
+  - Build easytier-core as a Rust library (rlib) only.
+  - Expand the multiplexed UDP receive queue to 1,024 entries.
+
+Binary packages include the upstream LGPL in third-party/EasyTier/LICENSE
+and the GNU GPL it incorporates in third-party/EasyTier/GPL-3.0.txt.
+The matching fork source archive is MeshTern-EasyTier-4a2eb158abc4.tar.gz.
+To rebuild with a modified library, use the matching Community sources
+from https://github.com/r1172464137/MeshTern, point easytier-core in
+crates/meshtern/Cargo.toml at the modified checkout's easytier-core directory,
+update Cargo.lock and follow the build instructions in README.md.
+
+Other components
+
+The embedded Web console includes React, React DOM and Scheduler (MIT),
+and Lucide React (ISC, with MIT terms for icons derived from Feather).
+See web/package-lock.json for versions and third-party/web/ in the binary
+packages for the original notices.
+
+The Windows desktop app uses the Native Shell (NSH) 0.10.0 runtime from
+Longbridge (Apache License 2.0). See third-party/NSH/LICENSE-APACHE in the
+Windows package. The Windows service requires a separately supplied Wintun
+DLL for tunnel operation. Wintun is available from https://www.wintun.net/
+under its own terms and is excluded from the package.
+
+The service includes SQLite through rusqlite. Cargo.lock records the Rust
+dependencies and source revisions. Each dependency retains its own license.
