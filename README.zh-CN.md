@@ -125,21 +125,21 @@ export MESHTERN_HOME="$HOME/.meshtern/center"
 
 <a name="build-locally"></a>
 
-`ghcr.io/r1172464137/meshtern:0.0.1-beta.2` 尚未发布。请在[校验并解压 Linux 发行包](#下载发行包)的同一终端内本地构建。[Compose 配置](deploy/compose.yaml)默认仅监听回环地址。如需远程访问，请先设置 `MESHTERN_LISTEN` 并调整 `--hosts`。
+[Compose 配置](deploy/compose.yaml)默认使用 [`ghcr.io/r1172464137/meshtern:0.0.1-beta.2`](https://github.com/users/r1172464137/packages/container/meshtern/1851772020)，支持 `linux/amd64` 和 `linux/arm64`。拉取该私有镜像前，请使用具备 `read:packages` 权限的账号[登录 GHCR](https://docs.github.com/zh/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)。
+
+在仓库根目录执行以下命令。Compose 默认仅监听回环地址。如需远程访问，请在初始化前设置 `MESHTERN_LISTEN` 并调整 `--hosts`。
 
 ```sh
-mkdir -p "out/container/linux-$arch"
-install -m 755 meshtern "out/container/linux-$arch/meshtern"
-cp -R LICENSE NOTICE third-party out/container/
-export MESHTERN_IMAGE=meshtern:0.0.1-beta.2
-docker compose -f deploy/compose.yaml build center
+docker compose -f deploy/compose.yaml pull center
 docker compose -f deploy/compose.yaml run --rm center init --hosts localhost,127.0.0.1
 docker compose -f deploy/compose.yaml up -d center
 docker compose -f deploy/compose.yaml cp center:/var/lib/meshtern/ca.pem ./ca.pem
 docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator.token
 ```
 
-信任复制出的 `ca.pem`，在 [https://localhost:3001/](https://localhost:3001/) 使用上一步显示的口令[完成首次设置](docs/deployment.md#first-run-setup)。后续执行 Compose 命令时保留 `MESHTERN_IMAGE`。如需[构建多架构镜像](docs/deployment.md#build-locally)，请将两个架构的 beta.2 可执行文件都放入 `out/container/` 下对应的目录。
+信任复制出的 `ca.pem`，在 [https://localhost:3001/](https://localhost:3001/) 使用上一步显示的口令[完成首次设置](docs/deployment.md#first-run-setup)。
+
+如需按摘要固定多架构镜像，请在执行 Compose 命令前将 `MESHTERN_IMAGE` 设为 `ghcr.io/r1172464137/meshtern@sha256:fd709524a547ab4731b17c8dc684042eb992b3c601eb148a53d90712e767985f`。也可以[在本地构建镜像](docs/deployment.md#build-locally)。
 
 <a name="connect-a-linux-device"></a><a name="gateways-and-dns"></a><a name="backup-and-recovery"></a>
 

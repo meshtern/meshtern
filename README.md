@@ -125,21 +125,21 @@ Trust `ca.pem` from the center home and open [https://localhost:3001/](https://l
 
 <a name="build-locally"></a>
 
-The `ghcr.io/r1172464137/meshtern:0.0.1-beta.2` image is pending publication. Build locally in the same shell you used to [verify and extract the Linux bundle](#releases). The [Compose file](deploy/compose.yaml) binds to loopback by default. For remote access, set `MESHTERN_LISTEN` and adjust `--hosts` first.
+The [Compose file](deploy/compose.yaml) uses [`ghcr.io/r1172464137/meshtern:0.0.1-beta.2`](https://github.com/users/r1172464137/packages/container/meshtern/1851772020) for `linux/amd64` and `linux/arm64`. [Sign in to GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry) with `read:packages` access to pull this private image.
+
+Run these commands from the repository root. Compose binds to loopback by default. For remote access, set `MESHTERN_LISTEN` and adjust `--hosts` before initialization.
 
 ```sh
-mkdir -p "out/container/linux-$arch"
-install -m 755 meshtern "out/container/linux-$arch/meshtern"
-cp -R LICENSE NOTICE third-party out/container/
-export MESHTERN_IMAGE=meshtern:0.0.1-beta.2
-docker compose -f deploy/compose.yaml build center
+docker compose -f deploy/compose.yaml pull center
 docker compose -f deploy/compose.yaml run --rm center init --hosts localhost,127.0.0.1
 docker compose -f deploy/compose.yaml up -d center
 docker compose -f deploy/compose.yaml cp center:/var/lib/meshtern/ca.pem ./ca.pem
 docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator.token
 ```
 
-Trust the copied `ca.pem` and use the displayed token to [complete setup](docs/deployment.md#first-run-setup) at [https://localhost:3001/](https://localhost:3001/). Keep `MESHTERN_IMAGE` set for subsequent Compose commands. For a [multi-platform build](docs/deployment.md#build-locally), stage both beta.2 binaries under `out/container/`.
+Trust the copied `ca.pem` and use the displayed token to [complete setup](docs/deployment.md#first-run-setup) at [https://localhost:3001/](https://localhost:3001/).
+
+To pin the multi-platform image, set `MESHTERN_IMAGE` to `ghcr.io/r1172464137/meshtern@sha256:fd709524a547ab4731b17c8dc684042eb992b3c601eb148a53d90712e767985f` before running Compose. You can also [build locally](docs/deployment.md#build-locally).
 
 <a name="connect-a-linux-device"></a><a name="gateways-and-dns"></a><a name="backup-and-recovery"></a>
 
