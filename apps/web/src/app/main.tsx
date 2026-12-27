@@ -7,7 +7,7 @@ import {
   UsersRound, UserRoundCog,
 } from "lucide-react";
 import { client, Failure, type Delivery, type Inventory, type Progress, type Request, type Session } from "@/lib/api";
-import { Action, Alert, Brand, dateTime, Empty, errorText, Language, Modal, ThemeButton, useText, Workspace, type Page } from "@/components/shared/ui";
+import { Action, Alert, applyTheme, Brand, dateTime, Empty, errorText, Language, Modal, ThemeButton, useText, Workspace, type Page } from "@/components/shared/ui";
 import { translator } from "@/i18n";
 import { cn } from "@/components/ui/cn";
 import { Command } from "@/components/ui/command";
@@ -146,7 +146,7 @@ function Console({ data, request, refresh, language, signOut }: {
             onClick={() => collapse(!collapsed)}><PanelLeft /></Button>
           <div className="crumb"><span className="truncate">{data.organization}</span> / <strong>{t(page)}</strong></div>
           <Button variant="outline" size="sm" className="palette ml-auto bg-muted text-secondary-foreground min-[1161px]:mr-2 min-[1161px]:w-64 min-[1161px]:justify-start max-[760px]:size-9 max-[760px]:border-none max-[760px]:bg-transparent max-[760px]:shadow-none" onClick={() => open("search")} aria-label={t("quickSearch")}>
-            <Search /><span>{t("quickSearch")}</span><kbd className="ml-auto rounded border bg-card px-1 text-xs text-muted-foreground">⌘K</kbd>
+            <Search /><span>{t("quickSearch")}</span><kbd aria-hidden="true" className="ml-auto rounded border bg-card px-1 text-xs text-muted-foreground">⌘&nbsp;K</kbd>
           </Button>
           <ThemeButton />
           <Button variant="ghost" className="language has-[>svg]:px-2" onClick={language} aria-label={t("language")}>
@@ -203,10 +203,10 @@ function Console({ data, request, refresh, language, signOut }: {
   </Workspace.Provider>;
 }
 
-document.documentElement.dataset.theme = localStorage.theme ?? "light";
+applyTheme(localStorage.theme ?? "light");
 
 function App() {
-  const [zh, setChinese] = useState(() => (localStorage.getItem("language") ?? navigator.language).startsWith("zh"));
+  const [zh, setChinese] = useState(() => (localStorage.getItem("language") ?? navigator.languages[0]).startsWith("zh"));
   const t = useMemo(() => translator(zh), [zh]);
   const [auth, setAuth] = useState<Session>();
   const [view, setView] = useState<Inventory>();

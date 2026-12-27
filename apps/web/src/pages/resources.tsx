@@ -58,11 +58,11 @@ function ResourceEditor({ item, close }: { item?: Resource; close: () => void })
       <Label>{t("resourceName")}<Input name="name" defaultValue={item?.name} required /></Label>
       <div className="split">
         <Label>{t("network")}
-          <Select value={network} options={data.networks}
+          <Select name="network" value={network} options={data.networks}
             onValueChange={id => { setNetwork(id); setExecutors([]); }} />
         </Label>
         <Label>{t("type")}
-          <Select value={kind} options={Object.entries(kinds(t)).map(([id, name]) => ({ id, name }))}
+          <Select name="kind" value={kind} options={Object.entries(kinds(t)).map(([id, name]) => ({ id, name }))}
             onValueChange={id => { setKind(id as Resource["kind"]); setExecutors([]); }} />
         </Label>
       </div>

@@ -123,17 +123,17 @@ export function SignIn({ enter, language, message }: {
     setFailure(undefined);
   };
 
-  return <main className="auth-canvas flex min-h-dvh items-center justify-center bg-shell px-4 py-16">
+  return <main className="auth-canvas flex min-h-dvh items-center justify-center bg-shell px-4">
     <div className="absolute top-4 right-4 flex items-center gap-1">
       <ThemeButton />
       <Button variant="ghost" size="icon" aria-label={t("language")} onClick={language}><Globe2 /></Button>
     </div>
     <Card className="w-full max-w-[400px] rounded-xl p-7 shadow-sm max-sm:p-6">
-      <img alt="MeshTern" src="/tern.svg" width={48} height={48} className="mx-auto mb-3" />
+      <img alt="MeshTern" fetchPriority="high" src="/tern.svg" width={48} height={48} className="mx-auto mb-4" />
       {!status && !failure && <p className="text-center text-muted-foreground" role="status">{t("connecting")}</p>}
-      {status && <header className="mb-6 space-y-1.5 text-center">
-        <h1 className="text-xl font-semibold">{mfa ? t("twoStepVerification") : title ?? "MeshTern"}</h1>
-        {!unavailable && mode === "login" && <p className="text-sm text-muted-foreground">
+      {status && <header className="mb-6 space-y-2 text-center">
+        <h1 className="text-[22px] font-semibold tracking-tight">{mfa ? t("twoStepVerification") : title ?? "MeshTern"}</h1>
+        {!unavailable && mode === "login" && <p className="text-sm text-secondary-foreground">
           {mfa ? t("totpHint", { account }) : setup ? t("setupHint") : t("signIn")}
         </p>}
       </header>}
@@ -141,7 +141,7 @@ export function SignIn({ enter, language, message }: {
       {unavailable && <Alert message={status.suspended ? t("organizationSuspended") : t("errorNoActiveTenant")} />}
       {(unavailable || (!status && !!failure)) && <Button className="w-full" onClick={() => location.reload()}>{t("retry")}</Button>}
       {status && !unavailable && <div key={mfa ? "mfa" : mode}
-        className="motion-safe:animate-[enter-step_.18s_ease-out] [&_button[type=submit]]:w-full">
+        className="motion-safe:animate-[enter-step_.18s_ease-out] [&_input]:h-10 [&_button[type=submit]]:h-10 [&_button[type=submit]]:w-full">
         <Alert message={message || (callback && login ? t("canceledOrInvalidSignIn") : "")} />
         {mode === "code" && <>
           <p className="mb-3">{t("pasteThisOneTimeCodeIntoYour")}</p>
@@ -173,14 +173,14 @@ export function SignIn({ enter, language, message }: {
                 placeholder={t("captchaPlaceholder")} disabled={!captcha} />
               <Button variant="outline" className="h-10 w-32 overflow-hidden p-0" aria-label={t("refreshCaptcha")}
                 title={t("refreshCaptcha")} onClick={() => setRefresh(n => n + 1)}>
-                {captcha ? <img alt={t("imageCaptcha")} src={"data:image/svg+xml;base64," + btoa(captcha.svg)} />
+                {captcha ? <img alt={t("imageCaptcha")} width={180} height={56} src={"data:image/svg+xml;base64," + btoa(captcha.svg)} />
                   : <RefreshCw className={captchaError ? "" : "animate-spin"} />}
               </Button>
             </div>
             {captchaError != null && <Alert message={errorText(t, captchaError)} />}
           </div>}
           {(mfa || mode === "oidc") && <Label>{mfa ? t("totpCode") : t("oidcCode")}
-            <Input name="mfa" autoFocus required={!!mfa} autoComplete="one-time-code" inputMode="numeric"
+            <Input name="mfa" autoFocus={matchMedia("(pointer: fine)").matches} required={!!mfa} autoComplete="one-time-code" inputMode="numeric"
               pattern="[0-9]{6}" maxLength={6} placeholder={t("totpPlaceholder")} className="tabular-nums" />
           </Label>}
         </ActionForm>}
@@ -194,8 +194,8 @@ export function SignIn({ enter, language, message }: {
 export function CopyValue({ text }: { text: string }) {
   const t = useText();
   const [copied, setCopied] = useState(false);
-  return <div className="copy"><code>{text}</code>
-    <Action size="sm" run={async () => {
+  return <div className="copy"><code translate="no">{text}</code>
+    <Action size="sm" aria-live="polite" run={async () => {
       try {
         await navigator.clipboard.writeText(text);
         setCopied(true);

@@ -29,6 +29,8 @@
 
 @layer base {
   :root {
+    color-scheme: light;
+    -webkit-tap-highlight-color: color-mix(in srgb, var(--brand-primary) 12%, transparent);
     --surface-shell: #fafafa;
     --surface-canvas: #fff;
     --surface-card: #fff;
@@ -77,10 +79,17 @@
   }
   * { @apply border-border; }
   body { @apply bg-shell font-sans text-sm text-foreground tabular-nums antialiased; font-synthesis: none; }
-  button:enabled, summary { cursor: pointer }
+  button, a, summary, label, [role=button] { touch-action: manipulation }
+  button:enabled, summary, label:has([role=switch]:enabled) { cursor: pointer }
+  @media (pointer: fine) {
+    html { overscroll-behavior: none }
+  }
   :focus-visible { outline: 2px solid var(--brand-primary); outline-offset: 2px }
   svg.lucide { width: 17px; height: 17px; flex: none; stroke-width: 1.8 }
   h1, h2, h3, strong, legend { @apply font-semibold wrap-anywhere; }
+  h1, h2, h3 { text-wrap: balance; scroll-margin-top: 1rem }
+  p, small, [role=alert] { text-wrap: pretty }
+  time, table, input[type=number] { font-variant-numeric: tabular-nums }
   h1 { @apply text-2xl leading-snug tracking-tight; }
   h2 { @apply mt-5 mb-3 text-base tracking-tight; }
   h3 { @apply text-[15px]; }
@@ -88,11 +97,13 @@
   p, code, dd, small, td { overflow-wrap: anywhere }
   code { font: 13px/1.55 Consolas, ui-monospace, monospace }
   a { color: var(--brand-text) }
+  a:hover { text-decoration: underline }
   fieldset { min-width: 0 }
 }
 
 @layer components {
   .auth-canvas {
+    padding-block: max(4rem, env(safe-area-inset-top)) max(4rem, env(safe-area-inset-bottom));
     background-image:
       radial-gradient(ellipse at center, var(--surface-card) 12%, transparent 75%),
       radial-gradient(var(--border-hover) .75px, transparent 1px);
@@ -100,7 +111,7 @@
   }
   .muted, dt { color: var(--subtle) }
   .success { color: var(--brand-text) }
-  .grow { flex: 1 1 120px; min-width: 0 }
+  .grow { flex: 1 1 120px; min-width: 0; overflow-wrap: anywhere }
   .push { margin-left: auto }
   .skip { position: fixed; top: -8em; left: 1em; z-index: 4; background: var(--surface-card); padding: 12px }
   .skip:focus { top: 1em }
@@ -114,7 +125,8 @@
   .edition { margin-top: auto }
   .collapsed nav span, .collapsed small.edition, .collapsed nav small { display: none }
   .collapsed .brand { font-size: 0; padding: 0; gap: 0; justify-content: center }
-  .inset { background: var(--surface-canvas); border: 1px solid var(--line); border-radius: 12px; overflow: auto; min-width: 0 }
+  .inset { background: var(--surface-canvas); border: 1px solid var(--line); border-radius: 12px; overflow: auto; min-width: 0; scroll-padding-top: 64px }
+  aside, .inset, .graph, .records.compact, .choices, .copy code, textarea { overscroll-behavior: contain }
   .mast, .row, .section-title, .page-title, .toolbar, .filter-bar, .crumb, .copy, .feature, .notice, .error {
     display: flex; align-items: center; gap: 10px;
   }
@@ -122,7 +134,8 @@
   .crumb { min-width: 0; color: var(--subtle); padding-left: 14px; border-left: 1px solid var(--line); margin-left: 4px }
   .crumb strong { white-space: nowrap; color: var(--ink) }
   .account .avatar { display: grid; place-items: center; border-radius: 50%; width: 28px; height: 28px; background: var(--ink); color: var(--surface-card) }
-  main#main { max-width: 1680px; margin: auto; padding: var(--gutter); outline: none }
+  main#main { max-width: 1680px; margin: auto; padding: var(--gutter) }
+  main#main:focus-visible { outline-offset: -3px }
   .row, .section-title, .page-title, .toolbar, .filter-bar, .notice { flex-wrap: wrap }
   .page-title { margin-bottom: 22px }
   .section-title { margin: 24px 0 16px }
@@ -132,12 +145,13 @@
   .graph, .policy, main > .records { @apply min-w-0 rounded-lg border bg-card shadow-xs; }
   .metrics, .operations { display: grid; gap: 16px; margin-bottom: 16px }
   .metrics { grid-template-columns: repeat(auto-fit,minmax(min(100%,185px),1fr)) }
+  .metrics .row { @apply mb-3 text-[13px] font-medium text-secondary-foreground; }
+  .metrics strong, .strip strong { @apply tracking-tight tabular-nums; }
   .operations { grid-template-columns: repeat(auto-fit,minmax(min(100%,420px),1fr)) }
-  .operations h2 { display: flex; align-items: center }
-  .recent h2 { margin-bottom: 12px }
+  .operations h2, .recent h2 { @apply mb-1 flex min-h-8 flex-wrap items-center gap-2 border-b pb-3; }
   .strip > div { padding: 0 20px }
   .strip > div + div { border-left: 1px solid var(--line) }
-  .strip strong { font-size: 22px }
+  .strip strong { @apply mt-1 block text-2xl leading-tight; }
   td code { white-space: nowrap }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--status-offline); flex: none }
   .dot.live { background: var(--status-ok) }
@@ -146,6 +160,7 @@
     display: flex; align-items: center; flex-wrap: wrap; text-align: left; gap: 12px; padding: 12px 16px; justify-content: flex-start;
   }
   .records > * + * { border-top: 1px solid var(--line) }
+  .records > article:nth-child(n+51), .policies > article:nth-child(n+51) { content-visibility: auto; contain-intrinsic-block-size: auto 64px }
   .records > article > svg { color: var(--subtle) }
   .records > article:hover { background: var(--surface-subtle) }
   .records > button { height: auto; white-space: normal }
@@ -159,15 +174,15 @@
   .error { color: var(--danger-text) }
   .error, .notice { border-radius: 6px; padding: 12px; background: var(--surface-subtle); overflow-wrap: anywhere; margin-block: 12px }
   .notice { color: var(--subtle); margin-bottom: 20px }
-  .copy { padding: 10px; background: var(--surface-subtle); border-radius: 6px; align-items: flex-start }
+  .copy { @apply min-w-0 items-start rounded-md border bg-muted p-3; }
   .copy code { white-space: pre-wrap; overflow: auto; max-height: 33vh; flex: 1; min-width: 0 }
   .properties { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 10px 24px }
   .feature { padding-block: 14px; border-bottom: 1px solid var(--line); flex-direction: row }
   .feature svg { margin-right: 4px; color: var(--subtle) }
   .role-layout { display: grid; grid-template-columns: minmax(240px,24%) minmax(0,1fr); gap: 18px }
-  .directory h3 { margin: 4px 8px 12px; font-size: 13px; color: var(--subtle) }
+  .directory h2 { margin: 4px 8px 10px; font-size: 13px; color: var(--subtle) }
   .directory section { margin-bottom: 18px }
-  .directory button { width: 100%; min-height: 41px }
+  .directory button { width: 100%; min-height: 40px; height: auto; padding-block: 8px; max-width: 100% }
   .directory button[aria-pressed=true], .scopes label:has([data-state=checked]) { background: var(--brand-soft); color: var(--brand-text) }
   .role-detail > .row { margin-bottom: 16px }
   .role-detail .table-wrap { border: 0; border-radius: 0; box-shadow: none }
@@ -186,8 +201,13 @@
   .choices legend { @apply px-1 text-sm font-medium; }
   details { border-top: 1px solid var(--line); padding-top: 10px; min-width: 0 }
   summary { color: var(--subtle); font-weight: 500; padding-block: .45em }
+  summary:hover { color: var(--ink) }
   .form-foot { display: flex; align-items: center; gap: .75em; flex-wrap: wrap; justify-content: flex-end; margin-top: 20px }
   .form-foot .form-foot { margin-top: 0 }
+  .modal-body > form > .form-foot, .modal-body > .form-foot { @apply border-t pt-4; }
+  .settings-card > form > .form-foot { @apply mt-0 border-t bg-muted/50 px-4 py-3.5 sm:px-6; }
+  .settings-card > form > .error { @apply mx-4 mt-0 sm:mx-6; }
+  .settings-fields { @apply divide-y px-4 sm:px-6; }
   .spin { animation: rotate 1.05s linear infinite }
   @keyframes rotate { to { transform: rotate(360deg) } }
   @keyframes slide-in { from { transform: translateX(100%) } }
@@ -219,7 +239,7 @@
   .graph text { font-size: 15px; text-anchor: middle; fill: var(--ink); font-weight: 600 }
   .graph .sub { font-size: 12px; fill: var(--subtle) }
   .graph .edge .node rect { stroke: var(--brand-primary); fill: var(--brand-soft) }
-  .graph .node:hover rect, .graph .node rect.highlight { stroke-width: 2; stroke: var(--brand-primary) }
+  .graph .node:hover rect, .graph .node:focus-visible rect, .graph .node rect.highlight { stroke-width: 2; stroke: var(--brand-primary) }
   @media (min-width: 1480px) {
     body:has(.sheet) .shell { padding-right: 430px }
     body:has(.sheet) .sheet::backdrop { background: transparent }
@@ -240,7 +260,7 @@
     .expanded header { flex-wrap: wrap }
     .role-layout { grid-template-columns: minmax(0,1fr) }
     .directory section { display: flex; flex-wrap: wrap; margin-bottom: 10px; gap: 6px }
-    .directory h3 { width: 100%; margin-block: 0 }
+    .directory h2 { width: 100%; margin-block: 0 }
     .directory button { width: auto }
     .page-title, .toolbar { margin-bottom: 12px }
     .policy-body { grid-template-columns: 100% }
@@ -249,6 +269,7 @@
   @media (max-width: 760px) {
     :root { --gutter: 12px }
     .shell, .shell.collapsed { grid-template-columns: 48px minmax(0,1fr); padding: 4px 4px 4px 0 }
+    .shell, .shell.collapsed, .sheet { padding-block: max(4px, env(safe-area-inset-top)) max(4px, env(safe-area-inset-bottom)) }
     aside { padding: 0 4px }
     .shell:not(.collapsed) aside { position: fixed; inset: 0 auto 0 0; width: 224px; background: var(--surface-shell); z-index: 3; border-right: 1px solid var(--line) }
     .shell:not(.collapsed) .inset { grid-column: 2 }
@@ -282,6 +303,16 @@
   }
 }
 
+@layer utilities {
+  .settings-fields > label { @apply flex-row flex-wrap items-center justify-between gap-x-6 gap-y-2 py-3; }
+  .settings-fields [data-slot=select-trigger] { @apply w-52 max-w-full; }
+  .settings-fields input[type=number] { @apply w-28; }
+  .settings-fields input:not([type=number]), .settings-fields textarea { @apply min-[761px]:max-w-sm; }
+  .settings-fields > label:has(textarea) { @apply items-start py-4; }
+  .settings-fields > label:has([role=switch]) { @apply flex-nowrap py-4; }
+  .settings-fields small { @apply mt-1 font-normal; }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  *, *::after, *::before { transition: none !important; animation: none !important }
+  *, *::after, *::before, *::backdrop { transition: none !important; animation: none !important; scroll-behavior: auto !important }
 }
