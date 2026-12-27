@@ -1,0 +1,63 @@
+#!/bin/sh
+set +x
+umask 077
+
+fail() {
+	printf '{"error":"%s"}\n' "$1"
+	exit 0
+}
+
+case "$1" in
+	list)
+		echo '{"status":{},"diagnose":{},"connect":{},"disconnect":{},"enroll":{"key":""},"upload_ca":{"pem":""}}'
+		exit 0
+		;;
+	call) ;;
+	*) exit 1 ;;
+esac
+
+case "$2" in
+	status|diagnose|connect|disconnect)
+		. /usr/lib/meshtern/config.sh
+		meshtern_load || fail config
+		if [ ! -f "$home/device.json" ]; then
+			echo '{"running":false,"enrolled":false}'
+			exit 0
+		fi
+		if result=$(/usr/bin/meshtern-agent --home "$home" "$2" 2>/dev/null); then
+			printf '{"running":true,"enrolled":true,"agent":%s}\n' "$result"
+			exit 0
+		fi
+		[ "$2" = status ] || fail unavailable
+		echo '{"running":false,"enrolled":true}'
+		;;
+	enroll)
+		# jsonfilter reads the rpcd request from stdin. Its output is piped directly
+		# to the enrollment helper, so no process argument contains the key.
+		result=$(jsonfilter -q -e '@.key' | awk 'END { if (NR == 1) print }' |
+			/usr/bin/meshtern-enroll 2>/dev/null) || fail enrollment
+		printf '%s\n' "$result"
+		if [ "$(uci -q get meshtern.main.enabled)" = 1 ] && [ "$(printf '%s' "$result" | jsonfilter -q -e '@.status')" = active ]; then
+			/etc/init.d/meshtern reload >/dev/null 2>&1
+		fi
+		;;
+	upload_ca)
+		mkdir -p /etc/meshtern || fail upload
+		tmp=$(mktemp /etc/meshtern/ca.XXXXXX) || fail upload
+		trap 'rm -f "$tmp"' EXIT
+		jsonfilter -q -e '@.pem' | tr -d '\r' > "$tmp"
+		[ "$(wc -c < "$tmp")" -le 16384 ] || fail certificate
+		awk '
+			NR == 1 && /^-----BEGIN CERTIFICATE-----$/ { begin=1; next }
+			/^-----END CERTIFICATE-----$/ && !end { end=1; next }
+			!end && /^[A-Za-z0-9+\/=]+$/ { next }
+			end && /^$/ { next }
+			{ bad=1 }
+			END { exit !(begin && end && !bad) }
+		' "$tmp" || fail certificate
+		openssl x509 -in "$tmp" -noout -checkend 0 >/dev/null 2>&1 || fail certificate
+		mv -f "$tmp" /etc/meshtern/ca.pem || fail upload
+		echo '{"path":"/etc/meshtern/ca.pem"}'
+		;;
+	*) fail method ;;
+esac

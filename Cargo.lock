@@ -1993,6 +1993,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshtern-android"
+version = "0.0.1-beta.3"
+dependencies = [
+ "anyhow",
+ "jni",
+ "meshtern",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"

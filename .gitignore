@@ -20,6 +20,10 @@
 *.log
 /.local/
 /out/
+/apps/android/.gradle/
+/apps/android/.kotlin/
+/apps/android/local.properties
+/apps/android/**/build/
 .meshtern/
 issuer.json
 device.json

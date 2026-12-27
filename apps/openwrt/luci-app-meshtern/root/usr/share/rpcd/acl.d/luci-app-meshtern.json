@@ -1,0 +1,13 @@
+{
+  "luci-app-meshtern": {
+    "description": "Manage MeshTern",
+    "read": {
+      "uci": ["meshtern"],
+      "ubus": { "meshtern": ["status", "diagnose"] }
+    },
+    "write": {
+      "uci": ["meshtern"],
+      "ubus": { "meshtern": ["connect", "disconnect", "enroll", "upload_ca"] }
+    }
+  }
+}

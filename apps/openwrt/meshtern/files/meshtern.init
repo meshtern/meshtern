@@ -1,0 +1,84 @@
+#!/bin/sh /etc/rc.common
+START=95
+STOP=10
+USE_PROCD=1
+
+rules=/var/run/meshtern-fw
+
+clear_forwarding() {
+	[ -d "$rules" ] || return 0
+	[ ! -f "$rules/v4" ] || sysctl -q -w net.ipv4.ip_forward=0
+	[ ! -f "$rules/v6" ] || sysctl -q -w net.ipv6.conf.all.forwarding=0
+	rm -f "$rules/v4" "$rules/v6" "$rules/lan-forward.nft" "$rules/lan-srcnat.nft"
+	rmdir "$rules"
+	fw4 reload
+}
+
+install_forwarding() {
+	local dev family nets net ipv4 ipv6
+	local filter="$rules/lan-forward.nft" nat="$rules/lan-srcnat.nft"
+	mkdir -p "$rules" || return 1
+	for dev in $(fw4 -q zone "$lan_zone"); do
+		case "$dev" in ''|lo|"$tun"|*[!a-zA-Z0-9_.-]*) continue ;; esac
+		for family in ip ip6; do
+			case "$family" in
+				ip) nets=$(ip -o -4 route show dev "$dev" proto kernel scope link | awk -F'[/ ]' '
+					/^10\./ && $2 >= 8 ||
+					/^172\.(1[6-9]|2[0-9]|3[01])\./ && $2 >= 12 ||
+					/^192\.168\./ && $2 >= 16 {print $1 "/" $2}') ;;
+				ip6) nets=$(ip -o -6 route show dev "$dev" proto kernel | awk -F'[/ ]' '/^f[cd]/ && $2 >= 7 {print $1 "/" $2}') ;;
+			esac
+			for net in $nets; do
+				case "$family" in ip) ipv4=1 ;; ip6) ipv6=1 ;; esac
+				printf 'iifname "%s" oifname "%s" %s daddr %s accept\n' "$tun" "$dev" "$family" "$net" >> "$filter"
+				printf 'iifname "%s" oifname "%s" %s saddr %s ct state established,related accept\n' "$dev" "$tun" "$family" "$net" >> "$filter"
+				printf 'iifname "%s" oifname "%s" %s daddr %s masquerade\n' "$tun" "$dev" "$family" "$net" >> "$nat"
+			done
+		done
+	done
+	[ -s "$nat" ] || return 1
+	printf 'iifname "%s" drop\noifname "%s" drop\n' "$tun" "$tun" >> "$filter"
+	fw4 -q check && fw4 reload || return 1
+	nft list chain inet fw4 forward | grep -Fq "iifname \"$tun\" drop" || return 1
+	if [ "$ipv4" = 1 ] && [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 0 ]; then
+		touch "$rules/v4" && sysctl -q -w net.ipv4.ip_forward=1 || return 1
+	fi
+	if [ "$ipv6" = 1 ] && [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding)" = 0 ]; then
+		touch "$rules/v6" && sysctl -q -w net.ipv6.conf.all.forwarding=1 || return 1
+	fi
+}
+
+start_service() {
+	. /usr/lib/meshtern/config.sh
+	clear_forwarding || return 1
+	[ "$(uci -q get meshtern.main.enabled)" = 1 ] || return 0
+	meshtern_load || { logger -t meshtern "Invalid UCI settings"; return 1; }
+	[ -f "$home/device.json" ] || { logger -t meshtern "Enrollment required"; return 1; }
+	if [ "$subnet_router" = 1 ]; then
+		[ ! -e "/sys/class/net/$tun" ] || { logger -t meshtern "TUN name already in use"; return 1; }
+		install_forwarding || {
+			clear_forwarding
+			logger -t meshtern "Cannot install LAN forwarding for the configured zone"
+			return 1
+		}
+	fi
+	procd_open_instance
+	procd_set_param command /usr/bin/meshtern-agent --home "$home" agent --tun "$tun" --listen "$listen"
+	[ -z "$advertise" ] || procd_append_param command --advertise "$advertise"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	clear_forwarding
+}
+
+reload_service() {
+	stop
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger meshtern network firewall
+}

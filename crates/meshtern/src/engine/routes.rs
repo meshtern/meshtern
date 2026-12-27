@@ -34,9 +34,17 @@ impl Desired {
     }
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhysicalNetwork {
+    pub subnets: Vec<IpNet>,
+    pub dns: Vec<IpAddr>,
+}
+
 pub struct Interface {
-    pub dev: Arc<AsyncDevice>,
-    name: String,
+    pub dev: tokio::sync::watch::Sender<Option<Arc<AsyncDevice>>>,
+    pub(super) vpn_network: Option<PhysicalNetwork>,
+    pub(super) name: String,
     #[cfg(windows)]
     index: u32,
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -119,7 +127,8 @@ impl Interface {
             ..Desired::default()
         };
         Ok(Self {
-            dev,
+            dev: tokio::sync::watch::Sender::new(Some(dev)),
+            vpn_network: None,
             name: name.into(),
             #[cfg(windows)]
             index: super::windows::interface_index(name)?,
@@ -133,8 +142,24 @@ impl Interface {
         })
     }
 
+    #[cfg(unix)]
+    pub(super) fn vpn_service(network: PhysicalNetwork) -> Self {
+        Self {
+            dev: tokio::sync::watch::Sender::new(None),
+            vpn_network: Some(network),
+            name: "VpnService".into(),
+            tables: BTreeSet::new(),
+            neighbors: BTreeSet::new(),
+            guard_check: std::time::Instant::now(),
+            applied: Desired::default(),
+        }
+    }
+
     pub fn local_subnets(&self) -> Result<Vec<IpNet>> {
         use getifaddrs::{InterfaceFlags, getifaddrs};
+        if let Some(network) = &self.vpn_network {
+            return Ok(network.subnets.clone());
+        }
         let mut ranges = Vec::new();
         for interface in getifaddrs()? {
             #[cfg(windows)]
@@ -157,6 +182,10 @@ impl Interface {
     }
 
     pub fn apply(&mut self, desired: Desired) -> Result<()> {
+        if self.vpn_network.is_some() {
+            self.applied = desired;
+            return Ok(());
+        }
         #[cfg(windows)]
         let desired = {
             let mut routes = desired.routes;
@@ -522,6 +551,9 @@ impl Interface {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl Drop for Interface {
     fn drop(&mut self) {
+        if self.vpn_network.is_some() {
+            return;
+        }
         self.applied.routes.clear();
         if let Err(error) = self.release_unused_tables() {
             eprintln!("Cannot release routing policy: {error:#}");
@@ -535,12 +567,14 @@ impl Drop for Interface {
 #[cfg(windows)]
 impl Interface {
     fn address(&self, addr: IpAddr, add: bool) -> Result<()> {
+        let device = self.dev.borrow();
+        let dev = device.as_ref().context("Missing Wintun adapter")?;
         if !add {
-            return Ok(self.dev.remove_address(addr)?);
+            return Ok(dev.remove_address(addr)?);
         }
         match addr {
-            IpAddr::V4(ip) => self.dev.add_address_v4(ip, 32)?,
-            IpAddr::V6(ip) => self.dev.add_address_v6(ip, 128)?,
+            IpAddr::V4(ip) => dev.add_address_v4(ip, 32)?,
+            IpAddr::V6(ip) => dev.add_address_v6(ip, 128)?,
         }
         Ok(())
     }
@@ -575,6 +609,8 @@ impl Interface {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Uplink {
     addr: SocketAddr,
+    #[cfg(unix)]
+    vpn_service: bool,
     #[cfg(windows)]
     index: u32,
 }
@@ -583,6 +619,8 @@ impl Uplink {
     pub fn new(addr: SocketAddr, _tun: &Interface) -> Result<Self> {
         Ok(Self {
             addr,
+            #[cfg(unix)]
+            vpn_service: _tun.vpn_network.is_some(),
             #[cfg(windows)]
             index: super::windows::physical_interface(addr, _tun.index)?,
         })
@@ -590,6 +628,10 @@ impl Uplink {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn pin(self, socket: &impl std::os::fd::AsFd, _v6: bool) -> std::io::Result<()> {
+        // VpnService excludes the application UID, including every engine socket.
+        if self.vpn_service {
+            return Ok(());
+        }
         socket2::SockRef::from(socket).set_mark(MARK)
     }
 
