@@ -364,13 +364,26 @@ P3 至 P5 每次变更授权、传输或持久层后，至少复跑对应正向�
 - 总览展示 P2P 直连率、直连与卫星中转连接数趋势。卫星详情展示邻居时延与队列负载，图表支持 `24h / 7d / 30d` 时间窗和采样明细。
 - 设备、网络、资源与成员列表支持分页、搜索和组合筛选。
 
-### 规划版本 `v0.0.1-alpha.4`
+### 规划版本 `v0.0.1-alpha.4`（核心连通 + 全端体验翻身 + 轻量镜像）
+
+> 聚焦解决实机验收暴露的阻断问题与全端上手体验，开发按模块独立提交并由自动化测试兜底，合流后统一做一次真机验收。
+
+**品牌迁移至 GitHub 组织 `https://github.com/meshtern`（已完成）**
+
+- 已将主仓与底层 Fork 无损迁移至 `https://github.com/meshtern`（`meshtern/meshtern`、`meshtern/easytier`），并创建组织 `.github` 门面主页仓库（`profile/README.md`）。
+- 已同步更新 `Cargo.toml`、`Cargo.lock`、`deploy/Dockerfile`、`deploy/compose.yaml`、GHCR 镜像地址（`ghcr.io/meshtern/meshtern`）、GitHub Actions 辅助脚本、双语 README 与全部文档链接，并通过 `tools/preflight.py` 零断链校验。
 
 **数据面与客户端关键 Bug 修复（实机验收暴露）**
 
 - **NAT / 反代 `MASQUERADE` / 分流场景 TCP 入站握手修复**：移除 [streams.rs](../crates/meshtern/src/engine/streams.rs) 对入站 TCP/WSS 源 IP 与控制面观测 IP 的强绑定校验，改由 `data_key` 索引与严格的 **Noise_IK 双向公钥认证**（配合现有并发槽与握手超时限流）完成鉴权，解决国内分流、双线、CGNAT 与反代 `MASQUERADE` 下卫星秒回 `TCP RST` 的问题。
 - **Android 端点击「断开」无响应修复**：修复 [MainActivity.kt](../apps/android/app/src/main/java/com/meshtern/android/MainActivity.kt) 与 [MeshTernVpnService.kt](../apps/android/app/src/main/java/com/meshtern/android/MeshTernVpnService.kt) 中系统持有 `VpnService` 绑定时 `stopService()` 不触发 `onDestroy()` 的问题，改为通过显式 `ACTION_DISCONNECT` Intent 立即停止隧道、释放 TUN 描述符、移除前台通知并重置服务状态。
 - **中转卫星默认自动兜底（免每条规则手填 `via`）**：同一网络内在线的 `relay` 卫星默认作为该网络策略的加密中转兜底路径（仍坚持 **P2P 直连优先**），无需管理员在每条访问策略里重复勾选 `via`。
+
+**Web 控制台易用性与会话持久化重构**
+
+- **会话持久化（告别刷新退登录）**：后端登录签发 `HttpOnly + SameSite=Strict` 会话 Cookie，修复 `apps/web/src/app/main.tsx` 仅将 Session 存于内存导致 F5 刷新即跳回登录页的问题。
+- **交互细节补全**：所有弹窗（Modal）与右侧抽屉（Sheet）支持点击空白遮罩关闭（存在未保存表单时防误触）。
+- **策略与上手路径降维简化**：在保留底层零信任默认拒绝的前提下，引入**新手引导条、策略快捷预设模板**（如一键放行同网络基础互通 / `Ping (ICMP)` / `SSH` / `RDP` / 常用端口），支持在策略页直接选目标设备（后台自动关联资源）与中文规则名称（自动生成唯一 ID）；普通新增规则一键下发，仅在高危删改权限时强制弹窗预览影响。
 
 **全端极简入网体验与桌面/移动端重构**
 
@@ -382,34 +395,27 @@ P3 至 P5 每次变更授权、传输或持久层后，至少复跑对应正向�
 - **Windows 普通设备子网代理（Subnet Router）**：将普通设备子网代理能力从 Linux / OpenWrt 扩展至 Windows 节点，支持在控制台直接开启并由服务侧自动管理转发与 NAT。
 - **Android 正式签名 APK**：在 GitHub Actions 接入固定 Release 签名密钥，支持跨版本无损覆盖升级。
 
-**Web 控制台易用性与会话持久化重构**
-
-- **会话持久化（告别刷新退登录）**：后端登录签发 `HttpOnly + SameSite=Strict` 会话 Cookie，修复 `apps/web/src/app/main.tsx` 仅将 Session 存于内存导致 F5 刷新即跳回登录页的问题。
-- **交互细节补全**：所有弹窗（Modal）与右侧抽屉（Sheet）支持点击空白遮罩关闭（存在未保存表单时防误触）。
-- **策略与上手路径降维简化**：在保留底层零信任默认拒绝的前提下，引入**新手引导条、策略快捷预设模板**（如一键放行同网络基础互通 / `Ping (ICMP)` / `SSH` / `RDP` / 常用端口），支持在策略页直接选目标设备（后台自动关联资源）与中文规则名称（自动生成唯一 ID）；普通新增规则一键下发，仅在高危删改权限时强制弹窗预览影响。
-
-**可选 Redis 缓存与会话层**
-
-- 新增可选 Redis 支持（`MESHTERN_REDIS_URL`，未配置时保持零依赖内存/SQLite 优雅降级，同步在 `deploy/compose.yaml` 提供可选 `redis` profile），承载登录会话、图形验证码与 2FA 一次性挑战、分布式登录/API 限流计数、遥测时序窗口与节点在线心跳状态缓存，为后续多实例高可用打基础。
-
 **Alpine 轻量 Docker 镜像与发行包瘦身**
 
 - 将 `deploy/Dockerfile` 从 `ubuntu:24.04`（326 MB）切换为 **静态 musl 二进制 + `alpine` 基底**（含 `ca-certificates`、`tzdata`），目标体积压缩至 **~25–30 MB**，保持只读根文件系统、非 root 运行与多架构（`linux/amd64` + `linux/arm64`）发布。
 - 精简 Windows 与 Linux 发行压缩包结构：清理 `.github/scripts/build-center.sh`，仅保留对应平台运行所需的二进制文件、安装脚本及合规必需的 `LICENSE`、`NOTICE`、`third-party/`，移除夹带进发行包的仓库 `docs/`、`apps/`、`tools/`、`Cargo.lock` 与 `DESIGN.md`。
 
-**中转吞吐与批量操作**
+### 规划版本 `v0.0.1-alpha.5`（架构扩展 + 运维治理与审计）
 
-- 采集中转收发字节数并展示吞吐趋势。为设备、网络、资源与成员列表增加多选和批量操作。
+> 聚焦后台缓存扩展、带宽治理、可观测与审计合规，同样按模块自动化测试兜底，合流后一次性验收。
 
-**品牌迁移至 GitHub 组织 `https://github.com/meshtern`（已完成）**
+**可选 Redis 缓存与会话层**
 
-- 已将主仓与底层 Fork 无损迁移至 `https://github.com/meshtern`（`meshtern/meshtern`、`meshtern/easytier`），并创建组织 `.github` 门面主页仓库（`profile/README.md`）。
-- 已同步更新 `Cargo.toml`、`Cargo.lock`、`deploy/Dockerfile`、`deploy/compose.yaml`、GHCR 镜像地址（`ghcr.io/meshtern/meshtern`）、GitHub Actions 辅助脚本、双语 README 与全部文档链接，并通过 `tools/preflight.py` 零断链校验。
+- 新增可选 Redis 支持（`MESHTERN_REDIS_URL`，未配置时保持零依赖内存/SQLite 优雅降级，同步在 `deploy/compose.yaml` 提供可选 `redis` profile），承载登录会话、图形验证码与 2FA 一次性挑战、分布式登录/API 限流计数、遥测时序窗口与节点在线心跳状态缓存，为后续多实例高可用打基础。
 
 **设备与卫星带宽限速（QoS / Rate Limiting）**
 
 - 支持在控制中心按 **单台设备、成员组或卫星节点** 配置上下行带宽限速（Mbps / Kbps），通过策略下发至数据面执行（令牌桶限速），防止单个节点跑满中转卫星或出口带宽。
 - 控制台支持实时查看限速配置与触发状态，变更无需重启节点即可生效。
+
+**中转吞吐与批量操作**
+
+- 采集中转收发字节数并展示吞吐趋势。为设备、网络、资源与成员列表增加多选和批量操作。
 
 **审计功能补全**
 
