@@ -23,7 +23,7 @@ export function Select({
     defaultValue={defaultValue ?? (placeholder ? "" : items[0]?.id)}
     onValueChange={next => onValueChange?.(next === clearId ? "" : next)}>
     <Root.Trigger ref={setTrigger} data-slot="select-trigger" aria-label={label} className={cn(
-      "flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-md border bg-card px-3 text-sm font-normal whitespace-nowrap shadow-xs outline-none transition-[border-color,box-shadow] hover:border-muted-foreground/50 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25 disabled:cursor-not-allowed disabled:opacity-55 data-[placeholder]:text-muted-foreground [&>span:first-child]:truncate",
+      "flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-md border bg-card px-3 text-sm font-normal whitespace-nowrap shadow-xs outline-none transition-[border-color,box-shadow] hover:enabled:not-focus-visible:border-border-hover focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-55 data-[placeholder]:text-muted-foreground [&>span:first-child]:truncate",
       className,
     )}>
       <Root.Value placeholder={placeholder} />

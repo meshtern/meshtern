@@ -131,7 +131,7 @@ function Console({ data, request, refresh, language, signOut }: {
               if (!visible[key]) return null;
               const Icon = pages[key][0];
               return <Button key={key} variant="ghost"
-                className={cn("mb-0.5 h-10 w-full justify-start gap-3 border border-transparent hover:bg-muted aria-[current=page]:border-border aria-[current=page]:bg-card aria-[current=page]:text-foreground aria-[current=page]:shadow-xs aria-[current=page]:[&_svg]:text-brand",
+                className={cn("mb-0.5 h-10 w-full justify-start gap-3 border border-transparent hover:bg-muted aria-[current=page]:border-border aria-[current=page]:bg-sidebar-active aria-[current=page]:text-foreground aria-[current=page]:shadow-xs",
                   collapsed && "justify-center px-0 has-[>svg]:px-0")}
                 title={t(key)} aria-label={t(key)} aria-current={key === page ? "page" : undefined}
                 onClick={() => show(key)}><Icon /><span>{t(key)}</span></Button>;

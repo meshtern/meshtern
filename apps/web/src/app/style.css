@@ -6,12 +6,14 @@
   --color-foreground: var(--text-primary);
   --color-shell: var(--surface-shell);
   --color-card: var(--surface-card);
+  --color-sidebar-active: var(--surface-sidebar-active);
   --color-muted: var(--surface-subtle);
   --color-muted-foreground: var(--text-muted);
-  --color-secondary: var(--secondary);
+  --color-secondary: var(--surface-subtle);
   --color-secondary-foreground: var(--text-secondary);
-  --color-accent: var(--accent);
+  --color-accent: var(--border-default);
   --color-border: var(--border-default);
+  --color-border-hover: var(--border-hover);
   --color-ring: var(--brand-primary);
   --color-primary: var(--brand-primary);
   --color-primary-hover: var(--brand-hover);
@@ -19,28 +21,31 @@
   --color-brand: var(--brand-text);
   --color-brand-soft: var(--brand-soft);
   --color-destructive: var(--status-danger);
-  --color-destructive-foreground: #fff;
-  --color-danger: var(--danger-text);
+  --color-destructive-foreground: var(--on-brand);
+  --color-danger: var(--status-danger);
   --color-overlay: var(--overlay);
   --color-relay: var(--chart-relay);
 }
 
 @layer base {
   :root {
-    --surface-shell: #f4f4f5;
+    --surface-shell: #fafafa;
     --surface-canvas: #fff;
     --surface-card: #fff;
-    --surface-subtle: #fafafa;
+    --surface-sidebar-active: var(--surface-card);
+    --surface-subtle: #f4f4f5;
     --border-default: #e4e4e7;
+    --border-hover: #d4d4d8;
     --text-primary: #09090b;
     --text-secondary: #52525b;
     --text-muted: #71717a;
-    --brand-primary: #0f766e;
-    --brand-hover: #115e59;
-    --brand-soft: #f0fdfa;
+    --brand-primary: #18181b;
+    --brand-hover: #27272a;
+    --brand-soft: var(--surface-subtle);
     --brand-text: var(--brand-primary);
-    --on-brand: #fff;
+    --on-brand: #fafafa;
     --status-ok: #10b981;
+    --status-offline: #a1a1aa;
     --status-warn: #d97706;
     --status-danger: #dc2626;
     --danger-text: #b91c1c;
@@ -48,30 +53,27 @@
     --ink: var(--text-primary);
     --subtle: var(--text-secondary);
     --gutter: clamp(18px, 2vw, 36px);
-    --secondary: #f4f4f5;
-    --accent: #e4e4e7;
-    --chart-relay: #64748b;
+    --chart-p2p: var(--brand-primary);
+    --chart-relay: #94a3b8;
     --overlay: rgb(9 9 11 / 28%);
   }
   :root[data-theme="dark"] {
     color-scheme: dark;
     --surface-shell: #09090b;
-    --surface-canvas: #0f1013;
-    --surface-card: #141519;
+    --surface-canvas: #0c0c0e;
+    --surface-card: #111114;
+    --surface-sidebar-active: var(--surface-subtle);
     --surface-subtle: #18181b;
     --border-default: #27272a;
+    --border-hover: #3f3f46;
     --text-primary: #fafafa;
-    --text-secondary: #d4d4d8;
-    --text-muted: #a1a1aa;
-    --brand-primary: #0d9488;
-    --brand-hover: #14b8a6;
-    --brand-soft: #042f2e;
-    --brand-text: #5eead4;
+    --text-secondary: #a1a1aa;
+    --brand-primary: #fafafa;
+    --brand-hover: #e4e4e7;
     --on-brand: #09090b;
+    --status-danger: #ef4444;
     --danger-text: #fca5a5;
-    --secondary: #27272a;
-    --accent: #3f3f46;
-    --chart-relay: #a1a1aa;
+    --chart-relay: #71717a;
   }
   * { @apply border-border; }
   body { @apply bg-shell font-sans text-sm text-foreground tabular-nums antialiased; font-synthesis: none; }
@@ -90,6 +92,12 @@
 }
 
 @layer components {
+  .auth-canvas {
+    background-image:
+      radial-gradient(ellipse at center, var(--surface-card) 12%, transparent 75%),
+      radial-gradient(var(--border-hover) .75px, transparent 1px);
+    background-size: 100% 100%, 21px 21px;
+  }
   .muted, dt { color: var(--subtle) }
   .success { color: var(--brand-text) }
   .grow { flex: 1 1 120px; min-width: 0 }
@@ -131,7 +139,7 @@
   .strip > div + div { border-left: 1px solid var(--line) }
   .strip strong { font-size: 22px }
   td code { white-space: nowrap }
-  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted); flex: none }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--status-offline); flex: none }
   .dot.live { background: var(--status-ok) }
   .records { margin: 16px 0; display: grid; grid-template-columns: 100% }
   .records > article, .records > button {
