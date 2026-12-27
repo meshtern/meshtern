@@ -1,4 +1,4 @@
-import { test as base, expect, type APIRequestContext, type Page } from "@playwright/test";
+import { test as base, expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -119,6 +119,11 @@ class Center {
   }
 }
 
+export async function chooseOption(container: Page | Locator, label: string, option: string) {
+  await container.getByRole("combobox", { name: label, exact: true }).click();
+  await container.getByRole("option", { name: option, exact: true }).click();
+}
+
 export const test = base.extend<{ center: Center }>({
   center: async ({ request }, use) => {
     const directory = mkdtempSync(join(tmpdir(), "meshtern-web-"));
@@ -146,6 +151,11 @@ export const test = base.extend<{ center: Center }>({
   },
   page: async ({ page }, use) => {
     const errors: string[] = [];
+    await page.addInitScript(() => {
+      document.addEventListener("securitypolicyviolation", event => {
+        console.error("CSP violation", event.violatedDirective, event.blockedURI);
+      });
+    });
     page.on("pageerror", error => errors.push(error.message));
     page.on("console", msg => {
       if (msg.type() === "error" && !msg.text().includes("Failed to load resource")) errors.push(msg.text());

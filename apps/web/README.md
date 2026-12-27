@@ -14,19 +14,21 @@ target/release/meshtern --home ./center init --hosts localhost,127.0.0.1
 target/release/meshtern --home ./center serve
 ```
 
-Initialize a new home only once. Trust its public CA and open `https://localhost:3001/`. Paste the contents of `operator.token`, enter the organization name, administrator account and password, then choose **Create and sign in**. Later visits show the organization name and offer password sign-in and configured SSO.
+Initialize a new home only once. Trust its public CA and open `https://localhost:3001/`. Paste the contents of `operator.token`, enter the organization name, administrator account and password, then choose **Create and sign in**. Later visits show the organization name. Enter your account and password, then the authenticator code if prompted. Image verification runs on the center and can be refreshed by clicking the image. Configured SSO is also available.
 
 For a smaller control-only binary, add `--no-default-features` to the build. For UI development, build the assets, then run `meshtern --home ./center serve --web apps/web/dist`. Restart after rebuilding assets. Only the fixed console assets and the login callback are served.
 
 ## Configure a network
 
-1. Create a network and an address pool. Set admission rules for a group, including permitted networks, approval mode, device limits and any sign-in requirements.
-2. Assign members to that group. Eligible accounts can enroll automatically. Review exceptional requests in **Devices**.
+1. Create a network and an address pool. In **Groups**, choose the permitted networks, approval mode, device limits and sign-in requirements.
+2. Assign members to that group. Eligible accounts can enroll automatically. Use **Admission** to issue enrollment keys and approve pending requests.
 3. Publish a destination in **Resources**. In **Access policies**, select the source group, service, schedule and any restricted path. Review the changes before submitting.
 4. Check delivery progress by device. A submitted change can still be awaiting an executor. If another change invalidated a preview, refresh it and review the new result.
-5. Use the organization settings to grant and revoke temporary support access. The server checks the operator’s grant on each delegated API request.
+5. Open **Settings → Certificates and operations** to download the public CA or an online backup and manage temporary support access. The server checks the operator’s grant on each delegated API request.
 
-In **Devices → Details → Tunnel protocols, tags and compliance**, select the protocols this node may use. Each adjacent pair tries UDP, TCP, then WSS within its shared set. For example, allow TCP on a client, TCP and WSS on its required relay, and WSS on a gateway. The first hop uses TCP and the second uses WSS. Clearing all protocols blocks data connections on the node. The device can still receive policy updates.
+In **Devices → Details → Tunnel protocols, tags and compliance**, choose UDP or TCP, or enable both. Clearing both protocols blocks data connections on the node. The device can still receive policy updates.
+
+To route a subnet through an active Linux device, enable **Subnet router** in its details. The subnet and DNS gateway pickers list these devices alongside gateway satellites in the selected network.
 
 For a dedicated DNS gateway, edit **Resources → DNS upstream** and select **Subnets for DNS answers**. Choose resources in the same network with distinct backend ranges. Leave this empty when the same gateway publishes the subnets. Access policies must grant both the resolver and the relevant subnet services.
 
@@ -40,4 +42,4 @@ npm test --prefix apps/web
 MESHTERN_EMBEDDED=1 npm test --prefix apps/web
 ```
 
-Tests launch a disposable center with a temporary CA on loopback and enroll real CLI devices. They cover the desktop and compact layouts, keyboard navigation, role boundaries, support revocation, concurrent edits, first-run setup and enrollment decisions. Windows uses Edge by default. Set `MESHTERN_BIN` to the absolute executable path or `MESHTERN_BROWSER` to a Playwright browser channel to override the defaults. The first run serves `apps/web/dist/` from disk. The second uses the embedded console. Screenshots in the repository's `out/` directory contain only the test tenant.
+Tests launch a disposable center with a temporary CA on loopback and enroll real CLI devices. They cover the desktop and compact layouts, keyboard navigation, role boundaries, support revocation, concurrent edits, first-run setup and enrollment decisions. Windows uses Edge by default. Set `MESHTERN_BIN` to the absolute executable path or `MESHTERN_BROWSER` to a Playwright browser channel to override the defaults. The first run serves `apps/web/dist/` from disk. The second uses the embedded console. Set `MESHTERN_VERIFICATION_DIR` to an absolute directory outside the repository for 1440×900 screenshots of sign-in, the dashboard, settings and satellites. Other snapshots use Playwright’s test output directory.

@@ -1,7 +1,13 @@
 import type { ComponentProps } from "react";
 import * as Root from "@radix-ui/react-checkbox";
-import { Check } from "lucide-react";
+import { Check, Minus } from "lucide-react";
+import { cn } from "./cn";
 
-export function Checkbox(props: ComponentProps<typeof Root.Root>) {
-  return <Root.Root className="checkbox" {...props}><Root.Indicator><Check /></Root.Indicator></Root.Root>;
+export function Checkbox({ className, ...props }: ComponentProps<typeof Root.Root>) {
+  return <Root.Root data-slot="checkbox" className={cn(
+    "inline-grid size-4 shrink-0 place-items-center rounded-[4px] border border-muted-foreground/55 bg-card align-middle text-primary-foreground shadow-xs outline-none transition-colors hover:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:opacity-60 data-[state=checked]:border-primary data-[state=checked]:bg-primary data-[state=indeterminate]:bg-primary",
+    className,
+  )} {...props}>
+    <Root.Indicator>{props.checked === "indeterminate" ? <Minus className="size-3.5" /> : <Check className="size-3.5 stroke-[3]" />}</Root.Indicator>
+  </Root.Root>;
 }

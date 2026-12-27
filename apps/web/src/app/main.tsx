@@ -1,13 +1,15 @@
+import { Button } from "@/components/ui/button";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  Bell, ChevronDown, CircleHelp, Globe2, KeyRound, Laptop, Layers3, LayoutDashboard, LogOut, Moon,
+  Bell, ChevronDown, CircleHelp, Globe2, KeyRound, Laptop, Layers3, LayoutDashboard, LogOut,
   Network, PanelLeft, RefreshCw, Satellite, ScrollText, Search, Settings, ShieldCheck,
-  Sun, UsersRound,
+  UsersRound, UserRoundCog,
 } from "lucide-react";
 import { client, Failure, type Delivery, type Inventory, type Progress, type Request, type Session } from "@/lib/api";
-import { Action, Alert, Brand, dateTime, Empty, errorText, Language, Modal, useText, Workspace, type Page } from "@/components/shared/ui";
+import { Action, Alert, Brand, dateTime, Empty, errorText, Language, Modal, ThemeButton, useText, Workspace, type Page } from "@/components/shared/ui";
 import { translator } from "@/i18n";
+import { cn } from "@/components/ui/cn";
 import { Command } from "@/components/ui/command";
 import { SignIn } from "@/components/shared/auth";
 import { ReviewDialog, Operation, type Review } from "@/components/shared/changes";
@@ -15,6 +17,7 @@ import { Policies } from "@/pages/policies";
 import { RuleEditor } from "@/components/shared/rule-editor";
 import { Resources } from "@/pages/resources";
 import { Devices, Networks } from "@/pages/devices";
+import { Groups } from "@/pages/groups";
 import { Admission, IssueKey } from "@/pages/people";
 import { AuditLog, OrganizationSettings } from "@/pages/settings";
 import { Dashboard } from "@/pages/dashboard";
@@ -29,7 +32,8 @@ const pages = {
   networks: [Network, Networks],
   resources: [Layers3, Resources],
   policies: [ShieldCheck, Policies],
-  rbac: [UsersRound, Rbac],
+  rbac: [UserRoundCog, Rbac],
+  groups: [UsersRound, Groups],
   admission: [KeyRound, Admission],
   audit: [ScrollText, AuditLog],
   settings: [Settings, OrganizationSettings],
@@ -38,7 +42,7 @@ const pages = {
 const groups = [
   ["overview", ["dashboard"]],
   ["network", ["satellites", "devices", "networks", "resources"]],
-  ["security", ["policies", "rbac", "admission"]],
+  ["security", ["policies", "rbac", "groups", "admission"]],
   ["system", ["audit", "settings"]],
 ] as const;
 
@@ -53,7 +57,6 @@ function Console({ data, request, refresh, language, signOut }: {
     compact.addEventListener("change", adapt);
     return () => compact.removeEventListener("change", adapt);
   }, []);
-  const [dark, setDark] = useState(() => localStorage.theme === "dark");
   const [panel, open] = useState("");
   const [review, setReview] = useState<Review>();
   const [progress, setProgress] = useState<Progress>();
@@ -75,8 +78,9 @@ function Console({ data, request, refresh, language, signOut }: {
     dashboard: true, satellites: can("satellites:read"), devices: can("devices:read"),
     networks: can("networks:read"), resources: can("resources:read"), policies: can("policies:read"),
     rbac: !!data.roles || can("settings:read"),
-    admission: can("members:read") || canEnroll || !!data.credentials,
-    audit: can("audit:read", true), settings: can("settings:read"),
+    groups: can("members:read") || data.groups.length > 0,
+    admission: canEnroll || !!data.credentials || data.pending.length > 0,
+    audit: can("audit:read", true), settings: can("settings:read", true),
   };
   const Content = pages[page][1];
   const close = () => open("");
@@ -126,8 +130,11 @@ function Console({ data, request, refresh, language, signOut }: {
             {keys.map(key => {
               if (!visible[key]) return null;
               const Icon = pages[key][0];
-              return <button key={key} title={t(key)} aria-label={t(key)} aria-current={key === page ? "page" : undefined}
-                onClick={() => show(key)}><Icon /><span>{t(key)}</span></button>;
+              return <Button key={key} variant="ghost"
+                className={cn("mb-0.5 h-10 w-full justify-start gap-3 border border-transparent hover:bg-muted aria-[current=page]:border-border aria-[current=page]:bg-card aria-[current=page]:text-foreground aria-[current=page]:shadow-xs aria-[current=page]:[&_svg]:text-brand",
+                  collapsed && "justify-center px-0 has-[>svg]:px-0")}
+                title={t(key)} aria-label={t(key)} aria-current={key === page ? "page" : undefined}
+                onClick={() => show(key)}><Icon /><span>{t(key)}</span></Button>;
             })}
           </section>)}
         </nav>
@@ -135,33 +142,28 @@ function Console({ data, request, refresh, language, signOut }: {
       </aside>
       <section className="inset">
         <header className="mast">
-          <button className="icon" aria-label={t("toggleSidebar")} aria-expanded={!collapsed}
-            onClick={() => collapse(!collapsed)}><PanelLeft /></button>
+          <Button variant="ghost" size="icon" aria-label={t("toggleSidebar")} aria-expanded={!collapsed}
+            onClick={() => collapse(!collapsed)}><PanelLeft /></Button>
           <div className="crumb"><span className="truncate">{data.organization}</span> / <strong>{t(page)}</strong></div>
-          <button className="palette push" onClick={() => open("search")} aria-label={t("quickSearch")}>
-            <Search /><span>{t("quickSearch")}</span><kbd>⌘K</kbd>
-          </button>
-          <button className="icon" aria-label={dark ? t("lightMode") : t("darkMode")}
-            onClick={() => {
-              localStorage.theme = dark ? "light" : "dark";
-              document.documentElement.dataset.theme = localStorage.theme;
-              setDark(!dark);
-            }}>{dark ? <Sun /> : <Moon />}</button>
-          <button className="quiet language" onClick={language} aria-label={t("language")}>
+          <Button variant="outline" size="sm" className="palette ml-auto bg-muted text-secondary-foreground min-[1161px]:mr-2 min-[1161px]:w-64 min-[1161px]:justify-start max-[760px]:size-9 max-[760px]:border-none max-[760px]:bg-transparent max-[760px]:shadow-none" onClick={() => open("search")} aria-label={t("quickSearch")}>
+            <Search /><span>{t("quickSearch")}</span><kbd className="ml-auto rounded border bg-card px-1 text-xs text-muted-foreground">⌘K</kbd>
+          </Button>
+          <ThemeButton />
+          <Button variant="ghost" className="language has-[>svg]:px-2" onClick={language} aria-label={t("language")}>
             <Globe2 /><span>{t("languageShort")}</span>
-          </button>
-          <Action className="icon" aria-label={t("recentDeliveries")} run={async () => {
+          </Button>
+          <Action variant="ghost" size="icon" aria-label={t("recentDeliveries")} run={async () => {
             setHistory(await request<Delivery[]>("/operations"));
             open("history");
           }}><Bell /></Action>
-          <button className="quiet account" onClick={() => open("account")} aria-label={actor.login}>
+          <Button variant="ghost" className="account has-[>svg]:px-1.5" onClick={() => open("account")} aria-label={actor.login}>
             <span className="avatar">{actor.login.slice(0, 1).toUpperCase()}</span><ChevronDown />
-          </button>
+          </Button>
         </header>
         <main id="main" tabIndex={-1}>
           {actor.role === "support" && <div className="notice">
             {t("delegatedSupport")} · {data.organization}
-            <button className="link" onClick={signOut}>{t("endSession")}</button>
+            <Button variant="link" size="sm" onClick={signOut}>{t("endSession")}</Button>
           </div>}
           <Content />
         </main>
@@ -171,11 +173,11 @@ function Console({ data, request, refresh, language, signOut }: {
       .map(key => ({ label: t(key), icon: pages[key][0], run: () => show(key) }))} />}
     {panel === "account" && <Modal title={actor.login} close={close}>
       <div className="records">
-        <Action className="quiet" run={async () => { await refresh(); close(); }}>
+        <Action variant="ghost" run={async () => { await refresh(); close(); }}>
           <RefreshCw />{t("refreshData")}
         </Action>
-        <button className="quiet" onClick={() => open("help")}><CircleHelp />{t("help")}</button>
-        <button className="quiet" onClick={signOut}><LogOut />{t("signOut")}</button>
+        <Button variant="ghost" onClick={() => open("help")}><CircleHelp />{t("help")}</Button>
+        <Button variant="ghost" onClick={signOut}><LogOut />{t("signOut")}</Button>
       </div>
     </Modal>}
     {panel === "help" && <Modal title={t("help")} close={close}>
@@ -188,7 +190,7 @@ function Console({ data, request, refresh, language, signOut }: {
     {panel === "history" && <Modal title={t("recentDeliveries")} close={close}>
       <div className="records">
         {history.map(item => <Action run={async () => track(await request<Progress>(`/operations/${item.id}`))}
-          key={item.id} className="quiet">
+          key={item.id} variant="ghost">
           {t("revision")}{item.rev}<small>{dateTime(item.accepted)}</small></Action>)}
         {!history.length && <Empty title={t("noDeliveries")} />}
       </div>
@@ -219,6 +221,7 @@ function App() {
   async function enter(session: Session) {
     const next = await client(session)<Inventory>("/inventory");
     inFlight.current?.abort();
+    if (!localStorage.getItem("language")) setChinese(next.settings.default_language === "zh-CN");
     setAuth(session);
     setView(next);
     setMessage("");

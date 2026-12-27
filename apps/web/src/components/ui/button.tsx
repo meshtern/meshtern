@@ -1,6 +1,31 @@
 import type { ComponentProps } from "react";
+import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "./cn";
 
-export function Button({ className, ...props }: ComponentProps<"button">) {
-  return <button type="button" className={cn("button", className)} {...props} />;
+const buttonVariants = cva(
+  "inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-md text-sm font-medium outline-none transition-[background-color,color,border-color,box-shadow,transform] focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-offset-2 focus-visible:ring-offset-background active:enabled:translate-y-px disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg:not([class*='size-'])]:size-4",
+  {
+    variants: {
+      variant: {
+        default: "bg-primary text-primary-foreground shadow-xs hover:bg-primary-hover",
+        secondary: "bg-secondary text-foreground shadow-xs hover:bg-accent",
+        outline: "border bg-card text-foreground shadow-xs hover:bg-muted aria-pressed:bg-accent",
+        ghost: "text-secondary-foreground hover:bg-secondary hover:text-foreground",
+        destructive: "bg-destructive text-destructive-foreground shadow-xs hover:bg-destructive/90",
+        link: "text-brand hover:bg-brand-soft",
+      },
+      size: {
+        default: "h-9 px-4 has-[>svg]:px-3",
+        sm: "h-8 gap-1.5 px-3 text-[13px] has-[>svg]:px-2.5",
+        icon: "size-9",
+      },
+    },
+    defaultVariants: { variant: "default", size: "default" },
+  },
+);
+
+export type ButtonProps = ComponentProps<"button"> & VariantProps<typeof buttonVariants>;
+
+export function Button({ className, variant, size, type = "button", ...props }: ButtonProps) {
+  return <button type={type} data-slot="button" className={cn(buttonVariants({ variant, size }), className)} {...props} />;
 }

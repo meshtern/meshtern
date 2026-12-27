@@ -1,9 +1,20 @@
-import { useEffect, useState } from "react";
-import { Clock3, Plus, RefreshCw } from "lucide-react";
-import type { Audit } from "@/lib/api";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { useEffect, useState, type ReactNode } from "react";
+import { Check, Clock3, DatabaseBackup, Download, FileKey2, Plus, RefreshCw } from "lucide-react";
+import { protocols, type Audit, type Settings } from "@/lib/api";
 import { CopyValue } from "@/components/shared/auth";
+import { Badge } from "@/components/ui/badge";
+import { Card } from "@/components/ui/card";
+import { Select } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { Tabs } from "@/components/ui/tabs";
+import { approvalOptions } from "./groups";
 import {
-  Action, ActionForm, Alert, Checks, dateTime, Empty, errorText, localDate, Modal, Query,
+  Action, ActionForm, ActionSwitch, Alert, changedProtocols, Checks, dateTime, Empty, errorText, list, localDate, Modal, Query,
   time, useBoard, useText, value,
 } from "@/components/shared/ui";
 
@@ -58,7 +69,7 @@ export function AuditLog() {
   </>;
 }
 
-function Provider({ close }: { close: () => void }) {
+function Provider({ close, reload }: { close: () => void; reload: () => Promise<void> }) {
   const { data, request } = useBoard();
   const t = useText();
   const endpoints = ["issuer", "authorization_endpoint", "token_endpoint", "jwks_uri", "redirect_uri"] as const;
@@ -71,29 +82,30 @@ function Provider({ close }: { close: () => void }) {
         ...urls, client_id: value(form, "client"), client_secret: value(form, "secret") || null,
         ca: value(form, "ca") || null, group_mapping: Object.fromEntries(mapping),
       } });
+      await reload();
       close();
     }}>
-      {endpoints.map(name => <label key={name}>{t(name)}
-        <input type="url" name={name} required placeholder="https://"
+      {endpoints.map(name => <Label key={name}>{t(name)}
+        <Input type="url" name={name} required placeholder="https://"
           defaultValue={name === "redirect_uri" ? location.origin + "/oidc/callback" : ""} />
-      </label>)}
+      </Label>)}
       <div className="split">
-        <label>{t("clientId")}<input name="client" required /></label>
-        <label>{t("clientSecret")}<input name="secret" type="password" autoComplete="off" /></label>
+        <Label>{t("clientId")}<Input name="client" required /></Label>
+        <Label>{t("clientSecret")}<Input name="secret" type="password" autoComplete="off" /></Label>
       </div>
-      <label>{t("customCaOptional")}<textarea name="ca" placeholder="PEM" /></label>
+      <Label>{t("customCaOptional")}<Textarea name="ca" placeholder="PEM" /></Label>
       {data.groups.length > 0 && <details>
         <summary>{t("externalGroupMappings")}</summary>
-        {data.groups.map((group, index) => <label key={group.name}>{group.name}
-          <input name={"claim" + index} placeholder={t("groupNameAtProvider")} />
-        </label>)}
+        {data.groups.map((group, index) => <Label key={group.name}>{group.name}
+          <Input name={"claim" + index} placeholder={t("groupNameAtProvider")} />
+        </Label>)}
       </details>}
       <small>{t("oidcReplacementNotice")}</small>
     </ActionForm>
   </Modal>;
 }
 
-export function OrganizationSettings() {
+function SupportGrants() {
   const { data, request, refresh, can } = useBoard();
   const t = useText();
   const [panel, open] = useState("");
@@ -101,18 +113,11 @@ export function OrganizationSettings() {
   const close = () => open("");
   const admin = can("settings:admin", true);
   return <>
-    <div className="page-title">
-      <h1>{t("settings")}</h1>
-      {admin && <button className="push" onClick={() => open("oidc")}>{t("configureSso")}</button>}
-    </div>
-    <h2>{data.organization}</h2>
-    <CopyValue text={data.actor.tenant} />
-    <p className="muted">{t("communityEdition")} · {t("revision")}{data.policy_rev}</p>
     {data.delegations && <>
       <div className="section-title">
         <h2>{t("supportGrants")}</h2>
-        {admin && <button className="primary push" onClick={() => open("delegate")}>
-          <Plus />{t("grantAccess")}</button>}
+        {admin && <Button className="ml-auto" onClick={() => open("delegate")}>
+          <Plus />{t("grantAccess")}</Button>}
       </div>
       {created && <div className="notice">{t("delegationId")}<CopyValue text={created} /></div>}
       <div className="records">
@@ -138,7 +143,6 @@ export function OrganizationSettings() {
         {!data.delegations.length && <Empty title={t("noSupportGrants")} />}
       </div>
     </>}
-    {panel === "oidc" && <Provider close={close} />}
     {panel === "delegate" && <Modal title={t("grantSupportAccess")} close={close}>
       <ActionForm run={async form => {
         const grant = await request<{ id: string }>("/delegations", { body: {
@@ -148,13 +152,207 @@ export function OrganizationSettings() {
         close();
         await refresh();
       }} label={t("confirmGrant")} cancel={close}>
-        <label>{t("platformOperatorId")}<input required name="operator" /></label>
+        <Label>{t("platformOperatorId")}<Input required name="operator" /></Label>
         <Checks title={t("networkScope")} name="scope" options={data.networks} />
         <Checks title={t("groupScope")} name="scope"
           options={data.groups.map(item => ({ id: item.name, name: item.name }))} />
-        <label>{t("expiration")}<input type="datetime-local" name="expires" required
-          defaultValue={localDate(Date.now() + 3600000)} /></label>
+        <Label>{t("expiration")}<Input type="datetime-local" name="expires" required
+          defaultValue={localDate(Date.now() + 3600000)} /></Label>
       </ActionForm>
     </Modal>}
+  </>;
+}
+
+function SettingsForm({ children, run }: { children: ReactNode; run: (form: FormData) => Promise<void> }) {
+  const { can } = useBoard();
+  const t = useText();
+  const [saved, setSaved] = useState(false);
+  const writable = can("settings:write", true);
+  return <Card className="p-6" onChange={() => setSaved(false)}>
+    <ActionForm disabled={!writable} label={writable ? t("saveChanges") : t("readOnly")}
+      run={async form => {
+        setSaved(false);
+        await run(form);
+        setSaved(true);
+      }}>
+      <fieldset disabled={!writable} className="grid min-w-0 gap-5">
+        {children}
+      </fieldset>
+      {saved && <span role="status" className="flex items-center gap-2 text-sm text-brand">
+        <Check />{t("settingsSaved")}</span>}
+    </ActionForm>
+  </Card>;
+}
+
+function CaptchaPolicy({ config }: { config: Settings }) {
+  const t = useText();
+  const [mode, setMode] = useState<string>(config.captcha_mode);
+  return <div className="split">
+    <Label>{t("captchaPolicy")}
+      <Select name="captcha_mode" value={mode} onValueChange={setMode}
+        options={[
+          { id: "off", name: t("captchaOff") }, { id: "on_failure", name: t("captchaOnFailure") },
+          { id: "always", name: t("captchaAlways") },
+        ]} />
+    </Label>
+    {mode === "on_failure" && <Label>{t("captchaThreshold")}
+      <Input type="number" name="captcha_threshold" min={1} max={20} required defaultValue={config.captcha_threshold} />
+    </Label>}
+  </div>;
+}
+
+function Maintenance({ version }: { version: string }) {
+  const { data, request, can } = useBoard();
+  const t = useText();
+  const admin = can("settings:admin", true);
+  return <>
+    <Card className="space-y-5">
+      <div className="flex flex-wrap items-center gap-x-8 gap-y-2">
+        <span className="text-secondary-foreground">{t("systemVersion")} <strong className="ml-2 text-foreground">MeshTern {version}</strong></span>
+        <span className="text-secondary-foreground">{t("revision")}<strong className="ml-2 text-foreground">{data.policy_rev}</strong></span>
+      </div>
+      <CopyValue text={data.actor.tenant} />
+      <div className="row border-t pt-5">
+        <FileKey2 className="text-muted-foreground" />
+        <div className="grow"><strong>{t("caCertificate")}</strong><small>meshtern-ca.pem</small></div>
+        <Action run={() => request("/settings/ca.pem", { download: "meshtern-ca.pem" })}>
+          <Download />{t("downloadCa")}
+        </Action>
+      </div>
+      {admin && <div className="row border-t pt-5">
+        <DatabaseBackup className="text-muted-foreground" />
+        <div className="grow"><strong>{t("onlineBackup")}</strong><small>meshtern-backup.db</small></div>
+        <Action run={() => request("/settings/backup", { method: "POST", download: "meshtern-backup.db" })}>
+          <Download />{t("downloadBackup")}
+        </Action>
+      </div>}
+    </Card>
+    <SupportGrants />
+  </>;
+}
+
+export function OrganizationSettings() {
+  const { request, refresh, can } = useBoard();
+  const t = useText();
+  const [config, setConfig] = useState<Settings>();
+  const [error, setError] = useState("");
+  const [provider, configure] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    request<Settings>("/settings", { signal: controller.signal }).then(setConfig)
+      .catch(failure => { if (!controller.signal.aborted) setError(errorText(t, failure)); });
+    return () => controller.abort();
+  }, [request, t]);
+
+  const heading = <div className="page-title"><h1>{t("settings")}</h1></div>;
+  if (!config) return <>{heading}{error ? <Alert message={error} /> : <p role="status">{t("connecting")}</p>}</>;
+  const save = async (changes: Partial<Settings>) => {
+    const body = Object.fromEntries(Object.entries(changes).filter(([key, value]) =>
+      value !== config[key as keyof Settings]));
+    const next = await request<Settings>("/settings", { method: "PUT", body });
+    setConfig(next);
+    await refresh();
+  };
+  const general = <SettingsForm run={form => save({
+    organization: value(form, "organization"),
+    public_url: value(form, "public_url") || null,
+    public_grpc: value(form, "public_grpc") || null,
+    default_language: value(form, "default_language") as Settings["default_language"],
+  })}>
+    <Label>{t("organizationName")}
+      <Input name="organization" required defaultValue={config.organization} />
+    </Label>
+    <Label>{t("publicUrl")}
+      <Input type="url" name="public_url" defaultValue={config.public_url ?? ""} placeholder="https://console.example.com" />
+    </Label>
+    <Label>{t("publicGrpc")}
+      <Input type="url" name="public_grpc" defaultValue={config.public_grpc ?? ""} placeholder="https://control.example.com:3002" />
+    </Label>
+    <Label>{t("defaultLanguage")}
+      <Select name="default_language" defaultValue={config.default_language} options={[
+        { id: "zh-CN", name: "简体中文" }, { id: "en-US", name: "English" },
+      ]} />
+    </Label>
+  </SettingsForm>;
+
+  const security = <SettingsForm run={form => save({
+    captcha_mode: value(form, "captcha_mode") as Settings["captcha_mode"],
+    captcha_threshold: form.has("captcha_threshold") ? Number(form.get("captcha_threshold")) : undefined,
+    require_admin_mfa: form.has("require_admin_mfa"),
+    min_password_len: Number(form.get("min_password_len")),
+    session_ttl_hours: Number(form.get("session_ttl_hours")),
+    trusted_proxies: list(form, "trusted_proxies").join(","),
+  })}>
+    <CaptchaPolicy config={config} />
+    <div className="row border-y py-4">
+      <div className="grow"><strong className="font-medium">{t("enforceAdminMfa")}</strong>
+        <small className="mt-1">{t("adminMfaHint")}</small>
+      </div>
+      <Switch name="require_admin_mfa" aria-label={t("enforceAdminMfa")} defaultChecked={config.require_admin_mfa} />
+    </div>
+    <div className="split">
+      <Label>{t("passwordMinimum")}
+        <Input type="number" name="min_password_len" min={8} max={128} required defaultValue={config.min_password_len} />
+      </Label>
+      <Label>{t("sessionHours")}
+        <Input type="number" name="session_ttl_hours" min={1} max={720} required defaultValue={config.session_ttl_hours} />
+      </Label>
+    </div>
+    <Label>{t("trustedProxies")}
+      <Textarea name="trusted_proxies" defaultValue={config.trusted_proxies.split(",").join("\n")}
+        placeholder={"192.0.2.10\n198.51.100.0/24"} className="font-mono text-[13px]" />
+    </Label>
+  </SettingsForm>;
+
+  const network = <SettingsForm run={form => save({
+    default_transports: changedProtocols(form, config.default_transports),
+    default_approval: value(form, "approval") as Settings["default_approval"],
+    max_lease_secs: Number(form.get("max_lease_secs")),
+  })}>
+    <fieldset>
+      <legend className="mb-3 font-medium">{t("defaultProtocols")}</legend>
+      <div className="flex gap-6">{protocols.map(protocol => <Label key={protocol}>
+        <Checkbox name="transports" value={protocol} defaultChecked={config.default_transports.includes(protocol)} />
+        {protocol.toUpperCase()}
+      </Label>)}</div>
+    </fieldset>
+    <Label>{t("defaultApproval")}
+      <Select name="approval" defaultValue={config.default_approval} options={approvalOptions(t)} />
+    </Label>
+    <Label>{t("maxLeaseSeconds")}
+      <Input type="number" name="max_lease_secs" min={1} max={2592000} required defaultValue={config.max_lease_secs} />
+    </Label>
+  </SettingsForm>;
+
+  const enabled = config.oidc_configured && config.oidc_enabled;
+  const identity = <Card>
+    <div className="row">
+      <h2>{t("useSingleSignOn")}</h2>
+      <Badge>{!config.oidc_configured ? t("notConfigured") : enabled ? t("enabled") : t("disabled")}</Badge>
+      <div className="ml-auto">
+        <ActionSwitch label={t("enableOidc")} checked={enabled}
+          disabled={!config.oidc_configured || !can("settings:write", true)}
+          run={oidc_enabled => save({ oidc_enabled })} />
+      </div>
+    </div>
+    {can("settings:admin", true) && <div className="row mt-5 border-t pt-5">
+      <span className="grow">{t("providerAndMappings")}</span>
+      <Button onClick={() => configure(true)}>{t("configureSso")}</Button>
+    </div>}
+    {provider && <Provider close={() => configure(false)} reload={async () => {
+      setConfig(await request<Settings>("/settings"));
+      await refresh();
+    }} />}
+  </Card>;
+
+  return <>
+    {heading}
+    <Tabs label={t("settings")} items={[
+      { id: "general", label: t("general"), content: general },
+      { id: "security", label: t("securityAndLogin"), content: security },
+      { id: "network", label: t("networkDefaults"), content: network },
+      { id: "identity", label: t("identityProvider"), content: identity },
+      { id: "maintenance", label: t("certificatesAndOperations"), content: <Maintenance version={config.version} /> },
+    ]} />
   </>;
 }
