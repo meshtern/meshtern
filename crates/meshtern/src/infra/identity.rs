@@ -1,15 +1,23 @@
+#[cfg(feature = "center")]
 use crate::store::{digest, directory, secret, write_file};
-use anyhow::{Result, ensure};
+use anyhow::Result;
+#[cfg(feature = "center")]
+use anyhow::ensure;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+#[cfg(feature = "center")]
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, CertificateSigningRequestParams,
-    DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
-    PKCS_ED25519, PublicKeyData,
+    BasicConstraints, Certificate, CertificateSigningRequestParams, ExtendedKeyUsagePurpose, IsCa,
+    KeyUsagePurpose, PublicKeyData,
 };
-use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
+use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ED25519};
+use ring::signature::Ed25519KeyPair;
+#[cfg(feature = "center")]
+use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use snow::Builder;
-use std::{fs, net::SocketAddr, path::Path};
+use std::net::SocketAddr;
+#[cfg(feature = "center")]
+use std::{fs, path::Path};
 use time::{Duration, OffsetDateTime};
 
 pub fn noise() -> Builder<'static> {
@@ -33,6 +41,7 @@ fn params(name: &str, hosts: Vec<String>) -> Result<CertificateParams> {
     Ok(p)
 }
 
+#[cfg(feature = "center")]
 #[derive(Serialize, Deserialize)]
 struct Secrets {
     ca: String,
@@ -42,6 +51,7 @@ struct Secrets {
     operator_hash: String,
 }
 
+#[cfg(feature = "center")]
 pub struct Issuer {
     ca: Certificate,
     pub(crate) ca_pem: String,
@@ -53,6 +63,7 @@ pub struct Issuer {
     pub operator_hash: String,
 }
 
+#[cfg(feature = "center")]
 impl Issuer {
     pub fn init(home: &Path, hosts: Vec<String>) -> Result<()> {
         directory(home)?;
@@ -143,6 +154,7 @@ impl Issuer {
     }
 }
 
+#[cfg(feature = "center")]
 fn check_control(csr: &str, message: &[u8], signature: &str) -> Result<()> {
     let request = CertificateSigningRequestParams::from_pem(csr)?;
     ensure!(

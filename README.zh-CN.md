@@ -147,7 +147,7 @@ docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator
 
 ### 从源码启动本地控制中心
 
-在 Linux x86-64 或 WSL2 中安装稳定版 Rust、C/C++ 构建工具、pkg-config、CMake、curl、Git 和 Node.js 22.12 或更高版本。请确保 Git 能读取 MeshTern 和 [MeshTern-EasyTier](https://github.com/r1172464137/MeshTern-EasyTier/tree/4a2eb158abc4cd9096dc6f7efc23c7dd3ac8a2c4) 两个私有仓库。
+在 Linux x86-64 或 WSL2 中安装稳定版 Rust、C/C++ 构建工具、pkg-config、CMake、curl、Git 和 Node.js 22.12 或更高版本。请确保 Git 能读取 MeshTern 和 [MeshTern-EasyTier](https://github.com/r1172464137/MeshTern-EasyTier/tree/5676650b199793ac74c8e1e2cad790686d5cd778) 两个私有仓库。
 
 在仓库根目录执行以下命令。[构建脚本](tools/cargo.sh)会校验项目锁定的 Cargo 和 protobuf 编译器。
 

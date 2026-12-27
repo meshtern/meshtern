@@ -1,17 +1,24 @@
+#[cfg(feature = "center")]
 use crate::error::{Result, UNAVAILABLE, conflict};
+#[cfg(feature = "center")]
 use anyhow::{Context, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+#[cfg(feature = "center")]
 use parking_lot::Mutex;
+#[cfg(feature = "center")]
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+#[cfg(feature = "center")]
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
-    path::{Path, PathBuf},
-    sync::Arc,
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(feature = "center")]
+use std::{path::PathBuf, sync::Arc};
+#[cfg(feature = "center")]
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -34,6 +41,7 @@ pub fn digest(data: impl AsRef<[u8]>) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(data))
 }
 
+#[cfg(feature = "center")]
 pub fn json_column<T: DeserializeOwned>(
     row: &rusqlite::Row<'_>,
     idx: usize,
@@ -67,11 +75,13 @@ pub fn write_file(path: &Path, data: impl AsRef<[u8]>) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "center")]
 struct Inner {
     db: Connection,
     fence: String,
 }
 
+#[cfg(feature = "center")]
 #[derive(Clone)]
 pub struct Store {
     inner: Arc<Mutex<Inner>>,
@@ -80,15 +90,18 @@ pub struct Store {
     pub changed: watch::Sender<u64>,
 }
 
+#[cfg(feature = "center")]
 fn path(home: &Path) -> PathBuf {
     home.join("meshtern.sqlite")
 }
 
+#[cfg(feature = "center")]
 fn metadata(db: &Connection) -> rusqlite::Result<(u64, String)> {
     db.prepare_cached("SELECT epoch,fence FROM authority WHERE singleton=1")?
         .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
 }
 
+#[cfg(feature = "center")]
 impl Store {
     pub fn create(home: &Path) -> anyhow::Result<Self> {
         directory(home)?;
@@ -353,6 +366,7 @@ impl Store {
     }
 }
 
+#[cfg(feature = "center")]
 pub fn audit(db: &Connection, tenant: &str, actor: &str, action: &str, object: &str) -> Result<()> {
     db.execute(
         "INSERT INTO audit(tenant,actor,action,object,at_ms) VALUES(?,?,?,?,?)",
@@ -361,6 +375,7 @@ pub fn audit(db: &Connection, tenant: &str, actor: &str, action: &str, object: &
     Ok(())
 }
 
+#[cfg(feature = "center")]
 pub fn advance(db: &Connection, tenant: &str) -> Result<u64> {
     let rev = db.query_row(
         "UPDATE tenant SET rev=rev+1 WHERE id=? AND status='active' RETURNING rev",
@@ -370,6 +385,7 @@ pub fn advance(db: &Connection, tenant: &str) -> Result<u64> {
     Ok(rev)
 }
 
+#[cfg(feature = "center")]
 pub fn changed(count: usize) -> Result<()> {
     if count == 0 {
         return Err(conflict("STALE_STATE"));

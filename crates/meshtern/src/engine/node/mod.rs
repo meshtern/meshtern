@@ -172,7 +172,7 @@ impl Node {
         if let Some(exit) = &r.force_exit {
             return *exit == a.grant.resource;
         }
-        r.exit == crate::auth::ExitControl::Choose
+        r.exit == crate::policy::ExitControl::Choose
             && self.preferences.selected.as_ref() == Some(&a.grant.resource)
     }
 
@@ -219,7 +219,7 @@ impl Node {
             let r = &v.restrictions;
             desired.protected.extend(&v.enforced);
             allow_fallback &= r.allow_fallback && live.online(at);
-            personal_locked |= r.exit != crate::auth::ExitControl::Choose;
+            personal_locked |= r.exit != crate::policy::ExitControl::Choose;
             forced |= r.conflict || r.force_exit.is_some();
             let ready = |o: &Outbound| {
                 self.connected

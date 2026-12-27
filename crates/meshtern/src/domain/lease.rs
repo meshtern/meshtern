@@ -1,14 +1,79 @@
 use crate::{
-    control::Snapshot,
     policy::{Grade, Limit, ObservedEndpoint, View},
     store::{digest, now},
     wire::{Confirmation, Probe, Scope, ViewUpdate, applied::Result as Outcome},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rustls::pki_types::{SubjectPublicKeyInfoDer, pem::PemObject};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicI64, Ordering},
 };
+
+pub(crate) const PURPOSE: &str = "meshtern.control.v1.snapshot";
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Snapshot {
+    pub scope: Scope,
+    pub seq: u64,
+    pub rev: u64,
+    pub operations: Vec<String>,
+    pub issued: i64,
+    pub view: View,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub observed_endpoints: BTreeMap<String, ObservedEndpoint>,
+    pub(crate) purpose: String,
+    pub(crate) issuer: String,
+}
+
+impl Snapshot {
+    pub fn verify(update: &ViewUpdate, scope: &Scope, key: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Header {
+            alg: String,
+            typ: String,
+            kid: String,
+        }
+
+        let token = std::str::from_utf8(&update.signed_view)?;
+        let (signed, signature) = token
+            .rsplit_once('.')
+            .context("Missing snapshot signature")?;
+        let (header, payload) = signed.split_once('.').context("Missing snapshot payload")?;
+        let header: Header = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header)?)?;
+        ensure!(
+            header.alg == "EdDSA" && header.typ == "JWT",
+            "Invalid snapshot header"
+        );
+        let public_key = SubjectPublicKeyInfoDer::from_pem_slice(key.as_bytes())?;
+        webpki::RawPublicKeyEntity::try_from(&public_key)?.verify_signature(
+            webpki::ring::ED25519,
+            signed.as_bytes(),
+            &URL_SAFE_NO_PAD.decode(signature)?,
+        )?;
+        let s: Self = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload)?)?;
+        ensure!(
+            s.purpose == PURPOSE
+                && s.issuer == digest(key)
+                && header.kid == s.issuer
+                && &s.scope == scope
+                && s.seq == update.view_seq
+                && s.rev == update.policy_rev
+                && update.full_snapshot
+                && update.base_seq == 0
+                && s.operations == update.operation_ids
+                && s.view.local.device == scope.device_id
+                && s.view.local.network == scope.network_id
+                && s.view.local.binding == scope.binding_ver,
+            "Snapshot does not match its signed audience or version"
+        );
+        Ok(s)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Time {
@@ -18,7 +83,7 @@ pub struct Time {
 
 impl Time {
     pub fn sample() -> Self {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let tick = {
             use rustix::time::{ClockId, clock_gettime};
             let t = clock_gettime(ClockId::Boottime);
@@ -27,7 +92,7 @@ impl Time {
         #[cfg(windows)]
         let tick =
             unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } as i64;
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
         let tick = {
             use std::{sync::OnceLock, time::Instant};
             static BOOT: OnceLock<Instant> = OnceLock::new();

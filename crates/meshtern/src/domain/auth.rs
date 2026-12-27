@@ -1,3 +1,4 @@
+pub use crate::policy::ExitControl;
 use crate::{
     error::{DENIED, MISSING, Result, UNAUTHENTICATED, UNAVAILABLE, conflict, invalid},
     rbac::{self, ResourceScopes},
@@ -42,15 +43,6 @@ pub enum Approval {
     Auto,
     Manual,
     Deny,
-}
-
-#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize, Ord, PartialOrd)]
-#[serde(rename_all = "snake_case")]
-pub enum ExitControl {
-    #[default]
-    Choose,
-    Locked,
-    Hidden,
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]

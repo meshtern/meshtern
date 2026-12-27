@@ -1,8 +1,9 @@
+pub use crate::client::Registration;
 use crate::{
     auth::{Actor, Approval, Role, account, group_policies, label},
     error::{DENIED, MISSING, Result, UNAUTHENTICATED, conflict, invalid},
     identity::{Challenge, Intent, Issuer, Proof},
-    network::{self, Membership},
+    network,
     store::{Store, advance, audit, digest, id, json_column, now, secret},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -19,20 +20,6 @@ pub struct KeyInput {
     pub uses: u32,
     #[serde(default)]
     pub manual: bool,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Registration {
-    #[serde(default)]
-    pub tenant: String,
-    pub request: String,
-    pub status: String,
-    pub device: Option<String>,
-    pub certificate: Option<String>,
-    pub binding: u64,
-    pub epoch: u64,
-    pub verify_key: String,
-    pub memberships: Vec<Membership>,
 }
 
 pub fn issue_key(db: &Connection, actor: &Actor, k: &KeyInput) -> Result<String> {
