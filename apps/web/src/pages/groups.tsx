@@ -77,7 +77,7 @@ function GroupEditor({ group, close }: { group?: Group; close: () => void }) {
             ]} />
           </Label>
           <Label>{t("requiredExit")}
-            <Select value={force} onValueChange={setForce} clearLabel={t("none")}
+            <Select name="force_exit" value={force} onValueChange={setForce} clearLabel={t("none")}
               options={data.resources.filter(item => item.kind === "exit")} />
           </Label>
         </div>

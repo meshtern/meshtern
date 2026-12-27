@@ -49,14 +49,14 @@ export function ListTable<T>({ items, headers, searchLabel, search, filters, emp
         }} />)}
       {action}
     </div>
-    <Table>
+    <Table aria-label={searchLabel}>
       <thead><tr>{headers.map(header => <th key={header} scope="col">{header}</th>)}</tr></thead>
       <tbody>{results.slice(offset, offset + pageSize).map(children)}
         {!results.length && <tr><td colSpan={headers.length}><Empty title={items.length ? t("noMatches") : empty} /></td></tr>}
       </tbody>
     </Table>
     <div className="mt-4 flex items-center gap-3 text-[13px] text-secondary-foreground tabular-nums">
-      <span role="status" className="mr-auto">{t("pageCount", { total: results.length })}</span>
+      <span role="status" className="mr-auto">{t("pageCount", { total: results.length.toLocaleString() })}</span>
       <Button variant="outline" size="icon" className="size-8" disabled={current === 1}
         aria-label={t("previousPage")} onClick={() => setPage(current - 1)}><ChevronLeft /></Button>
       <span>{current} / {pages}</span>

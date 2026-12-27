@@ -28,7 +28,7 @@ export function Online({ node }: { node: Pick<Device, "status" | "online"> }) {
   const t = useText();
   const state = node.status === "active" ? (node.online ? "online" : "offline") : node.status;
   return <span className="inline-flex items-center gap-2 whitespace-nowrap">
-    <span className={state === "online" ? "dot live" : "dot"} />{statusText(t, state)}
+    <span aria-hidden="true" className={state === "online" ? "dot live" : "dot"} />{statusText(t, state)}
   </span>;
 }
 
@@ -46,16 +46,16 @@ function Options({ initial, change, disabled }: {
   ] as const;
   return <div className="fields">
     <div>
-      {features.map(([key, Icon, label, hint]) => <div key={key} className="feature">
-        <Icon /><div className="grow"><strong>{label}</strong><small>{hint}</small></div>
-        <Switch aria-label={label} disabled={disabled} checked={initial.capabilities[key]}
+      {features.map(([key, Icon, label, hint]) => <label key={key} className="feature">
+        <Icon /><span className="grow"><strong>{label}</strong><small id={key + "-hint"}>{hint}</small></span>
+        <Switch name={key} aria-label={label} aria-describedby={key + "-hint"} disabled={disabled} checked={initial.capabilities[key]}
           onCheckedChange={on => change({ ...initial, capabilities: { ...initial.capabilities, [key]: on } })} />
-      </div>)}
+      </label>)}
     </div>
     <h3>{t("allowedProtocols")}</h3>
     <div className="row">
       {protocols.map(protocol => <Label key={protocol} className="check">
-        <Checkbox disabled={disabled} checked={initial.transports.includes(protocol)}
+        <Checkbox name="transports" value={protocol} disabled={disabled} checked={initial.transports.includes(protocol)}
           onCheckedChange={on => change({ ...initial, transports: protocols.filter(item =>
             item === protocol ? on : initial.transports.includes(item)) })} />
         {protocol.toUpperCase()}
@@ -126,13 +126,13 @@ function Details({ node, close }: { node: Satellite; close: () => void }) {
       <dt>{t("client")}</dt><dd>{node.os} · {node.version}</dd>
       <dt>{t("lastSeen")}</dt><dd>{dateTime(node.last_seen)}</dd>
     </dl>
-    <Label>{t("region")}<Input readOnly={!writable} value={region} onChange={e => setRegion(e.target.value)} /></Label>
-    <Label>{t("note")}<Textarea readOnly={!writable} value={note} onChange={e => setNote(e.target.value)} /></Label>
+    <Label>{t("region")}<Input name="region" readOnly={!writable} value={region} onChange={e => setRegion(e.target.value)} /></Label>
+    <Label>{t("note")}<Textarea name="note" spellCheck readOnly={!writable} value={note} onChange={e => setNote(e.target.value)} /></Label>
   </div>;
   const features = <>
     <Options initial={options} change={setOptions} disabled={!writable} />
     <Label className="feature flex-row items-center"><span className="grow">{t("compliantDevice")}</span>
-      <Switch checked={compliant} onCheckedChange={setCompliant} disabled={!writable} /></Label>
+      <Switch name="compliant" checked={compliant} onCheckedChange={setCompliant} disabled={!writable} /></Label>
   </>;
   const operations = <div className="fields">
     <CopyValue text={node.id} />
@@ -148,7 +148,7 @@ function Details({ node, close }: { node: Satellite; close: () => void }) {
       close();
     }}>{content}</ActionForm>;
   return <Sheet title={node.name} close={close}>
-    <div className="row"><Online node={node} />{node.region}<code>{node.endpoint}</code></div>
+    <div className="row"><Online node={node} />{node.region}<code translate="no">{node.endpoint || "—"}</code></div>
     <Tabs label={node.name} items={[
       { id: "overview", label: t("overview"), content: edit(overview) },
       { id: "options", label: t("capabilitiesProtocols"), content: edit(features) },
@@ -204,12 +204,12 @@ export function Satellites() {
           matches: (node, protocol) => node.transports.some(item => item === protocol) },
       ]}>
       {node => <tr key={node.id} onClick={() => select(node.id)} aria-selected={node.id === selected}>
-        <td><strong>{node.name}</strong><small>{node.region || "—"}</small></td>
+        <td><strong translate="no">{node.name}</strong><small className="mt-0.5">{node.region || "—"}</small></td>
         <td><div className="flex flex-wrap gap-1">{capabilities.filter(key => node.capabilities[key])
           .map(key => <Badge key={key}>{t(key)}</Badge>)}</div></td>
-        <td><code>{protocols.filter(item => node.transports.includes(item)).join(" · ").toUpperCase() || "—"}</code></td>
-        <td><code>{node.endpoint || "—"}</code></td>
-        <td>{node.memberships.map(m => <code className="block" key={m.id}>{m.address}</code>)}</td>
+        <td translate="no"><code>{protocols.filter(item => node.transports.includes(item)).join(" · ").toUpperCase() || "—"}</code></td>
+        <td><code translate="no">{node.endpoint || "—"}</code></td>
+        <td translate="no">{node.memberships.length ? node.memberships.map(m => <code className="block" key={m.id}>{m.address}</code>) : "—"}</td>
         <td><Online node={node} /></td>
         <td><Button variant="ghost" size="icon" aria-label={t("nodeDetails", { name: node.name })}><Ellipsis /></Button></td>
       </tr>}
