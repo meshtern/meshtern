@@ -366,6 +366,10 @@ fn save(
                 "DELETE FROM session WHERE tenant=? AND account=?",
                 params![t, account],
             )?;
+            db.execute(
+                "DELETE FROM mfa_challenge WHERE tenant=? AND account=?",
+                params![t, account],
+            )?;
             db.execute("UPDATE enrollment_key SET disabled=1 WHERE tenant=? AND owner=? AND satellite_plan IS NOT NULL",params![t,account])?;
         }
     }
@@ -591,8 +595,16 @@ pub(crate) fn edit_account(
     let role = assignment(db, t, key, &scopes, Some(a))?;
     let active = input.active.unwrap_or(active);
     let expires = input.expires.unwrap_or(expires);
+    if role == Role::Admin && active && db.query_row(
+        "SELECT s.require_admin_mfa AND a.totp IS NULL FROM account a JOIN settings s ON s.tenant=a.tenant
+         WHERE a.tenant=? AND a.id=?", params![t,u], |r| r.get::<_, bool>(0),
+    )? {
+        return Err(invalid("ADMIN_MFA_REQUIRED"));
+    }
     if current=="admin" && (role!=Role::Admin || !active || expires.is_some()) && !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM account WHERE tenant=? AND id!=? AND role='admin' AND active=1 AND (expires IS NULL OR expires>?))",
+        "SELECT EXISTS(SELECT 1 FROM account a JOIN settings s ON s.tenant=a.tenant WHERE a.tenant=? AND a.id!=?
+         AND a.role='admin' AND a.active=1 AND (a.expires IS NULL OR a.expires>?)
+         AND (NOT s.require_admin_mfa OR a.totp IS NOT NULL))",
         params![t,u,now()],|r|r.get::<_,bool>(0))? {
         return Err(conflict("LAST_ADMIN"))
     }
@@ -614,6 +626,10 @@ pub(crate) fn edit_account(
     bind(db, t, u, key, &scopes)?;
     db.execute(
         "DELETE FROM session WHERE tenant=? AND account=?",
+        params![t, u],
+    )?;
+    db.execute(
+        "DELETE FROM mfa_challenge WHERE tenant=? AND account=?",
         params![t, u],
     )?;
     db.execute(

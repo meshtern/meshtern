@@ -29,6 +29,129 @@ fn submit(lab: &Lab, changes: Value) -> Result<()> {
 }
 
 #[tokio::test]
+async fn linux_subnet_router_keeps_its_device_identity_and_protects_live_routes() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let remote = lab.start().await?;
+    let http = remote.http()?;
+    let token = lab
+        .store
+        .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?
+        .token;
+    let base = format!("{}/api/v1/tenants/{}", remote.https, lab.admin.tenant);
+    let key = lab.key(3, "setup")?;
+    let gateway = lab
+        .profile(&remote, &key, "gateway")?
+        .registration
+        .device
+        .unwrap();
+    let client = lab
+        .profile(&remote, &key, "laptop")?
+        .registration
+        .device
+        .unwrap();
+    let other = lab
+        .profile(&remote, &key, "other")?
+        .registration
+        .device
+        .unwrap();
+    let inventory = || http.get(format!("{base}/inventory")).bearer_auth(&token);
+    let toggle = |enabled| {
+        http.put(format!("{base}/devices/{gateway}/posture"))
+            .bearer_auth(&token)
+            .json(&json!({"subnet_router":enabled}))
+    };
+    let initial: Value = inventory().send().await?.error_for_status()?.json().await?;
+    assert_eq!(initial["devices"][0]["subnet_router"], false);
+    assert_eq!(initial["devices"][0]["transports"], json!(["udp", "tcp"]));
+    let resources = json!([
+        {"action":"put_resource","resource":{"id":"site","name":"site","network":lab.network,
+            "kind":"subnet","backend":"10.50.0.0/24","executors":[gateway]}},
+        {"action":"put_resource","resource":{"id":"names","name":"names","network":lab.network,
+            "kind":"dns","backend":"10.51.0.1/32","names":["office.example"],"executors":[gateway]}}
+    ]);
+    assert!(
+        submit(&lab, resources.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("MISSING_EXECUTOR_CAPABILITY")
+    );
+    toggle(true).send().await?.error_for_status()?;
+    let current: Value = inventory().send().await?.error_for_status()?.json().await?;
+    assert_eq!(current["satellites"], initial["satellites"]);
+    assert_eq!(current["summary"]["devices_total"], 3);
+    assert_eq!(current["devices"][0]["subnet_router"], true);
+    assert_eq!(current["devices"][0]["tags"], initial["devices"][0]["tags"]);
+    assert_eq!(current["devices"][0]["satellite"], false);
+    submit(&lab, resources)?;
+    let rule = json!({"id":"allow","network":lab.network,"resource":"site","subjects":{"devices":[client]},
+        "services":[{"protocol":"tcp","port":443}]});
+    submit(&lab, json!([{"action":"put_rule","rule":rule}]))?;
+    http.put(format!("{base}/settings"))
+        .bearer_auth(&token)
+        .json(&json!({"max_lease_secs":30}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut long = rule;
+    long["lease_seconds"] = json!(60);
+    assert!(
+        submit(&lab, json!([{"action":"put_rule","rule":long}]))
+            .unwrap_err()
+            .to_string()
+            .contains("LEASE_TOO_LONG")
+    );
+    lab.store.read(|db| {
+        let compiled = Policy::load(db, &lab.admin.tenant)?.compile(now())?;
+        let outgoing = &compiled.views[&(client.clone(), lab.network.clone())].outgoing;
+        assert_eq!(outgoing.len(), 1);
+        assert_eq!(outgoing[0].grant.peer.device, gateway);
+        assert_eq!(outgoing[0].grant.limit.seconds, 30);
+        assert_eq!(
+            compiled.views[&(gateway.clone(), lab.network.clone())].incoming[0]
+                .grant
+                .peer
+                .device,
+            client
+        );
+        assert!(
+            compiled.views[&(other, lab.network.clone())]
+                .outgoing
+                .is_empty()
+        );
+        Ok(())
+    })?;
+    for request in [
+        toggle(false),
+        http.put(format!("{base}/devices/{gateway}/status"))
+            .bearer_auth(&token)
+            .json(&json!({"status":"deleted"})),
+        http.delete(format!("{base}/networks/{}/members/{gateway}", lab.network))
+            .bearer_auth(&token),
+    ] {
+        let response = request.send().await?;
+        assert_eq!(response.status(), 409);
+        assert_eq!(
+            response.json::<Value>().await?["code"],
+            "SUBNET_ROUTER_IN_USE"
+        );
+    }
+    submit(
+        &lab,
+        json!([{"action":"remove_rule","rule_id":"allow"},{"action":"remove_resource","resource_id":"site"}]),
+    )?;
+    assert_eq!(toggle(false).send().await?.status(), 409);
+    submit(
+        &lab,
+        json!([{"action":"remove_resource","resource_id":"names"}]),
+    )?;
+    toggle(false).send().await?.error_for_status()?;
+    let final_state: Value = inventory().send().await?.error_for_status()?.json().await?;
+    assert_eq!(final_state["devices"][0]["subnet_router"], false);
+    assert_eq!(final_state["satellites"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn legacy_tags_and_promotion_drive_policy_and_block_referenced_demotion() -> Result<()> {
     let lab = Lab::new("100.64.0.0/24")?;
     let remote = lab.start().await?;

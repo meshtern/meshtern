@@ -11,11 +11,12 @@ use super::{
 use crate::{
     lease::{Live, Networks, Time},
     policy::{Grant, Kind, Outbound, Peer, Transport},
+    wire::PeerSample,
 };
 use anyhow::Result;
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
 };
 use tokio::sync::mpsc;
 
@@ -74,6 +75,45 @@ fn installed_views(nets: &Networks) -> impl Iterator<Item = &Live> {
 }
 
 impl Node {
+    pub(super) fn telemetry(&self, live: &Live, at: Time) -> PeerSample {
+        let mut direct = HashSet::new();
+        let mut relayed = HashSet::new();
+        for target in &live.view.outgoing {
+            let grant = &target.grant;
+            if !self.exit_active(live, target) || !live.valid(&grant.limit, at) {
+                continue;
+            }
+            match self.choose(grant, at) {
+                Some(None) => direct.insert(&grant.peer.device),
+                Some(Some(_)) => relayed.insert(&grant.peer.device),
+                None => continue,
+            };
+        }
+        let mut active = HashSet::new();
+        let mut latency = 0;
+        let mut queued = self.incoming.max_capacity() - self.incoming.capacity();
+        let mut capacity = self.incoming.max_capacity();
+        for (peer, limit) in live.view.neighbors() {
+            if !live.valid(limit, at)
+                || !self.healthy(&peer.device, at)
+                || !active.insert(&peer.device)
+            {
+                continue;
+            }
+            let link = &self.links[&peer.device];
+            latency += link.latency.load(Ordering::Relaxed);
+            queued += link.tx.max_capacity() - link.tx.capacity();
+            capacity += link.tx.max_capacity();
+        }
+        PeerSample {
+            p2p_peers: direct.len() as u32,
+            relay_peers: relayed.len() as u32,
+            active_peers: active.len() as u32,
+            latency_ms: latency.checked_div(active.len() as i64).map(|v| v as u32),
+            load_pct: (100 * queued / capacity) as u32,
+        }
+    }
+
     pub fn healthy(&self, device: &str, at: Time) -> bool {
         self.links.get(device).is_some_and(|l| l.available(at))
     }

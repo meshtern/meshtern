@@ -1,3 +1,4 @@
+pub(crate) mod captcha;
 pub mod client;
 pub mod error;
 pub mod identity;

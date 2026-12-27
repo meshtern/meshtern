@@ -199,6 +199,19 @@ pub struct Login {
     pub login: String,
     pub password: String,
     pub code: Option<String>,
+    pub captcha_id: Option<String>,
+    pub captcha_answer: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum LoginResponse {
+    SignedIn(Box<Session>),
+    Challenge {
+        mfa_required: bool,
+        mfa_token: String,
+        organization: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -261,8 +274,8 @@ pub fn label(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn password_hash(password: &str) -> Result<String> {
-    if !(12..=512).contains(&password.len()) {
+fn password_hash(password: &str, minimum: usize) -> Result<String> {
+    if password.len() > 512 || password.chars().count() < minimum {
         return Err(invalid("PASSWORD_LENGTH"));
     }
     let salt = SaltString::generate(&mut rand::rngs::OsRng);
@@ -270,6 +283,17 @@ fn password_hash(password: &str) -> Result<String> {
         .hash_password(password.as_bytes(), &salt)
         .map(|p| p.to_string())
         .map_err(|_| UNAVAILABLE)
+}
+
+fn tenant_password_hash(store: &Store, t: &str, password: &str) -> Result<String> {
+    let minimum = store.read(|db| {
+        Ok(db.query_row(
+            "SELECT min_password_len FROM settings WHERE tenant=?",
+            [t],
+            |r| r.get(0),
+        )?)
+    })?;
+    password_hash(password, minimum)
 }
 
 pub fn account(db: &Connection, t: &str, owner: &str) -> Result<Actor> {
@@ -339,6 +363,16 @@ pub fn create_account(
     }
     check_scope(db, tenant, &input.scope)?;
     let role = rbac::assignment(db, tenant, key, &input.resource_scopes, None)?;
+    if role == Role::Admin
+        && input.totp.is_none()
+        && db.query_row(
+            "SELECT require_admin_mfa FROM settings WHERE tenant=?",
+            [tenant],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Err(invalid("ADMIN_MFA_REQUIRED"));
+    }
     let uid = id();
     db.execute("INSERT INTO account(tenant,id,login,password,role,groups_json,scope_json,totp,issuer,subject)
         VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -356,7 +390,7 @@ pub fn create_tenant(store: &Store, input: TenantInput, idem: &str) -> Result<Ac
     label(idem)?;
     label(&input.name)?;
     let signature = digest(serde_json::to_vec(&(&input.name, &input.login))?);
-    let hash = password_hash(&input.password)?;
+    let hash = password_hash(&input.password, 12)?;
     store.change(|db| {
         if let Some((tenant, request, deleted)) = db
             .query_row(
@@ -440,7 +474,7 @@ pub fn bootstrap(
         return Ok(None);
     }
     label(&input.name)?;
-    let hash = password_hash(&input.password)?;
+    let hash = password_hash(&input.password, 12)?;
     let signature = digest(serde_json::to_vec(&(&input.name, &input.login))?);
     insert_tenant(db, input, &id(), &signature, &hash, totp).map(Some)
 }
@@ -454,7 +488,11 @@ pub fn setup(store: &Store, input: TenantInput, totp: Option<String>) -> Result<
 
 pub fn add_user(store: &Store, admin: &Actor, input: AccountInput) -> Result<Actor> {
     admin.require_global("members:admin")?;
-    let hash = input.password.as_deref().map(password_hash).transpose()?;
+    let hash = input
+        .password
+        .as_deref()
+        .map(|p| tenant_password_hash(store, &admin.tenant, p))
+        .transpose()?;
     store.change(|db| {
         let actor = create_account(db, &admin.tenant, &input, hash.as_deref())?;
         if actor.permissions.iter().any(|p| !admin.can(p))
@@ -469,10 +507,12 @@ pub fn add_user(store: &Store, admin: &Actor, input: AccountInput) -> Result<Act
 }
 
 pub fn recovery_admin(store: &Store, t: &str, login: &str, password: &str) -> Result<()> {
-    let hash = password_hash(password)?;
+    let hash = tenant_password_hash(store, t, password)?;
     store.change(|db|{
         if store.epoch<2 || db.execute("UPDATE account SET password=?,active=1,expires=NULL,groups_json='[]',
-            issuer=NULL,subject=NULL,totp=NULL,totp_step=-1 WHERE tenant=?2 AND login=?3 AND role='admin'
+            issuer=NULL,subject=NULL,totp=CASE WHEN (SELECT require_admin_mfa FROM settings WHERE tenant=?2)
+            THEN totp END,totp_step=-1 WHERE tenant=?2 AND login=?3 AND role='admin'
+            AND (totp IS NOT NULL OR NOT (SELECT require_admin_mfa FROM settings WHERE tenant=?2))
             AND NOT EXISTS(SELECT 1 FROM account WHERE tenant=?2 AND active=1)",
             rusqlite::params![hash,t,login])?!=1{return Err(DENIED)}
         advance(db,t)?;
@@ -513,28 +553,39 @@ fn verify_mfa(db: &Connection, actor: &Actor, key: &str, code: &str) -> Result<(
     Ok(())
 }
 
+fn login_factor(db: &Connection, actor: &Actor, method: &str) -> Result<Option<String>> {
+    let (key, require_admin_mfa, oidc_enabled): (Option<String>, bool, bool) = db
+        .query_row(
+            "SELECT a.totp,s.require_admin_mfa,s.oidc_enabled FROM account a JOIN tenant t ON t.id=a.tenant
+        JOIN settings s ON s.tenant=t.id
+        WHERE t.status='active' AND a.tenant=? AND a.id=? AND a.active=1",
+            params![actor.tenant, actor.id],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+        )
+        .optional()?
+        .ok_or(UNAUTHENTICATED)?;
+    let policies = group_policies(db, actor)?;
+    if method == "local" && policies.iter().any(|p| p.require_sso)
+        || method == "oidc" && !oidc_enabled
+    {
+        return Err(DENIED);
+    }
+    if key.is_none()
+        && (actor.role == Role::Admin && require_admin_mfa
+            || policies.iter().any(|p| p.require_mfa))
+    {
+        return Err(DENIED);
+    }
+    Ok(key)
+}
+
 pub fn issue_session(
     db: &Connection,
     actor: Actor,
     method: &str,
     code: Option<&str>,
 ) -> Result<Session> {
-    let key: Option<String> = db
-        .query_row(
-            "SELECT a.totp FROM account a JOIN tenant t ON t.id=a.tenant
-        WHERE t.status='active' AND a.tenant=? AND a.id=? AND a.active=1",
-            params![actor.tenant, actor.id],
-            |r| r.get(0),
-        )
-        .optional()?
-        .ok_or(UNAUTHENTICATED)?;
-    let policies = group_policies(db, &actor)?;
-    if method == "local" && policies.iter().any(|p| p.require_sso) {
-        return Err(DENIED);
-    }
-    if policies.iter().any(|p| p.require_mfa) && key.is_none() {
-        return Err(DENIED);
-    }
+    let key = login_factor(db, &actor, method)?;
     if let Some(key) = &key {
         verify_mfa(db, &actor, key, code.ok_or(invalid("MFA_REQUIRED"))?)?;
     }
@@ -542,13 +593,15 @@ pub fn issue_session(
 }
 
 fn new_session(db: &Connection, actor: Actor, method: &str, mfa: bool) -> Result<Session> {
+    let (organization, hours): (String, i64) = db.query_row(
+        "SELECT t.name,s.session_ttl_hours FROM tenant t JOIN settings s ON s.tenant=t.id WHERE t.id=?",
+        [&actor.tenant], |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     let session = Session {
-        organization: db.query_row("SELECT name FROM tenant WHERE id=?", [&actor.tenant], |r| {
-            r.get(0)
-        })?,
+        organization,
         token: secret(),
         actor,
-        expires: now() + 8 * 3_600_000,
+        expires: now() + hours * 3_600_000,
     };
     db.execute(
         "INSERT INTO session VALUES(?,?,?,?,?,?)",
@@ -578,21 +631,73 @@ pub(crate) fn login_account(db: &Connection, tenant: &str, owner: &str) -> Resul
     })
 }
 
-pub fn login(store: &Store, tenant: &str, login: Login) -> Result<Session> {
-    let (owner,hash):(String,String)=store.read(|db|db.query_row(
-        "SELECT id,password FROM account WHERE tenant=? AND login=? AND password IS NOT NULL AND active=1",
-        params![tenant,login.login],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|UNAUTHENTICATED))?;
+pub fn login(store: &Store, tenant: &str, login: Login) -> Result<LoginResponse> {
+    let identity = store.read(|db| {
+        Ok(db
+            .query_row(
+                "SELECT id,password FROM account
+             WHERE tenant=? AND login=? AND password IS NOT NULL AND active=1",
+                params![tenant, login.login],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?)
+    })?;
+    let Some((owner, hash)) = identity else {
+        // Do the same expensive password work for an unknown login.
+        let salt = SaltString::generate(&mut rand::rngs::OsRng);
+        Argon2::default()
+            .hash_password(login.password.as_bytes(), &salt)
+            .map_err(|_| UNAVAILABLE)?;
+        return Err(UNAUTHENTICATED);
+    };
     let parsed = PasswordHash::new(&hash).map_err(|_| UNAUTHENTICATED)?;
     Argon2::default()
         .verify_password(login.password.as_bytes(), &parsed)
         .map_err(|_| UNAUTHENTICATED)?;
     store.write(|db| {
-        issue_session(
-            db,
-            login_account(db, tenant, &owner)?,
-            "local",
-            login.code.as_deref(),
-        )
+        let actor = login_account(db, tenant, &owner)?;
+        let code = login.code.as_deref().filter(|s| !s.is_empty());
+        if let Some(code) = code {
+            return issue_session(db, actor, "local", Some(code))
+                .map(|session| LoginResponse::SignedIn(Box::new(session)));
+        }
+        if login_factor(db, &actor, "local")?.is_none() {
+            return new_session(db, actor, "local", false)
+                .map(|session| LoginResponse::SignedIn(Box::new(session)));
+        }
+        let at = now();
+        let mfa_token = secret();
+        db.execute("DELETE FROM mfa_challenge WHERE expires<=?", [at])?;
+        db.execute(
+            "INSERT INTO mfa_challenge(id,tenant,account,expires) VALUES(?,?,?,?)",
+            params![digest(&mfa_token), tenant, owner, at + 300_000],
+        )?;
+        Ok(LoginResponse::Challenge {
+            mfa_required: true,
+            mfa_token,
+            organization: db
+                .query_row("SELECT name FROM tenant WHERE id=?", [tenant], |r| r.get(0))?,
+        })
+    })
+}
+
+pub(crate) fn consume_mfa(store: &Store, token: &str) -> Result<(String, String, String)> {
+    // Commit the deletion before verification, including when the code will fail.
+    store.write(|db| {
+        db.query_row(
+            "DELETE FROM mfa_challenge WHERE id=? AND expires>? RETURNING tenant,account,
+             (SELECT login FROM account a WHERE a.tenant=mfa_challenge.tenant AND a.id=mfa_challenge.account)",
+            params![digest(token), now()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).optional()?.ok_or(UNAUTHENTICATED)
+    })
+}
+
+pub(crate) fn finish_mfa(store: &Store, tenant: &str, owner: &str, code: &str) -> Result<Session> {
+    store.write(|db| {
+        let actor = login_account(db, tenant, owner)?;
+        let key = login_factor(db, &actor, "local")?.ok_or(UNAUTHENTICATED)?;
+        verify_mfa(db, &actor, &key, code)?;
+        new_session(db, actor, "local", true)
     })
 }
 
@@ -600,7 +705,11 @@ pub fn authenticate(db: &Connection, token: &str, tenant: &str) -> Result<Actor>
     let (t, owner, method, mfa): (String, String, String, bool) = db
         .query_row(
             "SELECT s.tenant,s.account,s.method,s.mfa FROM session s JOIN tenant t ON t.id=s.tenant
-         WHERE s.digest=? AND s.expires>? AND t.status='active'",
+             JOIN settings config ON config.tenant=s.tenant
+             JOIN account a ON a.tenant=s.tenant AND a.id=s.account
+             WHERE s.digest=? AND s.expires>? AND t.status='active'
+             AND (s.method!='oidc' OR config.oidc_enabled)
+             AND (a.role!='admin' OR NOT config.require_admin_mfa OR s.mfa)",
             params![digest(token), now()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )

@@ -44,6 +44,7 @@ struct Secrets {
 
 pub struct Issuer {
     ca: Certificate,
+    pub(crate) ca_pem: String,
     ca_key: KeyPair,
     data: Vec<u8>,
     pub public: String,
@@ -85,11 +86,12 @@ impl Issuer {
     pub fn load(home: &Path) -> Result<Self> {
         let secrets: Secrets = serde_json::from_slice(&fs::read(home.join("issuer.json"))?)?;
         let ca_key = KeyPair::from_pem(&secrets.ca)?;
-        let ca = CertificateParams::from_ca_cert_pem(&fs::read_to_string(home.join("ca.pem"))?)?
-            .self_signed(&ca_key)?;
+        let ca_pem = fs::read_to_string(home.join("ca.pem"))?;
+        let ca = CertificateParams::from_ca_cert_pem(&ca_pem)?.self_signed(&ca_key)?;
         let signing = KeyPair::from_pem(&secrets.signing)?;
         Ok(Self {
             ca,
+            ca_pem,
             ca_key,
             data: B64.decode(secrets.data)?,
             public: secrets.public,

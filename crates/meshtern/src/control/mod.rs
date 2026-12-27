@@ -1,7 +1,9 @@
 mod discovery;
 mod snapshot;
 mod stream;
+pub(crate) mod telemetry;
 
+pub use crate::domain::settings::parse_proxies;
 pub use snapshot::Snapshot;
 
 use crate::{
@@ -9,12 +11,13 @@ use crate::{
     enroll,
     error::{DENIED, Fault, RATE_LIMITED, Result, UNAVAILABLE},
     identity::Issuer,
+    infra::captcha::Captcha,
     limits::Limits,
     policy::{Compiled, ObservedEndpoint, Policy, View},
     store::{Store, advance, audit, digest, now},
     wire::{self, AgentFrame, CenterFrame, Scope, control_server::Control},
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 use tokio::sync::mpsc;
@@ -41,12 +44,18 @@ pub async fn listen(
         .client_ca_root(Certificate::from_pem(read("ca.pem")?));
     let discovery = center.discovery.clone();
     let udp = tokio::net::UdpSocket::bind(socket.local_addr()?).await;
-    let service = wire::control_server::ControlServer::new(center)
+    let service = wire::control_server::ControlServer::new(center.clone())
         .max_encoding_message_size(16 * 1024 * 1024);
     let server = Server::builder()
         .tls_config(tls)?
         .add_service(service)
         .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(socket));
+    let server = async {
+        tokio::select! {
+            result = server => result,
+            _ = center.sample_telemetry() => unreachable!(),
+        }
+    };
     tokio::pin!(server);
     let result = match udp {
         Ok(socket) => tokio::select! {
@@ -82,6 +91,7 @@ struct Observation {
     session: u64,
     probe: Option<i64>,
     applied: u64,
+    telemetry: Option<wire::PeerSample>,
 }
 
 type Observations = BTreeMap<(String, String, String), Observation>;
@@ -93,10 +103,13 @@ pub struct Center {
     pub control_port: u16,
     pub public_grpc: Option<reqwest::Url>,
     pub public_url: Option<reqwest::Url>,
+    pub(crate) settings: Arc<RwLock<Option<crate::domain::settings::Runtime>>>,
     pub(crate) limits: Arc<Limits>,
+    pub(crate) captcha: Arc<Mutex<Captcha>>,
     sessions: Arc<Mutex<BTreeMap<String, u64>>>,
     policies: Arc<Mutex<BTreeMap<String, Arc<Catalog>>>>,
     probes: Arc<Mutex<Observations>>,
+    history: Arc<Mutex<BTreeMap<String, telemetry::History>>>,
     discovery: Arc<discovery::Directory>,
 }
 
@@ -176,18 +189,23 @@ impl Center {
             control_port: 28444,
             public_grpc: None,
             public_url: None,
+            settings: Default::default(),
             limits: Default::default(),
+            captcha: Default::default(),
             sessions: Default::default(),
             policies: Default::default(),
             probes: Default::default(),
+            history: Default::default(),
             discovery: Default::default(),
         }
     }
 
     pub(crate) fn forget_tenant(&self, tenant: &str) {
+        self.settings.write().take();
         self.discovery.forget(tenant);
         self.policies.lock().remove(tenant);
         self.probes.lock().retain(|(t, _, _), _| t != tenant);
+        self.history.lock().remove(tenant);
     }
 
     pub fn last_probe(

@@ -83,6 +83,15 @@ message Applied {
 message Probe {
   bytes nonce = 1;
   uint64 last_applied_seq = 2;
+  PeerSample telemetry = 3;
+}
+
+message PeerSample {
+  uint32 p2p_peers = 1;
+  uint32 relay_peers = 2;
+  uint32 active_peers = 3;
+  optional uint32 latency_ms = 4;
+  uint32 load_pct = 5;
 }
 
 message Confirmation {

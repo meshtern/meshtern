@@ -159,6 +159,7 @@ async fn control(
                 &profile,
                 &shared.state,
                 discovery,
+                |live, at| Some(shared.node.lock().telemetry(live, at)),
                 |nets, certificate| {
                     let mut node = shared.node.lock();
                     if let Some(pem) = certificate {

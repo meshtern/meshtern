@@ -194,6 +194,7 @@ impl Center {
                             .or_default();
                         obs.session = s.session_epoch;
                         obs.probe = Some(at);
+                        obs.telemetry = p.telemetry.filter(|sample| sample.load_pct <= 100);
                         probe = Some((scope, p.nonce));
                     }
                 }
