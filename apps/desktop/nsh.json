@@ -1,7 +1,7 @@
 {
   "name": "MeshTern",
   "id": "org.meshtern.employee",
-  "version": "0.0.1-beta.3",
+  "version": "0.0.1-alpha.3",
   "build": 1,
   "entry": "src/app/App.tsx",
   "singleInstance": true,

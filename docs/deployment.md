@@ -10,7 +10,7 @@ Before running `init`, decide which names and IP addresses clients will use. Inc
 
 ### Port migration
 
-| Listener | v0.0.1-beta.1 | v0.0.1-beta.2 |
+| Listener | v0.0.1-alpha.1 | v0.0.1-alpha.2 |
 | --- | --- | --- |
 | Management HTTPS (default) | TCP 8443 | TCP 3001 |
 | Management HTTP behind a TLS proxy | Unavailable in release | TCP 3000 |
@@ -187,11 +187,11 @@ These system settings persist across sign-out and service stops so private names
 
 ## Build locally
 
-The [Dockerfile](../deploy/Dockerfile) takes a prebuilt Linux executable for each target architecture plus the license files. Build the [current binary](../README.md#start-a-local-center) for the target architecture. Extract the [Linux amd64 bundle](../README.md#releases) into `out/v0.0.1-beta.3/Linux-amd64` for its license files. For arm64, use the matching bundle and `Linux-arm64` directory, and set `arch=arm64` below.
+The [Dockerfile](../deploy/Dockerfile) takes a prebuilt Linux executable for each target architecture plus the license files. Build the [current binary](../README.md#start-a-local-center) for the target architecture. Extract the [Linux amd64 bundle](../README.md#releases) into `out/v0.0.1-alpha.3/Linux-amd64` for its license files. For arm64, use the matching bundle and `Linux-arm64` directory, and set `arch=arm64` below.
 
 ```sh
 arch=amd64
-bundle="out/v0.0.1-beta.3/Linux-$arch"
+bundle="out/v0.0.1-alpha.3/Linux-$arch"
 mkdir -p "out/container/linux-$arch"
 install -m 755 target/debug/meshtern "out/container/linux-$arch/meshtern"
 cp "$bundle/LICENSE" "$bundle/NOTICE" out/container/
@@ -256,8 +256,8 @@ Start the center with its original listener settings. Review the restored config
 
 ## Release reference
 
-Run `./meshtern --version` on Linux or `.\service\meshtern.exe --version` on Windows. Keep `desktop\MeshTern.exe` with its `nsh` directory, separate from the service. The Windows bundle excludes Wintun and deployment credentials. The [release](https://github.com/r1172464137/MeshTern/releases/tag/v0.0.1-beta.3) includes matching EasyTier source as `MeshTern-EasyTier-5676650b1997.tar.gz`. See [NOTICE](../NOTICE) for rebuild instructions.
+Run `./meshtern --version` on Linux or `.\service\meshtern.exe --version` on Windows. Keep `desktop\MeshTern.exe` with its `nsh` directory, separate from the service. The Windows bundle excludes Wintun and deployment credentials. The [release](https://github.com/r1172464137/MeshTern/releases/tag/v0.0.1-alpha.3) includes matching EasyTier source as `MeshTern-EasyTier-5676650b1997.tar.gz`. See [NOTICE](../NOTICE) for rebuild instructions.
 
-The center, agent, console and desktop app share a version. Test builds use `-beta.N` and feature-frozen candidates use `-rc.N`, starting at 1. During 0.x, compatible fixes increment the patch number. New capabilities or breaking changes increment the minor number. Release notes document migrations. Published tags and binaries are immutable.
+The center, agent, console and desktop app share a version. Releases progress through four maturity stages: early preview builds use `-alpha.N`, public beta builds use `-beta.N`, feature-frozen release candidates use `-rc.N` (each starting at 1), and production releases drop the prerelease suffix (`vX.Y.Z`). During 0.x, compatible fixes increment the patch number. New capabilities or breaking changes increment the minor number. Release notes document migrations. Published tags and binaries are immutable.
 
 See the [P1–P4 validation report](./p1-p4-validation.md) for measurements, failed runs, reproduction commands and remaining physical platform checks. The [P0 report](./p0-validation.md) covers the original engine experiment. The [roadmap](./roadmap.md) reserves P5 for future work and P6 for release acceptance.
