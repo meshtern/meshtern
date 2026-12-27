@@ -31,7 +31,7 @@ The live check creates a temporary control center and foreground desktop service
 Build the Windows agent with the engine enabled, obtain the correct architecture of the Wintun DLL and copy the public CA from the control center. Choose the Windows account that can control this deployment. From an elevated PowerShell window, run the following from the repository root with your own paths and origins.
 
 ```powershell
-.\deploy\install-service.ps1 -Agent .\service\meshtern.exe -Wintun .\wintun.dll -Ca .\ca.pem -Server https://vpn.example.org:8443 -Grpc https://vpn.example.org:8444 -Employee 'CONTOSO\employee'
+.\deploy\install-service.ps1 -Agent .\service\meshtern.exe -Wintun .\wintun.dll -Ca .\ca.pem -Server https://vpn.example.org:3001 -Grpc https://vpn.example.org:28444 -Employee 'CONTOSO\employee'
 ```
 
 The script refuses an existing deployment and supports `-WhatIf`. It creates an automatic Windows service, protects service data under `%ProgramData%\MeshTern\service`, and grants the employee read access to the local IPC descriptor. Keep the desktop ZIP in a **separate directory** from the service executable. The filenames differ only by case.

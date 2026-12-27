@@ -8,42 +8,67 @@ Start with the [container](../README.md#container-deployment), a [release bundle
 
 Before running `init`, decide which names and IP addresses clients will use. Include them in `--hosts` so they appear in the server certificate. Initialize each center home or Compose volume **once**.
 
-| Listener | Default | Clients |
+### Port migration
+
+| Listener | v0.0.1-beta.1 | v0.0.1-beta.2 |
 | --- | --- | --- |
-| HTTPS | TCP 8443 | Web console, API and enrollment |
-| gRPC with mutual TLS | TCP 8444 | Enrolled devices |
-| UDP discovery | UDP 8444 | Agents that discover their public endpoint |
+| Management HTTPS (default) | TCP 8443 | TCP 3001 |
+| Management HTTP behind a TLS proxy | Unavailable in release | TCP 3000 |
+| Device gRPC with mutual TLS | TCP 8444 | TCP 28444 |
+| Endpoint discovery | UDP 8444 | UDP 28444 |
+
+Update firewall rules, reverse proxy upstreams and client URLs together. Existing device profiles retain their saved URLs. To keep those clients connected, set `MESHTERN_HTTPS_PORT=8443` and `MESHTERN_CONTROL_PORT=8444` on a standalone center, or set `MESHTERN_HOST_HTTPS_PORT=8443` and `MESHTERN_HOST_CONTROL_PORT=8444` with Compose. Reuse the existing home and CA.
+
+### Listener configuration
+
+`meshtern serve` uses explicit CLI addresses first, then full environment addresses, then the bind IP and port settings below. Full addresses include the port, for example `[::1]:3001`.
+
+| Environment variable | Default | Effect |
+| --- | --- | --- |
+| `MESHTERN_BIND` | `127.0.0.1` (image `0.0.0.0`) | IPv4 or IPv6 address for both services |
+| `MESHTERN_HTTPS` | unset | Full management address, equivalent to `--https` in either mode |
+| `MESHTERN_PLAIN_HTTP` | `false` | `true` or `1` selects HTTP like `--plain-http` |
+| `MESHTERN_PORT` | unset | Overrides either management port below |
+| `MESHTERN_HTTP_PORT` | `3000` | HTTP port |
+| `MESHTERN_HTTPS_PORT` | `3001` | HTTPS port |
+| `MESHTERN_GRPC_ADDR` | unset | Full control address, equivalent to `--grpc` |
+| `MESHTERN_CONTROL_PORT` | `28444` | Control TCP and discovery UDP port |
+| `MESHTERN_TRUSTED_PROXIES` | empty | Comma-separated IP addresses or CIDRs, equivalent to `--trusted-proxies` |
 
 For **Compose**, export `MESHTERN_LISTEN` with the server's bind address before following the [container steps](../README.md#container-deployment). Keep it set for subsequent Compose commands. Replace the loopback-only host list in the `init` command with, for example, `--hosts vpn.example.org,localhost,127.0.0.1`.
 
-The [Compose file](../deploy/compose.yaml) publishes all three listeners. The center runs as UID 65532 with a read-only root filesystem and all capabilities dropped. Its named volume holds `/var/lib/meshtern`.
+The [Compose file](../deploy/compose.yaml) reserves both management ports. Only the selected protocol listens. Set `MESHTERN_HOST_HTTP_PORT` (3000), `MESHTERN_HOST_HTTPS_PORT` (3001) and `MESHTERN_HOST_CONTROL_PORT` (28444 TCP and UDP) to change host ports on `MESHTERN_LISTEN` (default `127.0.0.1`). Use the three protocol-specific port variables above for container ports. The center runs as UID 65532 with a read-only root filesystem and all capabilities dropped. Its named volume holds `/var/lib/meshtern`.
 
 For a **standalone center**, use a private home. This example binds both services to all IPv4 interfaces. Adjust the addresses for your server and allow the ports above from your clients.
 
 ```sh
 export MESHTERN_HOME="$HOME/.meshtern/center"
 meshtern init --hosts vpn.example.org,localhost,127.0.0.1
-meshtern serve --https 0.0.0.0:8443 --grpc 0.0.0.0:8444
+meshtern serve --https 0.0.0.0:3001 --grpc 0.0.0.0:28444
 ```
 
-Distribute the public `ca.pem` to the intended clients. Keep `operator.token` private. A proxy that replaces the source IP on the control connection can interfere with discovery and inbound source checks.
+Distribute the deployment's `ca.pem` to clients. The CLI and desktop service accept public and system roots alongside this CA for management HTTPS. Device gRPC trusts only the deployment CA and requires a client certificate. Keep `operator.token` private. A proxy that replaces the source IP on the control connection can interfere with discovery and inbound source checks.
 
 ### HTTPS reverse proxy
 
-Management uses HTTPS by default. In the beta.2 development image, set `MESHTERN_PLAIN_HTTP=true` (or `1`) in the center container, or run `meshtern serve --plain-http`, to let Nginx or Caddy terminate TLS. The existing `--https` address then accepts HTTP. Restrict that listener to the proxy and local clients. TCP 8444 still requires device mTLS.
+For a local Nginx or Caddy proxy, run `meshtern serve --plain-http --trusted-proxies 127.0.0.1,::1`. With Compose set `MESHTERN_PLAIN_HTTP=true` and put the proxy's actual source address as seen by the container in `MESHTERN_TRUSTED_PROXIES`. Restrict the HTTP listener to the proxy and local clients. TCP 28444 still requires device mTLS.
 
 For Nginx on the same host, put this location in the HTTPS server block. Use the center's private address if the proxy runs elsewhere.
 
 ```nginx
 location / {
-    proxy_pass http://127.0.0.1:8443;
+    proxy_pass http://127.0.0.1:3000;
     proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Real-IP $remote_addr;
 }
 ```
 
-The console uses same-origin API paths and Bearer tokens without cookies. The API does not compare `Origin` or `Referer` with the upstream `Host`. Register the public HTTPS URL ending in `/oidc/callback` for OIDC. Rate limits use the direct peer address and ignore `X-Forwarded-For`.
+Rate limits use the TCP peer unless it matches a trusted IP or CIDR (for example `127.0.0.1,::1,10.0.0.0/8`). For trusted peers the center reads `X-Forwarded-For` from right to left, using the first valid untrusted IP or the leftmost valid IP if all are trusted. If none are valid, it uses a valid `X-Real-IP` or the peer. Configure the public edge to overwrite incoming client headers as shown above.
 
-With `MESHTERN_PLAIN_HTTP=true`, `meshtern api GET health` defaults to `http://127.0.0.1:8443`. An explicit `MESHTERN_URL` or `--server` (`--url`) takes precedence. Only local API calls support HTTP.
+The console uses same-origin API paths and Bearer tokens without cookies. The API does not compare `Origin` or `Referer` with the upstream `Host`. Register the public HTTPS URL ending in `/oidc/callback` for OIDC.
+
+Clients default to `https://localhost:3001` and `https://localhost:28444`. Set `MESHTERN_URL` or `--server` (`--url`) and `MESHTERN_GRPC` or `--grpc` for other URLs. Only local `meshtern api` calls support HTTP. With `MESHTERN_PLAIN_HTTP=true`, `meshtern api GET health` defaults to `http://127.0.0.1:3000` unless a URL is supplied.
 
 ## First network
 
@@ -63,8 +88,8 @@ The agent needs Linux TUN, network administration rights, iproute2 and nftables.
 
 ```sh
 export MESHTERN_HOME=/var/lib/meshtern/device
-export MESHTERN_URL=https://vpn.example.org:8443
-export MESHTERN_GRPC=https://vpn.example.org:8444
+export MESHTERN_URL=https://vpn.example.org:3001
+export MESHTERN_GRPC=https://vpn.example.org:28444
 export MESHTERN_CA=/etc/meshtern/ca.pem
 read -rs -p "Setup key: " MESHTERN_ENROLLMENT_KEY
 export MESHTERN_ENROLLMENT_KEY
@@ -152,13 +177,13 @@ These system settings persist across sign-out and service stops so private names
 
 ## Build locally
 
-The [Dockerfile](../deploy/Dockerfile) takes a prebuilt Linux executable for each target architecture plus the license files. Extract the [Linux amd64 bundle](../README.md#releases) into `out/v0.0.1-beta.1/Linux-amd64`. For arm64, use the matching bundle and `Linux-arm64` directory, and set `arch=arm64` below.
+The [Dockerfile](../deploy/Dockerfile) takes a prebuilt Linux executable for each target architecture plus the license files. Build the [current binary](../README.md#start-a-local-center) for the target architecture. Extract the [Linux amd64 bundle](../README.md#releases) into `out/v0.0.1-beta.1/Linux-amd64` for its license files. For arm64, use the matching bundle and `Linux-arm64` directory, and set `arch=arm64` below.
 
 ```sh
 arch=amd64
 bundle="out/v0.0.1-beta.1/Linux-$arch"
 mkdir -p "out/container/linux-$arch"
-install -m 755 "$bundle/meshtern" "out/container/linux-$arch/meshtern"
+install -m 755 target/debug/meshtern "out/container/linux-$arch/meshtern"
 cp "$bundle/LICENSE" "$bundle/NOTICE" out/container/
 cp -R "$bundle/third-party" out/container/
 export MESHTERN_IMAGE=meshtern:local
@@ -174,7 +199,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
   -f deploy/Dockerfile -t meshtern:local --load out/container
 ```
 
-For a [source build](../README.md#start-a-local-center), substitute `target/debug/meshtern` of the correct architecture for `"$bundle/meshtern"` in the install command. Keep the release license files. The [build wrapper](../tools/cargo.sh) pins [huacnlee/cargo](https://github.com/huacnlee/cargo) and protoc. Cargo fetches the engine revision in the [manifest](../crates/meshtern/Cargo.toml) via Git. Add `--no-default-features` for a control-only binary. To embed the UI, build the Web assets first and keep `--features console`.
+The [build wrapper](../tools/cargo.sh) pins [huacnlee/cargo](https://github.com/huacnlee/cargo) and protoc. Cargo fetches the engine revision in the [manifest](../crates/meshtern/Cargo.toml) via Git. Add `--no-default-features` for a control-only binary. To embed the UI, build the Web assets first and keep `--features console`.
 
 ## Backup and recovery
 

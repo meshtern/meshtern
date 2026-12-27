@@ -79,9 +79,9 @@ flowchart LR
 
 ### 容器部署
 
-[Compose 配置](deploy/compose.yaml)默认拉取 `ghcr.io/r1172464137/meshtern:0.0.1-beta.1`。镜像目前为私有包，请先用有读取权限的账号执行 `docker login ghcr.io`。
+[Compose 配置](deploy/compose.yaml)默认使用 `ghcr.io/r1172464137/meshtern:0.0.1-beta.2`。镜像目前为私有包，请先用有读取权限的账号执行 `docker login ghcr.io`。该标签发布前，请[本地构建镜像](docs/deployment.md#build-locally)并跳过拉取步骤。
 
-Compose 默认仅监听回环地址。如需[接入远程设备](docs/deployment.md#remote-access)，请在初始化前设置 `MESHTERN_LISTEN` 并调整 `--hosts`。
+Compose 默认仅监听回环地址。管理服务默认使用 HTTPS 3001，在 TLS 反向代理后设置 `MESHTERN_PLAIN_HTTP=true` 可切换为 HTTP 3000。控制流和端点发现共用 28444（TCP 和 UDP）。如需[接入远程设备](docs/deployment.md#remote-access)，请在初始化前设置 `MESHTERN_LISTEN` 并调整 `--hosts`。
 
 在仓库根目录执行以下命令。数据卷**只需初始化一次**，最后一条命令会显示平台令牌，请妥善保管。
 
@@ -93,7 +93,7 @@ docker compose -f deploy/compose.yaml cp center:/var/lib/meshtern/ca.pem ./ca.pe
 docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator.token
 ```
 
-在客户端信任 `ca.pem`，打开 [https://localhost:8443/](https://localhost:8443/)，选择**平台管理**并输入平台令牌。新建组织并保存组织 ID，退出后用该组织的管理员账号登录。
+在客户端信任 `ca.pem`，打开 [https://localhost:3001/](https://localhost:3001/)，选择**平台管理**并输入平台令牌。新建组织并保存组织 ID，退出后用该组织的管理员账号登录。
 
 [接入首批设备](docs/deployment.md#first-network) · [本地构建容器镜像](docs/deployment.md#build-locally)
 
@@ -105,7 +105,7 @@ docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator
 sha256sum -c --ignore-missing SHA256SUMS.txt
 ```
 
-各平台发行包均内嵌 Web 控制台。Linux 用户可将下方命令中的 `target/debug/meshtern` 换成 `./meshtern`。Windows 用户请按[安装指南](desktop/README.md#install-on-a-new-machine)部署，并单独准备 Wintun。
+各平台发行包均内嵌 Web 控制台。beta.1 发行包仍使用[旧端口](docs/deployment.md#port-migration)。Linux 用户可将下方命令中的 `target/debug/meshtern` 换成 `./meshtern`。Windows 用户请按[安装指南](desktop/README.md#install-on-a-new-machine)部署，并单独准备 Wintun。
 
 [Linux 设备入网](docs/deployment.md#connect-a-linux-device) · [网关与 DNS](docs/deployment.md#gateways-and-dns) · [备份与恢复](docs/deployment.md#backup-and-recovery)
 
@@ -124,7 +124,7 @@ target/debug/meshtern init --hosts localhost,127.0.0.1
 target/debug/meshtern serve
 ```
 
-限制其他用户访问 `$MESHTERN_HOME`。信任其中的 `ca.pem`，打开 [https://localhost:8443/](https://localhost:8443/)，用 `operator.token` [登录控制台](docs/deployment.md#first-network)。再次启动时，使用同一数据目录直接运行 `serve`，跳过 `init`。
+限制其他用户访问 `$MESHTERN_HOME`。信任其中的 `ca.pem`，打开 [https://localhost:3001/](https://localhost:3001/)，用 `operator.token` [登录控制台](docs/deployment.md#first-network)。再次启动时，使用同一数据目录直接运行 `serve`，跳过 `init`。
 
 ## 文档
 

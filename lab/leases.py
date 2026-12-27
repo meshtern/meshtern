@@ -79,7 +79,7 @@ def scenario(exe, case, relay, fault_ms, heartbeat_only, transport):
         if fault not in ("authority", "heartbeats"):
             b.freeze()
         if fault == "explicit":
-            b.command("ss", "-Knt", "dport = :8444")
+            b.command("ss", "-Knt", "dport = :28444")
         if fault == "restart":
             stop(b.proc)
             b.start()

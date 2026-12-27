@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, builder::BoolishValueParser};
+use ipnet::IpNet;
 #[cfg(feature = "engine")]
 use meshtern::engine::{self, Action};
 use meshtern::{
@@ -13,8 +14,9 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::Read,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tokio::net::TcpListener;
 
@@ -42,10 +44,10 @@ struct Options {
 
 #[derive(Args)]
 struct Connection {
-    /// Management URL (defaults to https://localhost:8443).
+    /// Management URL (defaults to https://localhost:3001).
     #[arg(long, visible_alias = "url", env = "MESHTERN_URL")]
     server: Option<String>,
-    #[arg(long, env = "MESHTERN_GRPC", default_value = "https://localhost:8444")]
+    #[arg(long, env = "MESHTERN_GRPC", default_value = "https://localhost:28444")]
     grpc: String,
     #[arg(long, env = "MESHTERN_CA")]
     ca: Option<PathBuf>,
@@ -55,8 +57,8 @@ impl Connection {
     fn server(&self, plain_http: bool) -> &str {
         match (self.server.as_deref(), plain_http) {
             (Some(server), _) => server.trim_end_matches('/'),
-            (None, true) => "http://127.0.0.1:8443",
-            (None, false) => "https://localhost:8443",
+            (None, true) => "http://127.0.0.1:3000",
+            (None, false) => "https://localhost:3001",
         }
     }
 
@@ -125,9 +127,10 @@ enum Command {
     },
     /// Start the management service and the mTLS device stream.
     Serve {
-        /// Management listener address (HTTPS by default).
-        #[arg(long, default_value = "127.0.0.1:8443")]
-        https: SocketAddr,
+        /// Management address. Defaults to MESHTERN_BIND (127.0.0.1) and MESHTERN_PORT
+        /// or MESHTERN_HTTPS_PORT (3001) / MESHTERN_HTTP_PORT (3000).
+        #[arg(long, env = "MESHTERN_HTTPS")]
+        https: Option<SocketAddr>,
         /// Serve HTTP behind a TLS reverse proxy. Device gRPC still requires mTLS.
         #[arg(
             long,
@@ -136,8 +139,12 @@ enum Command {
             value_parser = BoolishValueParser::new()
         )]
         plain_http: bool,
-        #[arg(long, default_value = "127.0.0.1:8444")]
-        grpc: SocketAddr,
+        /// Control and discovery address. Defaults to MESHTERN_BIND and MESHTERN_CONTROL_PORT (28444).
+        #[arg(long, env = "MESHTERN_GRPC_ADDR")]
+        grpc: Option<SocketAddr>,
+        /// Comma-separated proxy IPs or CIDRs trusted to forward client addresses.
+        #[arg(long, env = "MESHTERN_TRUSTED_PROXIES", default_value = "", value_parser = parse_proxies)]
+        trusted_proxies: Arc<[IpNet]>,
         /// Serve the built admin console on the management listener.
         #[arg(long, env = "MESHTERN_WEB")]
         web: Option<PathBuf>,
@@ -152,7 +159,7 @@ enum Command {
     Api {
         #[command(flatten)]
         connection: Connection,
-        /// Default to http://127.0.0.1:8443 unless a management URL is specified.
+        /// Default to http://127.0.0.1:3000 unless a management URL is specified.
         #[arg(
             long,
             env = "MESHTERN_PLAIN_HTTP",
@@ -221,6 +228,40 @@ enum Command {
     /// Print redacted diagnostics. Optionally check one authorized resource.
     #[cfg(feature = "engine")]
     Diagnose { resource: Option<String> },
+}
+
+fn listen_address(address: Option<SocketAddr>, ports: &[&str], default: u16) -> Result<SocketAddr> {
+    if let Some(address) = address {
+        return Ok(address);
+    }
+    let bind = std::env::var_os("MESHTERN_BIND").unwrap_or_else(|| "127.0.0.1".into());
+    let ip = bind
+        .to_string_lossy()
+        .parse()
+        .context("Invalid MESHTERN_BIND")?;
+    for name in ports {
+        if let Some(value) = std::env::var_os(name) {
+            let port = value
+                .to_string_lossy()
+                .parse()
+                .with_context(|| format!("Invalid {name}"))?;
+            return Ok(SocketAddr::new(ip, port));
+        }
+    }
+    Ok(SocketAddr::new(ip, default))
+}
+
+fn parse_proxies(input: &str) -> Result<Arc<[IpNet]>> {
+    input
+        .split_terminator(',')
+        .map(str::trim)
+        .map(|value| {
+            value
+                .parse::<IpNet>()
+                .or_else(|_| value.parse::<IpAddr>().map(IpNet::from))
+                .with_context(|| format!("Invalid proxy IP or CIDR: {value}"))
+        })
+        .collect()
 }
 
 fn lock(home: &Path) -> Result<fs::File> {
@@ -299,16 +340,20 @@ async fn run(options: Options) -> Result<()> {
             https,
             plain_http,
             grpc,
+            trusted_proxies,
             web,
         } => {
+            let (protocol, port, default) = match plain_http {
+                true => ("HTTP", "MESHTERN_HTTP_PORT", 3000),
+                false => ("HTTPS", "MESHTERN_HTTPS_PORT", 3001),
+            };
+            let https = listen_address(https, &["MESHTERN_PORT", port], default)?;
+            let grpc = listen_address(grpc, &["MESHTERN_CONTROL_PORT"], 28444)?;
             let _guard = lock(&home)?;
-            let c = Center::new(Store::open(&home)?, Issuer::load(&home)?);
+            let mut c = Center::new(Store::open(&home)?, Issuer::load(&home)?);
+            c.trusted_proxies = trusted_proxies;
             let http = TcpListener::bind(https).await?;
             let rpc = TcpListener::bind(grpc).await?;
-            let protocol = match plain_http {
-                true => "HTTP",
-                false => "HTTPS",
-            };
             eprintln!(
                 "MeshTern {protocol} {} / gRPC {}",
                 http.local_addr()?,

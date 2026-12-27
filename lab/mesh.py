@@ -86,8 +86,8 @@ class Center:
         self.devices = {}
 
     def start(self, grpc=None):
-        self.server = subprocess.Popen([*self.cmd, "serve", "--https", self.addr + ":8443",
-                                        "--grpc", grpc or self.addr + ":8444"])
+        self.server = subprocess.Popen([*self.cmd, "serve", "--https", self.addr + ":3001",
+                                        "--grpc", grpc or self.addr + ":28444"])
         self.stack.callback(stop, self.server)
         wait_for(self.ready, "control center startup")
 
@@ -98,7 +98,7 @@ class Center:
             return False
 
     def call(self, method, path, data=None, token=None, expected=(), **headers):
-        conn = http.client.HTTPSConnection(self.addr, 8443, timeout=12, context=self.context)
+        conn = http.client.HTTPSConnection(self.addr, 3001, timeout=12, context=self.context)
         try:
             return request(conn, method, "/api/v1/" + path, data, token, expected, **headers)
         finally:
@@ -151,8 +151,8 @@ class Agent:
         endpoint = [] if nat else ["--endpoint", self.endpoint]
         with self.net.enter():
             raw = subprocess.check_output([*self.cmd, "enroll", "--tenant", center.tenant,
-                "--name", f"workstation-{index}", "--server", "https://" + center.addr + ":8443",
-                "--grpc", "https://" + center.addr + ":8444", "--ca", center.home / "ca.pem",
+                "--name", f"workstation-{index}", "--server", "https://" + center.addr + ":3001",
+                "--grpc", "https://" + center.addr + ":28444", "--ca", center.home / "ca.pem",
                 *endpoint], env={**os.environ, "MESHTERN_ENROLLMENT_KEY": key})
         result = json.loads(raw)
         check(result["status"] == "active", f"device {index} pending")
@@ -206,9 +206,9 @@ class Agent:
     def freeze(self, active=True, reject=False):
         if not reject:
             self.command("iptables", "-I" if active else "-D", "INPUT", "-p", "tcp", "--sport",
-                         "8444", "-j", "DROP")
+                         "28444", "-j", "DROP")
         self.command("iptables", "-I" if active else "-D", "OUTPUT", "-p", "tcp", "--dport",
-                     "8444", "-j", "REJECT" if reject else "DROP", *(["--reject-with", "tcp-reset"] if reject else []))
+                     "28444", "-j", "REJECT" if reject else "DROP", *(["--reject-with", "tcp-reset"] if reject else []))
 
     def tcp(self, addr, port, timeout=1):
         sock = self.net.socket(socket.SOCK_STREAM)

@@ -74,7 +74,7 @@ def exits(exe):
         hosts.write_text(f"{center.addr} {domain}\n")
         profile = user.home / "device.json"
         data = json.loads(profile.read_text())
-        data["remote"]["grpc"] = f"https://{domain}:8444"
+        data["remote"]["grpc"] = f"https://{domain}:28444"
         profile.write_text(json.dumps(data))
         for n in center.devices.values():
             n.start(hosts if n is user else None)

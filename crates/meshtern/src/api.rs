@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
 };
 use subtle::ConstantTimeEq;
 
@@ -192,13 +192,46 @@ async fn create(
     Ok((StatusCode::CREATED, Json(json!(actor))))
 }
 
+fn client_ip(peer: IpAddr, headers: &HeaderMap, proxies: &[ipnet::IpNet]) -> IpAddr {
+    let trusted = |ip: &IpAddr| proxies.iter().any(|net| net.contains(ip));
+    let peer = peer.to_canonical();
+    if !trusted(&peer) {
+        return peer;
+    }
+    let parse = |value: &str| {
+        value
+            .trim()
+            .parse::<IpAddr>()
+            .ok()
+            .map(|ip| ip.to_canonical())
+    };
+    let chain = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(parse);
+    let mut leftmost = None;
+    for ip in chain.rev() {
+        if !trusted(&ip) {
+            return ip;
+        }
+        leftmost = Some(ip);
+    }
+    leftmost
+        .or_else(|| parse(headers.get("x-real-ip")?.to_str().ok()?))
+        .unwrap_or(peer)
+}
+
 async fn limit_public(
     State(c): State<Center>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,
     next: Next,
 ) -> Result<Response> {
-    c.limits.source.take(peer.ip().to_canonical())?;
+    c.limits
+        .source
+        .take(client_ip(peer.ip(), request.headers(), &c.trusted_proxies))?;
     c.limits.public.take(())?;
     Ok(next.run(request).await)
 }
