@@ -2,17 +2,21 @@
 
 MeshTern connects people to specific services across private networks. A team can grant a group access to a NAS on one TCP port, approve eligible devices automatically and send exceptions to an administrator. The destination enforces the grant even if the source ignores a withdrawal.
 
-The current milestone covers P1–P4. The control center uses Rust, SQLite, HTTPS and a mutually authenticated gRPC device stream. The Web console uses React and TypeScript. Windows has a separate NSH application and background service. Linux provides the CLI, endpoint agent, relay and gateway roles.
+The control center uses Rust, SQLite, HTTPS and a mutually authenticated gRPC device stream. The Web console uses React and TypeScript. Windows has a separate NSH application and background service. Linux provides the CLI, endpoint agent, relay and gateway roles.
 
-**Community is the open-source edition.** Both development repositories are private pending publication. The Community release will include the control center, agent, UI, [adapted EasyTier engine](https://github.com/r1172464137/MeshTern-EasyTier/tree/4a2eb158abc4cd9096dc6f7efc23c7dd3ac8a2c4) and build instructions. The engine maintains [upstream history](https://github.com/EasyTier/EasyTier/tree/f7186de73ef4fbd63f1c0b778fbd56919977058a) and the [upstream license](https://github.com/EasyTier/EasyTier/blob/f7186de73ef4fbd63f1c0b778fbd56919977058a/LICENSE). Community deployments support three tenants, each with multiple networks.
-
-The future commercial edition will use an independently developed network engine. It will share neither EasyTier code nor the Community adaptations. Community development will continue. See the [edition plan](docs/editions.md) for scope and publication status.
+Community supports three tenants, each with multiple networks. The MeshTern and [MeshTern-EasyTier](https://github.com/r1172464137/MeshTern-EasyTier/tree/4a2eb158abc4cd9096dc6f7efc23c7dd3ac8a2c4) repositories are currently private.
 
 ## Releases
 
-Community starts at `v0.0.1-beta.1`. The controller, agent, console and desktop app share a version. For each release, use `-beta.N` for testing and `-rc.N` for feature-frozen candidates, starting each counter at 1. Drop the suffix after release acceptance. During 0.x, increment the patch number for compatible fixes and the minor number for new capabilities or breaking changes. Document any migration steps in the release notes. Never replace a published tag or its binaries.
+[MeshTern Community v0.0.1-beta.1](https://github.com/r1172464137/MeshTern/releases/tag/v0.0.1-beta.1) is the first beta covering P1–P4. Download the unsigned Linux AMD64, Linux ARM64 or Windows x64 bundle and `SHA256SUMS.txt`. Run `sha256sum -c --ignore-missing SHA256SUMS.txt` in the download directory before extraction. Each bundle includes the Web console. For Docker, see [Container deployment](#container-deployment).
 
-The evaluation bundles contain unsigned binaries with the Web console embedded. Check the archive against `SHA256SUMS` before extraction. Linux provides `./meshtern` and Windows provides `.\service\meshtern.exe`. Run `meshtern --version` to check the installed version. Skip compilation and substitute the executable for your platform wherever the commands use `target/debug/meshtern` or `meshtern`. For the container example, copy the Linux binary `./meshtern` into `out/container`. On Windows, keep the employee app at `desktop\MeshTern.exe` with its `nsh` directory. Follow the [Windows setup instructions](desktop/README.md) before using the employee app. The Windows bundle excludes Wintun and deployment credentials.
+Use `./meshtern` on Linux or `.\service\meshtern.exe` on Windows in place of `target/debug/meshtern` below. Check the version with `--version`. On Windows, keep `desktop\MeshTern.exe` with its `nsh` directory and follow the [Windows setup instructions](desktop/README.md). The bundle excludes Wintun and deployment credentials.
+
+Linux ARM64 passed under QEMU. Physical ARM64 hardware and privileged Windows operations on bare metal (Wintun, WFP and SCM service installation) remain unverified. See the release notes for other known issues.
+
+MeshTern Community uses [AGPL-3.0](LICENSE). The release includes the matching EasyTier source in `MeshTern-EasyTier-4a2eb158abc4.tar.gz`. See [NOTICE](NOTICE) for EasyTier's LGPL-3.0 terms, rebuild instructions and third-party notices.
+
+The center, agent, console and desktop app share a version. Testing builds use `-beta.N` and feature-frozen candidates use `-rc.N`, starting at 1. During 0.x, compatible fixes increment the patch number and new capabilities or breaking changes increment the minor number. Release notes document migrations. Published tags and binaries are immutable.
 
 ## Start a local center
 
@@ -87,18 +91,36 @@ These administrative settings stay in place across sign-out and service stops. P
 
 ## Container deployment
 
-Build the Linux binary with console assets as above. The image runs the center without network administration capabilities and stores its home in a named volume.
+The [Compose file](deploy/compose.yaml) defaults to `ghcr.io/r1172464137/meshtern:0.0.1-beta.1` for Linux AMD64 and ARM64. The package is private. Sign in with `docker login ghcr.io` using an account with package read access. Run the following commands from the repository root in a private terminal.
+
+Initialize the named volume once. Ports bind to loopback by default. For remote clients, set `MESHTERN_LISTEN` to the server address and include the client-facing names or IPs in `--hosts` before initialization.
 
 ```sh
-mkdir -p out/container
-install -m 755 target/debug/meshtern out/container/meshtern
-docker compose -f deploy/compose.yaml build
+docker compose -f deploy/compose.yaml pull center
 docker compose -f deploy/compose.yaml run --rm center init --hosts localhost,127.0.0.1
 docker compose -f deploy/compose.yaml up -d
 docker compose -f deploy/compose.yaml cp center:/var/lib/meshtern/ca.pem ./ca.pem
+docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator.token
 ```
 
-Use `docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator.token` in a private terminal for initial setup. Ports bind to loopback by default. Set `MESHTERN_LISTEN` to the intended server address for remote deployments and include the client-facing names in `init`.
+Trust `ca.pem` on the client and use the token to sign in to **Platform** at `https://localhost:8443/`. The center runs as UID 65532 with a read-only root filesystem and all capabilities dropped.
+
+### Build locally
+
+Extract the Linux AMD64 bundle into `out/v0.0.1-beta.1/Linux-amd64`. On ARM64, use the ARM64 bundle, `Linux-arm64` directory and `arch=arm64`. For a [source build](#start-a-local-center), replace `"$bundle/meshtern"` with `target/debug/meshtern` in the install command. Keep the bundle's license files in both cases.
+
+```sh
+arch=amd64
+bundle="out/v0.0.1-beta.1/Linux-$arch"
+mkdir -p "out/container/linux-$arch"
+install -m 755 "$bundle/meshtern" "out/container/linux-$arch/meshtern"
+cp "$bundle/LICENSE" "$bundle/NOTICE" out/container/
+cp -R "$bundle/third-party" out/container/
+export MESHTERN_IMAGE=meshtern:local
+docker compose -f deploy/compose.yaml build
+```
+
+Keep `MESHTERN_IMAGE` set and skip the pull step above. For a multi-platform build, stage both `linux-amd64/meshtern` and `linux-arm64/meshtern` under `out/container/`, then run `docker buildx build --platform linux/amd64,linux/arm64 -f deploy/Dockerfile -t meshtern:local --load out/container` with a multi-platform image store.
 
 ## Backup and recovery
 
@@ -109,3 +131,7 @@ To restore, stop the center and isolate any older running copy. In the existing 
 ## Verification
 
 Read the [P1–P4 test report](docs/p1-p4-validation.md) for exact measurements, failed runs, repeatable commands and the outstanding physical platform checks. The [P0 report](docs/p0-validation.md) covers the initial engine experiment. The [roadmap](docs/roadmap.md) keeps P5 for future work and P6 for release acceptance.
+
+## License
+
+The team's original Community code is licensed under [AGPL-3.0](LICENSE). EasyTier and the changes to its fork remain under LGPL-3.0. See [NOTICE](NOTICE) for third-party terms and the [edition plan](docs/editions.md) for licensing boundaries.
