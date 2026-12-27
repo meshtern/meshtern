@@ -1,0 +1,316 @@
+name: Release + GHCR
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (e.g. v0.0.1-beta.3)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency: release-${{ inputs.tag || github.ref_name }}
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  GH_REPO: ${{ github.repository }}
+  CARGO_BUILD_JOBS: 2
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.meta.outputs.commit }}
+      version: ${{ steps.meta.outputs.version }}
+      image: ${{ steps.meta.outputs.image }}
+      source: ${{ steps.source.outputs.source }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - name: Check tag and release version
+        id: meta
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/meshtern/Cargo.toml", "rb"))["package"]["version"])')
+          test "$TAG" = "v$version"
+          commit=$(git rev-parse HEAD)
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            test "$commit" = "$GITHUB_SHA"
+          fi
+          {
+            echo "commit=$commit"
+            echo "version=$version"
+            echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/meshtern:$version"
+          } >> "$GITHUB_OUTPUT"
+          python3 tools/preflight.py
+      - name: Prepare the draft pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          ## MeshTern $TAG
+
+          普通 Linux 设备可共享子网。新版控制台支持独立成员组、实时链路趋势、两步 TOTP 登录、离线验证码和在线备份。新增 OpenWrt 轻量代理、LuCI 管理界面和 Android 调试版。
+
+          Linux devices can now route subnets. The console adds member groups, live connection charts, two-step TOTP, offline CAPTCHA and online backups. This release adds the lightweight OpenWrt agent, LuCI integration and an Android debug APK.
+
+          - [安装与升级 / Setup and migration](https://github.com/$GH_REPO/blob/$TAG/docs/deployment.md) · [OpenWrt](https://github.com/$GH_REPO/blob/$TAG/apps/openwrt/README.md) · [Android](https://github.com/$GH_REPO/blob/$TAG/apps/android/README.md)
+          - 升级前请备份数据。Windows 隧道需另备 Wintun。 / Back up your data before upgrading. Windows tunnels require Wintun separately.
+          - Docker (amd64, arm64): \`$IMAGE\`
+          - SHA-256: \`sha256sum -c SHA256SUMS.txt\` · [许可和源码 / Licenses and source](https://github.com/$GH_REPO/blob/$TAG/NOTICE)
+          EOF
+          args=(--draft --prerelease --verify-tag --title "MeshTern $TAG" --notes-file "$RUNNER_TEMP/notes.md")
+          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            test "$draft" = true
+            gh release edit "$TAG" "${args[@]}"
+            exit 0
+          fi
+          gh release create "$TAG" "${args[@]}"
+      - name: Verify and export the locked EasyTier source
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/easytier.sh prepare
+
+  linux-amd64:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - &easytier
+        name: Load the verified EasyTier source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/easytier.sh
+      - name: Build and check Linux amd64
+        id: build
+        run: bash .github/scripts/build-center.sh x86_64-unknown-linux-gnu
+      - &upload
+        name: Upload bundle to the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.build.outputs.bundle }}
+        run: gh release upload "$TAG" "$BUNDLE" --clobber
+
+  linux-arm64:
+    needs: prepare
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+    steps:
+      - *checkout
+      - *node
+      - *easytier
+      - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Cross-compile and check Linux arm64
+        id: build
+        run: bash .github/scripts/build-center.sh aarch64-unknown-linux-gnu
+      - *upload
+
+  windows-service:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *node
+      - *easytier
+      - run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+      - name: Cross-compile the Windows service
+        id: build
+        run: bash .github/scripts/build-center.sh x86_64-pc-windows-gnu
+      - *upload
+
+  windows-x64:
+    needs: [prepare, windows-service]
+    runs-on: windows-latest
+    steps:
+      - *checkout
+      - name: Package the native desktop client with NSH 0.10.0
+        working-directory: apps/desktop
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $zip = Join-Path $env:RUNNER_TEMP nsh.zip
+          Invoke-WebRequest 'https://github.com/longbridge/nsh/releases/download/v0.10.0/nsh-windows-x86_64.zip' -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '2afa06c3d2514c062a7b02d7acec1a3ff6bdd8a3187b9dc40cc804e23681c8d2') {
+            throw 'NSH archive checksum mismatch'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          & "$env:RUNNER_TEMP/nsh/bin/nsh.exe" package --target windows
+      - name: Assemble and check the portable Windows ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          gh release download $env:TAG --pattern meshtern-win-service.tar.gz
+          New-Item -ItemType Directory bundle
+          tar -xzf meshtern-win-service.tar.gz -C bundle
+          if ((& ./bundle/service/meshtern.exe --version) -ne "meshtern $($env:TAG.Substring(1))") {
+            throw 'Service version mismatch'
+          }
+          Copy-Item -Recurse apps/desktop/.nsh/out/MeshTern bundle/desktop
+          New-Item -ItemType Directory bundle/third-party/NSH
+          Copy-Item "$env:RUNNER_TEMP/nsh/LICENSE-APACHE" bundle/third-party/NSH/
+          Get-Item bundle/desktop/MeshTern.exe, bundle/desktop/nsh/bundle.nshc, bundle/deploy/install-service.ps1
+          $zip = "MeshTern-$env:TAG-Windows-x64.zip"
+          [IO.Compression.ZipFile]::CreateFromDirectory("$pwd/bundle", "$pwd/$zip")
+          gh release upload $env:TAG $zip --clobber
+
+  openwrt:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *easytier
+      - name: Install OpenWrt 24.10.5 musl compilers and build LuCI po2lmo
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          for platform in x86/64 armsr/armv8; do
+            file="openwrt-toolchain-24.10.5-${platform/\//-}_gcc-13.3.0_musl.Linux-x86_64.tar.zst"
+            curl -fsSLO "https://downloads.openwrt.org/releases/24.10.5/targets/$platform/$file"
+          done
+          sha256sum -c <<'EOF'
+          25d4af62a9c445aab876cbc0fc764603bbb681386370ac06371f86da91a2b721  openwrt-toolchain-24.10.5-x86-64_gcc-13.3.0_musl.Linux-x86_64.tar.zst
+          b6cd9d46849d94dc9543d0707e15caa233ac1781d3e9c7093320e933e3778758  openwrt-toolchain-24.10.5-armsr-armv8_gcc-13.3.0_musl.Linux-x86_64.tar.zst
+          EOF
+          mkdir -p {x86_64,aarch64}/staging_dir luci
+          tar --zstd -xf openwrt-toolchain-*-x86-64_*.tar.zst --strip-components=1 -C x86_64/staging_dir
+          tar --zstd -xf openwrt-toolchain-*-armsr-armv8_*.tar.zst --strip-components=1 -C aarch64/staging_dir
+          curl -fsSL https://codeload.github.com/openwrt/luci/tar.gz/b8921ddb13b104fde317ae3c4bc5dd1bed2a9620 |
+            tar -xz --strip-components=4 -C luci --wildcards '*/modules/luci-base/src/*'
+          make -C luci po2lmo
+      - name: Build and verify both static agents and the LuCI package
+        env:
+          OPENWRT_X86_64_SDK: ${{ runner.temp }}/x86_64
+          OPENWRT_AARCH64_SDK: ${{ runner.temp }}/aarch64
+          PO2LMO: ${{ runner.temp }}/luci/po2lmo
+        run: bash apps/openwrt/scripts/build-ipk.sh
+      - name: Upload OpenWrt packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" out/openwrt/*.ipk --clobber
+
+  android:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *easytier
+      - name: Set up Android SDK 35, NDK 27 and Gradle 8.13
+        working-directory: ${{ runner.temp }}
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.2.12479018'
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          rustup target add aarch64-linux-android x86_64-linux-android
+          curl -fsSLO https://services.gradle.org/distributions/gradle-8.13-bin.zip
+          echo '20f1b1176237254a6fc204d8434196fa11a4cfb387567519c61556e8710aed78  gradle-8.13-bin.zip' | sha256sum -c -
+          unzip -q gradle-8.13-bin.zip
+          echo "$RUNNER_TEMP/gradle-8.13/bin" >> "$GITHUB_PATH"
+      - run: bash apps/android/scripts/build-jni.sh arm64-v8a x86_64
+      - run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+        working-directory: apps/android
+      - name: Check 16 KiB APK and ELF alignment for both ABIs
+        shell: bash
+        run: |
+          apk=apps/android/app/build/outputs/apk/debug/app-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
+          for abi in arm64-v8a x86_64; do
+            unzip -p "$apk" "lib/$abi/libmeshtern_android.so" > "$RUNNER_TEMP/$abi.so"
+            readelf -lW "$RUNNER_TEMP/$abi.so" | awk '$1 == "LOAD" { count++; if ($NF != "0x4000") exit 1 } END { if (!count) exit 1 }'
+          done
+          cp "$apk" "MeshTern-$TAG-Android-debug.apk"
+      - name: Upload debug APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "MeshTern-$TAG-Android-debug.apk" --clobber
+
+  finalize:
+    needs: [prepare, linux-amd64, linux-arm64, windows-x64, openwrt, android]
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - name: Verify release assets and stage the image contents
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SOURCE: ${{ needs.prepare.outputs.source }}
+          LC_ALL: C
+        run: |
+          gh release view "$TAG" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/assets"
+          for temp in "${SOURCE%.gz}" meshtern-win-service.tar.gz; do
+            if grep -Fxq "$temp" "$RUNNER_TEMP/assets"; then
+              gh release delete-asset "$TAG" "$temp" --yes
+            fi
+          done
+          mkdir -p out/container/linux-{amd64,arm64}
+          cd out
+          assets=(
+            "$SOURCE"
+            "MeshTern-$TAG-Android-debug.apk"
+            "MeshTern-$TAG-Linux-amd64.tar.gz"
+            "MeshTern-$TAG-Linux-arm64.tar.gz"
+            "MeshTern-$TAG-Windows-x64.zip"
+            "luci-app-meshtern_${VERSION}-1_all.ipk"
+            "meshtern-agent_${VERSION}-1_aarch64_generic.ipk"
+            "meshtern-agent_${VERSION}-1_x86_64.ipk"
+          )
+          gh release view "$TAG" --json assets --jq '.assets[] | select(.name != "SHA256SUMS.txt") | [(.digest | sub("^sha256:"; "")), .name] | join("  ")' > "$RUNNER_TEMP/digests"
+          diff -u <(printf '%s\n' "${assets[@]}" | sort) <(cut -d' ' -f3 "$RUNNER_TEMP/digests" | sort)
+          gh release download "$TAG" --skip-existing
+          sha256sum -c "$RUNNER_TEMP/digests"
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --clobber
+          for arch in amd64 arm64; do
+            tar -xzf "MeshTern-$TAG-Linux-$arch.tar.gz" -C "container/linux-$arch" meshtern LICENSE NOTICE third-party
+            cmp ../LICENSE "container/linux-$arch/LICENSE"
+            cmp ../NOTICE "container/linux-$arch/NOTICE"
+          done
+          diff -qr container/linux-{amd64,arm64}/third-party
+          cp -R container/linux-amd64/{LICENSE,NOTICE,third-party} container/
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: docker
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          context: out/container
+          file: deploy/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: VERSION=${{ needs.prepare.outputs.version }}
+          tags: ${{ needs.prepare.outputs.image }}
+      - name: Publish the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.docker.outputs.digest }}
+        run: |
+          echo "$IMAGE@$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          gh release edit "$TAG" --draft=false --prerelease --verify-tag

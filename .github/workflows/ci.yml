@@ -9,38 +9,39 @@ jobs:
   preflight:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Check licenses, repository structure, translations and Markdown links
         run: python3 tools/preflight.py
 
   web:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - run: npm ci --prefix apps/web
       - run: npm run check --prefix apps/web
-      - run: npm run build --prefix apps/web
-      - uses: actions/upload-artifact@v6
-        with:
-          name: console
-          path: apps/web/dist/
-          if-no-files-found: error
-          retention-days: 1
 
   rust:
-    needs: web
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          name: console
-          path: apps/web/dist/
+          node-version: 24
+      - run: npm ci --prefix apps/web
+      - run: npm run build --prefix apps/web
+      - name: Load the locked EasyTier source from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/easytier.sh
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: bash tools/cargo.sh fmt --all -- --check
       - run: bash tools/cargo.sh clippy --locked --features console,lab --all-targets -- -D warnings
