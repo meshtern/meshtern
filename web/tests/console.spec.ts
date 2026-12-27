@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { test, expect } from "./center";
+import type { Progress } from "../src/api";
 
 const shots = process.env.MESHTERN_VERIFICATION_DIR;
 
@@ -22,6 +23,8 @@ test("dashboard, quick search, satellite capabilities and scoped deployment", as
   await center.enroll(center.principal, "测试终端", true);
   await center.enroll(center.principal, "设计工作站", true);
   await center.signIn(page);
+  await expect(page.locator(".metrics .card").filter({ hasText: "在线设备" })).toContainText("0 / 1");
+  await expect(page.locator(".metrics .card").filter({ hasText: "在线卫星" })).toContainText("0 / 5");
   await expect(page.getByText("研发工作站")).toBeVisible();
   await expect(page.locator(".recent")).toContainText("策略版本");
   if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "dashboard-light.png") });
@@ -36,6 +39,7 @@ test("dashboard, quick search, satellite capabilities and scoped deployment", as
   await row.click();
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("tab", { name: "能力与协议" }).click();
+  await expect(dialog).toContainText("标记此卫星参与 P2P 直连与 UDP 端点发现");
   const relay = dialog.getByRole("switch", { name: "中转 Relay" });
   await expect(relay).toBeChecked();
   if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "satellites-light.png") });
@@ -44,13 +48,29 @@ test("dashboard, quick search, satellite capabilities and scoped deployment", as
   await dialog.getByRole("button", { name: "保存更改" }).click();
   await expect(row).not.toContainText("中转");
   await expect(row).not.toContainText("UDP");
+  await row.click();
+  await dialog.getByRole("tab", { name: "部署与运维" }).click();
+  await dialog.getByRole("button", { name: "降级为设备" }).click();
+  await page.getByRole("button", { name: "确认降级" }).click();
+  await expect(page.getByRole("alert")).toContainText("请先为引用此卫星的资源更换执行节点");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "部署卫星" }).click();
   await dialog.getByLabel("节点名称").fill("sat-hk-01");
   await dialog.getByLabel("地区").fill("香港");
+  await expect(dialog.getByLabel("控制流地址")).toHaveValue(`https://${center.grpc}`);
+  await dialog.getByLabel("监听地址").fill("0.0.0.0:32000");
+  await dialog.getByLabel("公网广播端点").fill("203.0.113.10:42000");
   await dialog.getByRole("button", { name: "生成部署命令" }).click();
   await expect(dialog.locator("code").first()).toContainText("services:");
   await expect(dialog.locator("code").first()).not.toContainText("REPLACE_WITH_ENROLLMENT_KEY");
   await expect(dialog.locator("code").last()).toContainText("meshtern enroll");
+  for (const snippet of await dialog.locator("code").all()) {
+    await expect(snippet).toContainText("--listen 0.0.0.0:32000 --advertise 203.0.113.10:42000");
+    await expect(snippet).toContainText(`https://${center.grpc}`);
+  }
+  await expect(dialog.locator("code").first()).toContainText("32000:32000/tcp");
+  await expect(dialog.locator("code").first()).toContainText("32000:32000/udp");
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
   for (const snippet of await dialog.locator(".copy").all()) {
     await snippet.getByRole("button", { name: "复制", exact: true }).click();
@@ -114,10 +134,16 @@ test("role matrix, scoped member reassignment, session invalidation and token pr
   await expect(profile).toContainText("satellites:read");
   await profile.getByRole("button", { name: "删除" }).click();
   await expect(profile).toHaveCount(0);
+  const relay = await center.enroll(center.principal, "只读中继");
+  await center.scoped("PUT", `/devices/${relay.device}/posture`, { compliant: true, tags: ["relay"] });
   await center.signIn(page, "测试员工");
   await expect(page.getByRole("navigation").getByText("角色与权限")).toHaveCount(0);
   await page.getByRole("navigation").getByText("卫星").click();
   await expect(page.getByRole("button", { name: "部署卫星" })).toHaveCount(0);
+  await page.getByRole("row").filter({ hasText: "只读中继" }).click();
+  await dialog.getByRole("tab", { name: "部署与运维" }).click();
+  await expect(dialog).toContainText("研发网络");
+  await expect(dialog.getByRole("button", { name: /移出网络|停用卫星|吊销身份|删除卫星|降级为设备/ })).toHaveCount(0);
 });
 
 test("group administrator scopes stay separate and admission issues an enrollment command", async ({ center, page }) => {
@@ -145,4 +171,85 @@ test("group administrator scopes stay separate and admission issues an enrollmen
   const command = dialog.locator("code").last();
   await expect(command).toContainText("meshtern enroll --ca");
   await expect(command).toContainText(await dialog.locator("code").first().innerText());
+  await expect(command).toContainText(`--grpc 'https://${center.grpc}'`);
+  await dialog.getByLabel("控制流地址").fill("https://control.example:18444");
+  await expect(command).toContainText("--grpc 'https://control.example:18444'");
+});
+
+test("satellite sheet manages networks, status and identity", async ({ center, page }) => {
+  await center.seed();
+  await center.scoped("POST", "/networks", { name: "运维网络", pool: { cidr: "100.79.0.0/24" } });
+  const node = await center.enroll(center.principal, "华南中继");
+  await center.scoped("PUT", `/devices/${node.device}/posture`, { compliant: true, tags: ["relay"] });
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("卫星").click();
+  const row = page.getByRole("row").filter({ hasText: "华南中继" });
+  const sheet = page.getByRole("dialog", { name: "华南中继" });
+  async function openOperations() {
+    await row.click();
+    await sheet.getByRole("tab", { name: "部署与运维" }).click();
+  }
+  async function confirm(action: string) {
+    await sheet.getByRole("button", { name: action }).click();
+    await page.getByRole("dialog", { name: action }).getByRole("button", { name: "确认" }).click();
+  }
+  await openOperations();
+  await sheet.getByText("加入其他网络").click();
+  await sheet.getByRole("button", { name: "加入", exact: true }).click();
+  const membership = sheet.getByRole("article").filter({ hasText: "运维网络" });
+  await expect(membership).toContainText("100.79.");
+  await membership.getByRole("button", { name: "移出网络" }).click();
+  await page.getByRole("dialog", { name: "移出网络" }).getByRole("button", { name: "确认" }).click();
+  await expect(membership).toHaveCount(0);
+  await expect(sheet.getByRole("article")).toHaveCount(1);
+  await confirm("停用卫星");
+  const receipt = page.getByRole("dialog", { name: "下发结果" });
+  await expect(receipt).toContainText("报销系统");
+  await receipt.getByRole("button", { name: "关闭" }).click();
+  await expect(row).toContainText("已停用");
+  await openOperations();
+  await confirm("启用卫星");
+  await expect(receipt).toContainText("报销系统");
+  await receipt.getByRole("button", { name: "关闭" }).click();
+  await expect(row).toContainText("离线");
+  await openOperations();
+  await confirm("吊销身份");
+  await expect(receipt).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(row).toContainText("已吊销");
+  await openOperations();
+  await expect(sheet.getByRole("button", { name: "启用卫星" })).toHaveCount(0);
+  await confirm("删除卫星");
+  await expect(row).toHaveCount(0);
+  expect((await center.inventory()).devices.some(device => device.id === node.device)).toBe(false);
+});
+
+test("suspended organizations show a recovery notice without setup or login", async ({ center, page }) => {
+  await center.seed();
+  await center.send("PUT", `/tenants/${center.tenant}/status`, { status: "suspended" }, center.operator);
+  await page.goto(center.url);
+  await expect(page.getByRole("alert")).toHaveText("组织已暂停，请联系管理员恢复");
+  await expect(page.getByRole("heading", { name: "星云科技" })).toBeVisible();
+  await expect(page.locator("form")).toHaveCount(0);
+});
+
+test("delivery receipts localize protocol failure reasons", async ({ center, page }) => {
+  await center.seed();
+  const inventory = await center.inventory();
+  const reasons = ["FAILED", "RESYNC_REQUIRED", "TIMEOUT", "REJECTED"];
+  await page.route("**/operations/*", async route => {
+    const response = await route.fetch();
+    const operation: Progress = await response.json();
+    operation.targets = reasons.map((reason, index) => ({
+      ...operation.targets[0], device_id: inventory.devices[index].id, state: "failed", reason,
+    }));
+    operation.required_executors = operation.targets.length;
+    await route.fulfill({ response, json: operation });
+  });
+  await center.signIn(page);
+  await page.locator(".recent button").first().click();
+  const receipt = page.getByRole("dialog", { name: "下发结果" });
+  for (const reason of ["设备未能应用配置", "设备需要重新同步配置", "等待设备确认超时", "设备拒绝了配置"]) {
+    await expect(receipt).toContainText(reason);
+  }
 });

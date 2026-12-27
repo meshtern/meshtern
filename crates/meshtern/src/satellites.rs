@@ -16,7 +16,7 @@ use axum::{
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, net::SocketAddr};
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -139,6 +139,7 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
             result.satellites.push(sat);
         }
         if a.can("devices:read") {
+            d["satellite"] = json!(satellite);
             for field in ["region", "note", "endpoint"] {
                 d.as_object_mut().unwrap().remove(field);
             }
@@ -363,6 +364,8 @@ pub(crate) struct Deploy {
     transports: Option<BTreeSet<Transport>>,
     server_url: Option<String>,
     grpc_url: Option<String>,
+    listen: Option<SocketAddr>,
+    advertise: Option<String>,
     #[serde(default)]
     create_key: bool,
     ttl_secs: Option<u64>,
@@ -398,7 +401,7 @@ impl EnrollmentPlan {
     }
 }
 
-fn https_url(value: &str) -> Result<reqwest::Url> {
+pub fn https_url(value: &str) -> Result<reqwest::Url> {
     let url = reqwest::Url::parse(value).map_err(|_| invalid("INVALID_SERVER_URL"))?;
     if url.scheme() != "https"
         || !url.username().is_empty()
@@ -409,6 +412,18 @@ fn https_url(value: &str) -> Result<reqwest::Url> {
         return Err(invalid("INVALID_SERVER_URL"));
     }
     Ok(url)
+}
+
+fn valid_advertise(endpoint: &str) -> bool {
+    if let Ok(addr) = endpoint.parse::<SocketAddr>() {
+        return !enroll::invalid_endpoint(addr);
+    }
+    let Some((host, port)) = endpoint.rsplit_once(':') else {
+        return false;
+    };
+    rustls::pki_types::DnsName::try_from(host).is_ok()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p != 0)
 }
 
 pub(crate) async fn deploy(
@@ -424,17 +439,40 @@ pub(crate) async fn deploy(
         return Err(DENIED);
     }
     label(&plan.name)?;
-    let server = https_url(
-        plan.server_url
+    let listen = plan
+        .listen
+        .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 31000)));
+    let port = listen.port();
+    if port == 0
+        || plan
+            .advertise
             .as_deref()
-            .unwrap_or("https://localhost:3001"),
-    )?;
-    let grpc = match plan.grpc_url {
-        Some(url) => https_url(&url)?,
+            .is_some_and(|addr| !valid_advertise(addr))
+    {
+        return Err(invalid("INVALID_ENDPOINT"));
+    }
+    let mut agent = format!("meshtern agent --listen {listen}");
+    if let Some(addr) = plan.advertise {
+        agent.push_str(&format!(" --advertise {addr}"));
+    }
+    let server = match plan.server_url.as_deref() {
+        Some(url) => https_url(url)?,
+        None => c
+            .public_url
+            .unwrap_or_else(|| reqwest::Url::parse("https://localhost:3001").unwrap()),
+    };
+    let grpc = match plan
+        .grpc_url
+        .as_deref()
+        .map(https_url)
+        .transpose()?
+        .or(c.public_grpc)
+    {
+        Some(url) => url,
         None => {
             let mut url = server.clone();
             url.set_path("");
-            url.set_port(Some(28444))
+            url.set_port(Some(c.control_port))
                 .map_err(|_| invalid("INVALID_SERVER_URL"))?;
             url
         }
@@ -484,12 +522,14 @@ pub(crate) async fn deploy(
         audit(db, t, &a.id, "satellite.deploy_plan", &plan.name)?;
         Ok((Some(key), Some(expires)))
     })?;
+    let https_port = server.port_or_known_default();
+    let grpc_port = grpc.port_or_known_default();
     let server = server.as_str().trim_end_matches('/');
     let grpc = grpc.as_str().trim_end_matches('/');
     let credential = key.as_deref().unwrap_or("REPLACE_WITH_ENROLLMENT_KEY");
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
     let command = format!(
-        "MESHTERN_ENROLLMENT_KEY={} meshtern enroll --ca ./ca.pem --server {} --grpc {} --tenant {} --name={} && meshtern agent --listen 0.0.0.0:31000",
+        "MESHTERN_ENROLLMENT_KEY={} meshtern enroll --ca ./ca.pem --server {} --grpc {} --tenant {} --name={} && {agent}",
         quote(credential),
         quote(server),
         quote(grpc),
@@ -513,7 +553,7 @@ pub(crate) async fn deploy(
           meshtern enroll --tenant "$$MESHTERN_TENANT" --name="$$MESHTERN_NAME"
         fi
         unset MESHTERN_ENROLLMENT_KEY
-        exec meshtern agent --listen 0.0.0.0:31000
+        exec {agent}
     environment:
       MESHTERN_HOME: /var/lib/meshtern-agent
       MESHTERN_URL: {server}
@@ -531,7 +571,7 @@ pub(crate) async fn deploy(
     security_opt: [no-new-privileges:true]
     read_only: true
     tmpfs: [/run, /tmp]
-    ports: ["31000:31000/udp", "31000:31000/tcp"]
+    ports: ["{port}:{port}/udp", "{port}:{port}/tcp"]
     restart: unless-stopped
 volumes:
   state:
@@ -544,6 +584,6 @@ volumes:
     );
     Ok(Json(
         json!({"compose_yaml":compose,"cli_command":command,"enrollment_key":key,"expires_at":expires,
-        "ports":{"http":3000,"https":3001,"grpc":28444,"discovery_udp":28444,"agent":31000}}),
+        "ports":{"http":3000,"https":https_port,"grpc":grpc_port,"discovery_udp":grpc_port,"agent":port}}),
     ))
 }

@@ -213,22 +213,24 @@ pub struct Organization {
     pub tenant: String,
     pub name: String,
     pub oidc: bool,
+    pub suspended: bool,
 }
 
 pub fn single_organization(db: &Connection) -> Result<Option<Organization>> {
     let mut query = db.prepare_cached(
-        "SELECT id,name,EXISTS(SELECT 1 FROM provider WHERE tenant=t.id)
-         FROM tenant t WHERE status='active' LIMIT 2",
+        "SELECT id,name,EXISTS(SELECT 1 FROM provider WHERE tenant=t.id),status='suspended'
+         FROM tenant t WHERE status!='deleted' ORDER BY status='active' DESC LIMIT 2",
     )?;
     let mut rows = query.query_map([], |row| {
         Ok(Organization {
             tenant: row.get(0)?,
             name: row.get(1)?,
             oidc: row.get(2)?,
+            suspended: row.get(3)?,
         })
     })?;
     let first = rows.next().transpose()?;
-    if rows.next().transpose()?.is_some() {
+    if rows.next().transpose()?.is_some_and(|org| !org.suspended) {
         return Err(conflict("MULTIPLE_ACTIVE_TENANTS"));
     }
     Ok(first)
@@ -236,6 +238,7 @@ pub fn single_organization(db: &Connection) -> Result<Option<Organization>> {
 
 pub fn default_tenant(db: &Connection) -> Result<String> {
     single_organization(db)?
+        .filter(|org| !org.suspended)
         .map(|org| org.tenant)
         .ok_or(conflict("NO_ACTIVE_TENANT"))
 }
@@ -347,6 +350,8 @@ pub fn create_account(
     Ok(actor)
 }
 
+pub const COMMUNITY_TENANT_LIMIT: u32 = 1;
+
 pub fn create_tenant(store: &Store, input: TenantInput, idem: &str) -> Result<Actor> {
     label(idem)?;
     label(&input.name)?;
@@ -382,8 +387,8 @@ pub fn create_tenant(store: &Store, input: TenantInput, idem: &str) -> Result<Ac
             [],
             |r| r.get(0),
         )?;
-        if count >= 3 {
-            return Err(conflict("TENANT_LIMIT"));
+        if count >= COMMUNITY_TENANT_LIMIT {
+            return Err(conflict("COMMUNITY_SINGLE_ORG"));
         }
         insert_tenant(db, input, idem, &signature, &hash, None)
     })

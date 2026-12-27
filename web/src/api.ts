@@ -12,12 +12,14 @@ export interface Actor {
 
 export interface BootstrapStatus {
   initialized: boolean;
+  suspended: boolean;
   organization: string | null;
   tenant: string | null;
   oidc: boolean;
 }
 
 export interface Device {
+  satellite: boolean;
   id: string;
   name: string;
   owner: string;
@@ -151,7 +153,7 @@ export interface Profile extends Grant {
 
 export type Capability = "relay" | "p2p" | "gateway" | "exit";
 
-export interface Satellite extends Omit<Device, "owner" | "approver" | "binding" | "compliant"> {
+export interface Satellite extends Omit<Device, "owner" | "approver" | "binding" | "compliant" | "satellite"> {
   region: string;
   note: string;
   endpoint: string;
@@ -172,6 +174,7 @@ export interface Delivery {
 }
 
 export interface Inventory {
+  endpoints: { control_port: number; public_grpc: string | null; public_url: string | null };
   satellites: Satellite[];
   roles?: Role[];
   permission_catalog: Record<string, string[]>;
@@ -205,6 +208,13 @@ export interface Inventory {
   delegations?: {
     id: string; operator: string; scopes: string[]; expires: number; revoked: number;
   }[];
+}
+
+export function enrollmentUrls(endpoints: Inventory["endpoints"]) {
+  return {
+    server: endpoints.public_url ?? (location.protocol === "https:" ? location.origin : `https://${location.hostname}:3001`),
+    grpc: endpoints.public_grpc ?? `https://${location.hostname}:${endpoints.control_port}`,
+  };
 }
 
 export interface Audit {

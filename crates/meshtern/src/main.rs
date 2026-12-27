@@ -232,7 +232,7 @@ enum Command {
         #[arg(long, default_value = "0.0.0.0:31000")]
         listen: SocketAddr,
         #[arg(long)]
-        advertise: Option<SocketAddr>,
+        advertise: Option<String>,
     },
     /// Show local network and service status.
     #[cfg(feature = "engine")]
@@ -331,6 +331,15 @@ async fn run(options: Options) -> Result<()> {
             listen,
             advertise,
         } => {
+            let advertise = match advertise {
+                Some(endpoint) => Some(
+                    tokio::net::lookup_host(endpoint)
+                        .await?
+                        .min_by_key(|addr| addr.is_ipv4() != listen.is_ipv4())
+                        .context("No address found for the advertised endpoint")?,
+                ),
+                None => None,
+            };
             let _guard = lock(&home)?;
             engine::run(&home, &tun, listen, advertise).await
         }
@@ -384,6 +393,17 @@ async fn run(options: Options) -> Result<()> {
             }
             let http = TcpListener::bind(https).await?;
             let rpc = TcpListener::bind(grpc).await?;
+            c.control_port = rpc.local_addr()?.port();
+            let public_endpoint = |name| {
+                std::env::var(name)
+                    .ok()
+                    .as_deref()
+                    .map(meshtern::satellites::https_url)
+                    .transpose()
+                    .with_context(|| format!("Invalid {name}"))
+            };
+            c.public_grpc = public_endpoint("MESHTERN_PUBLIC_GRPC")?;
+            c.public_url = public_endpoint("MESHTERN_PUBLIC_URL")?;
             eprintln!(
                 "MeshTern {protocol} {} / gRPC {}",
                 http.local_addr()?,

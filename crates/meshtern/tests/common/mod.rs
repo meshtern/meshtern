@@ -22,20 +22,49 @@ impl Lab {
         let dir = tempfile::tempdir()?;
         let store = Store::create(dir.path())?;
         Issuer::init(dir.path(), vec!["localhost".into()])?;
-        Self::organization(store, Arc::new(dir), "Acme", cidr)
-    }
-
-    pub fn organization(store: Store, dir: Arc<TempDir>, name: &str, cidr: &str) -> Result<Self> {
-        let ca = Issuer::load(dir.path())?;
         let admin = create_tenant(
             &store,
             TenantInput {
-                name: name.into(),
+                name: "Acme".into(),
                 login: "owner".into(),
                 password: id(),
             },
-            name,
+            "Acme",
         )?;
+        Self::with_admin(store, Arc::new(dir), admin, cidr)
+    }
+
+    // Reproduce a pre-upgrade database with a second tenant for isolation tests.
+    #[allow(
+        dead_code,
+        reason = "Only management and scale tests use multiple tenants"
+    )]
+    pub fn organization(store: Store, dir: Arc<TempDir>, name: &str, cidr: &str) -> Result<Self> {
+        let tenant = id();
+        let owner = id();
+        let admin = store.change(|db| {
+            db.execute(
+                "INSERT INTO tenant(id,name,creation,digest) VALUES(?1,?2,?2,?1)",
+                [tenant.as_str(), name],
+            )?;
+            db.execute(
+                "INSERT INTO rbac_role(tenant,id,name,builtin,permissions,resource_scopes,updated_at)
+                 SELECT ?1,id,name,builtin,permissions,resource_scopes,updated_at
+                 FROM rbac_role WHERE builtin=1 AND tenant=(SELECT id FROM tenant WHERE name='Acme')",
+                [&tenant],
+            )?;
+            db.execute(
+                "INSERT INTO account(tenant,id,login,role,groups_json,scope_json)
+                 VALUES(?,?,'owner','admin','[]','[]')",
+                [&tenant, &owner],
+            )?;
+            meshtern::auth::account(db, &tenant, &owner)
+        })?;
+        Self::with_admin(store, dir, admin, cidr)
+    }
+
+    fn with_admin(store: Store, dir: Arc<TempDir>, admin: Actor, cidr: &str) -> Result<Self> {
+        let ca = Issuer::load(dir.path())?;
         let network = store.change(|db| {
             network::create(
                 db,

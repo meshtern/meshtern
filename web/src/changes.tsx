@@ -1,4 +1,4 @@
-import { statusText } from "./i18n";
+import { receiptReason, statusText } from "./i18n";
 import { useEffect, useState } from "react";
 import { CircleCheck, Clock3, RefreshCcw } from "lucide-react";
 import { type Change, type Preview, type Progress, serviceText } from "./api";
@@ -117,7 +117,7 @@ export function Operation({ initial, close }: { initial: Progress; close: () => 
         </div>
         <div>
           <strong>{statusText(t, item.state)}</strong>
-          {item.reason && <small>{item.reason}</small>}
+          {item.reason && <small>{receiptReason(t, item.reason)}</small>}
           <small>{t("lastConfirmedView")} {item.last_applied_seq || "—"}</small>
           {item.applied_at && <small>{dateTime(item.applied_at)}</small>}
           {!item.applied_at && item.lease_not_after && <small>

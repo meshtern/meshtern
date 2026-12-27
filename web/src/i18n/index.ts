@@ -22,6 +22,7 @@ const errors: Record<string, MessageKey> = {
   INVALID_SETUP_TOKEN: "errorInvalidSetupToken",
   INVALID_PLATFORM_TOKEN: "errorInvalidPlatformToken",
   ALREADY_INITIALIZED: "errorAlreadyInitialized",
+  COMMUNITY_SINGLE_ORG: "errorCommunitySingleOrg",
   MULTIPLE_ACTIVE_TENANTS: "errorMultipleActiveTenants",
   NO_ACTIVE_TENANT: "errorNoActiveTenant",
   DENIED: "errorDenied",
@@ -121,4 +122,15 @@ const statuses: Record<string, MessageKey> = {
 
 export function statusText(t: Text, state: string) {
   return t(statuses[state] ?? "unknownState");
+}
+
+const receiptReasons: Record<string, MessageKey> = {
+  FAILED: "deliveryFailed",
+  RESYNC_REQUIRED: "deliveryResync",
+  TIMEOUT: "deliveryTimeout",
+  REJECTED: "deliveryRejected",
+};
+
+export function receiptReason(t: Text, reason: string) {
+  return t(receiptReasons[reason] ?? "deliveryUnspecified");
 }
