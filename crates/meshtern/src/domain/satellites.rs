@@ -566,7 +566,7 @@ pub(crate) async fn deploy(
     build:
       context: .
       dockerfile_inline: |
-        FROM ghcr.io/r1172464137/meshtern:{version}
+        FROM ghcr.io/meshtern/meshtern:{version}
         USER root
         RUN apt-get update && apt-get install -y --no-install-recommends iproute2 nftables ca-certificates
     entrypoint: ["/bin/sh", "-ec"]

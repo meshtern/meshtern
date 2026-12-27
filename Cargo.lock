@@ -900,7 +900,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 [[package]]
 name = "easytier-core"
 version = "2.7.2"
-source = "git+https://github.com/r1172464137/MeshTern-EasyTier.git?rev=5676650b199793ac74c8e1e2cad790686d5cd778#5676650b199793ac74c8e1e2cad790686d5cd778"
+source = "git+https://github.com/meshtern/easytier.git?rev=5676650b199793ac74c8e1e2cad790686d5cd778#5676650b199793ac74c8e1e2cad790686d5cd778"
 dependencies = [
  "anyhow",
  "async-ringbuf",
@@ -933,7 +933,7 @@ dependencies = [
 [[package]]
 name = "easytier-proto"
 version = "2.7.2"
-source = "git+https://github.com/r1172464137/MeshTern-EasyTier.git?rev=5676650b199793ac74c8e1e2cad790686d5cd778#5676650b199793ac74c8e1e2cad790686d5cd778"
+source = "git+https://github.com/meshtern/easytier.git?rev=5676650b199793ac74c8e1e2cad790686d5cd778#5676650b199793ac74c8e1e2cad790686d5cd778"
 dependencies = [
  "anyhow",
  "indoc",

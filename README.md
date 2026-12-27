@@ -3,7 +3,7 @@
   <h1>MeshTern</h1>
   <p>A self-hosted Zero Trust mesh VPN with per-service access enforced at the destination.</p>
   <p>
-    <a href="https://github.com/r1172464137/MeshTern/releases"><img src="https://img.shields.io/badge/release-v0.0.1--alpha.3-18181b" alt="Release v0.0.1-alpha.3" /></a>
+    <a href="https://github.com/meshtern/meshtern/releases"><img src="https://img.shields.io/badge/release-v0.0.1--alpha.3-18181b" alt="Release v0.0.1-alpha.3" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0_%2F_LGPL--3.0-526471" alt="License AGPL-3.0 / LGPL-3.0" /></a>
     <a href="#start-a-local-center"><img src="https://img.shields.io/badge/built_with-Rust_%2B_TypeScript-2672a5" alt="Built with Rust + TypeScript" /></a>
     <a href="#container-deployment"><img src="https://img.shields.io/badge/Docker-amd64_%2F_arm64-167891" alt="Docker amd64 / arm64" /></a>
@@ -108,7 +108,7 @@ For an ARM64 source build, set `OPENWRT_ARM_ARCH` to the architecture reported b
 
 ### Releases
 
-Check [GitHub Releases](https://github.com/r1172464137/MeshTern/releases) for `v0.0.1-alpha.3`. Download the Linux amd64, Linux arm64 or Windows x64 bundle and `SHA256SUMS.txt` from the same release. If the bundles are not yet available, [build from source](#start-a-local-center).
+Check [GitHub Releases](https://github.com/meshtern/meshtern/releases) for `v0.0.1-alpha.3`. Download the Linux amd64, Linux arm64 or Windows x64 bundle and `SHA256SUMS.txt` from the same release. If the bundles are not yet available, [build from source](#start-a-local-center).
 
 The center bundles include Web Console v3. For Windows x64, follow the [desktop and service installation guide](apps/desktop/README.md#install-on-a-new-machine) and supply Wintun separately.
 
@@ -136,7 +136,7 @@ Trust `ca.pem` from the center home and open [https://localhost:3001/](https://l
 
 <a name="build-locally"></a>
 
-The [Compose file](deploy/compose.yaml) uses [`ghcr.io/r1172464137/meshtern:0.0.1-alpha.3`](https://github.com/users/r1172464137/packages/container/meshtern) for `linux/amd64` and `linux/arm64`. [Sign in to GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry) with `read:packages` access to pull this private image.
+The [Compose file](deploy/compose.yaml) uses [`ghcr.io/meshtern/meshtern:0.0.1-alpha.3`](https://github.com/orgs/meshtern/packages/container/package/meshtern) for `linux/amd64` and `linux/arm64`. [Sign in to GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry) with `read:packages` access to pull this private image.
 
 Run these commands from the repository root. Compose binds to loopback by default. For remote access, set `MESHTERN_LISTEN` and adjust `--hosts` before initialization.
 
@@ -150,7 +150,7 @@ docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator
 
 Trust the copied `ca.pem` and use the displayed token to [complete setup](docs/deployment.md#first-run-setup) at [https://localhost:3001/](https://localhost:3001/).
 
-To pin an image, use the published manifest digest for this version in `MESHTERN_IMAGE` (`ghcr.io/r1172464137/meshtern@sha256:<digest>`). You can also [build locally](docs/deployment.md#build-locally).
+To pin an image, use the published manifest digest for this version in `MESHTERN_IMAGE` (`ghcr.io/meshtern/meshtern@sha256:<digest>`). You can also [build locally](docs/deployment.md#build-locally).
 
 <a name="connect-a-linux-device"></a><a name="gateways-and-dns"></a><a name="backup-and-recovery"></a>
 
@@ -158,7 +158,7 @@ To pin an image, use the published manifest digest for this version in `MESHTERN
 
 ### Start a local center
 
-On Linux x86-64 or WSL2, install stable Rust, C/C++ build tools, pkg-config, CMake, curl, Git and Node.js 22.12+. Grant Git read access to both private repositories, MeshTern and [MeshTern-EasyTier](https://github.com/r1172464137/MeshTern-EasyTier/tree/5676650b199793ac74c8e1e2cad790686d5cd778).
+On Linux x86-64 or WSL2, install stable Rust, C/C++ build tools, pkg-config, CMake, curl, Git and Node.js 22.12+. Grant Git read access to both private repositories, MeshTern and [meshtern/easytier](https://github.com/meshtern/easytier/tree/5676650b199793ac74c8e1e2cad790686d5cd778).
 
 Run from the repository root. The [build wrapper](tools/cargo.sh) verifies the pinned Cargo and protobuf compiler.
 

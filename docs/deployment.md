@@ -256,7 +256,7 @@ Start the center with its original listener settings. Review the restored config
 
 ## Release reference
 
-Run `./meshtern --version` on Linux or `.\service\meshtern.exe --version` on Windows. Keep `desktop\MeshTern.exe` with its `nsh` directory, separate from the service. The Windows bundle excludes Wintun and deployment credentials. The [release](https://github.com/r1172464137/MeshTern/releases/tag/v0.0.1-alpha.3) includes matching EasyTier source as `MeshTern-EasyTier-5676650b1997.tar.gz`. See [NOTICE](../NOTICE) for rebuild instructions.
+Run `./meshtern --version` on Linux or `.\service\meshtern.exe --version` on Windows. Keep `desktop\MeshTern.exe` with its `nsh` directory, separate from the service. The Windows bundle excludes Wintun and deployment credentials. The [release](https://github.com/meshtern/meshtern/releases/tag/v0.0.1-alpha.3) includes matching EasyTier source as `MeshTern-EasyTier-5676650b1997.tar.gz`. See [NOTICE](../NOTICE) for rebuild instructions.
 
 The center, agent, console and desktop app share a version. Releases progress through four maturity stages: early preview builds use `-alpha.N`, public beta builds use `-beta.N`, feature-frozen release candidates use `-rc.N` (each starting at 1), and production releases drop the prerelease suffix (`vX.Y.Z`). During 0.x, compatible fixes increment the patch number. New capabilities or breaking changes increment the minor number. Release notes document migrations. Published tags and binaries are immutable.
 

@@ -3,7 +3,7 @@
   <h1>MeshTern</h1>
   <p>可自托管的零信任组网 VPN，由目标端按服务和端口执行访问策略。</p>
   <p>
-    <a href="https://github.com/r1172464137/MeshTern/releases"><img src="https://img.shields.io/badge/release-v0.0.1--alpha.3-18181b" alt="Release v0.0.1-alpha.3" /></a>
+    <a href="https://github.com/meshtern/meshtern/releases"><img src="https://img.shields.io/badge/release-v0.0.1--alpha.3-18181b" alt="Release v0.0.1-alpha.3" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0_%2F_LGPL--3.0-526471" alt="License AGPL-3.0 / LGPL-3.0" /></a>
     <a href="#从源码启动本地控制中心"><img src="https://img.shields.io/badge/built_with-Rust_%2B_TypeScript-2672a5" alt="Built with Rust + TypeScript" /></a>
     <a href="#容器部署"><img src="https://img.shields.io/badge/Docker-amd64_%2F_arm64-167891" alt="Docker amd64 / arm64" /></a>
@@ -108,7 +108,7 @@ flowchart TB
 
 ### 下载发行包
 
-在 [GitHub Releases](https://github.com/r1172464137/MeshTern/releases) 中选择 `v0.0.1-alpha.3`，下载 Linux amd64、Linux arm64 或 Windows x64 发行包和同一版本的 `SHA256SUMS.txt`。发行包尚未发布时，可[从源码构建](#从源码启动本地控制中心)。
+在 [GitHub Releases](https://github.com/meshtern/meshtern/releases) 中选择 `v0.0.1-alpha.3`，下载 Linux amd64、Linux arm64 或 Windows x64 发行包和同一版本的 `SHA256SUMS.txt`。发行包尚未发布时，可[从源码构建](#从源码启动本地控制中心)。
 
 控制中心发行包内嵌 Web 控制台 v3。Windows x64 用户请按[桌面端与服务安装指南](apps/desktop/README.md#install-on-a-new-machine)部署，并单独准备 Wintun。
 
@@ -136,7 +136,7 @@ export MESHTERN_HOME="$HOME/.meshtern/center"
 
 <a name="build-locally"></a>
 
-[Compose 配置](deploy/compose.yaml)默认使用 [`ghcr.io/r1172464137/meshtern:0.0.1-alpha.3`](https://github.com/users/r1172464137/packages/container/meshtern)，支持 `linux/amd64` 和 `linux/arm64`。拉取该私有镜像前，请使用具备 `read:packages` 权限的账号[登录 GHCR](https://docs.github.com/zh/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)。
+[Compose 配置](deploy/compose.yaml)默认使用 [`ghcr.io/meshtern/meshtern:0.0.1-alpha.3`](https://github.com/orgs/meshtern/packages/container/package/meshtern)，支持 `linux/amd64` 和 `linux/arm64`。拉取该私有镜像前，请使用具备 `read:packages` 权限的账号[登录 GHCR](https://docs.github.com/zh/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)。
 
 在仓库根目录执行以下命令。Compose 默认仅监听回环地址。如需远程访问，请在初始化前设置 `MESHTERN_LISTEN` 并调整 `--hosts`。
 
@@ -150,7 +150,7 @@ docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator
 
 信任复制出的 `ca.pem`，在 [https://localhost:3001/](https://localhost:3001/) 使用上一步显示的口令[完成首次设置](docs/deployment.md#first-run-setup)。
 
-如需固定镜像版本，请使用该版本发布的多架构清单摘要，将 `MESHTERN_IMAGE` 设为 `ghcr.io/r1172464137/meshtern@sha256:<摘要>`。也可以[在本地构建镜像](docs/deployment.md#build-locally)。
+如需固定镜像版本，请使用该版本发布的多架构清单摘要，将 `MESHTERN_IMAGE` 设为 `ghcr.io/meshtern/meshtern@sha256:<摘要>`。也可以[在本地构建镜像](docs/deployment.md#build-locally)。
 
 <a name="connect-a-linux-device"></a><a name="gateways-and-dns"></a><a name="backup-and-recovery"></a>
 
@@ -158,7 +158,7 @@ docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator
 
 ### 从源码启动本地控制中心
 
-在 Linux x86-64 或 WSL2 中安装稳定版 Rust、C/C++ 构建工具、pkg-config、CMake、curl、Git 和 Node.js 22.12 或更高版本。请确保 Git 能读取 MeshTern 和 [MeshTern-EasyTier](https://github.com/r1172464137/MeshTern-EasyTier/tree/5676650b199793ac74c8e1e2cad790686d5cd778) 两个私有仓库。
+在 Linux x86-64 或 WSL2 中安装稳定版 Rust、C/C++ 构建工具、pkg-config、CMake、curl、Git 和 Node.js 22.12 或更高版本。请确保 Git 能读取 MeshTern 和 [meshtern/easytier](https://github.com/meshtern/easytier/tree/5676650b199793ac74c8e1e2cad790686d5cd778) 两个私有仓库。
 
 在仓库根目录执行以下命令。[构建脚本](tools/cargo.sh)会校验项目锁定的 Cargo 和 protobuf 编译器。
 

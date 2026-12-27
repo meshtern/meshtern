@@ -183,7 +183,7 @@ P0 结束时提交一次完整正向运行、一次拒绝对照、一次撤权�
 
 T41 同时核对端点会话归属、中继可见状态和受控测试载荷在各处理边界的可见范围。单凭抓包看似随机不能证明端到端身份和保密边界。
 
-T48 在独立仓库 [MeshTern-EasyTier](https://github.com/r1172464137/MeshTern-EasyTier/tree/4a2eb158abc4cd9096dc6f7efc23c7dd3ac8a2c4) 中从[现有 EasyTier 基线](easytier-fork.md)建立维护分支，分别提交 UDP 会话来源检查、仅构建 Rust 库和接收队列扩容。保留 P0 的原始复现脚本及证据。社区版发布时一并公开引擎仓库和构建说明，企业版继续独立自研。
+T48 在独立仓库 [meshtern/easytier](https://github.com/meshtern/easytier/tree/4a2eb158abc4cd9096dc6f7efc23c7dd3ac8a2c4) 中从[现有 EasyTier 基线](easytier-fork.md)建立维护分支，分别提交 UDP 会话来源检查、仅构建 Rust 库和接收队列扩容。保留 P0 的原始复现脚本及证据。社区版发布时一并公开引擎仓库和构建说明，企业版继续独立自研。
 
 T49 由管理员按节点指定允许的隧道协议。客户端默认优先 UDP，在当前路径每一跳双方都允许的协议中自动协商。实测阻断外层 UDP 后切换至 TCP 或 WSS，记录所选协议及恢复时间。切换时保持设备身份校验、端到端加密、强制中继路径及租约截止时间，WSS 证书验证失败时拒绝该连接。
 
@@ -331,7 +331,7 @@ P3 至 P5 每次变更授权、传输或持久层后，至少复跑对应正向�
 
 **精简 EasyTier 核心与轻量边缘端体积优化**
 
-- 裁剪 `MeshTern-EasyTier`（`easytier-core`）中 MeshTern 未使用的模块（如自带 RPC、独立路由/OSPF、DHCP、SOCKS5、内置管理壳等），**显式保留内核 WireGuard 相关能力（后续规划复用，禁止裁剪）**，在严守 LGPL-3.0 源码边界的前提下显著减小编译体积与依赖树。
+- 裁剪 `meshtern/easytier`（原 `MeshTern-EasyTier`，`easytier-core`）中 MeshTern 未使用的模块（如自带 RPC、独立路由/OSPF、DHCP、SOCKS5、内置管理壳等），**显式保留内核 WireGuard 相关能力（后续规划复用，禁止裁剪）**，在严守 LGPL-3.0 源码边界的前提下显著减小编译体积与依赖树。
 - 为 OpenWrt 路由器与 Android 端提供不含控制中心（SQLite / Axum / 内嵌 Web 控制台）的轻量纯 Agent 编译配置，降低闪存与内存占用。
 
 **Web 控制台正宗 shadcn/ui 质感与排版精修**
@@ -401,10 +401,10 @@ P3 至 P5 每次变更授权、传输或持久层后，至少复跑对应正向�
 
 - 采集中转收发字节数并展示吞吐趋势。为设备、网络、资源与成员列表增加多选和批量操作。
 
-**品牌迁移至 GitHub 组织 `https://github.com/meshtern`**
+**品牌迁移至 GitHub 组织 `https://github.com/meshtern`（已完成）**
 
-- 将主仓与底层 Fork 无损迁移至 `https://github.com/meshtern`（如 `meshtern/meshtern`、`meshtern/easytier`），创建组织 `.github` 门面主页仓库（`profile/README.md`）。
-- 同步更新 `Cargo.toml`、`deploy/Dockerfile`、`deploy/compose.yaml`、GHCR 镜像地址（`ghcr.io/meshtern/meshtern`）、GitHub Actions 工作流、双语 README 与全部文档链接，并通过 `tools/preflight.py` 零断链校验。
+- 已将主仓与底层 Fork 无损迁移至 `https://github.com/meshtern`（`meshtern/meshtern`、`meshtern/easytier`），并创建组织 `.github` 门面主页仓库（`profile/README.md`）。
+- 已同步更新 `Cargo.toml`、`Cargo.lock`、`deploy/Dockerfile`、`deploy/compose.yaml`、GHCR 镜像地址（`ghcr.io/meshtern/meshtern`）、GitHub Actions 辅助脚本、双语 README 与全部文档链接，并通过 `tools/preflight.py` 零断链校验。
 
 **设备与卫星带宽限速（QoS / Rate Limiting）**
 

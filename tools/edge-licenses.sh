@@ -3,8 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 dest=${1:?Supply the binary package license directory}
-revision=$(awk -F'#' '/^source = "git\+.*MeshTern-EasyTier.git/ {print substr($2, 1, 7); exit}' Cargo.lock)
-source_dir=("${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/meshtern-easytier-*/"$revision")
+revision=$(awk -F'#' '/^source = "git\+.*\/easytier\.git/ {print substr($2, 1, 7); exit}' Cargo.lock)
+source_dir=("${CARGO_HOME:-$HOME/.cargo}"/git/checkouts/easytier-*/"$revision")
 install -d "$dest/third-party/EasyTier"
 install -m644 LICENSE NOTICE "$dest/"
 install -m644 "${source_dir[0]}/LICENSE" "$dest/third-party/EasyTier/"

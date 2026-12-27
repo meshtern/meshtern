@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Seed the draft once from the private fork with:
 # git archive --prefix="MeshTern-EasyTier-${rev:0:12}/" "$rev" > "MeshTern-EasyTier-${rev:0:12}.tar"
-rev=$(awk -F'#' '/^source = "git\+.*MeshTern-EasyTier.git/ {print substr($2, 1, 40); exit}' Cargo.lock)
+rev=$(awk -F'#' '/^source = "git\+.*\/easytier\.git/ {print substr($2, 1, 40); exit}' Cargo.lock)
 tag=v$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/meshtern/Cargo.toml)
 name=MeshTern-EasyTier-${rev:0:12}
 archive=$RUNNER_TEMP/$name.tar
@@ -24,7 +24,7 @@ fi
 
 # Cargo directory sources use the workspace manifests and the original locked Git source ID.
 # The entire archive above is pinned, including all members and their licenses.
-engine=${CARGO_HOME:-$HOME/.cargo}/git/checkouts/meshtern-easytier-release/${rev:0:7}
+engine=${CARGO_HOME:-$HOME/.cargo}/git/checkouts/easytier-release/${rev:0:7}
 mkdir -p "$engine" .cargo
 tar -xf "$archive" --strip-components=1 -C "$engine"
 for manifest in "$engine"/*/Cargo.toml; do
@@ -32,7 +32,7 @@ for manifest in "$engine"/*/Cargo.toml; do
 done
 cat > .cargo/config.toml <<EOF
 [source.easytier]
-git = "https://github.com/r1172464137/MeshTern-EasyTier.git"
+git = "https://github.com/meshtern/easytier.git"
 rev = "$rev"
 replace-with = "pinned"
 

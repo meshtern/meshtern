@@ -2,6 +2,7 @@
 name = "meshtern"
 version = "0.0.1-alpha.3"
 edition = "2024"
+repository = "https://github.com/meshtern/meshtern"
 publish = false
 default-run = "meshtern"
 
@@ -42,7 +43,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"], option
 chrono-tz = { version = "0.10", features = ["serde"], optional = true }
 clap = { version = "4", features = ["derive", "env"] }
 data-encoding = { version = "2", optional = true }
-easytier-core = { git = "https://github.com/r1172464137/MeshTern-EasyTier.git", rev = "5676650b199793ac74c8e1e2cad790686d5cd778", default-features = false, features = ["chacha20"], optional = true }
+easytier-core = { git = "https://github.com/meshtern/easytier.git", rev = "5676650b199793ac74c8e1e2cad790686d5cd778", default-features = false, features = ["chacha20"], optional = true }
 etherparse = { version = "0.19", optional = true }
 futures = { version = "0.3", optional = true }
 getifaddrs = { version = "0.6", optional = true }

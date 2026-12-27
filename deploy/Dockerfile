@@ -1,7 +1,7 @@
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 ARG TARGETARCH
 ARG VERSION=0.0.1-alpha.3
-LABEL org.opencontainers.image.source="https://github.com/r1172464137/MeshTern" \
+LABEL org.opencontainers.image.source="https://github.com/meshtern/meshtern" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.licenses="AGPL-3.0-only AND LGPL-3.0-only"
 COPY LICENSE NOTICE /usr/share/licenses/meshtern/

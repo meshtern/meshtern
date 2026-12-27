@@ -19,7 +19,7 @@ Upstream baseline
 https://github.com/EasyTier/EasyTier/tree/f7186de73ef4fbd63f1c0b778fbd56919977058a
 
 MeshTern fork pinned in Cargo.lock
-https://github.com/r1172464137/MeshTern-EasyTier/tree/5676650b199793ac74c8e1e2cad790686d5cd778
+https://github.com/meshtern/easytier/tree/5676650b199793ac74c8e1e2cad790686d5cd778
 
 The fork changes are described in docs/easytier-fork.md.
   - Filter UDP session sources before allocating a managed session.
@@ -36,7 +36,7 @@ Binary packages include the upstream LGPL in third-party/EasyTier/LICENSE
 and the GNU GPL it incorporates in third-party/EasyTier/GPL-3.0.txt.
 The matching fork source archive is MeshTern-EasyTier-5676650b1997.tar.gz.
 To rebuild with a modified library, use the matching Community sources
-from https://github.com/r1172464137/MeshTern, point easytier-core in
+from https://github.com/meshtern/meshtern, point easytier-core in
 crates/meshtern/Cargo.toml at the modified checkout's easytier-core directory,
 update Cargo.lock and follow the build instructions in README.md.
 

@@ -22,7 +22,7 @@ These measurements and binary hashes describe the T48/T49 build based on `69822e
 
 ### Builds and platforms
 
-The [engine revision](https://github.com/r1172464137/MeshTern-EasyTier/tree/4a2eb158abc4cd9096dc6f7efc23c7dd3ac8a2c4) preserves 1,248 upstream commits through `f7186de7` and adds three commits for UDP source filtering, rlib packaging and receive capacity. The main workspace and lockfile pin the same revision. The Linux clean build used a separate source directory, fresh Cargo Git cache and existing registry cache. Git fetched the private dependency, the lockfile stayed byte-identical and all eight lifecycle checks completed. The same check completed after the desktop IPC change and again with the current heartbeat timer. The last rebuild compared the crates, protocol, embedded assets, build wrapper and lockfile with the working tree. Builds used huacnlee/cargo `0.103.0-6`.
+The [engine revision](https://github.com/meshtern/easytier/tree/4a2eb158abc4cd9096dc6f7efc23c7dd3ac8a2c4) preserves 1,248 upstream commits through `f7186de7` and adds three commits for UDP source filtering, rlib packaging and receive capacity. The main workspace and lockfile pin the same revision. The Linux clean build used a separate source directory, fresh Cargo Git cache and existing registry cache. Git fetched the private dependency, the lockfile stayed byte-identical and all eight lifecycle checks completed. The same check completed after the desktop IPC change and again with the current heartbeat timer. The last rebuild compared the crates, protocol, embedded assets, build wrapper and lockfile with the working tree. Builds used huacnlee/cargo `0.103.0-6`.
 
 | Target or fixture | SHA-256 |
 | --- | --- |

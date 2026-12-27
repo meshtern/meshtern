@@ -4,7 +4,7 @@
 
 ## 社区版实际集成范围
 
-[Cargo 依赖](../crates/meshtern/Cargo.toml)与[锁文件](../Cargo.lock)固定到 MeshTern-EasyTier 的 [`5676650b199793ac74c8e1e2cad790686d5cd778`](https://github.com/r1172464137/MeshTern-EasyTier/tree/5676650b199793ac74c8e1e2cad790686d5cd778)。构建时 Cargo 直接从 Git 取源。引擎仓库保留上游历史和 LGPL-3.0 许可，以及 P4 的 UDP 会话来源过滤、仅构建 Rust 库和 1,024 项接收队列。接收队列测试使用同一个容量常量，检查拥塞时为控制报文保留的 4 个位置。
+[Cargo 依赖](../crates/meshtern/Cargo.toml)与[锁文件](../Cargo.lock)固定到 `meshtern/easytier` 的 [`5676650b199793ac74c8e1e2cad790686d5cd778`](https://github.com/meshtern/easytier/tree/5676650b199793ac74c8e1e2cad790686d5cd778)。构建时 Cargo 直接从 Git 取源。引擎仓库保留上游历史和 LGPL-3.0 许可，以及 P4 的 UDP 会话来源过滤、仅构建 Rust 库和 1,024 项接收队列。接收队列测试使用同一个容量常量，检查拥塞时为控制报文保留的 4 个位置。
 
 MeshTern 对 `easytier-core` 关闭默认特性，只启用 `chacha20`。EasyTier 完整节点默认启用 `node`，包含实例生命周期、节点发现、OSPF、对等 RPC、网关、FEC 和相关配置。嵌入构建跳过这些模块，`easytier-proto` 只从上游定义生成 `Url`、`TunnelInfo` 和 `CompressionAlgoPb`。管理服务、DHCP 和 Web 客户端继续关闭。
 
