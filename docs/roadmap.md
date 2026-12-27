@@ -363,6 +363,11 @@ P3 至 P5 每次变更授权、传输或持久层后，至少复跑对应正向�
 
 ### 规划版本 `v0.0.1-beta.4`
 
+**品牌迁移至 GitHub 组织 `https://github.com/meshtern`**
+
+- 将主仓与底层 Fork 无损迁移至 `https://github.com/meshtern`（如 `meshtern/meshtern`、`meshtern/easytier`），创建组织 `.github` 门面主页仓库（`profile/README.md`）。
+- 同步更新 `Cargo.toml`、`deploy/Dockerfile`、`deploy/compose.yaml`、GHCR 镜像地址（`ghcr.io/meshtern/meshtern`）、GitHub Actions 工作流、双语 README 与全部文档链接，并通过 `tools/preflight.py` 零断链校验。
+
 **设备与卫星带宽限速（QoS / Rate Limiting）**
 
 - 支持在控制中心按 **单台设备、成员组或卫星节点** 配置上下行带宽限速（Mbps / Kbps），通过策略下发至数据面执行（令牌桶限速），防止单个节点跑满中转卫星或出口带宽。
