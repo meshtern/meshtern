@@ -1,39 +1,20 @@
-# Frontend Development Guidelines
+# Frontend development guidelines
 
-> Best practices for frontend development in this project.
+Start with [DESIGN.md](../../../DESIGN.md) and the target app. The Web console uses React, Windows uses native NSH, OpenWrt uses LuCI and Android uses Jetpack Compose. Each has its own controls and lifecycle.
 
----
+| Guide | Use it to decide | Status |
+| --- | --- | --- |
+| [Directory structure](./directory-structure.md) | Which app, page, primitive or service owns a change | Active |
+| [Component guidelines](./component-guidelines.md) | How to reuse controls, typography, colors and accessible overlays | Active |
+| [Hook guidelines](./hook-guidelines.md) | How to read context, fetch series and clean up effects | Active |
+| [State management](./state-management.md) | Where sessions, inventory, drafts, reviews and preferences live | Active |
+| [Quality guidelines](./quality-guidelines.md) | How to verify CSP, interaction, translations and both delivery modes | Active |
+| [Type safety](./type-safety.md) | How to type API contracts, components and message keys | Active |
 
-## Overview
+## Before editing
 
-This directory contains guidelines for frontend development. Fill in each file with your project's specific conventions.
+Trace the existing screen through its data source, permissions and translations. Check the [cross-layer guide](../guides/cross-layer-thinking-guide.md) when a field or action also changes Rust.
 
----
+## Before handoff
 
-## Guidelines Index
-
-| Guide | Description | Status |
-|-------|-------------|--------|
-| [Directory Structure](./directory-structure.md) | Module organization and file layout | Complete |
-| [Component Guidelines](./component-guidelines.md) | Component patterns, props, composition | To fill |
-| [Hook Guidelines](./hook-guidelines.md) | Custom hooks, data fetching patterns | To fill |
-| [State Management](./state-management.md) | Local state, global state, server state | To fill |
-| [Quality Guidelines](./quality-guidelines.md) | Code standards, forbidden patterns | To fill |
-| [Type Safety](./type-safety.md) | Type patterns, validation | To fill |
-
----
-
-## How to Fill These Guidelines
-
-For each guideline file:
-
-1. Document your project's **actual conventions** (not ideals)
-2. Include **code examples** from your codebase
-3. List **forbidden patterns** and why
-4. Add **common mistakes** your team has made
-
-The goal is to help AI assistants and new team members understand how YOUR project works.
-
----
-
-**Language**: All documentation should be written in **English**.
+Check the affected flows in both languages, light and dark themes, keyboard navigation and narrow layouts. Run the [app-specific checks](./quality-guidelines.md) and report what ran on each target.
