@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)][string]$Ca,
     [Parameter(Mandatory)][uri]$Server,
     [Parameter(Mandatory)][uri]$Grpc,
-    [Parameter(Mandatory)][string]$Employee
+    [Parameter(Mandatory)][string]$Employee,
+    [string]$Desktop = (Join-Path $PSScriptRoot '..\desktop')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,7 +16,12 @@ $program = Join-Path $env:ProgramFiles 'MeshTern'
 $service = Join-Path $root 'service'
 $ipc = Join-Path $root 'ipc'
 if ($root -ne 'C:\ProgramData\MeshTern') {
-    throw 'Set the IPC path and read capability in the NSH build for this ProgramData location.'
+    $manifest = Join-Path $Desktop 'nsh\capabilities.json'
+    $capabilities = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($capabilities.process.env -notcontains 'ProgramData' -or $capabilities.fs.read.Count -ne 1) {
+        throw 'Supply the extracted MeshTern desktop package with -Desktop.'
+    }
+    $capabilities.fs.read = @($ipc.Replace('\','/'))
 }
 foreach ($endpoint in @($Server, $Grpc)) {
     if ($endpoint.Scheme -ne 'https' -or $endpoint.PathAndQuery -ne '/' -or
@@ -32,6 +38,10 @@ $sourceAgent = Get-Item -LiteralPath $Agent
 $driver = Get-Item -LiteralPath $Wintun
 $certificate = Get-Item -LiteralPath $Ca
 if (-not $PSCmdlet.ShouldProcess($root, "Install the MeshTern service for $Employee")) { return }
+
+if ($root -ne 'C:\ProgramData\MeshTern') {
+    [System.IO.File]::WriteAllText($manifest, ($capabilities | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
+}
 
 # Set the inheritable ACL when the directory is created, before any keys exist.
 $private = [System.Security.AccessControl.DirectorySecurity]::new()

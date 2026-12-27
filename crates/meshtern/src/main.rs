@@ -85,7 +85,12 @@ struct Desktop {
 
 #[cfg(feature = "engine")]
 impl Desktop {
-    async fn run(self, home: PathBuf, stop: impl Future<Output = ()>) -> Result<()> {
+    async fn run(
+        self,
+        home: PathBuf,
+        ready: impl FnOnce() -> Result<()>,
+        stop: impl Future<Output = ()>,
+    ) -> Result<()> {
         meshtern::store::directory(&home)?;
         let _guard = lock(&home)?;
         let config = engine::desktop::Config {
@@ -97,7 +102,7 @@ impl Desktop {
             listen: self.listen,
             advertise: self.advertise,
         };
-        engine::desktop::serve(config, stop).await
+        engine::desktop::serve(config, ready, stop).await
     }
 }
 
@@ -211,17 +216,24 @@ fn print_json(value: impl serde::Serialize) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main(worker_threads = 4)]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     control::configure_tls();
-    let Options { home, command } = Options::parse();
+    let options = Options::parse();
+    #[cfg(all(windows, feature = "engine"))]
+    if matches!(&options.command, Command::Desktop(desktop) if desktop.windows_service) {
+        return windows::dispatch();
+    }
+    run(options)
+}
+
+#[tokio::main(worker_threads = 4)]
+async fn run(options: Options) -> Result<()> {
+    let Options { home, command } = options;
     match command {
-        #[cfg(all(windows, feature = "engine"))]
-        Command::Desktop(options) if options.windows_service => windows::dispatch(),
         #[cfg(feature = "engine")]
         Command::Desktop(options) => {
             options
-                .run(home, async {
+                .run(home, || Ok(()), async {
                     let _ = tokio::signal::ctrl_c().await;
                 })
                 .await

@@ -77,7 +77,7 @@ def main():
         root = Path(tmp)
         app = root / "client"
         server = root / "center"
-        ipc = root / "ipc"
+        ipc = root / "MeshTern" / "ipc"
         env = {k: v for k, v in os.environ.items() if not k.startswith("MESHTERN_")}
         env.update(MESHTERN_URL=f"https://127.0.0.1:{port()}", MESHTERN_GRPC=f"https://127.0.0.1:{port()}",
                    MESHTERN_CA=str(server / "ca.pem"), MESHTERN_PASSWORD=secrets.token_urlsafe(24))
@@ -117,9 +117,12 @@ def main():
         assert cli("status", home=ipc)["state"] == "signed_out"
 
         shutil.copytree(source, app, ignore=shutil.ignore_patterns(".nsh", "target", "*.test.tsx", "tests"))
-        for path in [app / "src/service.ts", app / "nsh.json"]:
-            contents = path.read_text(encoding="utf-8").replace("C:/ProgramData/MeshTern/ipc", ipc.as_posix())
-            path.write_text(contents.replace("org.meshtern.employee", "org.meshtern.ui.smoke"), encoding="utf-8")
+        manifest = app / "nsh.json"
+        config = json.loads(manifest.read_text(encoding="utf-8"))
+        config["id"] = "org.meshtern.ui.smoke"
+        config["capabilities"]["fs"]["read"] = [ipc.as_posix()]
+        manifest.write_text(json.dumps(config), encoding="utf-8")
+        env["PROGRAMDATA"] = str(root)
         spec = """
 import { test, open } from "nsh/test";
 test("native employee service", async () => {
@@ -135,7 +138,7 @@ test("native employee service", async () => {
 });
 """
         (app / "Live.test.tsx").write_text(spec.replace("TENANT", tenant).replace("PASSWORD", employee), encoding="utf-8")
-        subprocess.run(["nsh", "test", "--target", "windows"], cwd=app, check=True, timeout=90)
+        subprocess.run(["nsh", "test", "--target", "windows"], cwd=app, env=env, check=True, timeout=90)
         assert cli("status", home=ipc)["state"] == "choose"
         assert len(api("GET", base + "/inventory")["pending"]) == 1
         subprocess.run(["nsh", "package", "--target", "windows"], cwd=app, check=True, timeout=120)

@@ -1,4 +1,5 @@
 import { readFile } from "fs/promises";
+import process from "process";
 
 export type Service = {
   id: string;
@@ -8,6 +9,7 @@ export type Service = {
   address: string;
   services: { protocol: string; port: number; last: number | null }[];
   path: "direct" | "relay" | "unavailable";
+  transport: "udp" | "tcp" | "wss" | null;
   latency_ms: number | null;
   reachable: boolean;
   active: boolean;
@@ -24,10 +26,12 @@ export type Active = {
   network_name: string;
   connected: boolean;
   auto_connect: boolean;
+  sign_out_locked: boolean;
   control_online: boolean;
   exit_control: "choose" | "locked" | "hidden";
   selected_exit: string | null;
   managed_unavailable: boolean;
+  dns_available: boolean;
   exit_status: "local" | "managed" | "selected" | "managed_unavailable" | "fallback" | "blocked";
   error: string | null;
   networks: {
@@ -58,7 +62,7 @@ export type Diagnostic = {
   queue_drops: number;
   session_count: number;
   links: number;
-  status: "no_target" | "resource_unavailable" | "resource_reachable" | "not_authorized" | "path_ready" | "path_unavailable" | "subnet_unavailable" | "address_conflict";
+  status: "no_target" | "resource_unavailable" | "resource_reachable" | "not_authorized" | "path_ready" | "path_unavailable" | "subnet_unavailable" | "address_conflict" | "no_common_transport" | "endpoint_conflict";
 };
 
 export type Command =
@@ -79,8 +83,11 @@ export class Rejection extends Error {
   }
 }
 
+const programData = Object.entries(process.env).find(([key]) => key.toLowerCase() === "programdata")?.[1];
+
 export async function call(command: Command) {
-  const descriptor = await readFile("C:/ProgramData/MeshTern/ipc/service.json", "utf8");
+  if (!programData) throw new Error("Windows ProgramData is unavailable");
+  const descriptor = await readFile(`${programData}/MeshTern/ipc/service.json`, "utf8");
   return post(command, JSON.parse(descriptor));
 }
 
@@ -109,7 +116,7 @@ export function serviceLabels(item: Service) {
 }
 
 export function serviceKey(item: Service) {
-  return item.id + "/" + serviceLabels(item);
+  return JSON.stringify([item.id, item.address, serviceLabels(item)]);
 }
 
 export function host(item: Service) {

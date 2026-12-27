@@ -63,6 +63,8 @@ struct Network {
 struct Directory {
     organization: String,
     networks: Vec<Network>,
+    recovery_epoch: u64,
+    invalidated: Vec<String>,
 }
 
 struct Choosing {
@@ -102,6 +104,20 @@ struct Desktop {
     choosing: Option<Choosing>,
     selected: Option<Selection>,
     agent: Option<Instance>,
+}
+
+impl Instance {
+    fn sign_out_locked(&self) -> bool {
+        let nets = self.shared.state.read();
+        let managed = nets.by_id.values().any(|n| {
+            n.current.as_ref().is_some_and(|v| {
+                let policy = &v.view.restrictions;
+                policy.conflict || policy.force_exit.is_some() || !v.view.enforced.is_empty()
+            })
+        });
+        let unknown = nets.by_id.is_empty() || nets.by_id.values().any(|n| n.current.is_none());
+        managed || (unknown && !self.shared.node.lock().tun.applied.protected.is_empty())
+    }
 }
 
 impl Desktop {
@@ -157,7 +173,22 @@ impl Desktop {
             auto_connect: true,
         };
         let home = selected.folder(&self.config);
-        if !home.join("device.json").is_file() {
+        let device = home.join("device.json");
+        if device.is_file() {
+            let existing = Profile::load(&home)?.registration;
+            if existing.epoch != signed.directory.recovery_epoch
+                || existing
+                    .device
+                    .as_ref()
+                    .is_some_and(|id| signed.directory.invalidated.contains(id))
+            {
+                fs::rename(
+                    &device,
+                    home.join(format!("retired-{}.json", existing.request)),
+                )?;
+            }
+        }
+        if !device.is_file() {
             let remote = &self.config.remote;
             let pending = home.join("registration.token");
             let key = match pending.is_file() {
@@ -212,26 +243,23 @@ impl Desktop {
             }
             fs::remove_file(pending)?;
         }
-        self.start(&selected, true).await?;
+        self.agent = Some(self.start(&selected, true).await?);
         self.selected = Some(selected);
         self.save()?;
         self.forget_session().await;
         Ok(None)
     }
 
-    async fn start(&mut self, selected: &Selection, connected: bool) -> Result<()> {
+    async fn start(&self, selected: &Selection, connected: bool) -> Result<Instance> {
         let config = &self.config;
-        self.agent = Some(
-            super::start(
-                &selected.folder(config),
-                &config.tun,
-                config.listen,
-                config.advertise,
-                connected,
-            )
-            .await?,
-        );
-        Ok(())
+        super::start(
+            &selected.folder(config),
+            &config.tun,
+            config.listen,
+            config.advertise,
+            connected,
+        )
+        .await
     }
 
     fn save(&self) -> Result<()> {
@@ -264,8 +292,15 @@ impl Desktop {
             }
             return Ok(Json(json!({"state":"signed_out"})));
         };
+        if self.agent.is_none() && matches!(action, Action::Connect) {
+            self.agent = Some(self.start(selected, true).await.map_err(|error| {
+                eprintln!("Cannot restart agent: {error:#}");
+                StatusCode::SERVICE_UNAVAILABLE
+            })?);
+        }
         let agent = self.agent.as_mut().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         if agent.workers.try_join_next().is_some() {
+            agent.workers.shutdown().await;
             self.agent = None;
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -278,6 +313,7 @@ impl Desktop {
             response["owner"] = json!(selected.owner);
             response["network_name"] = json!(selected.network.name);
             response["auto_connect"] = json!(selected.auto_connect);
+            response["sign_out_locked"] = json!(agent.sign_out_locked());
         }
         Ok(response)
     }
@@ -357,11 +393,23 @@ impl Desktop {
                 self.save().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             }
             Account::SignOut => {
+                if self.selected.is_some() {
+                    let agent = self.agent.as_mut().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                    if agent.sign_out_locked() {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    agent.workers.shutdown().await;
+                    agent
+                        .shared
+                        .node
+                        .lock()
+                        .tun
+                        .apply(Default::default())
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                }
                 self.selected = None;
                 let cleared = self.save();
-                if let Some(mut agent) = self.agent.take() {
-                    agent.workers.shutdown().await;
-                }
+                self.agent = None;
                 self.forget_session().await;
                 cleared.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             }
@@ -386,7 +434,11 @@ async fn invoke(
     }
 }
 
-pub async fn serve(config: Config, stop: impl Future<Output = ()>) -> Result<()> {
+pub async fn serve(
+    config: Config,
+    ready: impl FnOnce() -> Result<()>,
+    stop: impl Future<Output = ()>,
+) -> Result<()> {
     directory(&config.ipc)?;
     let active = config.home.join("active.json");
     let mut desktop = Desktop {
@@ -399,7 +451,10 @@ pub async fn serve(config: Config, stop: impl Future<Output = ()>) -> Result<()>
     if active.is_file() {
         let selected: Option<Selection> = serde_json::from_slice(&fs::read(active)?)?;
         if let Some(selection) = selected {
-            desktop.start(&selection, selection.auto_connect).await?;
+            match desktop.start(&selection, selection.auto_connect).await {
+                Ok(agent) => desktop.agent = Some(agent),
+                Err(error) => eprintln!("Cannot resume desktop agent: {error:#}"),
+            }
             desktop.selected = Some(selection);
         }
     }
@@ -409,6 +464,7 @@ pub async fn serve(config: Config, stop: impl Future<Output = ()>) -> Result<()>
         .with_state(service.clone());
     let path = service.lock().await.config.ipc.clone();
     let (socket, router) = ipc::open(&path, router).await?;
+    ready()?;
     tokio::select! {
         r=axum::serve(socket,router).into_future()=>r?,
         _=stop=>{},

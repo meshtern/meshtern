@@ -1,6 +1,10 @@
 # MeshTern for Windows
 
-The NSH window and tray control a long-running MeshTern service. The service owns the identity, verified control connection and tunnel. Closing the window hides it. Signing out clears the displayed account and disconnects the service.
+The NSH window and tray control a long-running MeshTern service. The service owns the identity, verified control connection and tunnel. Closing the window hides it. Signing out clears the displayed account and disconnects the service. An enforced exit or an existing guard whose policy is still unknown blocks sign-out until the service can verify that the administrator released the restriction.
+
+After device revocation, sign in again and choose the network to request a new device identity. The organization's admission rules apply again. If network protection blocks sign-out, the client directs the employee to the administrator for re-registration. Resource details show the protocol for the local hop, including the first hop of a relayed connection. Diagnostics distinguish incompatible tunnel settings, duplicate endpoints and local subnet conflicts.
+
+If a tunnel worker stops, use **Reconnect** to restart it with the selected profile. The service keeps the active account and existing exit protection until it can check policy again.
 
 ## Build and check
 
@@ -30,7 +34,9 @@ Build the Windows agent with the engine enabled, obtain the correct architecture
 .\deploy\install-service.ps1 -Agent .\service\meshtern.exe -Wintun .\wintun.dll -Ca .\ca.pem -Server https://vpn.example.org:8443 -Grpc https://vpn.example.org:8444 -Employee 'CONTOSO\employee'
 ```
 
-The script refuses an existing deployment and supports `-WhatIf`. It creates an automatic Windows service, protects service data under `C:\ProgramData\MeshTern\service`, and grants the employee read access to the local IPC descriptor. Keep the desktop ZIP in a **separate directory** from the service executable. The filenames differ only by case.
+The script refuses an existing deployment and supports `-WhatIf`. It creates an automatic Windows service, protects service data under `%ProgramData%\MeshTern\service`, and grants the employee read access to the local IPC descriptor. Keep the desktop ZIP in a **separate directory** from the service executable. The filenames differ only by case.
+
+If Windows stores ProgramData outside `C:\ProgramData`, extract the desktop package before installation. By default the installer uses the bundle's `desktop` directory. Pass `-Desktop D:\Apps\MeshTern` to select a different extracted desktop directory. The installer updates the packaged NSH file permission to read only the local `MeshTern\ipc` directory.
 
 Extract the entire ZIP. Run `MeshTern.exe` under the employee account, sign in using the organization ID, then choose a network. An approval request can be checked again from the same window. For OIDC, paste the short-lived code from the browser into the app.
 

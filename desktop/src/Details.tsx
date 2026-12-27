@@ -17,6 +17,8 @@ function description(status: Diagnostic["status"]) {
     case "path_ready": return t("路径可用，未探测应用端口", "Path ready, application untested");
     case "subnet_unavailable": return t("网关在线，转发网络不可用", "Gateway online, forwarding unavailable");
     case "path_unavailable": return t("已获授权，暂无可用路径", "Authorized, no available path");
+    case "no_common_transport": return t("两端没有共同允许的隧道协议", "No tunnel protocol is allowed by both nodes.");
+    case "endpoint_conflict": return t("多台设备使用同一网络端点", "Multiple devices share the same endpoint.");
     case "no_target": return t("未选择资源", "No resource selected");
   }
 }
@@ -48,6 +50,9 @@ export function Details(props: Props) {
             </If>
             <Pair label={t("授权服务", "Allowed services")} value={serviceLabels(item())} />
             <Pair label={t("路径", "Path")} value={pathName(item())} />
+            <If when={item().transport}>{protocol =>
+              <Pair label={t("本机隧道", "Local tunnel")} value={protocol().toUpperCase()} />
+            }</If>
             <Action label={t("复制访问地址", "Copy destination")} variant="quiet" icon="copy" onPress={() => model.copy(host(item()))} />
           </View>
         )}</If>
@@ -131,7 +136,14 @@ export function Settings(props: Props) {
           <Text class="text-[15px] text-foreground">{t("语言", "Language")}</Text>
           <Action variant="quiet" icon="globe" label={t("English", "简体中文")} onPress={changeLanguage} />
         </View>
-        <Action label={t("退出账号", "Sign out")} variant="danger" busy={model.busy()} onPress={() => model.send({ action: "sign_out" })} />
+        <If when={props.account.sign_out_locked}>
+          <Text class="text-sm text-muted-foreground">
+            {t("网络保护生效期间无法退出账号。", "Sign-out is unavailable while network protection is active.")}
+          </Text>
+        </If>
+        <If when={!props.account.sign_out_locked}>
+          <Action label={t("退出账号", "Sign out")} variant="danger" busy={model.busy()} onPress={() => model.send({ action: "sign_out" })} />
+        </If>
       </View>
     </Scroll>
   );

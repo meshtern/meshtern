@@ -9,7 +9,7 @@ function describe(code: number) {
     case 409: return t("登录状态已改变，请重试。", "Your session changed. Try again.");
     case 422: return t("未能加入网络，请检查准入规则和设备状态。", "Cannot join. Check device status and admission rules.");
     case 502: return t("无法连接控制中心。", "Control server unavailable.");
-    case 503: return t("网络服务异常，请退出账号并重新登录。", "Network service stopped. Sign out and sign in again.");
+    case 503: return t("网络服务已停止，重新连接可恢复当前账号。", "The network service stopped. Reconnect to resume this account.");
     default: return t("无法完成此操作。", "The action failed.");
   }
 }
@@ -75,7 +75,7 @@ export function createModel(request: (command: Command) => Promise<Reply>) {
       fault.set(0);
       message.set("");
       if (command.action === "diagnose") diagnostic.set(undefined);
-      if (command.action === "finish_sso") sso.set(false);
+      if (command.action === "finish_sso" || command.action === "sign_out") sso.set(false);
     }
     try {
       const reply = await request(command);

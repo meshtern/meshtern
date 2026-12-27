@@ -42,22 +42,35 @@ fn serve() -> Result<()> {
     })?;
     let mut status = ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::Running,
-        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+        current_state: ServiceState::StartPending,
+        controls_accepted: ServiceControlAccept::empty(),
         exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: Duration::ZERO,
+        checkpoint: 1,
+        wait_hint: Duration::from_secs(30),
         process_id: None,
     };
     handle.set_service_status(status.clone())?;
+    let ready = || {
+        status.current_state = ServiceState::Running;
+        status.controls_accepted = ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN;
+        status.checkpoint = 0;
+        status.wait_hint = Duration::ZERO;
+        handle.set_service_status(status.clone())?;
+        Ok(())
+    };
     let result = Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
-        .build()?
-        .block_on(options.run(home, async move {
-            let _ = stop.changed().await;
-        }));
+        .build()
+        .map_err(anyhow::Error::from)
+        .and_then(|runtime| {
+            runtime.block_on(options.run(home, ready, async move {
+                let _ = stop.changed().await;
+            }))
+        });
     status.current_state = ServiceState::Stopped;
+    status.checkpoint = 0;
+    status.wait_hint = Duration::ZERO;
     status.controls_accepted = ServiceControlAccept::empty();
     status.exit_code = ServiceExitCode::Win32(u32::from(result.is_err()));
     handle.set_service_status(status)?;

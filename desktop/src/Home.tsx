@@ -26,10 +26,12 @@ function Connection(props: Props) {
   const model = props.model;
   const ready = () => props.account.connected && props.account.control_online && !props.account.error;
   const state = () => {
+    if (props.account.error === "device_revoked") return t("设备已吊销", compact() ? "Revoked" : "Device revoked");
     if (!props.account.connected) return t("未连接", "Disconnected");
     if (props.account.error) return t("连接异常", "Service error");
     if (!ready()) return t("等待同步", "Sync pending");
     if (props.account.managed_unavailable) return t("部分访问受限", "Limited access");
+    if (!props.account.dns_available) return t("本地 DNS 不可用", "Local DNS unavailable");
     return t("已连接", "Connected");
   };
   const address = () => props.account.networks[0]?.address;
@@ -50,27 +52,33 @@ function Connection(props: Props) {
             </Text>
           </If>
         </View>
-        <Action
-          busy={model.busy()}
-          label={props.account.connected ? t("断开连接", "Disconnect") : t("连接", "Connect")}
-          variant={props.account.connected ? undefined : "primary"}
-          onPress={() => model.send({ action: props.account.connected ? "disconnect" : "connect" })}
-        />
-      </View>
-      <View class={compact() ? "border-b border-border" : "py-4 flex-row border-b border-border"}>
-        <View class={compact() ? "flex-row items-center justify-between" : "flex-1"}>
-          <Text class="text-sm text-muted-foreground">{t("虚拟地址", "Virtual address")}</Text>
-          <View class="flex-row gap-1 items-center h-10">
-            <Text class={compact() ? "text-[15px] font-semibold text-foreground" : "text-[19px] font-semibold text-foreground truncate"}>{address() ?? t("等待分配", "Not assigned")}</Text>
-            <If when={address()}>{value =>
-              <Action label={t("复制地址", "Copy address")} variant="icon" icon="copy" onPress={() => model.copy(value())} />
-            }</If>
-          </View>
-        </View>
-        <If when={props.account.exit_control !== "hidden"}>
-          <Exit model={model} account={props.account} />
+        <If when={props.account.error !== "device_revoked"}>
+          <Action busy={model.busy()}
+            label={props.account.connected ? t("断开连接", "Disconnect") : t("连接", "Connect")}
+            variant={props.account.connected ? undefined : "primary"}
+            onPress={() => model.send({ action: props.account.connected ? "disconnect" : "connect" })} />
+        </If>
+        <If when={props.account.error === "device_revoked" && !props.account.sign_out_locked}>
+          <Action busy={model.busy()} label={t("重新登录", "Sign in again")}
+            onPress={() => model.send({ action: "sign_out" })} />
         </If>
       </View>
+      <If when={props.account.error !== "device_revoked"}>
+        <View class={compact() ? "border-b border-border" : "py-4 flex-row border-b border-border"}>
+          <View class={compact() ? "flex-row items-center justify-between" : "flex-1"}>
+            <Text class="text-sm text-muted-foreground">{t("虚拟地址", "Virtual address")}</Text>
+            <View class="flex-row gap-1 items-center h-10">
+              <Text class={compact() ? "text-[15px] font-semibold text-foreground" : "text-[19px] font-semibold text-foreground truncate"}>{address() ?? t("等待分配", "Not assigned")}</Text>
+              <If when={address()}>{value =>
+                <Action label={t("复制地址", "Copy address")} variant="icon" icon="copy" onPress={() => model.copy(value())} />
+              }</If>
+            </View>
+          </View>
+          <If when={props.account.exit_control !== "hidden"}>
+            <Exit model={model} account={props.account} />
+          </If>
+        </View>
+      </If>
     </View>
   );
 }
@@ -162,45 +170,57 @@ export function Home(props: Props) {
   return (
     <View class="flex-1">
       <View class={compact() ? "flex-1 px-3" : "flex-1 px-6"}>
-        <If when={!compact()}><Overview model={model} account={props.account} /></If>
-        <List class="flex-1" testID="resources" each={rows()} keyExtractor={serviceKey}
-          header={() => <If when={compact()}><Overview model={model} account={props.account} /></If>}
-          empty={() => (
-            <View class="py-10 items-center gap-2">
-              <Icon name="search" color="muted-foreground" size={24} />
-              <Text class="text-sm text-muted-foreground">
-                {model.search().trim() ? t("没有匹配的资源", "No matching resources") : t("暂无已授权资源", "No resources assigned")}
-              </Text>
-            </View>
-          )}>
-          {(item, index) => (
-            <Button
-              class={interactive + " justify-start border-x border-b border-border hover:bg-muted active:bg-accent " +
-                (compact() ? "px-2 py-1.5 " : "px-3.5 py-2.5 ") +
-                (index() === 0 ? "border-t rounded-t-(--radius) " : "rounded-t-none ") +
-                (index() === rows().length - 1 ? "rounded-b-(--radius)" : "rounded-b-none")}
-              onPress={() => open(item())}
-              accessibilityLabel={item().name}
-            >
-              <View class={compact() ? "size-8 items-center justify-center bg-accent rounded-(--radius)" : "items-center justify-center size-11 bg-accent rounded-(--radius)"}>
-                <Icon name={symbol(item())} size={compact() ? 21 : 26} color="primary" />
-              </View>
-              <View class="flex-1 gap-0.5 pl-2">
-                <Text class="text-[17px] font-semibold text-foreground truncate">{item().name}</Text>
-                <Text class="text-sm text-muted-foreground truncate">{host(item())}</Text>
-              </View>
-              <View class={compact() ? "items-end" : "flex-row gap-2 items-center"}>
-                <Text class="text-muted-foreground text-sm">
-                  {props.account.connected ? pathName(item()) : t("未连接", "Offline")}
-                </Text>
-                <Text class="min-w-[72px] text-right text-foreground text-sm">
-                  {props.account.connected && item().reachable && item().latency_ms !== null ? item().latency_ms + " ms" : "—"}
+        <If when={props.account.error === "device_revoked"}>
+          <Connection model={model} account={props.account} />
+          <Text class="py-4 text-[15px] text-muted-foreground">
+            {props.account.sign_out_locked
+              ? t("网络保护仍在生效。请联系管理员重新注册此设备。",
+                "Network protection is active. Contact your administrator to register this device again.")
+              : t("这台设备的访问权限已撤销。重新登录并选择网络，即可提交入网申请。",
+                "This device no longer has access. Sign in and select a network to request approval.")}
+          </Text>
+        </If>
+        <If when={props.account.error !== "device_revoked"}>
+          <If when={!compact()}><Overview model={model} account={props.account} /></If>
+          <List class="flex-1" testID="resources" each={rows()} keyExtractor={serviceKey}
+            header={() => <If when={compact()}><Overview model={model} account={props.account} /></If>}
+            empty={() => (
+              <View class="py-10 items-center gap-2">
+                <Icon name="search" color="muted-foreground" size={24} />
+                <Text class="text-sm text-muted-foreground">
+                  {model.search().trim() ? t("没有匹配的资源", "No matching resources") : t("暂无已授权资源", "No resources assigned")}
                 </Text>
               </View>
-              <Icon name="next" color="muted-foreground" />
-            </Button>
-          )}
-        </List>
+            )}>
+            {(item, index) => (
+              <Button
+                class={interactive + " justify-start border-x border-b border-border hover:bg-muted active:bg-accent " +
+                  (compact() ? "px-2 py-1.5 " : "px-3.5 py-2.5 ") +
+                  (index() === 0 ? "border-t rounded-t-(--radius) " : "rounded-t-none ") +
+                  (index() === rows().length - 1 ? "rounded-b-(--radius)" : "rounded-b-none")}
+                onPress={() => open(item())}
+                accessibilityLabel={item().name}
+              >
+                <View class={compact() ? "size-8 items-center justify-center bg-accent rounded-(--radius)" : "items-center justify-center size-11 bg-accent rounded-(--radius)"}>
+                  <Icon name={symbol(item())} size={compact() ? 21 : 26} color="primary" />
+                </View>
+                <View class="flex-1 gap-0.5 pl-2">
+                  <Text class="text-[17px] font-semibold text-foreground truncate">{item().name}</Text>
+                  <Text class="text-sm text-muted-foreground truncate">{host(item())}</Text>
+                </View>
+                <View class={compact() ? "items-end" : "flex-row gap-2 items-center"}>
+                  <Text class="text-muted-foreground text-sm">
+                    {props.account.connected ? pathName(item()) : t("未连接", "Offline")}
+                  </Text>
+                  <Text class="min-w-[72px] text-right text-foreground text-sm">
+                    {props.account.connected && item().reachable && item().latency_ms !== null ? item().latency_ms + " ms" : "—"}
+                  </Text>
+                </View>
+                <Icon name="next" color="muted-foreground" />
+              </Button>
+            )}
+          </List>
+        </If>
       </View>
       <View class={"border-t border-border bg-muted flex-row items-center gap-2 " + (compact() ? "px-3 py-1" : "px-4 py-2")}>
         <Button class={interactive + " justify-start flex-1 px-2 h-10 hover:bg-accent"}

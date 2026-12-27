@@ -25,7 +25,7 @@ function Content(props: { model: Model }) {
         <View class="flex-1 justify-center items-center gap-4 px-6">
           <Image src={tern} class="size-14" />
           <If when={model.fault() === 503}>
-            <Action label={t("退出账号", "Sign out")} onPress={() => model.send({ action: "sign_out" })} />
+            <Action label={t("重新连接", "Reconnect")} disabled={model.busy()} onPress={() => model.send({ action: "connect" })} />
           </If>
           <If when={model.offline()}>
             <Text class="text-foreground text-lg font-medium">{t("无法连接 MeshTern 服务", "MeshTern service unavailable")}</Text>

@@ -12,14 +12,15 @@ const resources: Service[] = items.map(([name, dns, port, latency], i) => ({
   id: String(i), name, names: [dns], kind: "device",
   address: "100.78.4." + (30 + i) + "/32",
   services: [{ protocol: "tcp", port, last: null }],
-  path: i === 2 ? "relay" : "direct", latency_ms: latency,
+  path: i === 2 ? "relay" : "direct", transport: i === 2 ? "wss" : "udp", latency_ms: latency,
   reachable: true, active: true, mandatory: false,
 }));
 
 const active: Active = {
   state: "active", tenant: "a", organization: "星云科技", login: "林晨", owner: "lin", device: "desktop",
   connected: true, control_online: true, auto_connect: true, network_name: "研发网络",
-  exit_control: "choose", selected_exit: null, exit_status: "local", managed_unavailable: false, error: null, services: resources,
+  exit_control: "choose", selected_exit: null, exit_status: "local", managed_unavailable: false, sign_out_locked: false,
+  dns_available: true, error: null, services: resources,
   networks: [{ id: "network", address: "100.78.4.12", online: true, revision: 2, sequence: 1, confirmation_age_ms: 1000 }],
 };
 
@@ -112,6 +113,72 @@ test("zoom keeps actions separate and the resource list scrollable", async () =>
     await app.waitFor("Run diagnostics");
     app.dispose();
   }
+});
+
+test("a revoked device offers reauthentication at high zoom", async () => {
+  for (const colorScheme of ["light", "dark"] as const) {
+    let state: Status = { ...active, control_online: false, error: "device_revoked", networks: [], services: [] };
+    const app = await open("./tests/Client.tsx", {
+      ...screen, colorScheme, uiScale: 2, storage: { language: "en" },
+      network: { [endpoint](request) {
+        if (JSON.parse(request.body!).action === "sign_out") state = { state: "signed_out" };
+        return { body: state };
+      } },
+    });
+    await app.waitFor("Revoked");
+    const label = app.layout("Revoked")!;
+    expect(label.x + label.width).toBeLessThan(app.layout("Sign in again")!.x);
+    expect(app.texts().includes("Internet exit")).toBe(false);
+    await app.press("Sign in again");
+    await app.waitFor("Sign in to your organization");
+    app.dispose();
+  }
+});
+
+test("a managed device keeps protection after revocation", async () => {
+  const revoked: Status = { ...active, sign_out_locked: true, error: "device_revoked", services: [], networks: [] };
+  const app = await open("./tests/Client.tsx", {
+    ...screen, uiScale: 2, storage: { language: "en" }, network: { [endpoint]: { body: revoked } },
+  });
+  await app.waitFor("Revoked");
+  expect(app.texts().includes("Sign in again")).toBe(false);
+  expect(app.texts().some(text => text.includes("Contact your administrator"))).toBe(true);
+  app.dispose();
+});
+
+test("cancelling single sign-on returns to the password form", async () => {
+  const app = await open("./tests/Client.tsx", {
+    ...screen, storage: { language: "en" },
+    network: { [endpoint](request) {
+      const command: Command = JSON.parse(request.body!);
+      if (command.action === "start_sso") return { body: { state: "sso", url: "https://sso.example.org/" } };
+      return { body: { state: "signed_out" } };
+    } },
+  });
+  await app.waitFor("Sign in to your organization");
+  await app.type("id:Organization ID", "engineering");
+  await app.press("Use single sign-on");
+  await app.waitFor("Complete sign-in");
+  await app.press("Cancel");
+  await app.waitFor("Sign in to your organization");
+  expect(app.requests().some(r => JSON.parse(r.body!).action === "sign_out")).toBe(true);
+  app.dispose();
+});
+
+test("a stopped agent can reconnect without signing out", async () => {
+  const app = await open("./tests/Client.tsx", {
+    ...screen, storage: { language: "en" },
+    network: { [endpoint](request) {
+      if (JSON.parse(request.body!).action === "connect") return { body: active };
+      return { status: 503 };
+    } },
+  });
+  await app.waitFor("Reconnect");
+  expect(app.texts().includes("Sign out")).toBe(false);
+  await app.press("Reconnect");
+  await app.waitFor("Connected");
+  expect(app.requests().some(r => JSON.parse(r.body!).action === "sign_out")).toBe(false);
+  app.dispose();
 });
 
 test("closing the window preserves live service state", async () => {

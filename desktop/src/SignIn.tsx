@@ -53,7 +53,11 @@ export function SignIn(props: { model: Model }) {
               onPress={() => model.send({ action: "start_sso", tenant: tenant().trim() })} />
           </If>
           <If when={model.sso()}>
-            <Action label={t("取消", "Cancel")} onPress={() => model.send({ action: "sign_out" })} />
+            <Action label={t("取消", "Cancel")} disabled={model.busy()} onPress={() => {
+              code.set("");
+              mfa.set("");
+              return model.send({ action: "sign_out" });
+            }} />
           </If>
           <Action variant="quiet" label={t("English", "简体中文")} onPress={changeLanguage} />
         </View>
