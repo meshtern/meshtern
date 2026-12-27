@@ -564,7 +564,7 @@ pub(crate) async fn deploy(
     build:
       context: .
       dockerfile_inline: |
-        FROM ghcr.io/r1172464137/meshtern:0.0.1-beta.2
+        FROM ghcr.io/r1172464137/meshtern:{version}
         USER root
         RUN apt-get update && apt-get install -y --no-install-recommends iproute2 nftables ca-certificates
     entrypoint: ["/bin/sh", "-ec"]
@@ -597,6 +597,7 @@ pub(crate) async fn deploy(
 volumes:
   state:
 "#,
+        version = env!("CARGO_PKG_VERSION"),
         server = yaml_string(server),
         grpc = yaml_string(grpc),
         tenant = yaml_string(t),
