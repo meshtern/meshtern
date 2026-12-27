@@ -70,21 +70,29 @@ The console uses same-origin API paths and Bearer tokens without cookies. The AP
 
 Clients default to `https://localhost:3001` and `https://localhost:28444`. Set `MESHTERN_URL` or `--server` (`--url`) and `MESHTERN_GRPC` or `--grpc` for other URLs. Only local `meshtern api` calls support HTTP. With `MESHTERN_PLAIN_HTTP=true`, `meshtern api GET health` defaults to `http://127.0.0.1:3000` unless a URL is supplied.
 
+## First-run setup
+
+1. Initialize the data volume once with `meshtern init`, then start `meshtern serve`. For containers, follow the [Compose commands](../README.md#container-deployment).
+2. Trust the center's `ca.pem` on your client. Read `operator.token` from the center home, or run `docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator.token`.
+3. Open the HTTPS console, paste the setup token and enter the organization name, administrator account and password (12–512 bytes). Select **Create and sign in** to enter the console immediately. Keep the file private because the token also authorizes operator API calls.
+
+For unattended setup, set both `MESHTERN_ADMIN_USER` and `MESHTERN_ADMIN_PASSWORD` in the environment of `meshtern serve` or export them before the first `docker compose -f deploy/compose.yaml up -d`. Set `MESHTERN_ORG_NAME` to override the default `MeshTern`. Once an organization exists, subsequent starts ignore these settings. Remove the variables after provisioning.
+
+The Community console and desktop use the only active organization. The CLI also selects it for `meshtern login LOGIN`, `meshtern enroll --name NAME` and `meshtern recover-admin LOGIN`. For older deployments with multiple active organizations, pass `--tenant ORGANIZATION_ID` to these commands. A suspended organization must be reactivated before sign-in. Setup cannot replace a suspended or deleted organization.
+
 ## First network
 
-1. Trust the CA, open the console at your HTTPS address and choose **Platform**. Use the operator token to create an organization and save its ID.
-2. Sign out and sign in as the first organization administrator. Create a network with an unused address pool. Set group membership, allowed networks, admission mode and device limits.
+1. Create a network with an unused address pool.
+2. Set group membership, allowed networks, admission mode and device limits.
 3. Enroll a client and a destination. Use employee sign-in or issue a scoped key for each unattended device under **Admission → Issue enrollment key**. When rules allow automatic admission, review only the exceptions in **Devices**.
 4. Publish a destination under **Resources**. In **Access policies**, grant a source group access to one service, such as TCP 445 on a NAS. Preview the change, submit it and check delivery receipts for each device.
 5. Verify that the service responds and an unrelated port stays closed. Withdraw the grant, check the enforcement receipts and confirm the service is no longer reachable.
-
-This beta supports three organizations per deployment, each with multiple networks. Suspended organizations still occupy a slot. In **Platform → Delete organization**, entering the exact organization name permanently removes its accounts, devices and policies. The audit trail remains. Reusing the name creates a new ID.
 
 See the [console guide](../web/README.md#configure-a-network) for group rules and the [Windows guide](../desktop/README.md#install-on-a-new-machine) for employee devices.
 
 ## Connect a Linux device
 
-The agent needs Linux TUN, network administration rights, iproute2 and nftables. Use a privileged Bash shell and a separate home for each device. Replace the example addresses, CA path, organization ID and device name.
+The agent needs Linux TUN, network administration rights, iproute2 and nftables. Use a privileged Bash shell and a separate home for each device. Replace the example addresses, CA path and device name.
 
 ```sh
 export MESHTERN_HOME=/var/lib/meshtern/device
@@ -93,7 +101,7 @@ export MESHTERN_GRPC=https://vpn.example.org:28444
 export MESHTERN_CA=/etc/meshtern/ca.pem
 read -rs -p "Setup key: " MESHTERN_ENROLLMENT_KEY
 export MESHTERN_ENROLLMENT_KEY
-meshtern enroll --tenant ORGANIZATION_ID --name laptop
+meshtern enroll --name laptop
 unset MESHTERN_ENROLLMENT_KEY
 ```
 
@@ -222,7 +230,7 @@ Recovery advances the authority epoch, clears service rules and sessions, disabl
 ```sh
 read -rs -p "New administrator password: " MESHTERN_PASSWORD
 export MESHTERN_PASSWORD
-meshtern recover-admin ORGANIZATION_ID LOGIN
+meshtern recover-admin LOGIN
 unset MESHTERN_PASSWORD
 ```
 

@@ -76,7 +76,7 @@ impl Issuer {
             operator_hash: digest(&operator),
         };
         write_file(&home.join("issuer.json"), serde_json::to_vec(&secrets)?)?;
-        write_file(&home.join("operator.token"), operator)?;
+        write_file(&home.join("operator.token"), format!("{operator}\n"))?;
         write_file(&home.join("ca.pem"), ca.pem())?;
         write_file(&home.join("server.key"), server.serialize_pem())?;
         write_file(&home.join("server.pem"), cert.pem())
@@ -195,7 +195,8 @@ impl Keys {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Intent {
-    pub tenant: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
     pub request: String,
     pub name: String,
     pub os: String,

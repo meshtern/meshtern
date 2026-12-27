@@ -118,6 +118,25 @@ impl Desktop {
     }
 }
 
+#[derive(Args)]
+struct Account {
+    #[arg(long, conflicts_with = "legacy_login")]
+    tenant: Option<String>,
+    login: String,
+    // Previous releases accepted TENANT LOGIN as positional arguments.
+    #[arg(hide = true)]
+    legacy_login: Option<String>,
+}
+
+impl Account {
+    fn into_parts(self) -> (Option<String>, String) {
+        match self.legacy_login {
+            Some(login) => (Some(self.login), login),
+            None => (self.tenant, self.login),
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Create a single-server deployment, CA, and local operator token.
@@ -154,7 +173,7 @@ enum Command {
     /// Restore offline, invalidating all previously issued permissions.
     Recover { backup: PathBuf },
     /// Reactivate the first verified administrator after offline recovery.
-    RecoverAdmin { tenant: String, login: String },
+    RecoverAdmin(Account),
     /// Call a path relative to /api/v1 with JSON supplied by file or standard input.
     Api {
         #[command(flatten)]
@@ -184,15 +203,15 @@ enum Command {
     Login {
         #[command(flatten)]
         connection: Connection,
-        tenant: String,
-        login: String,
+        #[command(flatten)]
+        account: Account,
     },
     /// Redeem MESHTERN_ENROLLMENT_KEY, retrying the same request after approval.
     Enroll {
         #[command(flatten)]
         connection: Connection,
         #[arg(long)]
-        tenant: String,
+        tenant: Option<String>,
         #[arg(long)]
         name: String,
         #[arg(long)]
@@ -352,6 +371,17 @@ async fn run(options: Options) -> Result<()> {
             let _guard = lock(&home)?;
             let mut c = Center::new(Store::open(&home)?, Issuer::load(&home)?);
             c.trusted_proxies = trusted_proxies;
+            if let (Ok(login), Ok(password)) = (
+                std::env::var("MESHTERN_ADMIN_USER"),
+                std::env::var("MESHTERN_ADMIN_PASSWORD"),
+            ) {
+                let input = auth::TenantInput {
+                    name: std::env::var("MESHTERN_ORG_NAME").unwrap_or_else(|_| "MeshTern".into()),
+                    login,
+                    password,
+                };
+                c.store.change(|db| auth::bootstrap(db, input, None))?;
+            }
             let http = TcpListener::bind(https).await?;
             let rpc = TcpListener::bind(grpc).await?;
             eprintln!(
@@ -372,11 +402,13 @@ async fn run(options: Options) -> Result<()> {
             Store::recover(&home, &backup)?;
             print_json(json!({"epoch":Store::open(&home)?.epoch,"approval_required":true}))
         }
-        Command::RecoverAdmin { tenant, login } => {
+        Command::RecoverAdmin(account) => {
             let _guard = lock(&home)?;
+            let store = Store::open(&home)?;
+            let (tenant, login) = account.into_parts();
             Ok(auth::recovery_admin(
-                &Store::open(&home)?,
-                &tenant,
+                &store,
+                &auth::resolve_tenant(&store, tenant)?,
                 &login,
                 &password()?,
             )?)
@@ -453,9 +485,9 @@ async fn run(options: Options) -> Result<()> {
         }
         Command::Login {
             connection,
-            tenant,
-            login,
+            account,
         } => {
+            let (tenant, login) = account.into_parts();
             let remote = connection.load(&home)?;
             let session: auth::Session = remote
                 .post(
@@ -465,7 +497,7 @@ async fn run(options: Options) -> Result<()> {
                 )
                 .await?;
             meshtern::store::directory(&home)?;
-            write_file(&home.join("session.token"), session.token)?;
+            write_file(&home.join("session.token"), format!("{}\n", session.token))?;
             print_json(session.actor)
         }
         Command::Enroll {

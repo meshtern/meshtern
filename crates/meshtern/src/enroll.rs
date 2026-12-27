@@ -23,6 +23,8 @@ pub struct KeyInput {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Registration {
+    #[serde(default)]
+    pub tenant: String,
     pub request: String,
     pub status: String,
     pub device: Option<String>,
@@ -122,6 +124,14 @@ fn consume_nonce(db: &Connection, proof: &Proof, epoch: u64) -> Result<()> {
     Ok(())
 }
 
+impl Intent {
+    fn resolved_tenant(&self) -> &str {
+        self.tenant
+            .as_deref()
+            .expect("tenant bound during enrollment")
+    }
+}
+
 fn result(
     db: &Connection,
     issuer: &Issuer,
@@ -130,6 +140,7 @@ fn result(
     device: Option<String>,
 ) -> Result<Registration> {
     let mut state = Registration {
+        tenant: intent.resolved_tenant().to_owned(),
         request: intent.request.clone(),
         status: "pending".into(),
         device: device.clone(),
@@ -147,7 +158,7 @@ fn result(
         state.certificate = Some(cert);
         state.status = "active".into();
         state.binding = binding;
-        state.memberships = network::memberships(db, &intent.tenant, &d)?;
+        state.memberships = network::memberships(db, &state.tenant, &d)?;
     }
     Ok(state)
 }
@@ -173,7 +184,7 @@ fn eligible(
             Some(_) => MISSING,
             None => UNAUTHENTICATED,
         })?;
-    let actor = account(db, &i.tenant, &k.owner)?;
+    let actor = account(db, i.resolved_tenant(), &k.owner)?;
     if let Some(a) = approver
         && (!a.can_enroll(
             &actor.id,
@@ -245,7 +256,7 @@ fn activate(
     issuer: Issued,
     approver: &str,
 ) -> Result<String> {
-    let t = &i.tenant;
+    let t = i.resolved_tenant();
     let d = issuer.id;
     if db.execute("UPDATE enrollment_key SET remaining=remaining-1 WHERE tenant=? AND digest=? AND remaining>0",
         params![t,hash])?!=1 {return Err(conflict("CREDENTIAL_USED"))}
@@ -282,7 +293,7 @@ pub(crate) fn invalid_endpoint(addr: SocketAddr) -> bool {
     addr.ip().is_unspecified() || addr.ip().is_multicast() || addr.port() == 0
 }
 
-pub fn register(store: &Store, ca: &Issuer, proof: Proof) -> Result<Registration> {
+pub fn register(store: &Store, ca: &Issuer, mut proof: Proof) -> Result<Registration> {
     let i = &proof.intent;
     label(&i.request)?;
     label(&i.name)?;
@@ -296,9 +307,14 @@ pub fn register(store: &Store, ca: &Issuer, proof: Proof) -> Result<Registration
     }
     ca.verify(&proof, None).map_err(|_| UNAUTHENTICATED)?;
     let cert = signed(ca, i, id())?;
-    let hash = digest(&proof.credential);
+    let hash = digest(proof.credential.trim());
     store.change(|db| {
         consume_nonce(db,&proof,store.epoch)?;
+        // Verify the exact signed intent before binding an omitted tenant.
+        if proof.intent.tenant.is_none() {
+            proof.intent.tenant = Some(crate::auth::default_tenant(db)?);
+        }
+        let i = &proof.intent;
         let original=db.query_row("SELECT credential,intent,device,status FROM enrollment WHERE tenant=? AND request=?",
             params![i.tenant,i.request],|r|Ok((r.get::<_,String>(0)?,json_column::<Intent>(r,1)?,r.get(2)?,r.get::<_,String>(3)?))).optional()?;
         if let Some((key,intent,device,status))=original {
@@ -311,7 +327,7 @@ pub fn register(store: &Store, ca: &Issuer, proof: Proof) -> Result<Registration
         db.execute("INSERT INTO enrollment(tenant,request,credential,intent,status) VALUES(?,?,?,?,'pending')",
             params![i.tenant,i.request,hash,serde_json::to_string(i)?])?;
         if k.manual {
-            audit(db,&i.tenant,&k.owner,"enrollment.requested",&i.request)?;
+            audit(db,i.resolved_tenant(),&k.owner,"enrollment.requested",&i.request)?;
             return result(db,ca,store.epoch,i,None)
         }
         let d=activate(db,i,&hash,k,cert,"auto")?;
@@ -335,6 +351,7 @@ pub fn approve(store: &Store, ca: &Issuer, actor: &Actor, request: &str) -> Resu
 pub fn rotate(store: &Store, ca: &Issuer, proof: Proof, peer_cert: &str) -> Result<Registration> {
     let i = &proof.intent;
     let device = i.rotation.as_deref().ok_or(MISSING)?;
+    let tenant = i.tenant.as_deref().ok_or(MISSING)?;
     let (old_csr,old_key):(String,String)=store.read(|db|Ok(db.query_row(
         "SELECT csr,data_key FROM device WHERE tenant=? AND id=? AND fingerprint=? AND status='active'",
         params![i.tenant,device,peer_cert],|r|Ok((r.get(0)?,r.get(1)?)))?))?;
@@ -352,9 +369,9 @@ pub fn rotate(store: &Store, ca: &Issuer, proof: Proof, peer_cert: &str) -> Resu
             params![i.csr,cert.cert,cert.fingerprint,i.data_key,i.tenant,device,peer_cert],
             |row| row.get(0),
         )?;
-        account(db, &i.tenant, &owner)?;
-        audit(db,&i.tenant,device,"binding.rotated",device)?;
-        advance(db,&i.tenant)?;
+        account(db, tenant, &owner)?;
+        audit(db,tenant,device,"binding.rotated",device)?;
+        advance(db,tenant)?;
         result(db,ca,store.epoch,i,Some(device.into()))
     })
 }

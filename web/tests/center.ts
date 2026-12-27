@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import type { Actor, Inventory, Preview, Progress } from "../src/api";
+import type { Actor, Inventory, Preview, Progress, Session } from "../src/api";
 
 const executable = process.env.MESHTERN_BIN ?? resolve(process.platform === "win32"
   ? "../target/x86_64-pc-windows-gnu/debug/meshtern.exe" : "../target/debug/meshtern");
@@ -40,11 +40,12 @@ class Center {
   }
 
   async seed() {
-    const actor = await this.send<Actor>("POST", "/tenants",
-      { name: "星云科技", login: "林晨", password: this.password }, this.operator);
+    const { actor, token } = await this.send<Session>("POST", "/bootstrap/init", {
+      setup_token: this.operator, organization: "星云科技", login: "林晨", password: this.password,
+    });
     this.tenant = actor.tenant;
     this.principal = actor.id;
-    this.session = await this.token("林晨");
+    this.session = token;
     this.network = (await this.scoped<{ id: string }>("POST", "/networks", {
       name: "研发网络", pool: { cidr: "100.78.4.0/24" },
     })).id;
@@ -81,7 +82,7 @@ class Center {
 
   async token(login: string) {
     return (await this.send<{ token: string }>("POST", "/login", {
-      tenant: this.tenant, login, password: this.password,
+      login, password: this.password,
     })).token;
   }
 
@@ -91,7 +92,7 @@ class Center {
     });
     const directory = join(this.home, "device-" + ++this.devices);
     const response = execFileSync(executable, [
-      "--home", directory, "enroll", "--tenant", this.tenant, "--name", name,
+      "--home", directory, "enroll", "--name", name,
       "--endpoint", "127.0.0.1:" + (31000 + this.devices),
     ], {
       encoding: "utf8", windowsHide: true,
@@ -109,7 +110,7 @@ class Center {
 
   async signIn(page: Page, user = "林晨") {
     await page.goto(this.url);
-    await page.getByLabel("组织 ID").fill(this.tenant);
+    await expect(page.getByText("星云科技", { exact: true })).toBeVisible();
     await page.getByLabel("账号", { exact: true }).fill(user);
     await page.getByLabel("密码", { exact: true }).fill(this.password);
     await page.getByRole("button", { name: "登录", exact: true }).click();

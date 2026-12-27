@@ -85,17 +85,24 @@ The [Compose file](deploy/compose.yaml) targets `ghcr.io/r1172464137/meshtern:0.
 
 Compose binds to loopback by default. Management uses HTTPS on 3001 or HTTP on 3000 with `MESHTERN_PLAIN_HTTP=true` behind a TLS proxy. Control and discovery share 28444 (TCP and UDP). For [remote devices](docs/deployment.md#remote-access), set `MESHTERN_LISTEN` and adjust `--hosts` before initialization.
 
-Run from the repository root. Initialize the volume **once**. The last command prints your private operator token.
+**1. Start the center.** Run from the repository root. Initialize the volume only once.
 
 ```sh
 docker compose -f deploy/compose.yaml pull center
 docker compose -f deploy/compose.yaml run --rm center init --hosts localhost,127.0.0.1
 docker compose -f deploy/compose.yaml up -d
+```
+
+**2. Get the CA and setup token.** Trust `ca.pem` on your client. Keep the contents of `operator.token` private.
+
+```sh
 docker compose -f deploy/compose.yaml cp center:/var/lib/meshtern/ca.pem ./ca.pem
 docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator.token
 ```
 
-Trust `ca.pem` on your client. Open [https://localhost:3001/](https://localhost:3001/), choose **Platform** and enter the operator token. Create an organization, save its ID, then sign out and sign in as its administrator.
+**3. Create your organization.** Open [https://localhost:3001/](https://localhost:3001/). Paste the setup token, enter the organization name, administrator account and password, then select **Create and sign in**. The console opens immediately. Subsequent sign-ins use your account or configured SSO.
+
+For unattended installation, [set the first administrator through environment variables](docs/deployment.md#first-run-setup).
 
 <a name="build-locally"></a>
 
@@ -130,7 +137,7 @@ target/debug/meshtern init --hosts localhost,127.0.0.1
 target/debug/meshtern serve
 ```
 
-Keep `$MESHTERN_HOME` private. Trust its `ca.pem` and use `operator.token` to [sign in](docs/deployment.md#first-network) at [https://localhost:3001/](https://localhost:3001/). On subsequent starts, skip `init` and run `serve` with the same home.
+Keep `$MESHTERN_HOME` private. Trust its `ca.pem` and use `operator.token` for [first-run setup](docs/deployment.md#first-run-setup) at [https://localhost:3001/](https://localhost:3001/). On subsequent starts, skip `init` and run `serve` with the same home.
 
 ## Documentation
 

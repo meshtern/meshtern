@@ -9,19 +9,18 @@ import tern from "./ui/tern.svg";
 
 export function SignIn(props: { model: Model }) {
   const model = props.model;
-  const tenant = signal("");
   const login = signal("");
   const password = signal("");
   const mfa = signal("");
   const code = signal("");
-  const incomplete = () => !tenant().trim() || (model.sso() ? !code().trim() : !login().trim() || !password());
+  const incomplete = () => model.sso() ? !code().trim() : !login().trim() || !password();
 
   function submit() {
     if (incomplete()) return;
     const token = mfa().trim() || undefined;
     const request = model.sso()
       ? model.send({ action: "finish_sso", code: code().trim(), mfa: token })
-      : model.send({ action: "sign_in", tenant: tenant().trim(), login: login().trim(), password: password(), code: token });
+      : model.send({ action: "sign_in", login: login().trim(), password: password(), code: token });
     code.set("");
     password.set("");
     mfa.set("");
@@ -39,7 +38,6 @@ export function SignIn(props: { model: Model }) {
             </Text>
           </View>
           <If when={!model.sso()}>
-            <Field label={t("组织 ID", "Organization ID")} value={tenant} />
             <Field label={t("账号", "Account")} value={login} />
             <Field label={t("密码", "Password")} masked value={password} onSubmit={submit} />
           </If>
@@ -49,8 +47,8 @@ export function SignIn(props: { model: Model }) {
           <Field label={t("动态验证码（如已启用）", "Authenticator code (if enabled)")} value={mfa} onSubmit={submit} />
           <Action label={t("登录", "Sign in")} variant="primary" disabled={incomplete()} busy={model.busy()} onPress={submit} />
           <If when={!model.sso()}>
-            <Action label={t("企业单点登录", "Use single sign-on")} disabled={model.busy() || !tenant().trim()}
-              onPress={() => model.send({ action: "start_sso", tenant: tenant().trim() })} />
+            <Action label={t("企业单点登录", "Use single sign-on")} disabled={model.busy()}
+              onPress={() => model.send({ action: "start_sso" })} />
           </If>
           <If when={model.sso()}>
             <Action label={t("取消", "Cancel")} disabled={model.busy()} onPress={() => {

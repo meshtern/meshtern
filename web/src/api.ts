@@ -7,16 +7,11 @@ export interface Actor {
   scope: string[];
 }
 
-export interface Organization {
-  id: string;
-  name: string;
-  status: "active" | "suspended";
-}
-
-export interface Platform {
-  operator: string;
-  tenants: Organization[];
-  limit: number;
+export interface BootstrapStatus {
+  initialized: boolean;
+  organization: string | null;
+  tenant: string | null;
+  oidc: boolean;
 }
 
 export interface Device {
@@ -194,8 +189,9 @@ export interface Progress {
 
 export interface Session {
   token: string;
-  tenant?: string;
-  delegation?: string;
+  actor: Actor;
+  organization: string;
+  expires: number;
 }
 
 export class Failure extends Error {
@@ -212,12 +208,11 @@ interface Options {
   signal?: AbortSignal;
 }
 
-export function client(auth?: Session) {
-  const prefix = auth?.tenant ? `/tenants/${encodeURIComponent(auth.tenant)}` : "";
+export function client(auth?: { token: string; actor?: Actor }) {
+  const prefix = auth?.actor ? `/tenants/${encodeURIComponent(auth.actor.tenant)}` : "";
   return async function request<T = void>(path: string, options: Options = {}): Promise<T> {
     const headers = new Headers({ Accept: "application/json" });
     if (auth) headers.set("Authorization", `Bearer ${auth.token}`);
-    if (auth?.delegation) headers.set("X-MeshTern-Delegation", auth.delegation);
     if (options.body !== undefined) headers.set("Content-Type", "application/json");
     if (options.key) headers.set("Idempotency-Key", options.key);
     if (options.revision !== undefined) headers.set("If-Match", `"${options.revision}"`);

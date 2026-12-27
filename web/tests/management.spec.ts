@@ -1,16 +1,7 @@
-import type { Page } from "@playwright/test";
 import { test, expect } from "./center";
 import type { Inventory } from "../src/api";
 
-async function platform(page: Page, url: string, token: string) {
-  await page.goto(url);
-  await page.getByRole("button", { name: "平台管理" }).click();
-  await page.getByLabel("平台令牌").fill(token);
-  await page.getByRole("button", { name: "登录", exact: true }).click();
-  await expect(page.getByRole("heading", { name: "组织" })).toBeVisible();
-}
-
-test("T34 a tenant can restrict support to one network and end a live session", async ({ center, page, context }) => {
+test("T34 a tenant can restrict support to one network and end a live session", async ({ center, page }) => {
   await center.seed();
   const hidden = await center.scoped<{ id: string }>("POST", "/networks", {
     name: "财务网络", pool: { cidr: "100.78.10.0/24" },
@@ -20,14 +11,10 @@ test("T34 a tenant can restrict support to one network and end a live session", 
     role: "member", login: "兼任成员", password: center.password, groups: ["研发组", "设计组"],
   });
   await center.signIn(page);
-  const support = await context.newPage();
-  await platform(support, center.url, center.operator);
-  const operator = await support.locator("main > .copy code").innerText();
+  const { operator } = await center.send<{ operator: string }>("GET", "/tenants", undefined, center.operator);
   const path = "/tenants/" + center.tenant;
   const headers = { Authorization: "Bearer " + center.operator };
   expect((await center.api.get(center.base + path + "/inventory", { headers })).status()).toBe(401);
-  await support.getByRole("button", { name: "管理", exact: true }).click();
-  await expect(support.locator("body")).not.toContainText("研发网络");
   await page.getByRole("navigation").getByText("设置").click();
   await page.getByRole("button", { name: "授权代维" }).click();
   await page.getByLabel("平台操作人 ID").fill(operator);
@@ -35,9 +22,6 @@ test("T34 a tenant can restrict support to one network and end a live session", 
   await page.getByLabel("研发组").check();
   await page.getByRole("button", { name: "确认授权" }).click();
   const grant = await page.locator(".notice code").innerText();
-  await support.getByLabel("租户管理员提供的授权 ID").fill(grant);
-  await support.getByRole("button", { name: "进入代维" }).click();
-  await expect(support.getByText("限时代维", { exact: false }).first()).toBeVisible();
   const delegated = { "X-MeshTern-Delegation": grant };
   const data = await center.send<Inventory>("GET", path + "/inventory", undefined, center.operator, delegated);
   expect(data.networks.map(n => n.id)).toEqual([center.network]);
@@ -45,9 +29,6 @@ test("T34 a tenant can restrict support to one network and end a live session", 
   expect(data.accounts.find(a => a.login === "兼任成员")?.groups).toEqual(["研发组"]);
   expect(data.delegations).toBeUndefined();
   expect(JSON.stringify(data)).not.toContain(hidden.id);
-  await support.getByRole("navigation").getByText("网络").click();
-  await expect(support.locator("main")).toContainText("研发网络");
-  await expect(support.locator("main")).not.toContainText("财务网络");
   await page.getByRole("button", { name: "撤销代维" }).click();
   await expect(page.getByText("已撤销")).toBeVisible();
   const expired = { headers: { ...headers, ...delegated } };
@@ -55,9 +36,6 @@ test("T34 a tenant can restrict support to one network and end a live session", 
   expect((await center.api.post(center.base + path + "/policy/preview", {
     ...expired, data: { changes: [{ action: "remove_rule", rule_id: "研发文件共享" }] },
   })).status()).toBe(404);
-  await expect(support.getByRole("heading", { name: "登录组织" })).toBeVisible({ timeout: 6000 });
-  await expect(support.locator("body")).not.toContainText("研发网络");
-  await support.close();
   await page.getByRole("navigation").getByText("审计").click();
   for (const event of ["created", "used", "revoked"]) {
     await expect(page.getByText("delegation." + event, { exact: true }).first()).toBeVisible();
@@ -101,45 +79,27 @@ test("T49 a device can be restricted to WSS without changing its tags", async ({
   expect(await laptop()).toMatchObject({ transports: ["wss"], tags: ["office"] });
 });
 
-test("ED-02 only explicit deletion frees a Community slot", async ({ center, page }) => {
-  await platform(page, center.url, center.operator);
-  for (const name of ["北方", "南方", "西部"]) {
-    await page.getByRole("button", { name: "新建组织" }).click();
-    await page.getByLabel("组织名称").fill(name);
-    await page.getByLabel("管理员账号").fill("admin");
-    await page.getByLabel("初始密码").fill(center.password);
-    await page.getByRole("button", { name: "创建", exact: true }).click();
-    await expect(page.getByRole("article").filter({ hasText: name })).toHaveCount(1);
-  }
-  await page.getByRole("button", { name: "管理", exact: true }).first().click();
-  await page.getByRole("checkbox").check();
-  await page.getByRole("button", { name: "暂停组织" }).click();
-  await expect(page.getByText("已暂停", { exact: true })).toBeVisible();
-  await expect(page.getByRole("button", { name: "新建组织" })).toBeDisabled();
-  await expect(page.locator("main")).toContainText("3 / 3");
-  const fourth = await center.api.post(center.base + "/tenants", {
-    headers: { Authorization: "Bearer " + center.operator, "Idempotency-Key": crypto.randomUUID() },
-    data: { name: "东部", login: "admin", password: center.password },
-  });
-  expect(fourth.status()).toBe(409);
-  expect((await fourth.json()).code).toBe("TENANT_LIMIT");
-  const suspended = page.getByRole("article").filter({ hasText: "已暂停" });
-  const name = await suspended.locator("strong").innerText();
-  await suspended.getByRole("button", { name: "管理" }).click();
-  await page.getByRole("button", { name: "删除组织" }).click();
-  const confirm = page.getByRole("button", { name: "确认删除" });
-  await page.getByLabel("输入组织名称").fill("错误名称");
-  await expect(confirm).toBeDisabled();
-  await page.getByLabel("输入组织名称").fill(name);
-  await confirm.click();
-  await expect(page.locator("main")).toContainText("2 / 3");
-  await page.getByRole("button", { name: "新建组织" }).click();
-  await page.getByLabel("组织名称").fill(name);
-  await page.getByLabel("管理员账号").fill("admin");
-  await page.getByLabel("初始密码").fill(center.password);
-  await page.getByRole("button", { name: "创建", exact: true }).click();
-  await expect(page.locator("main")).toContainText("3 / 3");
-  await expect(page.getByRole("article").filter({ hasText: name })).toContainText("正常");
+test("first visit sets up the organization and enters the console immediately", async ({ center, page }) => {
+  await page.goto(center.url);
+  await expect(page.getByRole("heading", { name: "初始化 MeshTern" })).toBeVisible();
+  await page.getByLabel("初始化口令").fill("wrong");
+  await page.getByLabel("组织名称").fill("星云科技");
+  await page.getByLabel("管理员账号").fill("林晨");
+  await page.getByLabel("密码", { exact: true }).fill(center.password);
+  const create = page.getByRole("button", { name: "创建并登录" });
+  await create.click();
+  await expect(page.getByRole("alert")).toContainText("初始化口令无效");
+  await page.getByLabel("初始化口令").fill("  " + center.operator + "  ");
+  await create.click();
+  await expect(page.getByRole("heading", { name: "访问策略" })).toBeVisible();
+  await page.getByRole("button", { name: "林晨" }).click();
+  await page.getByRole("button", { name: "退出账号" }).click();
+  await expect(page.getByRole("heading", { name: "登录组织" })).toBeVisible();
+  await expect(page.getByText("星云科技")).toBeVisible();
+  await expect(page.getByLabel("组织 ID")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "平台管理" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "单点登录" })).toHaveCount(0);
+  await center.signIn(page);
 });
 
 test("leaving the console discards the consumed OIDC callback", async ({ center, page }) => {
@@ -159,7 +119,7 @@ test("leaving the console discards the consumed OIDC callback", async ({ center,
   await page.getByRole("button", { name: "林晨", exact: true }).click();
   await page.getByRole("button", { name: "退出账号" }).click();
   await expect(page.getByRole("heading", { name: "登录组织" })).toBeVisible();
-  await expect(page.getByLabel("组织 ID")).toHaveValue("");
+  await expect(page.getByLabel("组织 ID")).toHaveCount(0);
 });
 
 test("T46 only Linux devices can serve an independent DNS gateway", async ({ center, page }) => {

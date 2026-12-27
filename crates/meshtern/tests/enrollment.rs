@@ -143,7 +143,7 @@ fn registration_rejects_unusable_endpoints_before_consuming_the_key() -> Result<
         "192.0.2.1:0",
     ] {
         let intent = Intent {
-            tenant: lab.admin.tenant.clone(),
+            tenant: Some(lab.admin.tenant.clone()),
             request: id(),
             name: "client".into(),
             os: "linux".into(),
@@ -180,7 +180,7 @@ fn same_intent_is_idempotent_and_key_rotation_preserves_the_address() -> Result<
         let fresh = Keys::generate()?;
         let rotation = || -> Result<Proof> {
             let intent = Intent {
-                tenant: lab.admin.tenant.clone(),
+                tenant: Some(lab.admin.tenant.clone()),
                 request: id(),
                 name: kind.into(),
                 os: "linux".into(),
