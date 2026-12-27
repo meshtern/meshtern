@@ -219,7 +219,7 @@ def automatic_control(exe, ipv6, delayed):
         if ipv6:
             run("ip", "-6", "addr", "add", "2001:db8:42::1/64", "dev", "lab", "nodad")
             stop(center.server)
-            center.start("[2001:db8:42::1]:8444")
+            center.start("[2001:db8:42::1]:28444")
         source, target = center.enroll(1, nat=True), center.enroll(2, nat=True)
         hosts = center.root / "hosts"
         address = "2001:db8:42::1" if ipv6 else center.addr
@@ -231,7 +231,7 @@ def automatic_control(exe, ipv6, delayed):
                               "dev", "wan", "nodad")
             profile = agent.home / "device.json"
             data = json.loads(profile.read_text())
-            data["remote"]["grpc"] = f"https://{domain}:8444"
+            data["remote"]["grpc"] = f"https://{domain}:28444"
             profile.write_text(json.dumps(data))
             agent.start(hosts)
         if delayed:

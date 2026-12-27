@@ -25,7 +25,7 @@ class Employee(Agent):
     def start(self):
         with self.net.enter():
             self.proc = subprocess.Popen([self.center.exe, "--home", self.home, "desktop",
-                "--server", f"https://{self.center.addr}:8443", "--grpc", f"https://{self.center.addr}:8444",
+                "--server", f"https://{self.center.addr}:3001", "--grpc", f"https://{self.center.addr}:28444",
                 "--ca", self.center.home / "ca.pem", "--name", "intern-laptop"])
         self.center.stack.callback(stop, self.proc)
         path = self.ipc / "service.json"

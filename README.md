@@ -81,9 +81,9 @@ flowchart LR
 
 ### Container deployment
 
-The [Compose file](deploy/compose.yaml) pulls `ghcr.io/r1172464137/meshtern:0.0.1-beta.1`. Sign in with `docker login ghcr.io` using an account with read access to the private package.
+The [Compose file](deploy/compose.yaml) targets `ghcr.io/r1172464137/meshtern:0.0.1-beta.2`. Sign in with `docker login ghcr.io` using an account with read access to the private package. Until that tag is available, [build locally](docs/deployment.md#build-locally) and skip the pull.
 
-Compose binds to loopback by default. For [remote devices](docs/deployment.md#remote-access), set `MESHTERN_LISTEN` and adjust `--hosts` before initialization.
+Compose binds to loopback by default. Management uses HTTPS on 3001 or HTTP on 3000 with `MESHTERN_PLAIN_HTTP=true` behind a TLS proxy. Control and discovery share 28444 (TCP and UDP). For [remote devices](docs/deployment.md#remote-access), set `MESHTERN_LISTEN` and adjust `--hosts` before initialization.
 
 Run from the repository root. Initialize the volume **once**. The last command prints your private operator token.
 
@@ -95,7 +95,7 @@ docker compose -f deploy/compose.yaml cp center:/var/lib/meshtern/ca.pem ./ca.pe
 docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator.token
 ```
 
-Trust `ca.pem` on your client. Open [https://localhost:8443/](https://localhost:8443/), choose **Platform** and enter the operator token. Create an organization, save its ID, then sign out and sign in as its administrator.
+Trust `ca.pem` on your client. Open [https://localhost:3001/](https://localhost:3001/), choose **Platform** and enter the operator token. Create an organization, save its ID, then sign out and sign in as its administrator.
 
 <a name="build-locally"></a>
 
@@ -109,7 +109,7 @@ Download an unsigned Linux or Windows bundle and `SHA256SUMS.txt` from [v0.0.1-b
 sha256sum -c --ignore-missing SHA256SUMS.txt
 ```
 
-Each bundle includes the console. On Linux, use `./meshtern` in place of `target/debug/meshtern` below. For Windows, follow the [installation guide](desktop/README.md#install-on-a-new-machine). Supply Wintun separately.
+Each bundle includes the console. The beta.1 bundles use the [previous ports](docs/deployment.md#port-migration). On Linux, use `./meshtern` in place of `target/debug/meshtern` below. For Windows, follow the [installation guide](desktop/README.md#install-on-a-new-machine). Supply Wintun separately.
 
 <a name="connect-a-linux-device"></a><a name="gateways-and-dns"></a><a name="backup-and-recovery"></a>
 
@@ -130,7 +130,7 @@ target/debug/meshtern init --hosts localhost,127.0.0.1
 target/debug/meshtern serve
 ```
 
-Keep `$MESHTERN_HOME` private. Trust its `ca.pem` and use `operator.token` to [sign in](docs/deployment.md#first-network) at [https://localhost:8443/](https://localhost:8443/). On subsequent starts, skip `init` and run `serve` with the same home.
+Keep `$MESHTERN_HOME` private. Trust its `ca.pem` and use `operator.token` to [sign in](docs/deployment.md#first-network) at [https://localhost:3001/](https://localhost:3001/). On subsequent starts, skip `init` and run `serve` with the same home.
 
 ## Documentation
 

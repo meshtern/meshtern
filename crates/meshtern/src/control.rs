@@ -154,6 +154,7 @@ type Observations = BTreeMap<(String, String, String), Observation>;
 pub struct Center {
     pub store: Store,
     pub ca: Arc<Issuer>,
+    pub trusted_proxies: Arc<[ipnet::IpNet]>,
     pub(crate) limits: Arc<Limits>,
     sessions: Arc<Mutex<BTreeMap<String, u64>>>,
     policies: Arc<Mutex<BTreeMap<String, Arc<Catalog>>>>,
@@ -218,6 +219,7 @@ impl Center {
         Self {
             store,
             ca: Arc::new(issuer),
+            trusted_proxies: Default::default(),
             limits: Default::default(),
             sessions: Default::default(),
             policies: Default::default(),

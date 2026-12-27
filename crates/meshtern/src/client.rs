@@ -27,7 +27,6 @@ impl Remote {
     pub fn http(&self) -> Result<reqwest::Client> {
         Ok(reqwest::Client::builder()
             .https_only(true)
-            .tls_built_in_root_certs(false)
             .add_root_certificate(reqwest::Certificate::from_pem(self.ca.as_bytes())?)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

@@ -19,7 +19,7 @@ use meshtern::{
     changes::{self, Mutation},
     control::Center,
     enroll::{self, KeyInput},
-    identity::Keys,
+    identity::{Issuer, Keys},
     store::{digest, id, now},
 };
 use reqwest::Url;
@@ -61,7 +61,7 @@ async fn management_login_works_over_https_and_plain_http_behind_a_proxy() -> Re
         let session = client
             .post(format!("{api}/login"))
             .header("origin", "https://console.example.org")
-            .header("host", "10.0.0.1:8443")
+            .header("host", "10.0.0.1:3000")
             .json(&json!({"tenant":employee.tenant,"login":employee.login,"password":password}))
             .send()
             .await?
@@ -78,6 +78,54 @@ async fn management_login_works_over_https_and_plain_http_behind_a_proxy() -> Re
             .await?;
         assert_eq!(me["actor"]["id"], employee.id);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn management_accepts_native_and_deployment_roots_but_control_is_pinned() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let remote = lab.start().await?;
+    let mut profile = lab.profile(&remote, &lab.key(1, "setup")?, "workstation")?;
+    let health = format!("{}/api/v1/health", remote.https);
+    remote
+        .http()?
+        .get(&health)
+        .send()
+        .await?
+        .error_for_status()?;
+    profile.channel().await?;
+
+    let other = tempfile::tempdir()?;
+    Issuer::init(other.path(), vec!["localhost".into()])?;
+    profile.remote.ca = fs::read_to_string(other.path().join("ca.pem"))?;
+    assert!(profile.remote.http()?.get(&health).send().await.is_err());
+    profile.save(other.path())?;
+
+    // Give only the child processes a native root that signs the real server.
+    let cli = || {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_meshtern"));
+        cmd.arg("--home")
+            .arg(other.path())
+            .env("SSL_CERT_FILE", lab._dir.path().join("ca.pem"))
+            .env_remove("MESHTERN_CA")
+            .env_remove("MESHTERN_TOKEN");
+        cmd
+    };
+    let api = cli()
+        .args(["api", "--server", &remote.https, "GET", "health"])
+        .output()
+        .await?;
+    assert!(
+        api.status.success(),
+        "{}",
+        String::from_utf8_lossy(&api.stderr)
+    );
+    let control = cli().args(["announce", "127.0.0.1:31000"]).output().await?;
+    let error = String::from_utf8_lossy(&control.stderr);
+    assert!(
+        !control.status.success() && error.contains("certificate"),
+        "{error}"
+    );
     Ok(())
 }
 

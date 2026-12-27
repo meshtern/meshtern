@@ -14,7 +14,7 @@ target/release/meshtern --home ./center init --hosts localhost,127.0.0.1
 target/release/meshtern --home ./center serve
 ```
 
-Initialize a new home only once. Trust the public CA from that home on the intended clients. Open `https://localhost:8443/`. In **Platform**, use the private `operator.token` to create an organization and record its ID. Sign out and log in as that organization's first administrator. A platform operator needs a separate, scoped, unexpired grant to open a support session.
+Initialize a new home only once. Trust the public CA from that home on the intended clients. Open `https://localhost:3001/`. In **Platform**, use the private `operator.token` to create an organization and record its ID. Sign out and log in as that organization's first administrator. A platform operator needs a separate, scoped, unexpired grant to open a support session.
 
 Suspension preserves the organization and its slot. To release a slot, use **Platform → Delete organization** and enter the exact organization name. Only the platform operator can do this. Deletion is permanent and keeps historical audit entries. Reusing the name creates a separate organization with a new ID.
 
