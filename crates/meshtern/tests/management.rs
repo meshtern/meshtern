@@ -716,7 +716,7 @@ async fn oidc_binds_pkce_nonce_issuer_subject_and_trusted_groups() -> Result<()>
                 owner: user["id"].as_str().unwrap().into(),
                 networks: [lab.network.clone()].into(),
                 kind: "setup".into(),
-                expires: now() + 60_000,
+                expires: Some(now() + 60_000),
                 uses: 1,
                 manual: false,
             },

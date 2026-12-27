@@ -309,6 +309,69 @@ async fn cli_login_requires_a_private_captcha_image_and_accepts_a_direct_otp() -
 
 #[cfg(feature = "engine")]
 #[tokio::test]
+async fn desktop_restart_syncs_the_selected_profile_before_opening_the_tunnel() -> Result<()> {
+    use meshtern::{
+        client::Profile,
+        engine::{
+            desktop,
+            employee::{Network, Selection},
+        },
+    };
+
+    let lab = Lab::new("100.64.0.0/24")?;
+    let remote = lab.start().await?;
+    let previous = Remote {
+        https: remote.https.replace("localhost", "127.0.0.1"),
+        grpc: "https://localhost:1".into(),
+        ca: remote.ca.replace('\n', "\r\n"),
+    };
+    let home = tempfile::tempdir()?;
+    let selected = Selection {
+        tenant: lab.admin.tenant.clone(),
+        owner: lab.admin.id.clone(),
+        login: lab.admin.login.clone(),
+        organization: "Acme".into(),
+        network: Network {
+            id: lab.network.clone(),
+            name: "office".into(),
+        },
+        auto_connect: true,
+    };
+    let path = selected.folder(home.path(), &previous);
+    std::fs::create_dir_all(&path)?;
+    let initial = lab.profile(&previous, &lab.key(1, "setup")?, "Workstation")?;
+    initial.save(&path)?;
+    std::fs::write(
+        home.path().join("active.json"),
+        serde_json::to_vec(&selected)?,
+    )?;
+    let config = desktop::Config {
+        home: home.path().to_owned(),
+        ipc: home.path().join("ipc"),
+        remote: remote.clone(),
+        name: "Workstation".into(),
+        // Stop at interface creation, even when the test has TUN privileges.
+        tun: "invalid/name".into(),
+        listen: "127.0.0.1:0".parse()?,
+        advertise: None,
+    };
+    desktop::serve(
+        config,
+        || {
+            let restored = Profile::load(&path)?;
+            assert_eq!(restored.registration.device, initial.registration.device);
+            assert!(restored.remote == remote);
+            Ok(())
+        },
+        async {},
+    )
+    .await?;
+    Profile::load(&path)?.channel().await?;
+    Ok(())
+}
+
+#[cfg(feature = "engine")]
+#[tokio::test]
 async fn desktop_sign_in_refreshes_captcha_and_keeps_mfa_token_inside_service() -> Result<()> {
     use meshtern::engine::desktop;
     use tokio::sync::oneshot;
@@ -647,7 +710,8 @@ async fn key_and_login_limits_apply_per_tenant_without_a_restart() -> Result<()>
                 "expires": now() + ttl
             }))
     };
-    error(issue(600_000i64), 400, "INVALID_TTL").await?;
+    error(issue(-1i64), 400, "INVALID_CREDENTIAL_SCOPE").await?;
+    error(issue(600_000), 400, "INVALID_TTL").await?;
     assert!(response(issue(300_000)).await?["key"].is_string());
     let deploy = |ttl: Option<u64>| {
         api.http.post(format!("{}/satellites/deploy-plan", api.base))

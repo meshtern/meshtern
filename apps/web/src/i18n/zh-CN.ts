@@ -151,7 +151,6 @@ export const zh = {
   details: "详情",
   device: "设备",
   deviceAddressByDefault: "默认使用虚拟地址",
-  deviceCountSuffix: " 台设备",
   deviceOwner: "设备所有者",
   deviceRevoked: "已吊销",
   deviceTags: "设备标签",

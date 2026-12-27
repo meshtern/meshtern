@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { test, expect, chooseOption } from "./center";
-import type { Progress } from "@/lib/api";
+import type { Progress, Telemetry } from "@/lib/api";
 
 const shots = process.env.MESHTERN_VERIFICATION_DIR;
 
@@ -68,6 +68,19 @@ test("dashboard, quick search, satellite capabilities and scoped deployment", as
   const dialog = page.getByRole("dialog");
   const chartInSheet = dialog.getByRole("img", { name: "延迟与负载" });
   await expect(chartInSheet).toContainText("暂无遥测数据");
+  const ranges = dialog.getByRole("group", { name: "时间范围" });
+  await expect(ranges.getByRole("button")).toHaveText(["24h", "7d", "30d"]);
+  await expect(ranges.getByRole("button", { pressed: true })).toHaveText("24h");
+  const satellite = inventory.devices.find(item => item.name === "GitLab")!;
+  for (const range of ["7d", "30d", "24h"]) {
+    const response = page.waitForResponse(res => res.url().endsWith(`/telemetry?range=${range}&satellite=${satellite.id}`));
+    await ranges.getByRole("button", { name: range, exact: true }).click();
+    const series: Telemetry = await (await response).json();
+    expect(series.range).toBe(range);
+    expect(Object.keys(series.satellites)).toEqual([satellite.id]);
+    await expect(ranges.getByRole("button", { pressed: true })).toHaveText(range);
+    await expect(chartInSheet).toContainText("暂无遥测数据");
+  }
   await chartInSheet.hover();
   await expect(chartInSheet.getByRole("tooltip")).toContainText("负载");
   await dialog.getByRole("tab", { name: "能力与协议" }).click();

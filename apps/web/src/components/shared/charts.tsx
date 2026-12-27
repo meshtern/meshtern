@@ -31,12 +31,14 @@ export function TelemetryChart({ satelliteId }: { satelliteId?: string }) {
   }, []);
   useEffect(() => {
     const controller = new AbortController();
-    request<Telemetry>(`/telemetry?range=${range}`, { signal: controller.signal }).then(result => {
+    const query = new URLSearchParams({ range });
+    if (satelliteId) query.set("satellite", satelliteId);
+    request<Telemetry>(`/telemetry?${query}`, { signal: controller.signal }).then(result => {
       setTelemetry(result);
       setError("");
     }).catch(failure => { if (!controller.signal.aborted) setError(errorText(t, failure)); });
     return () => controller.abort();
-  }, [request, range, timestamp, t]);
+  }, [request, range, satelliteId, timestamp, t]);
 
   const title = satelliteId ? t("satelliteTrend") : t("connectionTrend");
   const labels = satelliteId ? [t("latency"), t("load")] : [t("p2pDirect"), t("satelliteRelay")];
@@ -67,11 +69,11 @@ export function TelemetryChart({ satelliteId }: { satelliteId?: string }) {
   return <section aria-label={title} aria-busy={!series && !error} className="min-w-0 space-y-3 tabular-nums">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 className="m-0">{title}</h2>
-      {!satelliteId && <div className="tabs" role="group" aria-label={t("timeRange")}>
+      <div className="tabs" role="group" aria-label={t("timeRange")}>
         {ranges.map(item => <Button key={item} size="sm" variant="ghost" aria-pressed={range === item}
           className="h-7 rounded-sm px-3 aria-pressed:bg-card aria-pressed:text-foreground aria-pressed:shadow-xs"
           onClick={() => { setCursor(undefined); setRange(item); }}>{item}</Button>)}
-      </div>}
+      </div>
     </div>
     <div className="flex flex-wrap gap-x-5 gap-y-1 text-[13px] text-secondary-foreground">
       {lines.map((line, index) => <span key={line.key} className="inline-flex items-center gap-2">

@@ -124,8 +124,9 @@ impl Desktop {
 
     async fn start(&self, selected: &Selection, connected: bool) -> Result<Instance> {
         let config = &self.config;
+        let home = selected.prepare(&config.home, &config.remote, None)?;
         super::start(
-            &selected.folder(&config.home, &config.remote),
+            &home,
             || super::routes::Interface::new(&config.tun),
             config.listen,
             config.advertise,
