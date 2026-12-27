@@ -30,18 +30,18 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
       <dt>{t("approvedBy")}</dt>
       <dd>{device.approver === "auto" ? t("automatic") : account(device.approver)}</dd>
     </dl>
-    {device.os === "linux" && <div className="row border-y py-4">
-      <div className="grow">
+    {device.os === "linux" && <label className="feature border-t">
+      <span className="grow">
         <strong>{t("subnetRouter")}</strong>
         <small className="mt-1">{t("subnetRouterHint")}</small>
-      </div>
+      </span>
       <ActionSwitch label={t("subnetRouter")} checked={device.subnet_router}
         disabled={!can("devices:write") || device.status !== "active"}
         run={async subnet_router => {
           await request(`/devices/${device.id}/posture`, { method: "PUT", body: { subnet_router } });
           await refresh();
         }} />
-    </div>}
+    </label>}
     <DeviceActions device={device} close={close} />
     {can("policies:read") && !!device.memberships.length && data.resources.length > 0 && <details>
       <summary>{t("checkAccess")}</summary>
@@ -133,12 +133,12 @@ export function Devices() {
       {device => <tr key={device.id} aria-selected={selected === device.id} onClick={() => select(device.id)}>
         <td><div className="flex items-center gap-2">
           <Laptop className="text-muted-foreground" />
-          <div><strong>{device.name}</strong><small>{device.os} · {device.version}</small></div>
+          <div className="min-w-0" translate="no"><strong>{device.name}</strong><small className="mt-0.5">{device.os} · {device.version}</small></div>
           {device.subnet_router && <Badge>{t("subnetRouter")}</Badge>}
         </div></td>
         <td>{owners.get(device.owner) ?? "—"}<small>{device.tags.join(", ")}</small></td>
-        <td>{device.memberships.map(m => <code className="block" key={m.id}>{m.address}</code>)}</td>
-        <td><code>{protocols.filter(p => device.transports.includes(p)).join(" · ").toUpperCase() || "—"}</code></td>
+        <td translate="no">{device.memberships.length ? device.memberships.map(m => <code className="block" key={m.id}>{m.address}</code>) : "—"}</td>
+        <td translate="no"><code>{protocols.filter(p => device.transports.includes(p)).join(" · ").toUpperCase() || "—"}</code></td>
         <td><Online node={device} /></td>
         <td><Button variant="outline" size="sm">{t("details")}</Button></td>
       </tr>}
@@ -177,7 +177,7 @@ function NetworkPanel({ network, close }: { network?: Network; close: () => void
       <Label>{previous ? t("newPrefixMustContain") + previous : t("ipv4Pool")}
         <Input name="cidr" required placeholder="100.78.0.0/24" /></Label>
       {!previous && <Label>{t("allocateTo")}
-        <Select value={group} onValueChange={setGroup} clearLabel={t("default")}
+        <Select name="group" value={group} onValueChange={setGroup} clearLabel={t("default")}
           options={data.groups.map(item => ({ id: item.name, name: item.name }))} />
       </Label>}
       {previous && <Button variant="link" size="sm" onClick={() => changePool("")}>

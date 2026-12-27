@@ -107,7 +107,7 @@ export function RuleEditor({ existing, close, readOnly }: {
                   ? t("policyAlreadyExists") : "")} />
           </Label>
           <Label>{t("sourceNetwork")}
-            <Select required value={network} options={data.networks} onValueChange={id => {
+            <Select required name="network" value={network} options={data.networks} onValueChange={id => {
               selectNetwork(id);
               setHops([]);
             }} />
@@ -175,7 +175,7 @@ export function RuleEditor({ existing, close, readOnly }: {
           <summary>{t("leaseScheduleAndRelays")}</summary>
           <div className="split">
             <Label>{t("sensitivity")}
-              <Select value={grade} onValueChange={value => setGrade(value as Rule["grade"])}
+              <Select name="grade" value={grade} onValueChange={value => setGrade(value as Rule["grade"])}
                 options={Object.keys(lifetimes).map(id => ({ id, name: t(id as Rule["grade"]) }))} />
             </Label>
             <Label>{t("leaseSeconds")}

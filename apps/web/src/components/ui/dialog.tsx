@@ -19,23 +19,23 @@ export function Dialog({ title, close, children, wide, className }: DialogProps 
   useLayoutEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
-    dialog.querySelector<HTMLInputElement>("[cmdk-input]")?.focus();
+    if (matchMedia("(pointer: fine)").matches) dialog.querySelector<HTMLInputElement>("[cmdk-input]")?.focus();
     return () => dialog.close();
   }, []);
   return createPortal(
     <dialog ref={ref} aria-labelledby={heading} className={cn(
-      "fixed inset-0 m-auto max-h-[92dvh] w-[min(510px,96vw)] max-w-full overflow-y-auto overscroll-contain rounded-xl border bg-card p-0 text-foreground shadow-lg backdrop:bg-overlay",
+      "fixed inset-0 m-auto max-h-[92dvh] w-[min(510px,96vw)] max-w-full overflow-y-auto overscroll-contain scroll-pt-20 rounded-xl border bg-card p-0 text-foreground shadow-lg backdrop:bg-overlay",
       wide && "w-[min(740px,96vw)]", className,
     )} onCancel={event => {
       event.preventDefault();
       event.stopPropagation();
       close();
     }}>
-      <header className="sticky top-0 z-10 flex items-center justify-between gap-4 border-b bg-card py-3 pr-3 pl-5">
-        <h2 id={heading} className="m-0 text-lg font-semibold tracking-tight">{title}</h2>
+      <header className="sticky top-0 z-10 flex items-center justify-between gap-4 border-b bg-card py-3 pr-3 pl-5 shadow-xs">
+        <h2 id={heading} title={title} className="m-0 min-w-0 truncate text-base font-semibold tracking-tight">{title}</h2>
         <Button variant="ghost" size="icon" className="size-8" aria-label={t("close")} onClick={close}><X /></Button>
       </header>
-      <div className="modal-body grid grid-cols-1 gap-5 p-5 max-sm:p-4 [&_:focus]:scroll-mt-20">{children}</div>
+      <div className="modal-body grid grid-cols-1 gap-5 p-5 max-sm:p-4">{children}</div>
     </dialog>,
     document.body,
   );

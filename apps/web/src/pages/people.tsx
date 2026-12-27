@@ -37,13 +37,13 @@ export function IssueKey({ close }: { close: () => void }) {
       <p>{t("keyShownOnce")}</p>
       <CopyValue text={key} />
       <h3>Linux CLI</h3>
-      <Label>{t("controlUrl")}<Input type="url" required value={grpc} onChange={event => setGrpc(event.target.value)} /></Label>
+      <Label>{t("controlUrl")}<Input type="url" name="grpc" required value={grpc} onChange={event => setGrpc(event.target.value)} /></Label>
       <CopyValue text={`MESHTERN_ENROLLMENT_KEY=${quote(key)} meshtern enroll --ca ./ca.pem --server ${quote(urls.server)} --grpc ${quote(grpc.trim())} --name "$(hostname)"`} />
     </> : <ActionForm run={create} cancel={close} label={t("generateKey")}>
       <Label>{t("deviceOwner")}<Select name="owner" required
         options={owners.map(user => ({ id: user.id, name: user.login }))} /></Label>
       <Checks title={t("allowedNetworks")} name="networks" options={data.networks} />
-      <Label>{t("purpose")}<Select value={kind} onValueChange={setKind} options={[
+      <Label>{t("purpose")}<Select name="kind" value={kind} onValueChange={setKind} options={[
         { id: "one_time", name: t("oneTimeEnrollment") }, { id: "invitation", name: t("invitation") },
         { id: "setup", name: t("bulkDeployment") },
       ]} /></Label>

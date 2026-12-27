@@ -8,6 +8,9 @@ import { TelemetryChart } from "@/components/shared/charts";
 import { Online } from "./satellites";
 import { Pending } from "./devices";
 
+const countFormat = new Intl.NumberFormat();
+const rateFormat = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 });
+
 export function Dashboard() {
   const { data, can, show, request, track, deploy, enroll, newPolicy, canDeploy, canEnroll, delegated } = useBoard();
   const t = useText();
@@ -39,13 +42,13 @@ export function Dashboard() {
     <div className="metrics">
       {metrics.map(([Icon, label, count, total, permission]) => can(permission) &&
         <Card key={permission + label}>
-          <div className="row mb-2 text-secondary-foreground">{label}<Icon className="push text-muted-foreground" /></div>
-          <strong className="text-3xl tracking-tight">{count}</strong>
-          {total !== null && <span className="ml-1 text-base text-muted-foreground"> / {total}</span>}
+          <div className="row">{label}<Icon className="push text-muted-foreground" /></div>
+          <strong className="text-3xl">{countFormat.format(count)}</strong>
+          {total !== null && <span className="ml-1 text-base text-secondary-foreground"> / {countFormat.format(total)}</span>}
         </Card>)}
       {data.telemetry && <Card>
-        <div className="row mb-2 text-secondary-foreground">{t("directRate")}<Waypoints className="push text-muted-foreground" /></div>
-        <strong className="text-3xl tracking-tight">{Number((data.telemetry.fleet.p2p_ratio * 100).toFixed(1))}%</strong>
+        <div className="row">{t("directRate")}<Waypoints className="push text-muted-foreground" /></div>
+        <strong className="text-3xl">{rateFormat.format(data.telemetry.fleet.p2p_ratio)}</strong>
       </Card>}
     </div>
     {data.telemetry && <Card className="mb-4"><TelemetryChart /></Card>}
@@ -81,7 +84,7 @@ export function Dashboard() {
         {recent.map(item => <Action key={item.id} variant="ghost" className="h-auto justify-start gap-3 whitespace-normal" run={async () =>
           track(await request<Progress>(`/operations/${item.id}`))}>
           <ShieldCheck />{t("revision")}{item.rev}
-          <small>{dateTime(item.accepted)}</small><ArrowUpRight />
+          <small><time dateTime={new Date(item.accepted).toISOString()}>{dateTime(item.accepted)}</time></small><ArrowUpRight />
         </Action>)}
         {!recent.length && !error && <Empty title={t("noDeliveries")} />}
       </div>

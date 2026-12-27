@@ -5,6 +5,7 @@ import { Alert, errorText, useBoard, useText } from "./ui";
 
 const ranges = ["24h", "7d", "30d"] as const;
 const days = { "24h": 1, "7d": 7, "30d": 30 };
+const valueFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 
 interface Sample {
   time: number;
@@ -48,7 +49,7 @@ export function TelemetryChart({ satelliteId }: { satelliteId?: string }) {
   const max = Math.max(1, ...points.map(p => Math.max(p.first ?? 0, satelliteId ? 0 : p.second ?? 0)));
   const ceiling = Math.ceil(max / 4) * 4;
   const lines = [
-    { key: "first", color: "var(--brand-text)", limit: ceiling, suffix: satelliteId ? " ms" : "" },
+    { key: "first", color: "var(--chart-p2p)", limit: ceiling, suffix: satelliteId ? "\u00a0ms" : "" },
     { key: "second", color: "var(--chart-relay)", limit: satelliteId ? 100 : ceiling, suffix: satelliteId ? "%" : "" },
   ] as const;
   const left = satelliteId ? 55 : 40;
@@ -58,12 +59,12 @@ export function TelemetryChart({ satelliteId }: { satelliteId?: string }) {
   const start = (latest?.time ?? 0) - duration;
   const x = (time: number) => left + (time - start) / duration * (right - left);
   const y = (value: number, limit: number) => bottom - value / limit * (bottom - 12);
-  const format = (value: number | null, suffix: string) => value === null ? "—" : Number(value.toFixed(1)) + suffix;
+  const format = (value: number | null, suffix: string) => value === null ? "—" : valueFormat.format(value) + suffix;
   const timeFormat = new Intl.DateTimeFormat(document.documentElement.lang, range === "24h"
     ? { hour: "2-digit", minute: "2-digit", hourCycle: "h23" } : { month: "2-digit", day: "2-digit" });
   const ticks = width < 500 ? 2 : 6;
   const hovered = cursor === undefined ? undefined : points[cursor];
-  return <section aria-label={title} className="min-w-0 space-y-3 tabular-nums">
+  return <section aria-label={title} aria-busy={!series && !error} className="min-w-0 space-y-3 tabular-nums">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 className="m-0">{title}</h2>
       {!satelliteId && <div className="tabs" role="group" aria-label={t("timeRange")}>
@@ -89,13 +90,16 @@ export function TelemetryChart({ satelliteId }: { satelliteId?: string }) {
       }}
       onFocus={() => setCursor(points.length - 1)} onBlur={() => setCursor(undefined)}
       onPointerLeave={() => setCursor(undefined)} onKeyDown={event => {
+        if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) event.preventDefault();
+        if (event.key === "Home") setCursor(0);
+        if (event.key === "End") setCursor(points.length - 1);
         if (event.key === "Escape") setCursor(undefined);
         if (event.key === "ArrowLeft") setCursor(Math.max(0, (cursor ?? points.length) - 1));
         if (event.key === "ArrowRight") setCursor(Math.min(points.length - 1, (cursor ?? -1) + 1));
       }}>
       {[0, 1, 2, 3, 4].map(i => <g key={i} transform={`translate(0 ${y(i, 4)})`}>
         <path d={`M${left} 0H${right}`} className="stroke-border" strokeDasharray="2 4" />
-        <text x={left - 9} y="4" textAnchor="end">{i * ceiling / 4}{lines[0].suffix}</text>
+        <text x={left - 9} y="4" textAnchor="end">{format(i * ceiling / 4, lines[0].suffix)}</text>
         {satelliteId && <text x={right + 7} y="4">{i * 25}%</text>}
       </g>)}
       {latest && Array.from({ length: ticks + 1 }, (_, i) => {

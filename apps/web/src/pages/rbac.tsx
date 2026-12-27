@@ -61,8 +61,8 @@ function Matrix({ initial, locked }: { initial?: Grant; locked?: boolean }) {
   const actions = ["read", "write", "deploy", "admin"] as const;
   return <>
     <Table className="matrix">
-      <thead><tr><th>{t("permissionMatrix")}</th>
-        {actions.map(action => <th key={action}>{t(action)}</th>)}</tr></thead>
+      <thead><tr><th scope="col">{t("permissionMatrix")}</th>
+        {actions.map(action => <th key={action} scope="col">{t(action)}</th>)}</tr></thead>
       <tbody>{domains.map(domain => <tr key={domain}>
         <th scope="row">{t(domain)}</th>
         {actions.map(action => {
@@ -106,17 +106,18 @@ function Roles({ roles }: { roles: Role[] }) {
   const fields = <>
     {!locked && <div className="split">
       <Label>{t("roleName")}<Input name="name" required defaultValue={role?.name} /></Label>
-      <Label>{t("description")}<Input name="description" defaultValue={role?.description} /></Label>
+      <Label>{t("description")}<Input name="description" spellCheck defaultValue={role?.description} /></Label>
     </div>}
     <Matrix initial={role} locked={locked} />
   </>;
   return <div className="role-layout">
-    <Card className="directory">
+    <Card className="directory self-start p-3 max-sm:p-3">
       {([true, false] as const).map(builtin => <section key={String(builtin)}>
-        <h3>{builtin ? t("builtInRoles") : t("customRoles")}</h3>
+        <h2>{builtin ? t("builtInRoles") : t("customRoles")}</h2>
         {roles.filter(item => item.builtin === builtin).map(item =>
           <Button key={item.id} variant="ghost" className="justify-start text-left whitespace-normal" aria-pressed={item.id === role?.id} onClick={() => select(item.id)}>
-            <Shield />{roleName(t, item)}<span className="push">{item.member_count}</span>
+            <Shield /><span className="min-w-0 wrap-anywhere">{roleName(t, item)}</span>
+            <span className="push text-xs text-secondary-foreground">{item.member_count}</span>
           </Button>)}
       </section>)}
       {admin && <Button variant={locked ? "default" : "outline"} onClick={() => select("new")}><Plus />{t("newCustomRole")}</Button>}
@@ -180,7 +181,7 @@ function AccountEditor({ account, roles, close }: { account?: Account; roles: Ro
   return <Modal title={account?.login ?? t("addMember")} close={close} wide>
     <ActionForm run={save} cancel={close} label={account ? t("saveChanges") : t("createAccount")}>
       {!account && <>
-        <Label>{t("account")}<Input name="login" required autoComplete="off" /></Label>
+        <Label>{t("account")}<Input name="login" required autoComplete="username" /></Label>
         <Label className="check"><Checkbox checked={sso} onCheckedChange={on => setSso(on === true)} />
           {t("useSingleSignOn")}</Label>
         {sso ? <>
@@ -192,7 +193,7 @@ function AccountEditor({ account, roles, close }: { account?: Account; roles: Ro
           <Input name="totp" placeholder="Base32" type="password" autoComplete="off" /></Label>
       </>}
       <Label>{t("role")}
-        <Select value={role} onValueChange={setRole}
+        <Select name="role" value={role} onValueChange={setRole}
           options={roles.map(item => ({ id: item.id, name: roleName(t, item) }))} />
       </Label>
       <Checks name="groups" title={t("membership")} options={groups} selected={account?.groups} />
@@ -238,7 +239,7 @@ function Members({ roles }: { roles: Role[] }) {
         ], matches: (user, status) => active(user) === (status === "active") },
       ]}>
       {user => <tr key={user.id}>
-        <td><strong className="inline-flex items-center gap-2"><UserRound />{user.login}</strong></td>
+        <td translate="no"><strong className="inline-flex items-center gap-2"><UserRound className="text-muted-foreground" />{user.login}</strong></td>
         <td>{names.get(user.role_id)}</td><td>{user.groups.join(" · ") || "—"}</td>
         <td>{user.oidc ? "OIDC" : t("local")}{user.mfa ? " · MFA" : ""}</td>
         <td>{dateTime(user.expires)}</td>
@@ -272,7 +273,7 @@ function Profiles() {
       {profiles.map(profile => <article key={profile.id}>
         <KeyRound /><div className="grow"><strong>{profile.name}</strong><small>{profile.description}</small></div>
         <code className="grow">{profile.permissions.join(", ") || "—"}</code>
-        <span>{profile.max_ttl_secs} s</span>
+        <span>{profile.max_ttl_secs}&nbsp;s</span>
         {admin && <Action variant="outline" className="text-danger" run={async () => {
           await request("/token-profiles/" + profile.id, { method: "DELETE" });
           update(profiles.filter(item => item.id !== profile.id));
@@ -290,7 +291,7 @@ function Profiles() {
       }}>
         <div className="split">
           <Label>{t("profileName")}<Input name="name" required /></Label>
-          <Label>{t("maximumLifetimeSeconds")}<Input name="ttl" type="number" min={1} defaultValue={3600} required /></Label>
+          <Label>{t("maximumLifetimeSeconds")}<Input className="max-w-36" name="ttl" type="number" min={1} defaultValue={3600} required /></Label>
         </div>
         <Matrix />
       </ActionForm>

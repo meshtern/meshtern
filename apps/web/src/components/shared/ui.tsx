@@ -41,7 +41,14 @@ export const Workspace = createContext<Board>(null!);
 export const useBoard = () => useContext(Workspace);
 
 export function Brand() {
-  return <span className="brand"><img alt="" src="/tern.svg" width="44" height="44" />MeshTern</span>;
+  return <span className="brand" translate="no"><img alt="" src="/tern.svg" width="44" height="44" />MeshTern</span>;
+}
+
+export function applyTheme(theme: string) {
+  const root = document.documentElement;
+  root.dataset.theme = theme;
+  document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')!.content =
+    getComputedStyle(root).getPropertyValue("--surface-shell").trim();
 }
 
 export function ThemeButton() {
@@ -50,14 +57,14 @@ export function ThemeButton() {
   return <Button variant="ghost" size="icon" aria-label={dark ? t("lightMode") : t("darkMode")}
     onClick={() => {
       localStorage.theme = dark ? "light" : "dark";
-      document.documentElement.dataset.theme = localStorage.theme;
+      applyTheme(localStorage.theme);
       setDark(!dark);
     }}>{dark ? <Sun /> : <Moon />}</Button>;
 }
 
-export function ActionForm({ run, children, label, cancel, danger = false, disabled = false }: {
+export function ActionForm({ run, children, label, cancel, danger = false, disabled = false, status }: {
   run: (values: FormData) => Promise<void>; children?: ReactNode; label: string;
-  cancel?: () => void; danger?: boolean; disabled?: boolean;
+  cancel?: () => void; danger?: boolean; disabled?: boolean; status?: ReactNode;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -77,10 +84,11 @@ export function ActionForm({ run, children, label, cancel, danger = false, disab
   return (
     <form onSubmit={submit} aria-busy={busy}>
       <fieldset disabled={busy} className="fields">{children}</fieldset>
-      <Alert message={error} />
+      <Alert message={error} focusOnError />
       <div className="form-foot">
+        {status}
         {cancel && <Button variant="outline" onClick={cancel}>{t("cancel")}</Button>}
-        <Button type="submit" variant={danger ? "destructive" : "default"} disabled={busy || disabled}>
+        <Button type="submit" variant={danger ? "destructive" : "default"} aria-busy={busy} disabled={busy || disabled}>
           {busy && <LoaderCircle className="spin" />}{label}
         </Button>
       </div>
@@ -95,7 +103,7 @@ export function Action({ run, children, ...attributes }: ButtonProps & {
   const [error, setError] = useState("");
   const t = useText();
   return <>
-    <Button variant="outline" {...attributes} disabled={busy || attributes.disabled} onClick={async () => {
+    <Button variant="outline" {...attributes} aria-busy={busy} disabled={busy || attributes.disabled} onClick={async () => {
       setError("");
       setBusy(true);
       try {
@@ -139,7 +147,7 @@ export function Query({ value, change, label }: {
 }) {
   return <label className="search relative flex min-w-0 flex-[1_1_220px] items-center max-w-[510px]">
     <Search className="pointer-events-none absolute left-3 size-4 text-muted-foreground" />
-    <Input className="pl-9" aria-label={label} placeholder={label} type="search" value={value}
+    <Input className="pl-9" name="search" aria-label={label} placeholder={label} type="search" value={value}
       onChange={event => change(event.target.value)} />
   </label>;
 }
@@ -223,7 +231,7 @@ export function OrderedDevices({ selected, select, title, placeholder, members }
       })}
     </ol>}
     <Label>{title}
-      <Select value="" required={!selected.length} placeholder={placeholder}
+      <Select name="next_device" value="" required={!selected.length} placeholder={placeholder}
         onValueChange={id => select([...selected, id])} options={members.filter(item => !selected.includes(item.id))} />
     </Label>
   </>;
