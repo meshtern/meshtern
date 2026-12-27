@@ -1,0 +1,621 @@
+use crate::{
+    error::{DENIED, MISSING, Result, UNAUTHENTICATED, UNAVAILABLE, conflict, invalid},
+    rbac::{self, ResourceScopes},
+    store::{Store, advance, audit, digest, id, json_column, now, secret},
+};
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
+use data_encoding::BASE32_NOPAD;
+use hmac::{Hmac, Mac};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha1::Sha1;
+use subtle::ConstantTimeEq;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Admin,
+    GroupAdmin,
+    SatelliteOps,
+    Auditor,
+    Member,
+    Support,
+}
+
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Admin => "admin",
+            Self::SatelliteOps => "satellite_ops",
+            Self::GroupAdmin => "group_admin",
+            Self::Auditor => "auditor",
+            Self::Member => "member",
+            Self::Support => "support",
+        }
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Approval {
+    #[default]
+    Auto,
+    Manual,
+    Deny,
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize, Ord, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitControl {
+    #[default]
+    Choose,
+    Locked,
+    Hidden,
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Group {
+    pub approval: Approval,
+    pub max_devices: Option<u32>,
+    pub group_limit: Option<u32>,
+    pub networks: Vec<String>,
+    pub require_sso: bool,
+    pub require_mfa: bool,
+    pub systems: Vec<String>,
+    pub exit: ExitControl,
+    pub force_exit: Option<String>,
+    pub allow_fallback: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Actor {
+    pub tenant: String,
+    pub id: String,
+    pub login: String,
+    pub role: Role,
+    pub groups: Vec<String>,
+    pub scope: Vec<String>,
+    #[serde(default)]
+    pub role_id: String,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub resource_scopes: ResourceScopes,
+}
+
+impl Actor {
+    pub fn delegated(&self) -> bool {
+        matches!(self.role, Role::Support | Role::GroupAdmin)
+    }
+
+    pub fn can(&self, perm: &str) -> bool {
+        if self.role == Role::Support {
+            return matches!(
+                perm,
+                "networks:read" | "devices:read" | "resources:read" | "policies:read"
+            );
+        }
+        if self.role == Role::Auditor {
+            return perm.ends_with(":read") && self.permissions.iter().any(|p| p == perm);
+        }
+        self.permissions.iter().any(|p| p == perm)
+    }
+
+    pub fn require(&self, perm: &str) -> Result<()> {
+        if !self.can(perm) {
+            return Err(DENIED);
+        }
+        Ok(())
+    }
+
+    pub fn require_global(&self, perm: &str) -> Result<()> {
+        if self.delegated() || !self.resource_scopes.unrestricted() {
+            return Err(DENIED);
+        }
+        self.require(perm)
+    }
+
+    pub fn network_scoped(&self) -> bool {
+        self.delegated() || !self.resource_scopes.networks.is_empty()
+    }
+
+    pub fn group_scoped(&self) -> bool {
+        self.delegated() || !self.resource_scopes.groups.is_empty()
+    }
+
+    fn within(&self, allowed: &[String], object: &str) -> bool {
+        if self.delegated() && (!self.scope.is_empty() || self.role == Role::Support) {
+            return self.scope.iter().any(|s| s == object)
+                && (allowed.is_empty() || allowed.iter().any(|s| s == object));
+        }
+        (!self.delegated() && allowed.is_empty()) || allowed.iter().any(|s| s == object)
+    }
+
+    pub fn can_network(&self, n: &str) -> bool {
+        self.within(&self.resource_scopes.networks, n)
+    }
+    pub fn can_group(&self, g: &str) -> bool {
+        self.within(&self.resource_scopes.groups, g)
+    }
+    pub fn can_satellite(&self, d: &str) -> bool {
+        self.role != Role::Support
+            && (self.resource_scopes.satellites.is_empty()
+                || self.resource_scopes.satellites.iter().any(|s| s == d))
+    }
+
+    pub fn can_enroll<'a>(
+        &self,
+        owner: &str,
+        role: &str,
+        groups: impl Iterator<Item = &'a str>,
+    ) -> bool {
+        if !self.delegated() {
+            return (self.can("devices:deploy") || self.can("devices:admin"))
+                && role != Role::Auditor.name()
+                && (!self.group_scoped() || {
+                    let groups = groups.collect::<Vec<_>>();
+                    !groups.is_empty() && groups.iter().all(|g| self.can_group(g))
+                });
+        }
+        let mut groups = groups.peekable();
+        matches!(self.role, Role::GroupAdmin | Role::Support)
+            && self.id != owner
+            && role == Role::Member.name()
+            && groups.peek().is_some()
+            && groups.all(|g| self.can_group(g))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountInput {
+    pub login: String,
+    pub password: Option<String>,
+    pub role: Option<Role>,
+    pub role_id: Option<String>,
+    #[serde(default)]
+    pub resource_scopes: ResourceScopes,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub scope: Vec<String>,
+    pub totp: Option<String>,
+    pub issuer: Option<String>,
+    pub subject: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantInput {
+    pub name: String,
+    pub login: String,
+    pub password: String,
+}
+
+#[derive(Deserialize)]
+pub struct Login {
+    pub tenant: Option<String>,
+    pub login: String,
+    pub password: String,
+    pub code: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Session {
+    pub token: String,
+    pub actor: Actor,
+    pub organization: String,
+    pub expires: i64,
+}
+
+pub struct Organization {
+    pub tenant: String,
+    pub name: String,
+    pub oidc: bool,
+    pub suspended: bool,
+}
+
+pub fn single_organization(db: &Connection) -> Result<Option<Organization>> {
+    let mut query = db.prepare_cached(
+        "SELECT id,name,EXISTS(SELECT 1 FROM provider WHERE tenant=t.id),status='suspended'
+         FROM tenant t WHERE status!='deleted' ORDER BY status='active' DESC LIMIT 2",
+    )?;
+    let mut rows = query.query_map([], |row| {
+        Ok(Organization {
+            tenant: row.get(0)?,
+            name: row.get(1)?,
+            oidc: row.get(2)?,
+            suspended: row.get(3)?,
+        })
+    })?;
+    let first = rows.next().transpose()?;
+    if rows.next().transpose()?.is_some_and(|org| !org.suspended) {
+        return Err(conflict("MULTIPLE_ACTIVE_TENANTS"));
+    }
+    Ok(first)
+}
+
+pub fn default_tenant(db: &Connection) -> Result<String> {
+    single_organization(db)?
+        .filter(|org| !org.suspended)
+        .map(|org| org.tenant)
+        .ok_or(conflict("NO_ACTIVE_TENANT"))
+}
+
+pub fn resolve_tenant(store: &Store, tenant: Option<String>) -> Result<String> {
+    match tenant {
+        Some(tenant) => Ok(tenant),
+        None => store.read(default_tenant),
+    }
+}
+
+pub fn label(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 120
+        || value.trim() != value
+        || value.chars().any(char::is_control)
+    {
+        return Err(invalid("INVALID_NAME"));
+    }
+    Ok(())
+}
+
+fn password_hash(password: &str) -> Result<String> {
+    if !(12..=512).contains(&password.len()) {
+        return Err(invalid("PASSWORD_LENGTH"));
+    }
+    let salt = SaltString::generate(&mut rand::rngs::OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|p| p.to_string())
+        .map_err(|_| UNAVAILABLE)
+}
+
+pub fn account(db: &Connection, t: &str, owner: &str) -> Result<Actor> {
+    let (mut actor,assigned)=db.query_row(
+        "SELECT a.login,a.role,a.groups_json,a.scope_json,coalesce(b.role_id,a.role),coalesce(b.resource_scopes,'{}')
+         FROM account a LEFT JOIN account_rbac b ON b.tenant=a.tenant AND b.account=a.id
+         WHERE a.tenant=? AND a.id=? AND a.active=1 AND (a.expires IS NULL OR a.expires>?)",
+        params![t,owner,now()],|r|{
+            let role=match r.get::<_,String>(1)?.as_str() {
+                "admin"=>Role::Admin,"group_admin"=>Role::GroupAdmin,"auditor"=>Role::Auditor,
+                "member"=>Role::Member,"satellite_ops"=>Role::SatelliteOps,
+                _=>return Err(rusqlite::Error::InvalidQuery),
+            };
+            Ok((Actor {tenant:t.into(),id:owner.into(),login:r.get(0)?,role,groups:json_column(r,2)?,scope:json_column(r,3)?,
+                role_id:r.get(4)?,permissions:vec![],resource_scopes:ResourceScopes::default()},json_column(r,5)?))
+        })?;
+    rbac::resolve(db, &mut actor, assigned)?;
+    Ok(actor)
+}
+
+pub fn group_policies(db: &Connection, actor: &Actor) -> Result<Vec<Group>> {
+    let mut q = db.prepare_cached("SELECT policy FROM group_policy WHERE tenant=? AND name=?")?;
+    actor
+        .groups
+        .iter()
+        .map(|name| Ok(q.query_row(params![actor.tenant, name], |r| json_column(r, 0))?))
+        .collect()
+}
+
+pub fn check_scope(db: &Connection, tenant: &str, scopes: &[String]) -> Result<()> {
+    for object in scopes {
+        db.query_row(
+            "SELECT 1 FROM network WHERE tenant=?1 AND id=?2 UNION ALL
+             SELECT 1 FROM group_policy WHERE tenant=?1 AND name=?2",
+            params![tenant, object],
+            |_| Ok(()),
+        )?;
+    }
+    Ok(())
+}
+
+pub fn create_account(
+    db: &Connection,
+    tenant: &str,
+    input: &AccountInput,
+    hash: Option<&str>,
+) -> Result<Actor> {
+    label(&input.login)?;
+    let key = input
+        .role_id
+        .as_deref()
+        .or(input.role.map(Role::name))
+        .ok_or(invalid("INVALID_ROLE"))?;
+    if key == "support"
+        || (key != "group_admin" && !input.scope.is_empty())
+        || (hash.is_none() && input.issuer.is_none())
+        || input.issuer.is_some() != input.subject.is_some()
+    {
+        return Err(invalid("INVALID_IDENTITY"));
+    }
+    if let Some(key) = &input.totp
+        && BASE32_NOPAD
+            .decode(key.as_bytes())
+            .map_or(true, |b| b.len() < 20)
+    {
+        return Err(invalid("INVALID_TOTP_SECRET"));
+    }
+    check_scope(db, tenant, &input.scope)?;
+    let role = rbac::assignment(db, tenant, key, &input.resource_scopes, None)?;
+    let uid = id();
+    db.execute("INSERT INTO account(tenant,id,login,password,role,groups_json,scope_json,totp,issuer,subject)
+        VALUES(?,?,?,?,?,?,?,?,?,?)",
+        params![tenant,uid,input.login,hash,role.name(),serde_json::to_string(&input.groups)?,
+            serde_json::to_string(&input.scope)?,input.totp,input.issuer,input.subject])?;
+    rbac::bind(db, tenant, &uid, key, &input.resource_scopes)?;
+    let actor = account(db, tenant, &uid)?;
+    group_policies(db, &actor)?;
+    Ok(actor)
+}
+
+pub const COMMUNITY_TENANT_LIMIT: u32 = 1;
+
+pub fn create_tenant(store: &Store, input: TenantInput, idem: &str) -> Result<Actor> {
+    label(idem)?;
+    label(&input.name)?;
+    let signature = digest(serde_json::to_vec(&(&input.name, &input.login))?);
+    let hash = password_hash(&input.password)?;
+    store.change(|db| {
+        if let Some((tenant, request, deleted)) = db
+            .query_row(
+                "SELECT id,digest,status='deleted' FROM tenant WHERE creation=?",
+                [idem],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            if deleted || request != signature {
+                return Err(conflict("IDEMPOTENCY_CONFLICT"));
+            }
+            let owner: String = db.query_row(
+                "SELECT id FROM account WHERE tenant=? AND login=?",
+                params![tenant, input.login],
+                |r| r.get(0),
+            )?;
+            return account(db, &tenant, &owner);
+        }
+        let count: u32 = db.query_row(
+            "SELECT count(*) FROM tenant WHERE status!='deleted'",
+            [],
+            |r| r.get(0),
+        )?;
+        if count >= COMMUNITY_TENANT_LIMIT {
+            return Err(conflict("COMMUNITY_SINGLE_ORG"));
+        }
+        insert_tenant(db, input, idem, &signature, &hash, None)
+    })
+}
+
+fn insert_tenant(
+    db: &Connection,
+    input: TenantInput,
+    idem: &str,
+    signature: &str,
+    hash: &str,
+    totp: Option<String>,
+) -> Result<Actor> {
+    let tenant = id();
+    db.execute(
+        "INSERT INTO tenant(id,name,creation,digest) VALUES(?,?,?,?)",
+        params![tenant, input.name, idem, signature],
+    )?;
+    rbac::seed(db, &tenant)?;
+    let actor = create_account(
+        db,
+        &tenant,
+        &AccountInput {
+            login: input.login,
+            password: None,
+            role: Some(Role::Admin),
+            role_id: None,
+            resource_scopes: ResourceScopes::default(),
+            groups: vec![],
+            scope: vec![],
+            totp,
+            issuer: None,
+            subject: None,
+        },
+        Some(hash),
+    )?;
+    audit(db, &tenant, "platform", "tenant.created", &actor.id)?;
+    Ok(actor)
+}
+
+pub fn bootstrap(
+    db: &Connection,
+    input: TenantInput,
+    totp: Option<String>,
+) -> Result<Option<Actor>> {
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM tenant)", [], |row| {
+        row.get::<_, bool>(0)
+    })? {
+        return Ok(None);
+    }
+    label(&input.name)?;
+    let hash = password_hash(&input.password)?;
+    let signature = digest(serde_json::to_vec(&(&input.name, &input.login))?);
+    insert_tenant(db, input, &id(), &signature, &hash, totp).map(Some)
+}
+
+pub fn setup(store: &Store, input: TenantInput, totp: Option<String>) -> Result<Session> {
+    store.change(|db| {
+        let actor = bootstrap(db, input, totp)?.ok_or(conflict("ALREADY_INITIALIZED"))?;
+        new_session(db, actor, "setup", false)
+    })
+}
+
+pub fn add_user(store: &Store, admin: &Actor, input: AccountInput) -> Result<Actor> {
+    admin.require_global("members:admin")?;
+    let hash = input.password.as_deref().map(password_hash).transpose()?;
+    store.change(|db| {
+        let actor = create_account(db, &admin.tenant, &input, hash.as_deref())?;
+        if actor.permissions.iter().any(|p| !admin.can(p))
+            || actor.role == Role::Admin && admin.role != Role::Admin
+        {
+            return Err(DENIED);
+        }
+        audit(db, &admin.tenant, &admin.id, "account.created", &actor.id)?;
+        advance(db, &admin.tenant)?;
+        Ok(actor)
+    })
+}
+
+pub fn recovery_admin(store: &Store, t: &str, login: &str, password: &str) -> Result<()> {
+    let hash = password_hash(password)?;
+    store.change(|db|{
+        if store.epoch<2 || db.execute("UPDATE account SET password=?,active=1,expires=NULL,groups_json='[]',
+            issuer=NULL,subject=NULL,totp=NULL,totp_step=-1 WHERE tenant=?2 AND login=?3 AND role='admin'
+            AND NOT EXISTS(SELECT 1 FROM account WHERE tenant=?2 AND active=1)",
+            rusqlite::params![hash,t,login])?!=1{return Err(DENIED)}
+        advance(db,t)?;
+        audit(db,t,"local-recovery","admin.restored",login)
+    })
+}
+
+fn verify_mfa(db: &Connection, actor: &Actor, key: &str, code: &str) -> Result<()> {
+    let at = now();
+    let current = at / 30_000;
+    let bytes = BASE32_NOPAD
+        .decode(key.as_bytes())
+        .map_err(|_| UNAUTHENTICATED)?;
+    let key = Hmac::<Sha1>::new_from_slice(&bytes).map_err(|_| UNAUTHENTICATED)?;
+    let step = [current, current - 1]
+        .into_iter()
+        .find(|candidate| {
+            if *candidate < current && at % 30_000 >= 5000 {
+                return false;
+            }
+            let mut mac = key.clone();
+            mac.update(&candidate.to_be_bytes());
+            let value = mac.finalize().into_bytes();
+            let offset = (value[19] & 15) as usize;
+            let digits =
+                u32::from_be_bytes(value[offset..offset + 4].try_into().unwrap()) & 0x7fff_ffff;
+            let expected = format!("{:06}", digits % 1_000_000);
+            bool::from(expected.as_bytes().ct_eq(code.as_bytes()))
+        })
+        .ok_or(UNAUTHENTICATED)?;
+    if db.execute(
+        "UPDATE account SET totp_step=? WHERE tenant=? AND id=? AND totp_step<?",
+        params![step, actor.tenant, actor.id, step],
+    )? != 1
+    {
+        return Err(UNAUTHENTICATED);
+    }
+    Ok(())
+}
+
+pub fn issue_session(
+    db: &Connection,
+    actor: Actor,
+    method: &str,
+    code: Option<&str>,
+) -> Result<Session> {
+    let key: Option<String> = db
+        .query_row(
+            "SELECT a.totp FROM account a JOIN tenant t ON t.id=a.tenant
+        WHERE t.status='active' AND a.tenant=? AND a.id=? AND a.active=1",
+            params![actor.tenant, actor.id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(UNAUTHENTICATED)?;
+    let policies = group_policies(db, &actor)?;
+    if method == "local" && policies.iter().any(|p| p.require_sso) {
+        return Err(DENIED);
+    }
+    if policies.iter().any(|p| p.require_mfa) && key.is_none() {
+        return Err(DENIED);
+    }
+    if let Some(key) = &key {
+        verify_mfa(db, &actor, key, code.ok_or(invalid("MFA_REQUIRED"))?)?;
+    }
+    new_session(db, actor, method, key.is_some())
+}
+
+fn new_session(db: &Connection, actor: Actor, method: &str, mfa: bool) -> Result<Session> {
+    let session = Session {
+        organization: db.query_row("SELECT name FROM tenant WHERE id=?", [&actor.tenant], |r| {
+            r.get(0)
+        })?,
+        token: secret(),
+        actor,
+        expires: now() + 8 * 3_600_000,
+    };
+    db.execute(
+        "INSERT INTO session VALUES(?,?,?,?,?,?)",
+        params![
+            digest(&session.token),
+            session.actor.tenant,
+            session.actor.id,
+            session.expires,
+            method,
+            mfa
+        ],
+    )?;
+    audit(
+        db,
+        &session.actor.tenant,
+        &session.actor.id,
+        "login",
+        method,
+    )?;
+    Ok(session)
+}
+
+pub(crate) fn login_account(db: &Connection, tenant: &str, owner: &str) -> Result<Actor> {
+    account(db, tenant, owner).map_err(|fault| match fault.1 {
+        code if code == MISSING.1 => UNAUTHENTICATED,
+        _ => fault,
+    })
+}
+
+pub fn login(store: &Store, tenant: &str, login: Login) -> Result<Session> {
+    let (owner,hash):(String,String)=store.read(|db|db.query_row(
+        "SELECT id,password FROM account WHERE tenant=? AND login=? AND password IS NOT NULL AND active=1",
+        params![tenant,login.login],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|UNAUTHENTICATED))?;
+    let parsed = PasswordHash::new(&hash).map_err(|_| UNAUTHENTICATED)?;
+    Argon2::default()
+        .verify_password(login.password.as_bytes(), &parsed)
+        .map_err(|_| UNAUTHENTICATED)?;
+    store.write(|db| {
+        issue_session(
+            db,
+            login_account(db, tenant, &owner)?,
+            "local",
+            login.code.as_deref(),
+        )
+    })
+}
+
+pub fn authenticate(db: &Connection, token: &str, tenant: &str) -> Result<Actor> {
+    let (t, owner, method, mfa): (String, String, String, bool) = db
+        .query_row(
+            "SELECT s.tenant,s.account,s.method,s.mfa FROM session s JOIN tenant t ON t.id=s.tenant
+         WHERE s.digest=? AND s.expires>? AND t.status='active'",
+            params![digest(token), now()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?
+        .ok_or(UNAUTHENTICATED)?;
+    if t != tenant {
+        return Err(MISSING);
+    }
+    let actor = account(db, &t, &owner)?;
+    let policies = group_policies(db, &actor)?;
+    if policies
+        .iter()
+        .any(|p| (p.require_sso && method != "oidc") || (p.require_mfa && !mfa))
+    {
+        return Err(UNAUTHENTICATED);
+    }
+    Ok(actor)
+}

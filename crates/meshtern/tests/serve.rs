@@ -1,0 +1,399 @@
+use anyhow::{Result, ensure};
+use meshtern::{auth::Session, store::id};
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+use std::{fs, path::Path, process::Stdio};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::{Child, Command},
+};
+
+fn meshtern(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_meshtern"));
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("MESHTERN_") {
+            cmd.env_remove(name);
+        }
+    }
+    cmd.arg("--home").arg(home);
+    cmd
+}
+
+async fn initialize() -> Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    let init = meshtern(dir.path()).arg("init").output().await?;
+    ensure!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    Ok(dir)
+}
+
+async fn serve(home: &Path, env: &[(&str, &str)], args: &[&str]) -> Result<(Child, String)> {
+    let mut child = meshtern(home)
+        .arg("serve")
+        .args(args)
+        .envs(env.iter().copied())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut line = String::new();
+    BufReader::new(child.stderr.take().unwrap())
+        .read_line(&mut line)
+        .await?;
+    ensure!(line.starts_with("MeshTern "), "serve failed: {line}");
+    Ok((child, line.trim_end().to_owned()))
+}
+
+#[tokio::test]
+async fn default_listeners_match_the_local_api_client() -> Result<()> {
+    let dir = initialize().await?;
+    let home = dir.path();
+    for (env, expected) in [
+        (&[][..], "HTTPS 127.0.0.1:3001"),
+        (
+            &[("MESHTERN_PLAIN_HTTP", "true")][..],
+            "HTTP 127.0.0.1:3000",
+        ),
+    ] {
+        let (mut child, line) = serve(home, env, &[]).await?;
+        assert_eq!(line, format!("MeshTern {expected} / gRPC 127.0.0.1:28444"));
+        let api = meshtern(home)
+            .envs(env.iter().copied())
+            .args(["api", "GET", "health"])
+            .output()
+            .await?;
+        child.kill().await?;
+        ensure!(
+            api.status.success(),
+            "{}",
+            String::from_utf8_lossy(&api.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&api.stdout)?["ready"],
+            true
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn listener_overrides_follow_cli_address_port_and_mode_precedence() -> Result<()> {
+    let dir = initialize().await?;
+    let home = dir.path();
+    let mut env = vec![
+        ("MESHTERN_BIND", "::1"),
+        ("MESHTERN_HTTP_PORT", "23000"),
+        ("MESHTERN_HTTPS_PORT", "23001"),
+        ("MESHTERN_CONTROL_PORT", "23002"),
+        ("MESHTERN_PLAIN_HTTP", "false"),
+    ];
+    for (args, expected) in [
+        (&[][..], "HTTPS [::1]:23001"),
+        (&["--plain-http"][..], "HTTP [::1]:23000"),
+    ] {
+        let (mut child, line) = serve(home, &env, args).await?;
+        assert_eq!(line, format!("MeshTern {expected} / gRPC [::1]:23002"));
+        child.kill().await?;
+    }
+    env.push(("MESHTERN_PORT", "23003"));
+    for args in [&[][..], &["--plain-http"][..]] {
+        let (mut child, line) = serve(home, &env, args).await?;
+        assert!(line.ends_with("[::1]:23003 / gRPC [::1]:23002"), "{line}");
+        child.kill().await?;
+    }
+    env.extend([
+        ("MESHTERN_HTTPS", "127.0.0.1:23004"),
+        ("MESHTERN_GRPC_ADDR", "127.0.0.1:23005"),
+    ]);
+    let (mut child, line) = serve(home, &env, &[]).await?;
+    assert_eq!(
+        line,
+        "MeshTern HTTPS 127.0.0.1:23004 / gRPC 127.0.0.1:23005"
+    );
+    child.kill().await?;
+    let args = ["--https", "127.0.0.1:23006", "--grpc", "127.0.0.1:23007"];
+    let (mut child, line) = serve(home, &env, &args).await?;
+    assert_eq!(
+        line,
+        "MeshTern HTTPS 127.0.0.1:23006 / gRPC 127.0.0.1:23007"
+    );
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_trusted_peers_can_split_source_buckets() -> Result<()> {
+    let dir = initialize().await?;
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    for (proxies, trusted) in [
+        ("", false),
+        ("192.0.2.0/24", false),
+        ("127.0.0.1, ::1, 10.0.0.0/8, 2001:db8::/32", true),
+    ] {
+        let (mut child, line) = serve(
+            dir.path(),
+            &[("MESHTERN_TRUSTED_PROXIES", proxies)],
+            &[
+                "--plain-http",
+                "--https",
+                "127.0.0.1:0",
+                "--grpc",
+                "127.0.0.1:0",
+            ],
+        )
+        .await?;
+        let address = line.split_whitespace().nth(2).unwrap();
+        let post = || client.post(format!("http://{address}/api/v1/login"));
+        let mut limited = false;
+        for i in 1..=80 {
+            let mut request = post()
+                .header("x-forwarded-for", format!("192.0.2.{i}"))
+                .header("x-real-ip", format!("203.0.113.{i}"));
+            if trusted {
+                request = request.header(
+                    "x-forwarded-for",
+                    "invalid, 198.51.100.1, 10.1.2.3, 2001:db8::1",
+                );
+            }
+            let status = request.send().await?.status();
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                limited = true;
+                break;
+            }
+            assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
+        assert!(limited, "source budget not enforced for {proxies}");
+        if !trusted {
+            let base = format!("http://{address}/api/v1/bootstrap");
+            for request in [
+                client.get(format!("{base}/status")),
+                client.post(format!("{base}/init")),
+            ] {
+                assert_eq!(
+                    request.send().await?.status(),
+                    StatusCode::TOO_MANY_REQUESTS
+                );
+            }
+        }
+        let next = post()
+            .header("x-forwarded-for", "198.51.100.2")
+            .header("x-real-ip", "203.0.113.200")
+            .send()
+            .await?;
+        if !trusted {
+            assert_eq!(next.status(), StatusCode::TOO_MANY_REQUESTS);
+            child.kill().await?;
+            continue;
+        }
+        assert_eq!(next.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let fallback = post()
+            .header("x-forwarded-for", "invalid")
+            .header("x-real-ip", "::ffff:198.51.100.1")
+            .send()
+            .await?;
+        assert_eq!(fallback.status(), StatusCode::TOO_MANY_REQUESTS);
+        for i in 1..=70 {
+            let response = post()
+                .header("x-forwarded-for", format!("10.0.0.{i}, ::1"))
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
+        child.kill().await?;
+    }
+    Ok(())
+}
+
+async fn serve_api(home: &Path, env: &[(&str, &str)]) -> Result<(Child, String, u16)> {
+    let (child, line) = serve(
+        home,
+        env,
+        &[
+            "--plain-http",
+            "--https",
+            "127.0.0.1:0",
+            "--grpc",
+            "127.0.0.1:0",
+        ],
+    )
+    .await?;
+    let address = line.split_whitespace().nth(2).unwrap();
+    let grpc: std::net::SocketAddr = line.split_whitespace().last().unwrap().parse()?;
+    Ok((child, format!("http://{address}/api/v1"), grpc.port()))
+}
+
+#[tokio::test]
+async fn setup_is_atomic_and_returns_the_first_live_session() -> Result<()> {
+    let home = initialize().await?;
+    let token = fs::read_to_string(home.path().join("operator.token"))?;
+    assert!(token.ends_with('\n'));
+    let (_server, api, _) = serve_api(home.path(), &[]).await?;
+    let http = Client::builder().no_proxy().build()?;
+    let status = || http.get(format!("{api}/bootstrap/status")).send();
+    assert_eq!(
+        status().await?.json::<Value>().await?,
+        json!({
+            "initialized":false, "suspended":false, "tenant":null, "organization":null, "oidc":false
+        })
+    );
+    let credentials = json!({"login":"owner", "password":id()});
+    let login = || http.post(format!("{api}/login")).json(&credentials).send();
+    assert_eq!(
+        login().await?.json::<Value>().await?["code"],
+        "NO_ACTIVE_TENANT"
+    );
+    let tenants = |token: &str| http.get(format!("{api}/tenants")).bearer_auth(token).send();
+    let wrong = tenants("incorrect").await?;
+    assert_eq!(wrong.status(), 401);
+    assert_eq!(
+        wrong.json::<Value>().await?["code"],
+        "INVALID_PLATFORM_TOKEN"
+    );
+    let setup = |token: &str, totp: Option<&str>| {
+        http.post(format!("{api}/bootstrap/init"))
+            .json(&json!({
+                "setup_token":token, "organization":"Acme", "login":"owner",
+                "password":credentials["password"], "totp":totp
+            }))
+            .send()
+    };
+    let wrong = setup("incorrect", None).await?;
+    assert_eq!(wrong.status(), 401);
+    assert_eq!(wrong.json::<Value>().await?["code"], "INVALID_SETUP_TOKEN");
+    let padded = format!(" \t{token}  ");
+    assert_eq!(setup(&padded, Some("invalid")).await?.status(), 400);
+    assert_eq!(status().await?.json::<Value>().await?["initialized"], false);
+    let (one, two) = tokio::try_join!(setup(&padded, None), setup(&padded, None))?;
+    let (created, duplicate) = match one.status().as_u16() {
+        201 => (one, two),
+        _ => (two, one),
+    };
+    assert_eq!(created.status(), 201);
+    let session = created.json::<Session>().await?;
+    assert_eq!(session.actor.role, meshtern::auth::Role::Admin);
+    assert_eq!(session.organization, "Acme");
+    for response in [duplicate, setup(&token, None).await?] {
+        assert_eq!(response.status(), 409);
+        assert_eq!(
+            response.json::<Value>().await?["code"],
+            "ALREADY_INITIALIZED"
+        );
+    }
+    assert_eq!(
+        status().await?.json::<Value>().await?,
+        json!({
+            "initialized":true, "suspended":false, "tenant":session.actor.tenant, "organization":"Acme", "oidc":false
+        })
+    );
+    let me = http
+        .get(format!("{api}/tenants/{}/me", session.actor.tenant))
+        .bearer_auth(format!("  {}  ", session.token))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(me["actor"]["id"], session.actor.id);
+    let denied = tenants(&session.token).await?;
+    assert_eq!(denied.status(), 403);
+    assert_eq!(denied.json::<Value>().await?["code"], "DENIED");
+    tenants(&format!("  {}  ", token.trim()))
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        login()
+            .await?
+            .error_for_status()?
+            .json::<Session>()
+            .await?
+            .actor
+            .id,
+        session.actor.id
+    );
+    http.put(format!("{api}/tenants/{}/status", session.actor.tenant))
+        .bearer_auth(token.trim())
+        .json(&json!({"status":"suspended"}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        status().await?.json::<Value>().await?,
+        json!({"initialized":true, "suspended":true, "tenant":session.actor.tenant, "organization":"Acme", "oidc":false})
+    );
+    let second = http
+        .post(format!("{api}/tenants"))
+        .bearer_auth(token.trim())
+        .header("idempotency-key", id())
+        .json(&json!({"name":"Other","login":"owner","password":id()}))
+        .send()
+        .await?;
+    assert_eq!(second.status(), 409);
+    assert_eq!(
+        second.json::<Value>().await?["code"],
+        "COMMUNITY_SINGLE_ORG"
+    );
+    assert_eq!(
+        login().await?.json::<Value>().await?["code"],
+        "NO_ACTIVE_TENANT"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn serve_provisions_once_and_ignores_later_bootstrap_credentials() -> Result<()> {
+    let home = initialize().await?;
+    let http = Client::builder().no_proxy().build()?;
+    let password = id();
+    let vars = [
+        ("MESHTERN_ADMIN_USER", "admin"),
+        ("MESHTERN_ADMIN_PASSWORD", password.as_str()),
+        ("MESHTERN_PUBLIC_GRPC", "https://control.example:18444"),
+        ("MESHTERN_PUBLIC_URL", "https://console.example"),
+    ];
+    let (mut server, api, port) = serve_api(home.path(), &vars).await?;
+    let login = |api: &str| {
+        http.post(format!("{api}/login"))
+            .json(&json!({"login":"admin","password":password}))
+            .send()
+    };
+    let session = login(&api)
+        .await?
+        .error_for_status()?
+        .json::<Session>()
+        .await?;
+    assert_eq!(session.organization, "MeshTern");
+    let base = format!("{api}/tenants/{}", session.actor.tenant);
+    let inventory = http
+        .get(format!("{base}/inventory"))
+        .bearer_auth(&session.token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(
+        inventory["endpoints"],
+        json!({"control_port":port,"public_grpc":vars[2].1,"public_url":vars[3].1})
+    );
+    assert_eq!(inventory["tenant_limit"], 1);
+    server.kill().await?;
+    let (_server, api, _) = serve_api(
+        home.path(),
+        &[
+            vars[0],
+            ("MESHTERN_ADMIN_PASSWORD", "short"),
+            ("MESHTERN_ORG_NAME", "Changed"),
+        ],
+    )
+    .await?;
+    let after = login(&api)
+        .await?
+        .error_for_status()?
+        .json::<Session>()
+        .await?;
+    assert_eq!(after.actor.id, session.actor.id);
+    assert_eq!(after.organization, "MeshTern");
+    Ok(())
+}

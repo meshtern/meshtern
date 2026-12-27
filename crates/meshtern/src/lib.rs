@@ -1,20 +1,14 @@
 pub mod api;
-pub mod auth;
-pub mod changes;
-pub mod client;
 pub mod control;
+mod domain;
 #[cfg(feature = "engine")]
 pub mod engine;
-pub mod enroll;
-pub mod error;
-pub mod identity;
-pub mod lease;
-mod limits;
-mod mapping;
-pub mod network;
-pub mod oidc;
-pub mod policy;
-pub mod store;
+mod infra;
+
+use domain::mapping;
+pub use domain::{auth, changes, enroll, lease, network, oidc, policy, rbac, satellites};
+use infra::limits;
+pub use infra::{client, error, identity, store};
 
 pub mod wire {
     tonic::include_proto!("meshtern.control.v1");

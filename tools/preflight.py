@@ -1,4 +1,4 @@
-"""Check release files, local Markdown links and staged documentation offline."""
+"""Check release files, repository structure, translations and documentation offline."""
 
 import argparse
 import re
@@ -13,6 +13,103 @@ LINK = re.compile(
     r"""(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)"""
 )
 REFERENCE = re.compile(r"^ {0,3}\[[^\]]+\]:\s*(<[^>]+>|\S+)")
+HTML_LINK = re.compile(r"""<(?:a|img)\s+[^>]*?\b(?:href|src)=["']([^"']+)["']""", re.IGNORECASE)
+TOP_LEVEL = {"apps", "crates", "deploy", "docs", "proto", "tests", "tools"}
+LEGACY_DIRS = {"web", "desktop", "lab", "p0"}
+GENERATED_DIRS = {"out", "target", "node_modules", "dist", "test-results", "__pycache__"}
+STRUCTURE = (
+    "DESIGN.md",
+    "README.zh-CN.md",
+    "apps/web/README.md",
+    "apps/web/src/app/main.tsx",
+    "apps/web/src/i18n/index.ts",
+    "apps/desktop/README.md",
+    "apps/desktop/nsh.json",
+    "apps/desktop/src/app/App.tsx",
+    "apps/desktop/src/i18n/index.ts",
+    "crates/meshtern/src/api/mod.rs",
+    "crates/meshtern/src/control/mod.rs",
+    "crates/meshtern/src/domain/mod.rs",
+    "crates/meshtern/src/domain/rbac.rs",
+    "crates/meshtern/src/domain/satellites.rs",
+    "crates/meshtern/src/engine/mod.rs",
+    "crates/meshtern/src/infra/mod.rs",
+    "crates/meshtern/src/infra/schema.sql",
+    "deploy/Dockerfile",
+    "deploy/compose.yaml",
+    "docs/archive/p0/run.sh",
+    "docs/archive/p0/lab.py",
+    "docs/design/desktop.md",
+    "docs/deployment.md",
+    "docs/roadmap.md",
+    "proto/control.proto",
+    "tests/lab/mesh.py",
+)
+STRING = r"""(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)"""
+COMMENT = r"//[^\n]*|/\*[\s\S]*?\*/"
+ENTRY = re.compile(rf"""(\w+|"[^"]+"|'[^']+')\s*:\s*({STRING})\s*(?:,|(?=\}}))""")
+GAP = rf"(?:\s|{COMMENT})*"
+SKIP = re.compile(GAP)
+LEGACY = re.compile(
+    rf"{COMMENT}|{STRING}|(?P<call>\bt{GAP}\({GAP}{STRING}{GAP},{GAP}{STRING}{GAP},?{GAP}\))"
+)
+
+
+def dictionary(path):
+    if not path.is_file():
+        raise ValueError("missing dictionary")
+    source = path.read_text(encoding="utf-8-sig")
+    block = re.search(r"export\s+const\s+\w+[^=]*=\s*\{", source)
+    if not block:
+        raise ValueError("expected a flat exported message dictionary")
+    entries = {}
+    pos = block.end()
+    while True:
+        pos = SKIP.match(source, pos).end()
+        if source.startswith("}", pos):
+            break
+        match = ENTRY.match(source, pos)
+        if not match:
+            line = source.count("\n", 0, pos) + 1
+            raise ValueError(f"line {line}: expected a string message")
+        key = match[1].strip("\"'")
+        if key in entries:
+            raise ValueError(f"duplicate key {key}")
+        entries[key] = set(re.findall(r"\{(\w+)\}", match[2], re.ASCII))
+        pos = match.end()
+    if not entries:
+        raise ValueError("empty dictionary")
+    return entries
+
+
+def check_i18n(root, app):
+    src = root / "apps" / app / "src"
+    errors = []
+    dictionaries = []
+    for locale in ("zh-CN", "en-US"):
+        path = src / "i18n" / f"{locale}.ts"
+        try:
+            dictionaries.append(dictionary(path))
+        except ValueError as error:
+            errors.append(f"{path.relative_to(root).as_posix()}: {error}")
+    if len(dictionaries) == 2:
+        zh, en = dictionaries
+        for kind, keys in (("missing", zh.keys() - en.keys()), ("extra", en.keys() - zh.keys())):
+            if keys:
+                errors.append(f"en-US {kind} keys: {', '.join(sorted(keys))}")
+        for key in sorted(zh.keys() & en.keys()):
+            if zh[key] != en[key]:
+                errors.append(f"{key} placeholders: zh-CN={sorted(zh[key])}, en-US={sorted(en[key])}")
+
+    for path in sorted(src.rglob("*")):
+        if path.suffix not in {".ts", ".tsx", ".js", ".jsx"}:
+            continue
+        source = path.read_text(encoding="utf-8-sig")
+        for match in LEGACY.finditer(source):
+            if match["call"]:
+                line = source.count("\n", 0, match.start()) + 1
+                errors.append(f"{path.relative_to(root).as_posix()}:{line}: legacy two-string t() call")
+    return [len(entries) for entries in dictionaries], errors
 
 
 def markdown_lines(path):
@@ -57,6 +154,7 @@ def check_links(root, documents):
         for number, line in markdown_lines(path):
             line = re.sub(r"`[^`]*`", "", line)
             links = [match[2] for match in LINK.finditer(line)]
+            links.extend(HTML_LINK.findall(line))
             if definition := REFERENCE.match(line):
                 links.append(definition[1])
             for link in links:
@@ -107,11 +205,39 @@ def main():
         present = has_file(root, patterns)
         report(present, label if present else f"Release blocked: missing {label}")
 
-    readmes = [root / name for name in ("README.md", "web/README.md", "desktop/README.md")]
-    docs = [path for path in (root / "docs").rglob("*") if path.is_file()]
+    directories = {path.name for path in root.glob("*") if not path.name.startswith(".") and path.is_dir()}
+    missing_dirs = TOP_LEVEL - directories
+    legacy_dirs = directories & LEGACY_DIRS
+    unexpected = directories - TOP_LEVEL - LEGACY_DIRS - GENERATED_DIRS
+    report(
+        not (missing_dirs or legacy_dirs or unexpected),
+        f"Top-level structure: {len(TOP_LEVEL)} required directories, {len(missing_dirs)} missing, "
+        f"{len(legacy_dirs)} legacy, {len(unexpected)} unexpected",
+    )
+    for name in sorted(missing_dirs):
+        print(f"  Missing directory: {name}/")
+    for name in sorted(legacy_dirs):
+        print(f"  Legacy top-level directory: {name}/")
+    for name in sorted(unexpected):
+        print(f"  Unexpected top-level directory: {name}/")
+
+    missing = [name for name in STRUCTURE if not (root / name).is_file()]
+    report(not missing, f"Structure: {len(STRUCTURE)} required files, {len(missing)} missing")
+    for name in missing:
+        print(f"  Missing: {name}")
+
+    for app in ("web", "desktop"):
+        counts, errors = check_i18n(root, app)
+        report(not errors, f"i18n {app}: keys per locale={counts}, errors={len(errors)}")
+        for error in errors:
+            print(f"  {error}")
+
+    readmes = [root / name for name in ("README.md", "README.zh-CN.md", "apps/web/README.md", "apps/desktop/README.md")]
+    docs = [path for path in (root / "docs").rglob("*") if "__pycache__" not in path.parts and path.is_file()]
     specs = (root / ".trellis/spec").rglob("*.md")
     documents = sorted(
-        path for path in [*readmes, *docs, *specs] if path.suffix.lower() == ".md" and path.is_file()
+        path for path in [root / "AGENTS.md", root / "DESIGN.md", *readmes, *docs, *specs]
+        if path.suffix.lower() == ".md" and path.is_file()
     )
     count, broken = check_links(root, documents)
     report(not broken, f"Markdown: files={len(documents)}, local links={count}, broken={len(broken)}")

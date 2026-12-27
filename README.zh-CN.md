@@ -1,20 +1,21 @@
 <div align="center">
-  <img src="web/public/tern.svg" width="72" height="72" alt="MeshTern" />
+  <img src="apps/web/public/tern.svg" width="72" height="72" alt="MeshTern" />
   <h1>MeshTern</h1>
-  <p>可自托管的零信任组网 VPN，由目标端执行访问策略，内置 Web 控制台，配套原生桌面客户端。</p>
+  <p>可自托管的零信任组网 VPN，由目标端按服务和端口执行访问策略。</p>
   <p>
-    <a href="https://github.com/r1172464137/MeshTern/releases/tag/v0.0.1-beta.1"><img src="https://img.shields.io/badge/release-v0.0.1--beta.1-00816f" alt="Release v0.0.1-beta.1" /></a>
+    <a href="https://github.com/r1172464137/MeshTern/releases/tag/v0.0.1-beta.2"><img src="https://img.shields.io/badge/release-v0.0.1--beta.2-00816f" alt="Release v0.0.1-beta.2" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0_%2F_LGPL--3.0-526471" alt="License AGPL-3.0 / LGPL-3.0" /></a>
     <a href="#从源码启动本地控制中心"><img src="https://img.shields.io/badge/built_with-Rust_%2B_TypeScript-2672a5" alt="Built with Rust + TypeScript" /></a>
-    <a href="#容器部署"><img src="https://img.shields.io/badge/container-GHCR_(amd64_%2F_arm64)-167891" alt="Container GHCR (amd64 / arm64)" /></a>
+    <a href="#容器部署"><img src="https://img.shields.io/badge/Docker-amd64_%2F_arm64-167891" alt="Docker amd64 / arm64" /></a>
     <a href="#平台支持与-beta-验证进度"><img src="https://img.shields.io/badge/platforms-Linux_%C2%B7_Windows-00816f" alt="Platforms Linux · Windows" /></a>
   </p>
   <p><a href="README.md">English</a> | <strong>简体中文</strong></p>
   <p>
-    <a href="#核心功能">核心功能</a> ·
     <a href="#产品截图">产品截图</a> ·
+    <a href="#核心功能">核心功能</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#架构">架构</a> ·
+    <a href="#项目结构">项目结构</a> ·
     <a href="#文档">文档</a> ·
     <a href="#许可证">许可证</a>
   </p>
@@ -22,90 +23,125 @@
 
 ## 产品截图
 
-<a href="docs/images/console-zh.png"><img src="docs/images/console-zh.png" width="100%" alt="Web 控制台展示研发组对北京 NAS 的访问授权，限 TCP 445 端口，租约为 5 分钟" /></a>
+<a href="docs/images/console-zh.png"><img src="docs/images/console-zh.png" width="100%" alt="Web 控制台 v3 总览，显示 5 台在线卫星、3 条待审批入网申请和最近下发的策略" /></a>
 
 <table>
   <tr>
-    <td width="64%" align="center">
-      <a href="docs/images/graph.png"><img src="docs/images/graph.png" width="100%" alt="访问策略关系图展示各成员组可访问的服务，其中研发组可访问北京 NAS 和 GitLab" /></a>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/images/satellites-zh.png"><img src="docs/images/satellites-zh.png" width="100%" alt="五地卫星列表，右侧抽屉展示新加坡节点的能力开关和允许的协议" /></a>
+      <br /><strong>卫星</strong> · 能力开关与隧道协议
     </td>
-    <td width="36%" align="center">
-      <a href="docs/images/desktop.png"><img src="docs/images/desktop.png" width="100%" alt="Windows 客户端展示可用资源、直连或中继路径及延迟" /></a>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/images/rbac-dark.png"><img src="docs/images/rbac-dark.png" width="100%" alt="深色模式下的角色与权限页，展示亚太运维自定义角色的权限矩阵和数据作用范围" /></a>
+      <br /><strong>RBAC</strong> · 权限矩阵与数据作用范围
     </td>
   </tr>
   <tr>
-    <td align="center"><strong>策略关系图</strong> · 成员组与服务的可视化映射</td>
-    <td align="center"><strong>Windows</strong> · NSH 员工客户端</td>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/images/graph.png"><img src="docs/images/graph.png" width="100%" alt="访问策略关系图，展示 4 个成员组通过 7 条规则访问 5 个目标" /></a>
+      <br /><strong>策略关系图</strong> · 成员组、端口与目标
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/images/desktop.png"><img src="docs/images/desktop.png" width="57%" alt="Windows 桌面端展示可用资源、直连或中继路径及延迟" /></a>
+      <br /><strong>Windows</strong> · 原生 NSH 桌面端
+    </td>
   </tr>
 </table>
 
 ## 核心功能
 
-- **目标端执行白名单。** 撤销研发组对 NAS 的 TCP 445 端口访问权后，即使客户端忽略变更，目标端也会阻断访问。
-- **签名租约。** 设备离线后授权仍会按时到期，回拨时钟或重放旧策略都无法延长租约。
-- **直连与中继。** 节点按 UDP、TCP、WSS 的顺序自动尝试双方允许的协议，中继流量由 Noise 端到端加密。
-- **跨站点组网。** Linux 网关通过 NAT 映射重叠网段，支持分流 DNS 和受管互联网出口。
-- **单文件部署。** 一个 Rust 可执行文件内置中英文 Web 控制台，控制中心用 SQLite 存储数据。
-- **原生 Windows 客户端。** 员工通过 NSH 应用连接网络，独立的特权服务负责设备密钥、隧道和出口策略。
+- **目标端执行白名单。** 设计组可以通过 TCP 445 访问工作室 NAS，只有运维组能用 SSH 管理它。目标端校验带签名的限时租约，即使与控制中心断开，授权也会按时到期。
+- **卫星（Satellites）。** 将 Linux 服务器提升为卫星，在右侧抽屉分别启用或停用中转、P2P 协助、子网网关和互联网出口，并选择允许的隧道协议。一键生成 Docker Compose 配置或 Linux CLI 部署命令。
+- **细粒度 RBAC。** 选用内置角色，或按「功能域 × 操作」自定义权限矩阵。可限定角色能管理的网络、成员组和卫星。修改权限或数据作用范围后，该角色成员的现有会话立即失效。API Token 模板可限定权限、资源范围和最长有效期。
+- **单组织 Web 控制台 v3。** 按首次设置向导操作，约 3 分钟即可创建组织和管理员。网页、CLI 和桌面端登录都无需输入组织 UUID。Shadcn 风格的 `SidebarInset` 布局提供浅色和哑光锌灰两种主题，按 `⌘K` 或 `Ctrl+K` 快速搜索。中英文界面使用 `zh-CN` 和 `en-US` 结构化词典。
+- **端口与反向代理。** 所有监听地址和端口均可通过[环境变量](docs/deployment.md#listener-configuration)配置。CLI 和桌面服务访问管理接口时，同时信任部署 CA、公共根证书和系统根证书。限流只采信 `MESHTERN_TRUSTED_PROXIES` 中[可信代理](docs/deployment.md#https-reverse-proxy)转发的客户端 IP。
+- **原生 Windows 客户端。** 员工通过 NSH 应用查找服务、查看连接路径。独立的特权服务负责设备密钥、隧道和出口策略。
 
 ## 架构
 
-控制中心通过双向 TLS 认证的 gRPC 连接下发策略。业务流量在节点间直传，或经授权的中继转发。
+Rust 控制中心内嵌 Web 控制台，用 SQLite 存储数据。管理接口默认使用 **HTTPS 3001**，在 TLS 反向代理后设置 `MESHTERN_PLAIN_HTTP=true` 可切换至 **HTTP 3000**。设备通过 **TCP 28444** 建立双向 TLS 认证的 gRPC 连接，通过 **UDP 28444** 发现端点。
 
 ```mermaid
-flowchart LR
-    Web["Web 控制台"] -->|HTTPS| Center["控制中心<br/>SQLite"]
-    Center -.->|mTLS gRPC| Peer["Linux 节点"]
-    Center -.-> Relay["中继"]
-    Center -.-> Gateway["Linux 网关<br/>子网 · DNS · 出口"]
-    Center -.-> Service["Windows 服务"]
-    App["NSH 应用"] <-->|本地 IPC| Service
-    Service <-->|直连| Peer
-    Service <--> Relay <--> Gateway
+flowchart TB
+    Web["Web 控制台 v3 · CLI"] -->|"HTTP 3000 / HTTPS 3001"| Center["控制中心 · SQLite"]
+    Center -.->|"mTLS gRPC & UDP 28444"| Mesh
+    subgraph Mesh["设备网络"]
+        direction LR
+        App["NSH 应用"] <-->|本地 IPC| Win["Windows 服务"]
+        Win <-->|直连| Peer["Linux 节点"]
+        Win <--> Sat["卫星 Satellites<br/>中转 · P2P · 网关 · 出口"]
+        Sat <--> Peer
+        Sat --> Site["私有子网<br/>互联网"]
+    end
+    style Sat font-size:15px
 ```
+
+设备 gRPC 只信任部署 CA。业务流量在节点间直传或经授权的中继转发，使用 Noise 端到端加密。每一跳依次尝试双方允许的 UDP、TCP 和 WSS。Linux 网关通过 NAT 映射重叠网段，支持分流 DNS 和受管互联网出口。
 
 ## 平台支持与 Beta 验证进度
 
-`v0.0.1-beta.1` 覆盖 P1–P4。[验证报告](docs/p1-p4-validation.md)记录了开发阶段的测试结果和[待验证项目](docs/p1-p4-validation.md#remaining-qualification)。
+<a name="verification"></a>
 
-| 平台 | 支持的角色 | 验证情况 |
+`v0.0.1-beta.2` 是未签名的社区版预发布版本。[P1–P4 验证报告](docs/p1-p4-validation.md)记录了开发阶段的测试结果和[待验证项目](docs/p1-p4-validation.md#remaining-qualification)。
+
+| 平台 | 支持的组件 | 验证情况 |
 | --- | --- | --- |
-| Linux amd64 | 控制中心、CLI、节点、中继、网关 | 在 WSL2 中完成生命周期和网络命名空间测试 |
-| Linux arm64 | 控制中心、CLI、节点、中继、网关 | 仅在 QEMU 下完成生命周期测试，尚未验证物理机 |
-| Windows x64 | 控制中心、CLI、NSH 应用和后台服务 | 已测试界面和未启用隧道的前台服务。需特权的 Wintun 通信、WFP 策略执行和 SCM 服务安装仍待物理机验证 |
-| Docker (GHCR) | 控制中心及 Web 控制台 | 原生 amd64 和 QEMU 模拟的 arm64 均通过 HTTPS 冒烟测试 |
+| Linux amd64 | 控制中心、CLI、节点和卫星 | 在 WSL2 中完成生命周期和网络命名空间测试 |
+| Linux arm64 | 控制中心、CLI、节点和卫星 | 在 QEMU 下完成生命周期测试，尚未验证物理机 |
+| Windows x64 | 控制中心、CLI、NSH 应用和后台服务 | 已测试界面和未启用隧道的前台服务。Wintun 通信、WFP 策略执行和 SCM 服务安装仍待物理机验证 |
+| Docker | 内嵌 Web 控制台 v3 的控制中心 | 本地构建的 amd64 和 QEMU 模拟的 arm64 镜像均通过 HTTPS、反代 HTTP 和首次设置检查 |
 
 ## 快速开始
 
-### 容器部署
+**从 beta.1 升级时**，请保留原数据目录和 CA，按[端口迁移指南](docs/deployment.md#port-migration)同步调整监听端口和客户端地址。
 
-[Compose 配置](deploy/compose.yaml)默认拉取 `ghcr.io/r1172464137/meshtern:0.0.1-beta.1`。镜像目前为私有包，请先用有读取权限的账号执行 `docker login ghcr.io`。
+### 下载发行包
 
-Compose 默认仅监听回环地址。如需[接入远程设备](docs/deployment.md#remote-access)，请在初始化前设置 `MESHTERN_LISTEN` 并调整 `--hosts`。
+[v0.0.1-beta.2 发布页](https://github.com/r1172464137/MeshTern/releases/tag/v0.0.1-beta.2) · [Linux amd64](https://github.com/r1172464137/MeshTern/releases/download/v0.0.1-beta.2/MeshTern-v0.0.1-beta.2-Linux-amd64.tar.gz) · [Linux arm64](https://github.com/r1172464137/MeshTern/releases/download/v0.0.1-beta.2/MeshTern-v0.0.1-beta.2-Linux-arm64.tar.gz) · [Windows x64](https://github.com/r1172464137/MeshTern/releases/download/v0.0.1-beta.2/MeshTern-v0.0.1-beta.2-Windows-x64.zip) · [SHA256SUMS.txt](https://github.com/r1172464137/MeshTern/releases/download/v0.0.1-beta.2/SHA256SUMS.txt)
 
-在仓库根目录执行以下命令。数据卷**只需初始化一次**，最后一条命令会显示平台令牌，请妥善保管。
+下载对应平台的发行包和校验文件。各平台发行包均内嵌 Web 控制台 v3。Windows x64 用户请按[桌面端与服务安装指南](apps/desktop/README.md#install-on-a-new-machine)部署，并单独准备 Wintun。
+
+在 Linux 上，将两个文件放入同一个新目录，进入该目录后校验并解压。arm64 设备请改用 `arch=arm64`。
 
 ```sh
-docker compose -f deploy/compose.yaml pull center
+arch=amd64
+sha256sum -c --ignore-missing SHA256SUMS.txt &&
+  tar -xzf "MeshTern-v0.0.1-beta.2-Linux-$arch.tar.gz"
+```
+
+直接运行以下命令启动本地控制中心，也可以跳至[容器部署](#容器部署)。每个数据目录或数据卷**只需初始化一次**。如需[接入远程设备](docs/deployment.md#remote-access)，请在初始化前配置监听地址，并将服务器域名加入 `--hosts`。
+
+```sh
+export MESHTERN_HOME="$HOME/.meshtern/center"
+./meshtern init --hosts localhost,127.0.0.1
+./meshtern serve
+```
+
+信任控制中心数据目录中的 `ca.pem`，打开 [https://localhost:3001/](https://localhost:3001/)。在向导中粘贴 `operator.token` 的内容，填写组织名称、管理员账号和密码，点击**创建并登录**。请妥善保管口令。后续直接使用账号密码或已配置的单点登录。
+
+[接入首批设备](docs/deployment.md#first-network) · [通过环境变量设置首个管理员](docs/deployment.md#first-run-setup)
+
+### 容器部署
+
+<a name="build-locally"></a>
+
+`ghcr.io/r1172464137/meshtern:0.0.1-beta.2` 尚未发布。请在[校验并解压 Linux 发行包](#下载发行包)的同一终端内本地构建。[Compose 配置](deploy/compose.yaml)默认仅监听回环地址。如需远程访问，请先设置 `MESHTERN_LISTEN` 并调整 `--hosts`。
+
+```sh
+mkdir -p "out/container/linux-$arch"
+install -m 755 meshtern "out/container/linux-$arch/meshtern"
+cp -R LICENSE NOTICE third-party out/container/
+export MESHTERN_IMAGE=meshtern:0.0.1-beta.2
+docker compose -f deploy/compose.yaml build center
 docker compose -f deploy/compose.yaml run --rm center init --hosts localhost,127.0.0.1
-docker compose -f deploy/compose.yaml up -d
+docker compose -f deploy/compose.yaml up -d center
 docker compose -f deploy/compose.yaml cp center:/var/lib/meshtern/ca.pem ./ca.pem
 docker compose -f deploy/compose.yaml exec center cat /var/lib/meshtern/operator.token
 ```
 
-在客户端信任 `ca.pem`，打开 [https://localhost:8443/](https://localhost:8443/)，选择**平台管理**并输入平台令牌。新建组织并保存组织 ID，退出后用该组织的管理员账号登录。
+信任复制出的 `ca.pem`，在 [https://localhost:3001/](https://localhost:3001/) 使用上一步显示的口令[完成首次设置](docs/deployment.md#first-run-setup)。后续执行 Compose 命令时保留 `MESHTERN_IMAGE`。如需[构建多架构镜像](docs/deployment.md#build-locally)，请将两个架构的 beta.2 可执行文件都放入 `out/container/` 下对应的目录。
 
-[接入首批设备](docs/deployment.md#first-network) · [本地构建容器镜像](docs/deployment.md#build-locally)
-
-### 下载发行包
-
-从 [v0.0.1-beta.1 发布页](https://github.com/r1172464137/MeshTern/releases/tag/v0.0.1-beta.1)下载 Linux 或 Windows 发行包和 `SHA256SUMS.txt`。发行包未签名，解压前请在下载目录中校验文件。
-
-```sh
-sha256sum -c --ignore-missing SHA256SUMS.txt
-```
-
-各平台发行包均内嵌 Web 控制台。Linux 用户可将下方命令中的 `target/debug/meshtern` 换成 `./meshtern`。Windows 用户请按[安装指南](desktop/README.md#install-on-a-new-machine)部署，并单独准备 Wintun。
+<a name="connect-a-linux-device"></a><a name="gateways-and-dns"></a><a name="backup-and-recovery"></a>
 
 [Linux 设备入网](docs/deployment.md#connect-a-linux-device) · [网关与 DNS](docs/deployment.md#gateways-and-dns) · [备份与恢复](docs/deployment.md#backup-and-recovery)
 
@@ -116,23 +152,39 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 在仓库根目录执行以下命令。[构建脚本](tools/cargo.sh)会校验项目锁定的 Cargo 和 protobuf 编译器。
 
 ```sh
-npm ci --prefix web
-npm run build --prefix web
+npm ci --prefix apps/web
+npm run build --prefix apps/web
 bash tools/cargo.sh build --locked --features console
 export MESHTERN_HOME="$HOME/.meshtern/center"
 target/debug/meshtern init --hosts localhost,127.0.0.1
 target/debug/meshtern serve
 ```
 
-限制其他用户访问 `$MESHTERN_HOME`。信任其中的 `ca.pem`，打开 [https://localhost:8443/](https://localhost:8443/)，用 `operator.token` [登录控制台](docs/deployment.md#first-network)。再次启动时，使用同一数据目录直接运行 `serve`，跳过 `init`。
+限制其他用户访问 `$MESHTERN_HOME`。信任其中的 `ca.pem`，打开 [https://localhost:3001/](https://localhost:3001/)，用 `operator.token` [完成首次设置](docs/deployment.md#first-run-setup)。再次启动时，使用同一数据目录直接运行 `serve`，跳过 `init`。
+
+## 项目结构
+
+```text
+MeshTern/
+├── apps/
+│   ├── web/           Web 控制台 v3 与 Playwright 测试
+│   └── desktop/       Windows NSH 桌面应用与测试
+├── crates/meshtern/   Rust 控制中心、CLI、节点与桌面后台服务
+├── deploy/            Docker、Compose、服务安装与网关脚本
+├── docs/              使用指南、设计规范、截图与历史验证记录
+├── proto/             gRPC 控制协议
+├── tests/lab/         端到端网络与跨平台测试
+└── tools/             指定版本的 Cargo 构建脚本与仓库预检工具
+```
 
 ## 文档
 
 | 指南 | 内容 |
 | --- | --- |
-| [部署与运维](docs/deployment.md) | 设备入网、传输协议、网关、DNS、容器与恢复 |
-| [Web 控制台](web/README.md) | 入网规则、访问策略与下发回执 |
-| [Windows 桌面端](desktop/README.md) | NSH 应用、服务安装与网络诊断 |
+| [部署与运维](docs/deployment.md) | 端口、反向代理、设备入网、网关、DNS 与恢复 |
+| [Web 控制台 v3](apps/web/README.md) | 首次设置、入网规则、访问策略与下发回执 |
+| [Windows 桌面端](apps/desktop/README.md) | NSH 应用、服务安装与网络诊断 |
+| [界面设计规范](DESIGN.md) · [桌面端设计](docs/design/desktop.md) | 控制台布局、主题与原生窗口行为 |
 | [系统架构](docs/architecture.md) · [协议](docs/protocol.md) | 信任边界、授权租约与撤权 |
 | [P1–P4 验证报告](docs/p1-p4-validation.md) · [路线图](docs/roadmap.md) | 测试记录、已知限制与后续计划 |
 

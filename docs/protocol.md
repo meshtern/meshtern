@@ -1,12 +1,16 @@
 # 数据与通信契约
 
-本页说明逻辑模型、协议设计和当前社区版的实现范围。下文的示例保留设计意图。实际数据结构以 [SQLite 表定义](../crates/meshtern/src/schema.sql)、[HTTPS 接口](../crates/meshtern/src/api.rs)和 [gRPC 消息](../proto/control.proto)为准。
+本页说明逻辑模型、协议设计和当前社区版的实现范围。下文的示例保留设计意图。实际数据结构以 [SQLite 表定义](../crates/meshtern/src/infra/schema.sql)、[HTTPS 接口](../crates/meshtern/src/api/mod.rs)和 [gRPC 消息](../proto/control.proto)为准。
 
 [产品需求](PRD.md)定义允许的行为，[架构](architecture.md)说明执行位置。本文说明中心如何保存变更、设备如何按序应用变更，以及如何区分执行确认和实际断流。
 
 ## 社区版 P1–P4 的通信约定
 
 ### 准入与执行确认
+
+管理服务默认使用 HTTPS 3001，启用 `--plain-http` 后改用 HTTP 3000。CLI 和桌面服务的 HTTPS 客户端同时信任公共根证书、系统根证书和部署的 `ca.pem`。控制流使用双向 TLS，仅信任部署的 `ca.pem`。
+
+默认按 TCP 直连地址限流。只有直连地址匹配 `MESHTERN_TRUSTED_PROXIES` 时，中心才从右向左查找 `X-Forwarded-For` 中首个不受信的有效 IP。若全部受信，取最左侧有效 IP。若没有有效 IP，依次尝试 `X-Real-IP` 和直连地址。
 
 - 控制中心按进程限制注册挑战、注册、密码登录和 OIDC 请求。每个来源 IP 最多积累 60 次请求额度，每 250 毫秒恢复 1 次。全局最多积累 256 次，每 10 毫秒恢复 1 次。密码登录还按组织和账号限制为 8 次，每 10 秒恢复 1 次，最多并行校验 8 个密码。超限返回 HTTP 429，拒绝的请求不会延长等待时间。
 - 每张设备证书的 `Sync` 连接额度上限为 6 次，每 2 秒恢复 1 次。新连接替代仍在线的旧会话时记录 `device.concurrent_login` 审计事件并输出告警。超限返回 gRPC `RESOURCE_EXHAUSTED`，保留当前会话。
@@ -34,7 +38,7 @@ DNS 资源的 `dns_subnets` 可引用同一网络内的子网资源 ID。同一�
 
 Agent 在相邻两端的交集中按 UDP、TCP、WSS 顺序尝试。较小设备 ID 先发起连接。若只能从另一侧连通，另一端也可对已授权的对端发起 TCP 或 WSS。每跳分别选择协议，强制中继路径不能改为直连。多个相邻节点共用同一 UDP 地址和端口时，暂停这些节点的 UDP 路径，仍可使用获准的 TCP 和 WSS。默认自动选址在控制域名仅解析到 IPv6 时使用 IPv6 监听和探测。
 
-未配置 `--endpoint` 或 `--advertise` 的 Agent 在 `Resume.capabilities` 声明 `udp-discovery-v1`。存在允许 UDP 的相邻节点时，中心经双向 TLS 每 12 秒下发一次 32 字节的 `udp_challenge`。Agent 从隧道 UDP 套接字将原值发往中心的 gRPC 同号 UDP 端口，默认为 8444。中心只接受 3 秒内来自同一控制连接源 IP 的一次响应，不向 UDP 来源回包。
+未配置 `--endpoint` 或 `--advertise` 的 Agent 在 `Resume.capabilities` 声明 `udp-discovery-v1`。存在允许 UDP 的相邻节点时，中心经双向 TLS 每 12 秒下发一次 32 字节的 `udp_challenge`。Agent 从隧道 UDP 套接字将原值发往中心的 gRPC 同号 UDP 端口，默认为 28444。中心只接受 3 秒内来自同一控制连接源 IP 的一次响应，不向 UDP 来源回包。
 
 中心只在内存中保留观测地址，UDP 映射 36 秒未刷新即过期。签名快照的 `observed_endpoints` 只含同一组织、当前设备绑定且有共同传输协议的相邻节点。只有双方都允许 UDP 才会下发观测端口。强制中继时两端只获得各自相邻中继的地址。同一公网 IP 下优先使用原地址。
 
@@ -484,7 +488,7 @@ message Confirmation {
 - 控制节点从权威存储失去确认时不再产生有效保活。若采用批量验证或短缓存，须把陈旧上界计入 3 秒预算。
 - 若确认中的 `required_seq` 高于本地且无法立即同步，暂停差异范围。范围未知时暂停该网络，直到安装新鲜视图。
 
-当前 [Agent 计时实现](../crates/meshtern/src/lease.rs)在 Windows 使用 `GetTickCount64`，在 Linux 使用 [CLOCK_BOOTTIME](https://man7.org/linux/man-pages/man3/clock_gettime.3.html)。在同一份视图内，中心探测和本机时钟前跳分别估计时间，取较大的估计值，避免重复扣减同一次校时。后续回拨不能增加剩余时间。真实休眠和唤醒仍需逐平台验证。
+当前 [Agent 计时实现](../crates/meshtern/src/domain/lease.rs)在 Windows 使用 `GetTickCount64`，在 Linux 使用 [CLOCK_BOOTTIME](https://man7.org/linux/man-pages/man3/clock_gettime.3.html)。在同一份视图内，中心探测和本机时钟前跳分别估计时间，取较大的估计值，避免重复扣减同一次校时。后续回拨不能增加剩余时间。真实休眠和唤醒仍需逐平台验证。
 
 无法证明剩余预算时暂停受保护流量并重新同步。系统时钟回拨不得导致租约增加。恢复旧数据库时隔离旧签发者，更新 `recovery_epoch` 并重新核查身份。离线旧节点在原期限结束前仍可能有效，不提前复用其地址或路径。
 

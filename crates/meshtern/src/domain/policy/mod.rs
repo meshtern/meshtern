@@ -1,0 +1,345 @@
+mod compiler;
+mod rules;
+mod view;
+
+pub use rules::{Balance, Grade, Kind, Protocol, Resource, Rule, Schedule, Selector, Service, Via};
+pub use view::{
+    DnsMapping, Grant, Inbound, Limit, ObservedEndpoint, Outbound, Peer, RelayPath, Restrictions,
+    Transit, Transport, View,
+};
+
+use crate::{
+    auth::{Group, label},
+    error::{Result, conflict, invalid},
+    store::json_column,
+};
+use ipnet::IpNet;
+use rusqlite::Connection;
+use semver::Version;
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+};
+
+struct Member {
+    peer: Peer,
+    owner: String,
+    groups: BTreeSet<String>,
+    tags: BTreeSet<String>,
+    compliant: bool,
+    os: String,
+    version: Option<Version>,
+    expires: Option<i64>,
+}
+
+pub type Target = (String, String);
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Access {
+    pub source: String,
+    pub network: String,
+    pub resource: String,
+    pub service: Service,
+    pub destination: IpNet,
+}
+
+#[derive(Default)]
+pub struct Compiled {
+    pub views: BTreeMap<Target, View>,
+    pub reasons: BTreeMap<Access, BTreeMap<String, Option<i64>>>,
+    pub transition: Option<i64>,
+    conflicts: BTreeMap<(String, String), &'static str>,
+}
+
+impl Compiled {
+    pub fn check_changes(&self, before: &Self) -> Result<()> {
+        for (key, code) in &self.conflicts {
+            if before.conflicts.get(key) != Some(code) {
+                return Err(conflict(code));
+            }
+        }
+        Ok(())
+    }
+
+    // A scheduled rule or a new membership can introduce a conflict after
+    // preview. Withdraw both sides of that grant, keeping unrelated views live.
+    fn isolate_conflicts(&mut self) {
+        let mut visible = BTreeMap::<&str, Vec<&Outbound>>::new();
+        let mut addresses = BTreeMap::<&str, Vec<IpAddr>>::new();
+        let mut sources = BTreeMap::<_, Vec<&Grant>>::new();
+        for v in self.views.values() {
+            addresses
+                .entry(&v.local.device)
+                .or_default()
+                .extend([v.local.ip(false), v.local.ip(true)]);
+            for i in &v.incoming {
+                let g = &i.grant;
+                if g.kind == Kind::Dns {
+                    continue;
+                }
+                let peers = sources
+                    .entry((&v.local.device, g.peer.address))
+                    .or_default();
+                for prior in peers
+                    .iter()
+                    .filter(|p| p.peer.membership != g.peer.membership)
+                {
+                    for ambiguous in [*prior, g] {
+                        self.conflicts.insert(
+                            (ambiguous.peer.device.clone(), ambiguous.resource.clone()),
+                            "AMBIGUOUS_SOURCE",
+                        );
+                    }
+                }
+                peers.push(g);
+            }
+        }
+        for v in self.views.values() {
+            let device = &v.local.device;
+            let ranges = visible.entry(device).or_default();
+            for a in v.outgoing.iter().filter(|a| a.grant.kind != Kind::Exit) {
+                let g = &a.grant;
+                for prior in ranges.iter() {
+                    let other = &prior.grant;
+                    if other.resource != g.resource
+                        && (crate::mapping::overlaps(other.destination, g.destination)
+                            || !(other.kind == Kind::Dns && g.kind == Kind::Dns)
+                                && a.names.iter().any(|s| prior.names.contains(s)))
+                    {
+                        for resource in [&other.resource, &g.resource] {
+                            self.conflicts.insert(
+                                (device.clone(), resource.clone()),
+                                "AMBIGUOUS_DESTINATION",
+                            );
+                        }
+                    }
+                }
+                if addresses[device.as_str()]
+                    .iter()
+                    .any(|ip| g.destination.contains(ip))
+                {
+                    self.conflicts.insert(
+                        (device.clone(), g.resource.clone()),
+                        "LOCAL_ADDRESS_CONFLICT",
+                    );
+                }
+                ranges.push(a);
+            }
+        }
+        if self.conflicts.is_empty() {
+            return;
+        }
+        let blocked = |device: &String, resource: &String| {
+            self.conflicts
+                .contains_key(&(device.clone(), resource.clone()))
+        };
+        let mut routes = BTreeSet::new();
+        for v in self.views.values_mut() {
+            v.outgoing.retain(|a| {
+                if !blocked(&v.local.device, &a.grant.resource) {
+                    return true;
+                }
+                if let Some(path) = &a.grant.path {
+                    routes.insert(path.route.clone());
+                }
+                false
+            });
+            v.incoming
+                .retain(|i| !blocked(&i.grant.peer.device, &i.grant.resource));
+        }
+        for v in self.views.values_mut() {
+            v.transit.retain(|r| !routes.contains(&r.route));
+        }
+        self.reasons.retain(|a, _| !blocked(&a.source, &a.resource));
+    }
+
+    fn wake(&mut self, at: i64) {
+        self.transition = Some(self.transition.map_or(at, |t| t.min(at)));
+    }
+}
+
+pub struct Policy {
+    pub rev: u64,
+    pub rules: BTreeMap<String, Rule>,
+    pub generations: BTreeMap<String, String>,
+    pub resources: BTreeMap<String, Resource>,
+    members: BTreeMap<Target, Member>,
+    groups: BTreeMap<String, Group>,
+    reserved: BTreeSet<IpNet>,
+}
+
+impl Policy {
+    pub fn load(db: &Connection, t: &str) -> Result<Self> {
+        let rev = db.query_row(
+            "SELECT rev FROM tenant WHERE id=? AND status='active'",
+            [t],
+            |r| r.get(0),
+        )?;
+        let mut q = db.prepare_cached(
+            "SELECT m.device,m.network,m.id,m.address,d.binding,d.data_key,d.endpoint,
+            d.owner,a.groups_json,d.tags,d.compliant,d.os,d.version,a.expires,d.transports FROM member m
+            JOIN device d ON m.tenant=d.tenant AND m.device=d.id
+            JOIN account a ON d.tenant=a.tenant AND d.owner=a.id
+            WHERE d.tenant=? AND d.status='active' AND a.active=1 AND a.role!='auditor'",
+        )?;
+        let members = q
+            .query_map([t], |r| {
+                let peer = Peer {
+                    device: r.get(0)?,
+                    network: r.get(1)?,
+                    membership: r.get(2)?,
+                    address: Ipv4Addr::from(r.get::<_, u32>(3)?),
+                    binding: r.get(4)?,
+                    data_key: r.get(5)?,
+                    endpoint: r.get::<_, Option<String>>(6)?.map(|e| {
+                        let mut addr = e.parse::<SocketAddr>().unwrap();
+                        addr.set_ip(addr.ip().to_canonical());
+                        addr
+                    }),
+                    observed: None,
+                    transports: json_column(r, 14)?,
+                };
+                Ok((
+                    (peer.device.clone(), peer.network.clone()),
+                    Member {
+                        peer,
+                        owner: r.get(7)?,
+                        groups: json_column(r, 8)?,
+                        tags: json_column(r, 9)?,
+                        compliant: r.get(10)?,
+                        os: r.get(11)?,
+                        version: r.get::<_, String>(12)?.parse().ok(),
+                        expires: r.get(13)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let groups = db
+            .prepare_cached("SELECT name,policy FROM group_policy WHERE tenant=?")?
+            .query_map([t], |r| Ok((r.get(0)?, json_column(r, 1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let rules = db
+            .prepare_cached("SELECT id,spec FROM rule WHERE tenant=?")?
+            .query_map([t], |r| Ok((r.get(0)?, json_column(r, 1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let generations = db
+            .prepare_cached("SELECT id,generation FROM rule WHERE tenant=?")?
+            .query_map([t], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let resources = db
+            .prepare_cached("SELECT id,spec FROM resource WHERE tenant=?")?
+            .query_map([t], |r| Ok((r.get(0)?, json_column(r, 1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let reserved = db
+            .prepare_cached("SELECT cidr FROM pool WHERE tenant=?")?
+            .query_map([t], |row| {
+                row.get::<_, String>(0)?
+                    .parse::<IpNet>()
+                    .map_err(|_| rusqlite::Error::InvalidQuery)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Self {
+            rev,
+            reserved,
+            rules,
+            generations,
+            resources,
+            members,
+            groups,
+        })
+    }
+
+    pub fn requires_exit(&self, resource: &str) -> bool {
+        self.groups
+            .values()
+            .any(|g| g.force_exit.as_deref() == Some(resource))
+    }
+
+    pub fn check_resource(&self, r: &Resource) -> Result<()> {
+        label(&r.name)?;
+        label(&r.id)?;
+        if self.requires_exit(&r.id)
+            && (r.kind != Kind::Exit
+                || self
+                    .resources
+                    .get(&r.id)
+                    .is_some_and(|old| old.network != r.network))
+        {
+            return Err(conflict("RESOURCE_IN_USE"));
+        }
+        if r.executors.is_empty()
+            || r.kind != Kind::Dns && !r.dns_subnets.is_empty()
+            || r.executors.iter().collect::<BTreeSet<_>>().len() != r.executors.len()
+            || (r.kind == Kind::Device && (r.executors.len() != 1 || r.backend.is_some()))
+            || (r.kind != Kind::Device && r.mapped.is_none())
+            || (matches!(r.kind, Kind::Subnet | Kind::Dns) && r.backend.is_none())
+            || r.names.iter().any(|name| !valid_domain(name))
+            || r.alias_host.is_some_and(|host| {
+                r.kind != Kind::Subnet || !r.backend.is_some_and(|net| net.contains(&host))
+            })
+            || r.kind == Kind::Dns
+                && (r.names.is_empty()
+                    || !r
+                        .backend
+                        .is_some_and(|net| net.prefix_len() == net.max_prefix_len()))
+            || r.kind == Kind::Subnet
+                && !r.names.is_empty()
+                && r.alias_host.is_none()
+                && r.backend
+                    .is_some_and(|net| net.prefix_len() != net.max_prefix_len())
+            || r.kind != Kind::Exit && r.mandatory
+        {
+            return Err(invalid("INVALID_RESOURCE"));
+        }
+        for id in &r.executors {
+            let m = self
+                .members
+                .get(&(id.clone(), r.network.clone()))
+                .ok_or(invalid("INVALID_EXECUTOR"))?;
+            check_capability(m, r.kind)?;
+        }
+        if r.mapped.is_some_and(|ip| {
+            ip.addr() != ip.network()
+                || r.kind != Kind::Exit && ip.prefix_len() == 0
+                || r.kind == Kind::Device && ip.prefix_len() != ip.max_prefix_len()
+        }) {
+            return Err(invalid("INVALID_PREFIX"));
+        }
+        if let Some(backend) = r.backend
+            && (backend.addr() != backend.network()
+                || !r.mapped.is_some_and(|m| {
+                    m.prefix_len() == backend.prefix_len()
+                        && m.addr().is_ipv4() == backend.addr().is_ipv4()
+                }))
+        {
+            return Err(invalid("INVALID_MAPPING"));
+        }
+        if r.kind == Kind::Exit && r.backend.is_some() {
+            return Err(invalid("INVALID_EXIT"));
+        }
+        Ok(())
+    }
+}
+
+fn check_capability(m: &Member, kind: Kind) -> Result<()> {
+    match kind {
+        Kind::Device => Ok(()),
+        _ if m.os != "linux" => Err(invalid("UNSUPPORTED_EXECUTOR_PLATFORM")),
+        Kind::Exit if m.tags.contains("exit") => Ok(()),
+        Kind::Subnet | Kind::Dns if m.tags.contains("gateway") => Ok(()),
+        _ => Err(invalid("MISSING_EXECUTOR_CAPABILITY")),
+    }
+}
+
+fn valid_domain(s: &str) -> bool {
+    s.len() <= 253
+        && s.split('.').all(|part| {
+            !part.is_empty()
+                && part.len() <= 63
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}

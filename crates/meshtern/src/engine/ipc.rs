@@ -262,14 +262,9 @@ async fn authorize(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let headers = request.headers();
-    let auth = headers
-        .get("authorization")
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let token = crate::api::bearer(headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
     if headers.contains_key("origin")
-        || !bool::from(
-            auth.as_bytes()
-                .ct_eq(format!("Bearer {}", connection.token).as_bytes()),
-        )
+        || !bool::from(token.as_bytes().ct_eq(connection.token.as_bytes()))
     {
         return Err(StatusCode::FORBIDDEN);
     }

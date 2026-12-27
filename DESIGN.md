@@ -1,6 +1,6 @@
 # MeshTern Design Contract (`DESIGN.md`)
 
-本文件是 MeshTern `v0.0.1-beta.2` 及后续版本的界面设计与交互契约。所有 `web/` 与 `desktop/` 的视觉和组件改动必须遵循本文件，禁止在业务页面里随意发明裸色值、圆角或装饰元素。
+本文件是 MeshTern `v0.0.1-beta.2` 及后续版本的界面设计与交互契约。所有 `apps/web/` 与 `apps/desktop/` 的视觉和组件改动必须遵循本文件，禁止在业务页面里随意发明裸色值、圆角或装饰元素。
 
 ---
 
@@ -8,8 +8,8 @@
 
 | 目标端 | 采用体系 | 设计定位 |
 | --- | --- | --- |
-| **Web 控制台（`web/`）** | **Shadcn `SidebarInset` + Base UI / Radix 语义原语**（参考 New API 布局、AxonHub RBAC、Tailscale Web 质感） | 两层微圆角画布、舒适网页呼吸感、高信息密度数据表与右侧滑出 Sheet 抽屉 |
-| **Windows 桌面客户端（`desktop/`）** | **原生桌面客户端规范**（参考长桥 `nsh-design-guides`） | 贴合系统窗口、紧凑克制、键盘与托盘/状态优先、零网页花哨装饰 |
+| **Web 控制台（`apps/web/`）** | **Shadcn `SidebarInset` + Base UI / Radix 语义原语**（参考 New API 布局、AxonHub RBAC、Tailscale Web 质感） | 两层微圆角画布、舒适网页呼吸感、高信息密度数据表与右侧滑出 Sheet 抽屉 |
+| **Windows 桌面客户端（`apps/desktop/`）** | **[原生桌面客户端规范](docs/design/desktop.md)**（参考长桥 `nsh-design-guides`） | 贴合系统窗口、紧凑克制、键盘与托盘/状态优先、零网页花哨装饰 |
 
 ---
 
