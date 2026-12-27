@@ -285,7 +285,11 @@ async fn start(
     });
     let state = State::default();
     let local = Arc::new(Local {
-        tenant: profile.intent.tenant.clone(),
+        tenant: profile
+            .intent
+            .tenant
+            .clone()
+            .context("Missing device tenant")?,
         device: profile
             .registration
             .device

@@ -90,15 +90,16 @@ python3 tools/preflight.py --snapshot /path/to/staged-tree
 - 默认以脚本所在仓库为源目录。`--root <dir>` 指定另一份完整源目录，`--snapshot <dir>` 指向待比对的送审或发行目录。
 - 根目录必须有 `README.md`、许可证（`LICENSE` 或 `LICENSE.*`）和第三方声明（`NOTICE` 或 `THIRD_PARTY_NOTICES*`）。默认启用 `--strict-license`。
 - 本地开发可用 `--skip-license` 跳过后两项。跳过的检查不能算作发布通过。
-- 检查根目录、`web/` 和 `desktop/` 的 README，以及 `docs/`、`.trellis/spec/` 下 Markdown 的本地链接和标题锚点。断链按来源文件和行号报告。
+- 源码顶层目录限于 `apps/`、`crates/`、`deploy/`、`docs/`、`proto/`、`tests/` 和 `tools/`。预检会报告缺失、回退和多余目录，忽略本地构建产物和隐藏目录。
+- 检查根目录的中英文 README、`AGENTS.md`、`DESIGN.md`、`apps/web/` 和 `apps/desktop/` 的 README，以及 `docs/`、`.trellis/spec/` 下 Markdown 的本地链接、图片和标题锚点。断链按来源文件和行号报告。
 - 快照须保留必需根文件、源目录已有的 Web 和桌面 README，以及 `docs/` 下全部文件，含实测证据。脚本只比对文件是否存在。
 - 所有启用的检查通过时返回 0，发现缺项或断链时返回 1。声明内容另按[源码与发行边界](../../../docs/editions.md#源码与发行边界)核实。
 
 按[项目验证记录](../../../docs/p1-p4-validation.md#reproduction)选择适用的测试和构建。社区版含控制台时，在 Linux 或 WSL2 使用项目固定的 Cargo。
 
 ```sh
-npm ci --prefix web
-npm run build --prefix web
+npm ci --prefix apps/web
+npm run build --prefix apps/web
 bash tools/cargo.sh fmt -p meshtern -- --check
 bash tools/cargo.sh clippy --locked --features console,lab --tests --no-deps -- -D warnings
 bash tools/cargo.sh test --locked --tests --features console

@@ -122,7 +122,7 @@ fn rotation_requires_both_old_keys_and_both_new_keys() -> anyhow::Result<()> {
     let old = Keys::generate()?;
     let keys = Keys::generate()?;
     let new = Intent {
-        tenant: id(),
+        tenant: Some(id()),
         request: id(),
         name: "node".into(),
         os: "linux".into(),

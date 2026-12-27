@@ -1,0 +1,341 @@
+mod common;
+#[path = "common/rpc.rs"]
+mod rpc;
+
+use anyhow::Result;
+use common::Lab;
+use meshtern::{
+    auth::{self, Actor},
+    store::{Store, id},
+};
+use reqwest::{Client, Method, RequestBuilder};
+use serde_json::{Value, json};
+
+struct Console {
+    http: Client,
+    base: String,
+    token: String,
+}
+
+impl Console {
+    async fn start(lab: &Lab) -> Result<Self> {
+        let remote = lab.start().await?;
+        Ok(Self {
+            http: remote.http()?,
+            base: format!("{}/api/v1/tenants/{}", remote.https, lab.admin.tenant),
+            token: session(lab, lab.admin.clone())?,
+        })
+    }
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.http
+            .request(method, format!("{}/{}", self.base, path))
+            .bearer_auth(&self.token)
+    }
+    async fn post(&self, path: &str, body: Value) -> Result<Value> {
+        Ok(self
+            .request(Method::POST, path)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+    async fn get(&self, path: &str) -> Result<Value> {
+        Ok(self
+            .request(Method::GET, path)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+}
+
+fn session(lab: &Lab, actor: Actor) -> Result<String> {
+    Ok(lab
+        .store
+        .write(|db| auth::issue_session(db, actor, "local", None))?
+        .token)
+}
+
+#[tokio::test]
+async fn roles_guard_presets_and_revoke_all_affected_sessions() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let admin = Console::start(&lab).await?;
+    let listing = admin.get("roles").await?;
+    assert_eq!(listing["roles"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        listing["permission_catalog"]["satellites"],
+        json!(["read", "write", "deploy", "admin"])
+    );
+    for method in [Method::PUT, Method::DELETE] {
+        let response = admin
+            .request(method, "roles/admin")
+            .json(&json!({"name":"renamed"}))
+            .send()
+            .await?;
+        assert_eq!(response.status(), 409);
+        assert_eq!(response.json::<Value>().await?["code"], "BUILTIN_ROLE");
+    }
+    let bad = admin
+        .request(Method::POST, "roles")
+        .json(&json!({"name":"bad","permissions":["audit:write"]}))
+        .send()
+        .await?;
+    assert_eq!(bad.status(), 400);
+    let role = admin
+        .post("roles/auditor/clone", json!({"name":"Inspect"}))
+        .await?;
+    assert_eq!(role["builtin"], false);
+    assert!(
+        role["permissions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("audit:read"))
+    );
+    let path = format!("roles/{}", role["id"].as_str().unwrap());
+    let mut tokens = Vec::new();
+    let mut accounts = Vec::new();
+    for login in ["first", "second"] {
+        let actor: Actor = serde_json::from_value(
+            admin
+                .post(
+                    "accounts",
+                    json!({"role_id":role["id"],"login":login,"password":id()}),
+                )
+                .await?,
+        )?;
+        accounts.push(actor.id.clone());
+        tokens.push(session(&lab, actor)?);
+    }
+    let roles = admin.get("roles").await?;
+    assert!(
+        roles["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == role["id"] && r["member_count"] == 2)
+    );
+    let used = admin.request(Method::DELETE, &path).send().await?;
+    assert_eq!(used.status(), 409);
+    assert_eq!(used.json::<Value>().await?["code"], "ROLE_IN_USE");
+    admin
+        .request(Method::PUT, &path)
+        .json(&json!({"permissions":["networks:read"]}))
+        .send()
+        .await?
+        .error_for_status()?;
+    for token in &tokens {
+        assert_eq!(
+            admin
+                .http
+                .get(format!("{}/me", admin.base))
+                .bearer_auth(token)
+                .send()
+                .await?
+                .status(),
+            401
+        );
+    }
+    let actor = lab
+        .store
+        .read(|db| auth::account(db, &lab.admin.tenant, &accounts[0]))?;
+    assert!(!actor.can("audit:read"));
+    let token = session(&lab, actor)?;
+    admin
+        .request(Method::PUT, &path)
+        .json(&json!({"resource_scopes":{"networks":[lab.network]}}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        admin
+            .http
+            .get(format!("{}/me", admin.base))
+            .bearer_auth(token)
+            .send()
+            .await?
+            .status(),
+        401
+    );
+    for uid in accounts {
+        let token = session(
+            &lab,
+            lab.store
+                .read(|db| auth::account(db, &lab.admin.tenant, &uid))?,
+        )?;
+        admin
+            .request(Method::PUT, &format!("accounts/{uid}"))
+            .json(&json!({"role":"member"}))
+            .send()
+            .await?
+            .error_for_status()?;
+        assert_eq!(
+            admin
+                .http
+                .get(format!("{}/me", admin.base))
+                .bearer_auth(token)
+                .send()
+                .await?
+                .status(),
+            401
+        );
+    }
+    assert_eq!(
+        admin.request(Method::DELETE, &path).send().await?.status(),
+        204
+    );
+    let audit = admin.get("audit").await?;
+    for event in [
+        "role.cloned",
+        "role.updated",
+        "role.deleted",
+        "account.updated",
+    ] {
+        assert!(
+            audit
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["action"] == event)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn account_and_role_scopes_limit_inventory_and_writes() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let admin = Console::start(&lab).await?;
+    let remote = lab.start().await?;
+    let other = admin
+        .post(
+            "networks",
+            json!({"name":"other","pool":{"cidr":"10.0.1.0/24"}}),
+        )
+        .await?;
+    let mut devices = Vec::new();
+    let key = lab.key(2, "setup")?;
+    for name in ["edge", "hidden"] {
+        let device = lab
+            .profile(&remote, &key, name)?
+            .registration
+            .device
+            .unwrap();
+        admin
+            .post(
+                &format!("satellites/{device}/promote"),
+                json!({"region":"West","capabilities":{"relay":true}}),
+            )
+            .await?;
+        devices.push(device);
+    }
+    let role=admin.post("roles",json!({"name":"West","permissions":["networks:read","satellites:read","satellites:write","devices:read"],
+        "resource_scopes":{"networks":[lab.network]}})).await?;
+    let actor: Actor = serde_json::from_value(
+        admin
+            .post(
+                "accounts",
+                json!({"login":"observer","password":id(),"role_id":role["id"],
+        "resource_scopes":{"satellites":[devices[0]],"networks":[lab.network,other["id"]]}}),
+            )
+            .await?,
+    )?;
+    assert!(actor.can_network(&lab.network));
+    assert!(!actor.can_network(other["id"].as_str().unwrap()));
+    let scoped = Console {
+        token: session(&lab, actor)?,
+        ..admin
+    };
+    let data = scoped.get("inventory").await?;
+    assert_eq!(data["summary"]["networks_total"], 1);
+    assert_eq!(data["summary"]["satellites_total"], 1);
+    assert_eq!(data["summary"]["devices_total"], 0);
+    assert_eq!(data["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(data["accounts"], json!([]));
+    assert!(data.get("roles").is_none());
+    assert_eq!(
+        scoped.get("satellites").await?["satellites"][0]["id"],
+        devices[0]
+    );
+    for (device, status) in [(&devices[0], 200), (&devices[1], 403)] {
+        assert_eq!(
+            scoped
+                .request(Method::PUT, &format!("satellites/{device}"))
+                .json(&json!({"note":"new"}))
+                .send()
+                .await?
+                .status(),
+            status
+        );
+    }
+    for path in ["roles", "token-profiles", "audit"] {
+        assert_eq!(
+            scoped.request(Method::GET, path).send().await?.status(),
+            403
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn last_admin_and_token_profile_lifecycle() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let admin = Console::start(&lab).await?;
+    for patch in [
+        json!({"role":"member"}),
+        json!({"active":false}),
+        json!({"expires":1}),
+    ] {
+        let response = admin
+            .request(Method::PUT, &format!("accounts/{}", lab.admin.id))
+            .json(&patch)
+            .send()
+            .await?;
+        assert_eq!(response.status(), 409);
+        assert_eq!(response.json::<Value>().await?["code"], "LAST_ADMIN");
+    }
+    let profile=admin.post("token-profiles",json!({"name":"Read fleet","permissions":["devices:read"],"resource_scopes":{"networks":[lab.network]},"max_ttl_secs":60})).await?;
+    assert_eq!(profile["created_by"], lab.admin.id);
+    assert_eq!(admin.get("inventory").await?["token_profiles"][0], profile);
+    assert_eq!(
+        admin.get("token-profiles").await?["token_profiles"][0],
+        profile
+    );
+    assert_eq!(
+        admin
+            .request(
+                Method::DELETE,
+                &format!("token-profiles/{}", profile["id"].as_str().unwrap())
+            )
+            .send()
+            .await?
+            .status(),
+        204
+    );
+    assert_eq!(
+        admin.get("token-profiles").await?["token_profiles"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn existing_v4_tenant_keeps_login_session_after_repeated_open() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let token = session(&lab, lab.admin.clone())?;
+    lab.store.change(|db|{
+        db.execute_batch("DROP TABLE account_rbac; DROP TABLE rbac_role; DROP TABLE satellite_meta; DROP TABLE api_token_profile;
+            ALTER TABLE enrollment_key DROP COLUMN satellite_plan; PRAGMA user_version=4;")?;
+        Ok(())
+    })?;
+    drop(lab.store);
+    for _ in 0..2 {
+        let store = Store::open(lab._dir.path())?;
+        let actor = store.read(|db| auth::authenticate(db, &token, &lab.admin.tenant))?;
+        assert_eq!(actor.role_id, "admin");
+        assert!(actor.can("satellites:admin"));
+    }
+    Ok(())
+}

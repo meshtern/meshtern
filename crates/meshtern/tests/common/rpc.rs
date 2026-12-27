@@ -16,7 +16,8 @@ impl Lab {
         let url = format!("https://localhost:{}", listener.local_addr()?.port());
         let http = TcpListener::bind("127.0.0.1:0").await?;
         let https = format!("https://localhost:{}", http.local_addr()?.port());
-        let center = Center::new(self.store.clone(), issuer);
+        let mut center = Center::new(self.store.clone(), issuer);
+        center.control_port = listener.local_addr()?.port();
         tokio::spawn(meshtern::api::listen(
             center.clone(),
             home.into(),
@@ -36,7 +37,7 @@ impl Lab {
         let keys = Keys::generate()?;
         let registration = self.register(key, &keys, name)?;
         let intent = Intent {
-            tenant: self.admin.tenant.clone(),
+            tenant: Some(self.admin.tenant.clone()),
             name: name.into(),
             os: "linux".into(),
             version: env!("CARGO_PKG_VERSION").into(),

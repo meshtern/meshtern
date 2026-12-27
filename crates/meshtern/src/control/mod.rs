@@ -1,0 +1,381 @@
+mod discovery;
+mod snapshot;
+mod stream;
+
+pub use snapshot::Snapshot;
+
+use crate::{
+    changes::{DeliveryState, Progress},
+    enroll,
+    error::{DENIED, Fault, RATE_LIMITED, Result, UNAVAILABLE},
+    identity::Issuer,
+    limits::Limits,
+    policy::{Compiled, ObservedEndpoint, Policy, View},
+    store::{Store, advance, audit, digest, now},
+    wire::{self, AgentFrame, CenterFrame, Scope, control_server::Control},
+};
+use parking_lot::Mutex;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status, Streaming};
+
+#[allow(
+    deprecated,
+    reason = "Both TLS stacks in the cross-platform agent use the ring provider"
+)]
+pub fn configure_tls() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+pub async fn listen(
+    center: Center,
+    root: std::path::PathBuf,
+    socket: tokio::net::TcpListener,
+) -> anyhow::Result<()> {
+    use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
+    let read = |name: &str| std::fs::read(root.join(name));
+    let tls = ServerTlsConfig::new()
+        .identity(Identity::from_pem(read("server.pem")?, read("server.key")?))
+        .client_ca_root(Certificate::from_pem(read("ca.pem")?));
+    let discovery = center.discovery.clone();
+    let udp = tokio::net::UdpSocket::bind(socket.local_addr()?).await;
+    let service = wire::control_server::ControlServer::new(center)
+        .max_encoding_message_size(16 * 1024 * 1024);
+    let server = Server::builder()
+        .tls_config(tls)?
+        .add_service(service)
+        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(socket));
+    tokio::pin!(server);
+    let result = match udp {
+        Ok(socket) => tokio::select! {
+            result = &mut server => return Ok(result?),
+            result = discovery.listen(socket) => result,
+        },
+        Err(err) => Err(err),
+    };
+    if let Err(err) = result {
+        eprintln!("UDP endpoint discovery unavailable: {err}");
+    }
+    server.await?;
+    Ok(())
+}
+
+struct Catalog {
+    rev: u64,
+    compiled: Compiled,
+    networks: BTreeMap<String, Vec<String>>,
+}
+
+impl Catalog {
+    fn memberships(&self, device: &str) -> &[String] {
+        self.networks
+            .get(device)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Default)]
+struct Observation {
+    session: u64,
+    probe: Option<i64>,
+    applied: u64,
+}
+
+type Observations = BTreeMap<(String, String, String), Observation>;
+#[derive(Clone)]
+pub struct Center {
+    pub store: Store,
+    pub ca: Arc<Issuer>,
+    pub trusted_proxies: Arc<[ipnet::IpNet]>,
+    pub control_port: u16,
+    pub public_grpc: Option<reqwest::Url>,
+    pub public_url: Option<reqwest::Url>,
+    pub(crate) limits: Arc<Limits>,
+    sessions: Arc<Mutex<BTreeMap<String, u64>>>,
+    policies: Arc<Mutex<BTreeMap<String, Arc<Catalog>>>>,
+    probes: Arc<Mutex<Observations>>,
+    discovery: Arc<discovery::Directory>,
+}
+
+#[derive(Default)]
+struct Subscription {
+    view: Option<View>,
+    observed_endpoints: BTreeMap<String, ObservedEndpoint>,
+    reserved: u64,
+    acknowledged: bool,
+    use_reserved: bool,
+    seq: u64,
+    resumed: bool,
+    renew: i64,
+    sent_at: i64,
+    operations: Vec<String>,
+    rev: u64,
+}
+
+fn check(db: &Connection, scope: &Scope) -> Result<u64> {
+    Ok(db
+        .prepare_cached(
+            "SELECT t.rev FROM device d JOIN tenant t ON t.id=d.tenant
+        JOIN account a ON a.tenant=t.id AND a.id=d.owner WHERE t.id=? AND d.id=?
+        AND d.binding=? AND d.session=? AND d.status='active' AND t.status='active' AND a.active=1
+        AND (a.expires IS NULL OR a.expires>?)",
+        )?
+        .query_row(
+            params![
+                scope.tenant_id,
+                scope.device_id,
+                scope.binding_ver,
+                scope.session_epoch,
+                now()
+            ],
+            |r| r.get(0),
+        )?)
+}
+
+fn certificate<T>(request: &Request<T>) -> std::result::Result<String, Status> {
+    request
+        .peer_certs()
+        .and_then(|chain| chain.first().map(digest))
+        .ok_or_else(|| Status::unauthenticated("Device certificate required"))
+}
+
+fn inactive_certificate(db: &Connection, fingerprint: &str) -> Fault {
+    match db
+        .query_row(
+            "SELECT status FROM device WHERE fingerprint=?",
+            [fingerprint],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+    {
+        Ok(Some(status)) if status == "disabled" => DENIED,
+        Ok(_) => Fault(DENIED.0, "DEVICE_REVOKED"),
+        Err(_) => UNAVAILABLE,
+    }
+}
+
+fn status(err: Fault) -> Status {
+    if err.0 == RATE_LIMITED.0 {
+        return Status::resource_exhausted(err.1);
+    }
+    if err.0 == UNAVAILABLE.0 {
+        return Status::unavailable(err.1);
+    }
+    Status::permission_denied(err.1)
+}
+
+impl Center {
+    pub fn new(store: Store, issuer: Issuer) -> Self {
+        Self {
+            store,
+            ca: Arc::new(issuer),
+            trusted_proxies: Default::default(),
+            control_port: 28444,
+            public_grpc: None,
+            public_url: None,
+            limits: Default::default(),
+            sessions: Default::default(),
+            policies: Default::default(),
+            probes: Default::default(),
+            discovery: Default::default(),
+        }
+    }
+
+    pub(crate) fn forget_tenant(&self, tenant: &str) {
+        self.discovery.forget(tenant);
+        self.policies.lock().remove(tenant);
+        self.probes.lock().retain(|(t, _, _), _| t != tenant);
+    }
+
+    pub fn last_probe(
+        &self,
+        tenant: &str,
+        device: &str,
+        network: &str,
+        session: u64,
+    ) -> Option<i64> {
+        self.probes
+            .lock()
+            .get(&(tenant.into(), device.into(), network.into()))
+            .filter(|o| o.session == session)
+            .and_then(|o| o.probe)
+    }
+
+    pub fn progress(&self, tenant: &str, mut progress: Progress) -> Progress {
+        let probes = self.probes.lock();
+        let at = now();
+        for target in &mut progress.targets {
+            let latest = probes.get(&(
+                tenant.into(),
+                target.device_id.clone(),
+                target.network_id.clone(),
+            ));
+            if let Some(o) = latest {
+                target.last_applied_seq = target.last_applied_seq.max(o.applied);
+            }
+            if matches!(target.state, DeliveryState::Pending)
+                && !latest.is_some_and(|o| {
+                    o.session == target.session && o.probe.is_some_and(|last| last > at - 3000)
+                })
+            {
+                target.state = DeliveryState::Offline;
+            }
+        }
+        progress
+    }
+
+    fn catalog(&self, db: &Connection, s: &Scope, at: i64) -> Result<Arc<Catalog>> {
+        let rev = check(db, s)?;
+        let mut policies = self.policies.lock();
+        if let Some(c) = policies.get(&s.tenant_id)
+            && c.rev == rev
+            && c.compiled.transition.is_none_or(|next| next > at)
+        {
+            return Ok(c.clone());
+        }
+        let compiled = Policy::load(db, &s.tenant_id)?.compile(at)?;
+        let mut networks = BTreeMap::<String, Vec<String>>::new();
+        for (d, n) in compiled.views.keys() {
+            networks.entry(d.clone()).or_default().push(n.clone());
+        }
+        let catalog = Arc::new(Catalog {
+            rev,
+            compiled,
+            networks,
+        });
+        policies.insert(s.tenant_id.clone(), catalog.clone());
+        Ok(catalog)
+    }
+
+    fn open(&self, cert: &str) -> Result<(Scope, String)> {
+        self.limits.sync.take(cert.to_owned())?;
+        let mut sessions = self.sessions.lock();
+        let concurrent = sessions.contains_key(cert);
+        let (scope, csr) = self.store.write(|db| {
+            let (s, csr) = db
+                .query_row(
+                    "UPDATE device SET session=session+1 WHERE fingerprint=? AND status='active'
+                RETURNING tenant,id,binding,session,csr",
+                    [cert],
+                    |r| {
+                        Ok((
+                            Scope {
+                                tenant_id: r.get(0)?,
+                                network_id: String::new(),
+                                device_id: r.get(1)?,
+                                binding_ver: r.get(2)?,
+                                recovery_epoch: self.store.epoch,
+                                session_epoch: r.get(3)?,
+                            },
+                            r.get(4)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .ok_or_else(|| inactive_certificate(db, cert))?;
+            check(db, &s)?;
+            if concurrent {
+                audit(
+                    db,
+                    &s.tenant_id,
+                    &s.device_id,
+                    "device.concurrent_login",
+                    &s.device_id,
+                )?;
+            }
+            Ok((s, csr))
+        })?;
+        sessions.insert(cert.to_owned(), scope.session_epoch);
+        if concurrent {
+            eprintln!(
+                "Concurrent control login for device {} in tenant {}",
+                scope.device_id, scope.tenant_id
+            );
+        }
+        Ok((scope, csr))
+    }
+}
+
+#[tonic::async_trait]
+impl Control for Center {
+    type SyncStream = ReceiverStream<std::result::Result<CenterFrame, Status>>;
+
+    async fn sync(
+        &self,
+        request: Request<Streaming<AgentFrame>>,
+    ) -> std::result::Result<Response<Self::SyncStream>, Status> {
+        let cert = certificate(&request)?;
+        let (scope, csr) = self.open(&cert).map_err(status)?;
+        let (tx, rx) = mpsc::channel(32);
+        let center = self.clone();
+        tokio::spawn(async move {
+            let result = center
+                .serve_device(
+                    scope.clone(),
+                    csr,
+                    request.remote_addr(),
+                    request.into_inner(),
+                    &tx,
+                )
+                .await;
+            center.discovery.disconnect(&scope);
+            {
+                let mut sessions = center.sessions.lock();
+                if sessions.get(&cert) == Some(&scope.session_epoch) {
+                    sessions.remove(&cert);
+                }
+            }
+            if let Err(err) = result {
+                let _ = tx.send(Err(status(err))).await;
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn rotate(
+        &self,
+        request: Request<wire::Rotation>,
+    ) -> std::result::Result<Response<wire::Registration>, Status> {
+        let cert = certificate(&request)?;
+        let proof = serde_json::from_slice(&request.get_ref().proof_json)
+            .map_err(|_| Status::invalid_argument("Invalid proof"))?;
+        let reg = enroll::rotate(&self.store, &self.ca, proof, &cert).map_err(status)?;
+        Ok(Response::new(wire::Registration {
+            registration_json: serde_json::to_vec(&reg)
+                .map_err(|_| Status::internal("Encoding"))?,
+        }))
+    }
+
+    async fn announce(
+        &self,
+        request: Request<wire::Endpoint>,
+    ) -> std::result::Result<Response<wire::Accepted>, Status> {
+        let cert = certificate(&request)?;
+        let addr = request
+            .get_ref()
+            .socket
+            .parse::<SocketAddr>()
+            .map_err(|_| Status::invalid_argument("Invalid socket"))?;
+        if enroll::invalid_endpoint(addr) {
+            return Err(Status::invalid_argument("Invalid endpoint"));
+        }
+        let rev = self.store.change(|db| {
+            let (tenant, owner, rev, current): (String, String, u64, Option<String>) = db.query_row(
+                "SELECT d.tenant,d.owner,t.rev,d.endpoint FROM device d JOIN tenant t ON t.id=d.tenant
+                 WHERE d.fingerprint=? AND d.status='active' AND t.status='active'",
+                [&cert], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).optional()?.ok_or_else(|| inactive_certificate(db, &cert))?;
+            crate::auth::account(db, &tenant, &owner)?;
+            let endpoint = addr.to_string();
+            if current.as_ref() == Some(&endpoint) {
+                return Ok(rev);
+            }
+            db.execute("UPDATE device SET endpoint=? WHERE fingerprint=?", params![endpoint,cert])?;
+            advance(db, &tenant)
+        }).map_err(status)?;
+        Ok(Response::new(wire::Accepted { policy_rev: rev }))
+    }
+}

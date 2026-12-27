@@ -38,7 +38,7 @@ Other components
 
 The embedded Web console includes React, React DOM and Scheduler (MIT),
 and Lucide React (ISC, with MIT terms for icons derived from Feather).
-See web/package-lock.json for versions and third-party/web/ in the binary
+See apps/web/package-lock.json for versions and third-party/web/ in the binary
 packages for the original notices.
 
 The Windows desktop app uses the Native Shell (NSH) 0.10.0 runtime from
