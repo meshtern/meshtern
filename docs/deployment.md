@@ -28,6 +28,23 @@ meshtern serve --https 0.0.0.0:8443 --grpc 0.0.0.0:8444
 
 Distribute the public `ca.pem` to the intended clients. Keep `operator.token` private. A proxy that replaces the source IP on the control connection can interfere with discovery and inbound source checks.
 
+### HTTPS reverse proxy
+
+Management uses HTTPS by default. In the beta.2 development image, set `MESHTERN_PLAIN_HTTP=true` (or `1`) in the center container, or run `meshtern serve --plain-http`, to let Nginx or Caddy terminate TLS. The existing `--https` address then accepts HTTP. Restrict that listener to the proxy and local clients. TCP 8444 still requires device mTLS.
+
+For Nginx on the same host, put this location in the HTTPS server block. Use the center's private address if the proxy runs elsewhere.
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8443;
+    proxy_set_header Host $host;
+}
+```
+
+The console uses same-origin API paths and Bearer tokens without cookies. The API does not compare `Origin` or `Referer` with the upstream `Host`. Register the public HTTPS URL ending in `/oidc/callback` for OIDC. Rate limits use the direct peer address and ignore `X-Forwarded-For`.
+
+With `MESHTERN_PLAIN_HTTP=true`, `meshtern api GET health` defaults to `http://127.0.0.1:8443`. An explicit `MESHTERN_URL` or `--server` (`--url`) takes precedence. Only local API calls support HTTP.
+
 ## First network
 
 1. Trust the CA, open the console at your HTTPS address and choose **Platform**. Use the operator token to create an organization and save its ID.

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, builder::BoolishValueParser};
 #[cfg(feature = "engine")]
 use meshtern::engine::{self, Action};
 use meshtern::{
@@ -42,8 +42,9 @@ struct Options {
 
 #[derive(Args)]
 struct Connection {
-    #[arg(long, env = "MESHTERN_URL", default_value = "https://localhost:8443")]
-    server: String,
+    /// Management URL (defaults to https://localhost:8443).
+    #[arg(long, visible_alias = "url", env = "MESHTERN_URL")]
+    server: Option<String>,
     #[arg(long, env = "MESHTERN_GRPC", default_value = "https://localhost:8444")]
     grpc: String,
     #[arg(long, env = "MESHTERN_CA")]
@@ -51,12 +52,21 @@ struct Connection {
 }
 
 impl Connection {
+    fn server(&self, plain_http: bool) -> &str {
+        match (self.server.as_deref(), plain_http) {
+            (Some(server), _) => server.trim_end_matches('/'),
+            (None, true) => "http://127.0.0.1:8443",
+            (None, false) => "https://localhost:8443",
+        }
+    }
+
     fn load(self, home: &Path) -> Result<Remote> {
+        let https = self.server(false).to_owned();
         let ca = fs::read_to_string(self.ca.unwrap_or_else(|| home.join("ca.pem")))
             .context("Supply the deployment CA using --ca")?;
         Ok(Remote {
             ca,
-            https: self.server.trim_end_matches('/').to_string(),
+            https,
             grpc: self.grpc,
         })
     }
@@ -113,13 +123,22 @@ enum Command {
         #[arg(long, value_delimiter = ',', default_value = "localhost,127.0.0.1")]
         hosts: Vec<String>,
     },
-    /// Start the HTTPS management service and the mTLS device stream.
+    /// Start the management service and the mTLS device stream.
     Serve {
+        /// Management listener address (HTTPS by default).
         #[arg(long, default_value = "127.0.0.1:8443")]
         https: SocketAddr,
+        /// Serve HTTP behind a TLS reverse proxy. Device gRPC still requires mTLS.
+        #[arg(
+            long,
+            env = "MESHTERN_PLAIN_HTTP",
+            default_value_t = false,
+            value_parser = BoolishValueParser::new()
+        )]
+        plain_http: bool,
         #[arg(long, default_value = "127.0.0.1:8444")]
         grpc: SocketAddr,
-        /// Serve the built admin console on the HTTPS listener.
+        /// Serve the built admin console on the management listener.
         #[arg(long, env = "MESHTERN_WEB")]
         web: Option<PathBuf>,
     },
@@ -133,6 +152,14 @@ enum Command {
     Api {
         #[command(flatten)]
         connection: Connection,
+        /// Default to http://127.0.0.1:8443 unless a management URL is specified.
+        #[arg(
+            long,
+            env = "MESHTERN_PLAIN_HTTP",
+            default_value_t = false,
+            value_parser = BoolishValueParser::new()
+        )]
+        plain_http: bool,
         method: reqwest::Method,
         path: String,
         #[arg(long)]
@@ -268,18 +295,27 @@ async fn run(options: Options) -> Result<()> {
                 json!({"ca":home.join("ca.pem"),"operator_token_file":home.join("operator.token")}),
             )
         }
-        Command::Serve { https, grpc, web } => {
+        Command::Serve {
+            https,
+            plain_http,
+            grpc,
+            web,
+        } => {
             let _guard = lock(&home)?;
             let c = Center::new(Store::open(&home)?, Issuer::load(&home)?);
             let http = TcpListener::bind(https).await?;
             let rpc = TcpListener::bind(grpc).await?;
+            let protocol = match plain_http {
+                true => "HTTP",
+                false => "HTTPS",
+            };
             eprintln!(
-                "MeshTern HTTPS {} / gRPC {}",
+                "MeshTern {protocol} {} / gRPC {}",
                 http.local_addr()?,
                 rpc.local_addr()?
             );
             tokio::select! {
-                r=api::listen(c.clone(),home.clone(),http,web)=>r,
+                r=api::listen(c.clone(),home.clone(),http,web,plain_http)=>r,
                 r=control::listen(c,home.clone(),rpc)=>r,
                 r=tokio::signal::ctrl_c()=>Ok(r?),
             }
@@ -302,6 +338,7 @@ async fn run(options: Options) -> Result<()> {
         }
         Command::Api {
             connection,
+            plain_http,
             method,
             path,
             input,
@@ -310,10 +347,26 @@ async fn run(options: Options) -> Result<()> {
             idempotency_key,
             delegation,
         } => {
-            let remote = connection.load(&home)?;
-            let uri = format!("{}/api/v1/{}", remote.https, path.trim_start_matches('/'));
-            let mut req = remote
-                .http()?
+            let uri = reqwest::Url::parse(&format!(
+                "{}/api/v1/{}",
+                connection.server(plain_http),
+                path.trim_start_matches('/')
+            ))?;
+            let client = match uri.scheme() {
+                "http" => {
+                    ensure!(
+                        matches!(uri.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")),
+                        "Plain HTTP is only supported for local API calls"
+                    );
+                    reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(std::time::Duration::from_secs(15))
+                        .build()?
+                }
+                _ => connection.load(&home)?.http()?,
+            };
+            let mut req = client
                 .request(method, uri)
                 .header("idempotency-key", idempotency_key.unwrap_or_else(id));
             if let Some(rev) = if_match {

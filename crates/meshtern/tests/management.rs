@@ -14,8 +14,10 @@ use common::Lab;
 use hmac::{Hmac, Mac};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use meshtern::{
+    api,
     auth::{self, Session},
     changes::{self, Mutation},
+    control::Center,
     enroll::{self, KeyInput},
     identity::Keys,
     store::{digest, id, now},
@@ -23,6 +25,61 @@ use meshtern::{
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, sync::Arc};
+
+#[tokio::test]
+async fn management_login_works_over_https_and_plain_http_behind_a_proxy() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let password = id();
+    let employee = auth::add_user(
+        &lab.store,
+        &lab.admin,
+        serde_json::from_value(json!({
+            "login":"employee", "role":"member", "password":password
+        }))?,
+    )?;
+    let tls = lab.start().await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let plain = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(api::listen(
+        Center::new(lab.store.clone(), lab.ca),
+        lab._dir.path().into(),
+        listener,
+        None,
+        true,
+    ));
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    for (client, url) in [(tls.http()?, tls.https), (http, plain)] {
+        let api = format!("{url}/api/v1");
+        let health = client
+            .get(format!("{api}/health"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(health["ready"], true);
+        let session = client
+            .post(format!("{api}/login"))
+            .header("origin", "https://console.example.org")
+            .header("host", "10.0.0.1:8443")
+            .json(&json!({"tenant":employee.tenant,"login":employee.login,"password":password}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Session>()
+            .await?;
+        let me = client
+            .get(format!("{api}/tenants/{}/me", employee.tenant))
+            .bearer_auth(session.token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(me["actor"]["id"], employee.id);
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn only_the_operator_can_delete_a_tenant_and_reuse_its_name() -> Result<()> {
