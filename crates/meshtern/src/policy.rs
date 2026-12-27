@@ -166,6 +166,31 @@ pub struct Rule {
     pub via: Option<Via>,
 }
 
+impl Actor {
+    pub(crate) fn visible_resource(&self, r: &Resource) -> bool {
+        self.can_network(&r.network)
+            && (self.resource_scopes.satellites.is_empty()
+                || r.executors.iter().all(|d| self.can_satellite(d)))
+    }
+
+    pub(crate) fn visible_rule(&self, rule: &Rule, r: &Resource) -> bool {
+        let s = &rule.subjects;
+        self.can_network(&rule.network)
+            && self.visible_resource(r)
+            && (self.role == Role::GroupAdmin
+                || s.all_groups.union(&s.any_groups).all(|g| self.can_group(g)))
+            && (self.resource_scopes.groups.is_empty()
+                || (!s.all_groups.is_empty() || !s.any_groups.is_empty())
+                    && s.users.is_empty()
+                    && s.devices.is_empty())
+            && (self.resource_scopes.satellites.is_empty()
+                || s.devices
+                    .iter()
+                    .chain(rule.via.iter().flat_map(|v| &v.hops))
+                    .all(|d| self.can_satellite(d)))
+    }
+}
+
 impl Rule {
     pub fn scheduled(&self, at: i64) -> bool {
         !self.disabled
@@ -177,10 +202,11 @@ impl Rule {
                 .is_none_or(|window| window.active(at))
     }
 
-    pub fn check_access(&self, actor: &Actor, r: &Resource) -> Result<()> {
-        actor.manage(&self.network)?;
-        actor.manage(&r.network)?;
-        if actor.role == Role::Admin {
+    pub(crate) fn check_scope(&self, actor: &Actor, r: &Resource) -> Result<()> {
+        if !actor.visible_rule(self, r) {
+            return Err(DENIED);
+        }
+        if !actor.group_scoped() {
             return Ok(());
         }
         let s = &self.subjects;
@@ -192,8 +218,7 @@ impl Rule {
             return Err(DENIED);
         }
         for group in s.all_groups.union(&s.any_groups) {
-            actor.manage(group)?;
-            if actor.groups.contains(group) {
+            if !actor.can_group(group) || actor.groups.contains(group) {
                 return Err(DENIED);
             }
         }

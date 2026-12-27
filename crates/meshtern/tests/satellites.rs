@@ -1,0 +1,260 @@
+mod common;
+#[path = "common/rpc.rs"]
+mod rpc;
+
+use anyhow::Result;
+use common::Lab;
+use meshtern::{
+    auth,
+    changes::{self, Batch, Mutation},
+    identity::Keys,
+    policy::Policy,
+    store::{id, now},
+};
+use serde_json::{Value, json};
+
+fn submit(lab: &Lab, changes: Value) -> Result<()> {
+    let batch: Batch = serde_json::from_value(json!({"changes":changes}))?;
+    let preview = lab
+        .store
+        .read(|db| changes::preview(db, &lab.admin, &batch))?;
+    changes::submit(
+        &lab.store,
+        &lab.admin,
+        &id(),
+        Mutation::Policy(batch, preview.base_policy_rev),
+        now(),
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_tags_and_promotion_drive_policy_and_block_referenced_demotion() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let remote = lab.start().await?;
+    let http = remote.http()?;
+    let admin = lab
+        .store
+        .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?
+        .token;
+    let base = format!("{}/api/v1/tenants/{}", remote.https, lab.admin.tenant);
+    let key = lab.key(3, "setup")?;
+    let device = |name| -> Result<String> {
+        Ok(lab
+            .profile(&remote, &key, name)?
+            .registration
+            .device
+            .unwrap())
+    };
+    let gateway = device("gateway")?;
+    let relay = device("relay")?;
+    let client = device("laptop")?;
+    let satellites = format!("{base}/satellites");
+    let inventory = || http.get(format!("{base}/inventory")).bearer_auth(&admin);
+    for (id, tags) in [
+        (&relay, json!(["relay", "rack2"])),
+        (&gateway, json!(["custom"])),
+    ] {
+        http.put(format!("{base}/devices/{id}/posture"))
+            .bearer_auth(&admin)
+            .json(&json!({"compliant":false,"tags":tags}))
+            .send()
+            .await?
+            .error_for_status()?;
+    }
+    let initial = inventory()
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(initial["summary"]["satellites_total"], 1);
+    assert_eq!(initial["summary"]["devices_total"], 3);
+    assert_eq!(initial["satellites"][0]["id"], relay);
+    http.post(format!("{satellites}/{gateway}/promote"))
+        .bearer_auth(&admin)
+        .json(&json!({"region":"SG","capabilities":{"p2p":true}}))
+        .send()
+        .await?
+        .error_for_status()?;
+    http.put(format!("{satellites}/{gateway}")).bearer_auth(&admin).json(&json!({
+        "note":"rack 1","capabilities":{"gateway":true,"exit":true},"transports":["tcp","wss"],"compliant":true
+    })).send().await?.error_for_status()?;
+    let list = http
+        .get(&satellites)
+        .bearer_auth(&admin)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(
+        list["summary"],
+        json!({"total":2,"online":0,"relay":1,"gateway":1,"p2p":0,"exit":1})
+    );
+    let sat = &list["satellites"][0];
+    assert_eq!(sat["tags"], json!(["custom", "gateway", "exit"]));
+    assert_eq!(sat["transports"], json!(["tcp", "wss"]));
+    assert_eq!(sat["compliant"], true);
+    assert_eq!(sat["region"], "SG");
+    let current = inventory()
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(current["satellites"], list["satellites"]);
+    assert_eq!(
+        current["policy_rev"].as_u64().unwrap(),
+        initial["policy_rev"].as_u64().unwrap() + 2
+    );
+    submit(
+        &lab,
+        json!([
+            {"action":"put_resource","resource":{"id":"site","name":"site","network":lab.network,"kind":"subnet","backend":"10.50.0.0/24","executors":[gateway]}},
+            {"action":"put_rule","rule":{"id":"via","network":lab.network,"resource":"site","subjects":{"devices":[client]},
+              "services":[{"protocol":"tcp","port":443}],"via":{"hops":[relay],"max_hops":1,"bytes_per_second":10000,"quota_bytes":100000,"required":true}}}
+        ]),
+    )?;
+    lab.store.read(|db| {
+        let compiled = Policy::load(db, &lab.admin.tenant)?.compile(now())?;
+        assert!(
+            !compiled.views[&(relay.clone(), lab.network.clone())]
+                .transit
+                .is_empty()
+        );
+        Ok(())
+    })?;
+    let demote = |id: &str| {
+        http.delete(format!("{satellites}/{id}/demote"))
+            .bearer_auth(&admin)
+    };
+    for (id, code) in [
+        (&gateway, "SATELLITE_RESOURCE_IN_USE"),
+        (&relay, "SATELLITE_RELAY_IN_USE"),
+    ] {
+        let response = demote(id).send().await?;
+        assert_eq!(response.status(), 409);
+        assert_eq!(response.json::<Value>().await?["code"], code);
+    }
+    submit(
+        &lab,
+        json!([{"action":"remove_rule","rule_id":"via"},{"action":"remove_resource","resource_id":"site"}]),
+    )?;
+    for d in [&gateway, &relay] {
+        assert_eq!(demote(d).send().await?.status(), 204);
+    }
+    let final_state = inventory()
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(final_state["satellites"], json!([]));
+    assert_eq!(final_state["devices"][0]["tags"], json!(["custom"]));
+    assert_eq!(final_state["devices"][2]["tags"], json!(["rack2"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn satellite_ops_deploys_a_single_linux_node_without_account_or_policy_access() -> Result<()>
+{
+    let lab = Lab::new("100.64.0.0/24")?;
+    let remote = lab.start().await?;
+    let http = remote.http()?;
+    let base = format!("{}/api/v1/tenants/{}", remote.https, lab.admin.tenant);
+    let ops = auth::add_user(
+        &lab.store,
+        &lab.admin,
+        serde_json::from_value(json!({"login":"ops","role":"satellite_ops","password":id()}))?,
+    )?;
+    let token = lab
+        .store
+        .write(|db| auth::issue_session(db, ops, "local", None))?
+        .token;
+    let post = |path: &str| http.post(format!("{base}/{path}")).bearer_auth(&token);
+    let body = json!({"name":"edge","region":"West","network":lab.network,"capabilities":{"relay":true,"p2p":true},
+        "transports":["udp"],"server_url":"https://center.example:3001","ttl_secs":120,"create_key":true});
+    let before = now();
+    let result = post("satellites/deploy-plan")
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    let key = result["enrollment_key"].as_str().unwrap();
+    assert!((before + 120000..=now() + 120000).contains(&result["expires_at"].as_i64().unwrap()));
+    assert_eq!(result["ports"]["http"], 3000);
+    for field in ["compose_yaml", "cli_command"] {
+        let rendered = result[field].as_str().unwrap();
+        for part in [
+            key,
+            "MESHTERN_ENROLLMENT_KEY",
+            "https://center.example:3001",
+            "https://center.example:28444",
+            "meshtern enroll",
+            "meshtern agent",
+            "ca.pem",
+        ] {
+            assert!(rendered.contains(part), "{field} missing {part}");
+        }
+    }
+    assert!(lab.register(key, &Keys::generate()?, "different").is_err());
+    let enrolled = lab.register(key, &Keys::generate()?, "edge")?;
+    assert_eq!(enrolled.memberships.len(), 1);
+    assert_eq!(enrolled.memberships[0].network, lab.network);
+    assert!(lab.register(key, &Keys::generate()?, "again").is_err());
+    let edge = enrolled.device.unwrap();
+    http.put(format!("{base}/satellites/{edge}"))
+        .bearer_auth(&token)
+        .json(&json!({"note":"changed"}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let list = http
+        .get(format!("{base}/satellites"))
+        .bearer_auth(&token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(list["satellites"][0]["region"], "West");
+    assert_eq!(list["satellites"][0]["tags"], json!(["relay", "p2p"]));
+    assert_eq!(list["satellites"][0]["transports"], json!(["udp"]));
+    assert_eq!(list["satellites"][0]["note"], "changed");
+    assert_eq!(
+        http.put(format!("{base}/accounts/{}", lab.admin.id))
+            .bearer_auth(&token)
+            .json(&json!({"active":false}))
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    let policy = json!({"changes":[{"action":"put_resource","resource":{"id":"r","name":"service","network":lab.network,"executors":[edge]}}]});
+    assert_eq!(
+        post("policy/preview").json(&policy).send().await?.status(),
+        403
+    );
+    assert_eq!(
+        post("policy/changes")
+            .header("if-match", "1")
+            .header("idempotency-key", id())
+            .json(&policy)
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    let dry = post("satellites/deploy-plan")
+        .json(&json!({"name":"plan","network":lab.network,"create_key":false}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert!(dry["enrollment_key"].is_null() && dry["expires_at"].is_null());
+    Ok(())
+}

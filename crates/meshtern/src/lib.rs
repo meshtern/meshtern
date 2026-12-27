@@ -14,6 +14,8 @@ mod mapping;
 pub mod network;
 pub mod oidc;
 pub mod policy;
+pub mod rbac;
+pub mod satellites;
 pub mod store;
 
 pub mod wire {

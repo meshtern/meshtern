@@ -11,6 +11,7 @@ use crate::{
     network::{self, NetworkInput, PoolInput},
     oidc::{self, Provider},
     policy::{Policy, Protocol, Transport},
+    rbac, satellites,
     store::{advance, audit, changed, digest, id, json_column, now},
 };
 use axum::{
@@ -30,8 +31,8 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
-type Reply = Result<Json<Value>>;
-type Created = Result<(StatusCode, Json<Value>)>;
+pub(crate) type Reply = Result<Json<Value>>;
+pub(crate) type Created = Result<(StatusCode, Json<Value>)>;
 
 pub async fn listen(
     center: Center,
@@ -120,6 +121,13 @@ pub(crate) fn bearer(h: &HeaderMap) -> Result<&str> {
 }
 
 fn platform(c: &Center, h: &HeaderMap) -> Result<String> {
+    if h.contains_key("x-meshtern-delegation") {
+        return Err(DENIED);
+    }
+    operator_token(c, h)
+}
+
+fn operator_token(c: &Center, h: &HeaderMap) -> Result<String> {
     let token = bearer(h).map_err(|_| INVALID_PLATFORM_TOKEN)?;
     let hash = digest(token);
     if bool::from(c.ca.operator_hash.as_bytes().ct_eq(hash.as_bytes())) {
@@ -144,7 +152,7 @@ fn idem(h: &HeaderMap) -> Result<&str> {
         .ok_or(invalid("IDEMPOTENCY_KEY_REQUIRED"))
 }
 
-struct Tenant(Actor);
+pub(crate) struct Tenant(pub(crate) Actor);
 
 impl FromRequestParts<Center> for Tenant {
     type Rejection = Fault;
@@ -155,7 +163,7 @@ impl FromRequestParts<Center> for Tenant {
         let t = params.get("t").ok_or(MISSING)?;
         let h = &parts.headers;
         if let Some(grant) = h.get("x-meshtern-delegation") {
-            let operator = platform(c, h)?;
+            let operator = operator_token(c, h)?;
             let key = grant.to_str().map_err(|_| DENIED)?;
             return c.store.write(|db|{
                 let scopes=db.query_row("SELECT scopes FROM delegation d JOIN tenant t ON t.id=d.tenant
@@ -168,7 +176,7 @@ impl FromRequestParts<Center> for Tenant {
                 )? {
                     audit(db,t,key,"delegation.used",path)?;
                 }
-                Ok(Tenant(Actor{tenant:t.clone(),id:key.into(),login:"Support".into(),role:Role::Support,groups:vec![],scope:scopes}))
+                Ok(Tenant(Actor{tenant:t.clone(),id:key.into(),login:"Support".into(),role:Role::Support,groups:vec![],scope:scopes,role_id:"support".into(),permissions:vec![],resource_scopes:Default::default()}))
             });
         }
         c.store
@@ -360,7 +368,7 @@ async fn disable_key(
     Tenant(a): Tenant,
     Path((t, k)): Path<(String, String)>,
 ) -> Result<StatusCode> {
-    a.ensure_admin()?;
+    a.require_global("devices:admin")?;
     c.store.change(|db| {
         changed(db.execute(
             "UPDATE enrollment_key SET disabled=1 WHERE tenant=? AND digest=?",
@@ -388,7 +396,7 @@ async fn reject(
     Tenant(a): Tenant,
     Path((t, request)): Path<(String, String)>,
 ) -> Result<StatusCode> {
-    a.ensure_admin()?;
+    a.require_global("devices:admin")?;
     c.store.change(|db| {
         changed(db.execute(
             "UPDATE enrollment SET status='cancelled' WHERE tenant=? AND request=? AND status='pending'",
@@ -410,56 +418,13 @@ async fn user(
     Ok((StatusCode::CREATED, Json(json!(actor))))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AccountUpdate {
-    groups: Vec<String>,
-    active: bool,
-    expires: Option<i64>,
-}
-
 async fn update_user(
     State(c): State<Center>,
     Tenant(a): Tenant,
     Path((t, u)): Path<(String, String)>,
-    Json(input): Json<AccountUpdate>,
+    Json(input): Json<rbac::AccountUpdate>,
 ) -> Reply {
-    if u == a.id {
-        return Err(DENIED);
-    }
-    let progress = changes::track(&c.store, &a, |db| {
-        for g in &input.groups {
-            db.query_row(
-                "SELECT 1 FROM group_policy WHERE tenant=? AND name=?",
-                params![t, g],
-                |_| Ok(()),
-            )?;
-        }
-        changed(db.execute(
-            "UPDATE account SET groups_json=?,active=?,expires=? WHERE tenant=? AND id=?",
-            params![
-                serde_json::to_string(&input.groups)?,
-                input.active,
-                input.expires,
-                t,
-                u
-            ],
-        )?)?;
-        db.execute(
-            "DELETE FROM session WHERE tenant=? AND account=?",
-            params![t, u],
-        )?;
-        db.execute(
-            "UPDATE enrollment_key SET disabled=1 WHERE tenant=? AND owner=?",
-            params![t, u],
-        )?;
-        if !input.active {
-            db.execute("UPDATE device SET session=session+1,status='disabled' WHERE tenant=? AND owner=? AND status='active'",params![t,u])?;
-        }
-        audit(db, &t, &a.id, "account.updated", &u)?;
-        advance(db, &t)?;
-        Ok(())
-    })?;
+    let progress = changes::track(&c.store, &a, |db| rbac::edit_account(db, &a, &u, input))?;
     Ok(Json(json!(c.progress(&t, progress))))
 }
 
@@ -469,6 +434,7 @@ async fn group(
     Path((t, g)): Path<(String, String)>,
     Json(input): Json<Group>,
 ) -> Reply {
+    a.require_global("members:write")?;
     auth::label(&g)?;
     let progress = changes::track(&c.store, &a, |db| {
         if db.query_row(
@@ -538,8 +504,12 @@ async fn join(
     Path((t, n, d)): Path<(String, String, String)>,
     Json(body): Json<Join>,
 ) -> MembershipReply {
-    a.ensure_admin()?;
+    a.require("networks:write")?;
+    if !a.can_network(&n) {
+        return Err(DENIED);
+    }
     c.store.change(|db| {
+        satellites::target(db, &a, &d)?;
         let (op, member) = changes::track_in_transaction(db, &a, |db| {
             let member = network::join(db, &t, &n, &d, body.address)?;
             advance(db, &t)?;
@@ -558,6 +528,11 @@ async fn leave(
     Path((t, n, d)): Path<(String, String, String)>,
 ) -> Tracked {
     let progress = changes::track(&c.store, &a, |db| {
+        a.require("networks:write")?;
+        if !a.can_network(&n) {
+            return Err(DENIED);
+        }
+        satellites::target(db, &a, &d)?;
         network::leave(db, &t, &n, &d)?;
         advance(db, &t)?;
         audit(db, &t, &a.id, "member.left", &format!("{n}/{d}"))
@@ -604,6 +579,19 @@ async fn posture(
     Json(input): Json<Posture>,
 ) -> Reply {
     let progress = changes::track(&c.store, &a, |db| {
+        a.require("devices:write")?;
+        let target = satellites::target(db, &a, &d)?;
+        let caps = satellites::Capabilities::from_tags(&input.tags);
+        if target.satellite || caps != satellites::Capabilities::default() {
+            a.require("satellites:write")?;
+            if !a.can_satellite(&d) {
+                return Err(DENIED);
+            }
+            db.execute(
+                "UPDATE satellite_meta SET p2p_assist=?,updated_at=? WHERE tenant=? AND device=?",
+                params![caps.p2p, now(), t, d],
+            )?;
+        }
         changed(db.execute(
             "UPDATE device SET compliant=?,tags=?,transports=coalesce(?,transports)
              WHERE tenant=? AND id=? AND status='active'",
@@ -675,9 +663,6 @@ async fn delete_tenant(
     Json(input): Json<DeleteTenant>,
 ) -> Result<StatusCode> {
     platform(&c, &h)?;
-    if h.contains_key("x-meshtern-delegation") {
-        return Err(DENIED);
-    }
     c.store.change(|db| {
         // Keep the creation key as a tombstone. A leading control character
         // puts its unique name outside the namespace accepted by auth::label.
@@ -690,6 +675,10 @@ async fn delete_tenant(
             return Err(MISSING);
         }
         for table in [
+            "account_rbac",
+            "rbac_role",
+            "api_token_profile",
+            "satellite_meta",
             "session",
             "delegation",
             "oidc_flow",
@@ -782,7 +771,7 @@ async fn progress(
 }
 
 async fn recent(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
-    if a.role == Role::Member {
+    if a.permissions.is_empty() && !a.delegated() {
         return Err(DENIED);
     }
     c.store.read(|db| {
@@ -792,11 +781,7 @@ async fn recent(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
         )?;
         let entries = query
             .query_map(
-                params![
-                    a.tenant,
-                    a.id,
-                    matches!(a.role, Role::Admin | Role::Auditor)
-                ],
+                params![a.tenant, a.id, a.require_global("audit:read").is_ok()],
                 |r| {
                     Ok(json!({"id":r.get::<_, String>(0)?,"rev":r.get::<_,u64>(1)?,
                           "accepted":r.get::<_,i64>(2)?}))
@@ -817,15 +802,19 @@ struct Explain {
 }
 
 async fn explain(State(c): State<Center>, Tenant(a): Tenant, Query(q): Query<Explain>) -> Reply {
-    if !a.can_read(&q.network) {
+    a.require("policies:read")?;
+    if !a.can_network(&q.network) {
         return Err(MISSING);
     }
     c.store.read(|db| {
+        if satellites::hidden_devices(db, &a)?.contains(&q.device) {
+            return Err(MISSING);
+        }
         let p = Policy::load(db, &a.tenant)?;
         let r = p
             .resources
             .get(&q.resource)
-            .filter(|r| a.can_read(&r.network))
+            .filter(|r| a.visible_resource(r))
             .ok_or(MISSING)?;
         let compiled = p.compile(now())?;
         let reasons = compiled
@@ -838,6 +827,7 @@ async fn explain(State(c): State<Center>, Tenant(a): Tenant, Query(q): Query<Exp
                     && k.service.includes(q.protocol, q.port)
             })
             .flat_map(|(_, sources)| sources)
+            .filter(|(rule, _)| a.visible_rule(&p.rules[*rule], r))
             .collect::<BTreeMap<_, _>>();
         Ok(Json(
             json!({"allowed":!reasons.is_empty(),"sources":reasons,"rev":p.rev}),
@@ -857,7 +847,7 @@ async fn delegate(
     Tenant(a): Tenant,
     Json(input): Json<Delegation>,
 ) -> Created {
-    a.ensure_admin()?;
+    a.require_global("settings:admin")?;
     if input.expires <= now() || input.operator != c.ca.operator_hash || input.scopes.is_empty() {
         return Err(invalid("INVALID_DELEGATION"));
     }
@@ -884,7 +874,7 @@ async fn undelegate(
     Tenant(a): Tenant,
     Path((t, k)): Path<(String, String)>,
 ) -> Result<StatusCode> {
-    a.ensure_admin()?;
+    a.require_global("settings:admin")?;
     c.store.change(|db| {
         changed(db.execute(
             "UPDATE delegation SET revoked=1 WHERE tenant=? AND id=?",
@@ -905,9 +895,7 @@ async fn audit_log(
     Tenant(a): Tenant,
     Query(page): Query<AuditPage>,
 ) -> Reply {
-    if !matches!(a.role, Role::Auditor | Role::Admin) {
-        return Err(DENIED);
-    }
+    a.require_global("audit:read")?;
     c.store.read(|db|{
         let entries=db.prepare_cached("SELECT actor,action,object,at_ms,id FROM audit WHERE tenant=? AND id<? ORDER BY id DESC LIMIT 200")?
             .query_map(params![a.tenant,page.before.unwrap_or(i64::MAX)],|r|Ok(json!({"id":r.get::<_,i64>(4)?,"actor":r.get::<_,String>(0)?,"action":r.get::<_,String>(1)?,
@@ -916,7 +904,7 @@ async fn audit_log(
     })
 }
 
-fn rows(db: &Connection, tenant: &str, sql: &str) -> Result<Vec<Value>> {
+pub(crate) fn rows(db: &Connection, tenant: &str, sql: &str) -> Result<Vec<Value>> {
     Ok(db
         .prepare_cached(sql)?
         .query_map([tenant], |r| json_column(r, 0))?
@@ -937,7 +925,10 @@ async fn me(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
             "SELECT json_object('id',id,'name',name) FROM network WHERE tenant=? ORDER BY name",
         )?
         .into_iter()
-        .filter(|v| a.role == Role::Admin || allowed.iter().any(|n| n == &v["id"]))
+        .filter(|v| {
+            a.can_network(v["id"].as_str().unwrap())
+                && (a.role == Role::Admin || allowed.iter().any(|n| n == &v["id"]))
+        })
         .collect::<Vec<_>>();
         let organization: String =
             db.query_row("SELECT name FROM tenant WHERE id=?", [&a.tenant], |r| {
@@ -955,88 +946,164 @@ async fn me(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
 }
 
 async fn inventory(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
-    if a.role == Role::Member {
+    if a.permissions.is_empty() && !a.delegated() {
         return Err(DENIED);
     }
-    c.store.read(|db|{
-        let t=&a.tenant;
-        let p=Policy::load(db,t)?;
-        let mut networks=rows(db,t,"SELECT json_object('id',id,'name',name) FROM network WHERE tenant=? ORDER BY name")?;
-        networks.retain(|v|a.can_read(v["id"].as_str().unwrap()));
-        for net in &mut networks{
-            net["pools"]=json!(network::pools(db,t,net["id"].as_str().unwrap())?);
+    c.store.read(|db| inventory_payload(db, &c, &a))
+}
+
+fn inventory_payload(db: &Connection, c: &Center, a: &Actor) -> Reply {
+    let t = &a.tenant;
+    let p = Policy::load(db, t)?;
+    let mut networks = rows(
+        db,
+        t,
+        "SELECT json_object('id',id,'name',name) FROM network WHERE tenant=? ORDER BY name",
+    )?;
+    networks.retain(|v| a.can("networks:read") && a.can_network(v["id"].as_str().unwrap()));
+    for net in &mut networks {
+        let mut pools = network::pools(db, t, net["id"].as_str().unwrap())?;
+        pools.retain(|p| p.group.is_empty() || a.can_group(&p.group));
+        net["pools"] = json!(pools);
+    }
+    let mut groups = rows(
+        db,
+        t,
+        "SELECT json_object('name',name,'policy',json(policy)) FROM group_policy WHERE tenant=? ORDER BY name",
+    )?;
+    let members = a.can("members:read") || a.delegated();
+    groups.retain(|v| members && a.can_group(v["name"].as_str().unwrap()));
+    for group in &mut groups {
+        let policy = &mut group["policy"];
+        policy["networks"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|id| a.can_network(id.as_str().unwrap()));
+        if let Some(exit) = policy["force_exit"].as_str()
+            && !p.resources.get(exit).is_some_and(|r| a.visible_resource(r))
+        {
+            policy["force_exit"] = Value::Null;
         }
-        let mut groups=rows(db,t,"SELECT json_object('name',name,'policy',json(policy)) FROM group_policy WHERE tenant=? ORDER BY name")?;
-        groups.retain(|v|a.can_read(v["name"].as_str().unwrap()));
-        for group in &mut groups {
-            let policy = &mut group["policy"];
-            policy["networks"].as_array_mut().unwrap().retain(|id|a.can_read(id.as_str().unwrap()));
-            if let Some(exit) = policy["force_exit"].as_str()
-                && !matches!(a.role, Role::Admin | Role::Auditor)
-                && !p.resources.get(exit).is_some_and(|r| a.can_read(&r.network))
-            {
-                policy["force_exit"] = Value::Null;
-            }
+    }
+    let satellites::Inventory {
+        devices,
+        satellites,
+    } = satellites::inventory(db, c, a)?;
+    let mut accounts=rows(db,t,"SELECT json_object('id',a.id,'login',login,'role',role,'groups',json(groups_json),'active',active,
+            'role_id',coalesce(b.role_id,a.role),'resource_scopes',json(coalesce(b.resource_scopes,json_object('networks',json_array(),'groups',json_array(),'satellites',json_array()))),
+            'scope',json(scope_json),'expires',expires,'mfa',totp IS NOT NULL,'oidc',issuer IS NOT NULL) FROM account a
+            LEFT JOIN account_rbac b ON b.tenant=a.tenant AND b.account=a.id WHERE a.tenant=? ORDER BY login")?;
+    accounts.retain_mut(|u| {
+        if !members {
+            return false;
         }
-        let mut devices=rows(db,t,"SELECT json_object('id',d.id,'name',name,'owner',owner,'version',version,'os',os,'status',status,
-            'tags',json(tags),'compliant',compliant,'transports',json(transports),
-            'binding',binding,'session',session,'approver',log.actor)
-            FROM device d LEFT JOIN audit log ON log.tenant=d.tenant AND log.action='enrollment.approved' AND log.object=d.id
-            WHERE d.tenant=? AND status!='deleted' ORDER BY name")?;
-        for d in &mut devices{
-            let key=d["id"].as_str().unwrap();
-            let mut members=network::memberships(db,t,key)?;
-            members.retain(|m|a.can_read(&m.network));
-            let last=members.iter().filter_map(|m|c.last_probe(t,key,&m.network,d["session"].as_u64().unwrap())).max();
-            d["online"]=json!(last.is_some_and(|time|time>now()-3000));
-            d["last_seen"]=json!(last);
-            d["memberships"]=json!(members);
-        }
-        if !matches!(a.role,Role::Admin|Role::Auditor){
-            devices.retain(|d|!d["memberships"].as_array().unwrap().is_empty());
-        }
-        let mut accounts=rows(db,t,"SELECT json_object('id',id,'login',login,'role',role,'groups',json(groups_json),'active',active,
-            'expires',expires,'mfa',totp IS NOT NULL,'oidc',issuer IS NOT NULL) FROM account WHERE tenant=? ORDER BY login")?;
-        accounts.retain_mut(|u|{
-            u["can_enroll"] = json!(a.can_enroll(u["id"].as_str().unwrap(), u["role"].as_str().unwrap(),
-                u["groups"].as_array().unwrap().iter().map(|g|g.as_str().unwrap())));
-            let groups = u["groups"].as_array_mut().unwrap();
-            groups.retain(|g|a.can_read(g.as_str().unwrap()));
-            matches!(a.role,Role::Admin|Role::Auditor) || !groups.is_empty()
+        u["scope"].as_array_mut().unwrap().retain(|v| {
+            let object = v.as_str().unwrap();
+            a.can_network(object) && a.can_group(object)
         });
-        let mut pending=rows(db,t,"SELECT json_object('id',e.request,'name',e.intent->>'name','os',e.intent->>'os','owner',k.owner,
+        rbac::filter_scopes(a, &mut u["resource_scopes"]);
+        u["can_enroll"] = json!(
+            a.can_enroll(
+                u["id"].as_str().unwrap(),
+                u["role_id"].as_str().unwrap(),
+                u["groups"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|g| g.as_str().unwrap())
+            )
+        );
+        let groups = u["groups"].as_array_mut().unwrap();
+        groups.retain(|g| a.can_group(g.as_str().unwrap()));
+        !a.group_scoped() || !groups.is_empty()
+    });
+    let mut pending=rows(db,t,"SELECT json_object('id',e.request,'name',e.intent->>'name','os',e.intent->>'os','owner',k.owner,
             'networks',json(k.networks),'kind',k.kind,'fingerprint',e.intent->>'data_key')
             FROM enrollment e JOIN enrollment_key k ON e.tenant=k.tenant AND e.credential=k.digest
             WHERE e.tenant=? AND e.status='pending' AND k.disabled=0 AND k.remaining>0
             AND k.expires>CAST(unixepoch('subsec')*1000 AS INTEGER)")?;
-        pending.retain(|u|u["networks"].as_array().unwrap().iter().all(|n|a.can_read(n.as_str().unwrap()))
-            && accounts.iter().any(|acc|acc["id"]==u["owner"] && (acc["can_enroll"]==true || a.role==Role::Auditor)));
-        for item in &mut pending {
-            item["fingerprint"]=json!(digest(item["fingerprint"].as_str().unwrap()));
-        }
-        let resources=p.resources.values().filter(|r|a.can_read(&r.network)).collect::<Vec<_>>();
-        let rules=db.prepare_cached("SELECT id FROM rule WHERE tenant=? ORDER BY rowid DESC")?
-            .query_map([t],|r|r.get::<_,String>(0))?
-            .map(|id|id.map(|key|&p.rules[&key]))
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let rules=rules.into_iter().filter(|r|a.can_read(&r.network) && a.can_read(&p.resources[&r.resource].network)).collect::<Vec<_>>();
-        let organization: String = db.query_row("SELECT name FROM tenant WHERE id=?", [t], |r| r.get(0))?;
-        let timestamp = now();
-        let active = rules.iter().filter(|r| r.scheduled(timestamp)).map(|r| &r.id).collect::<Vec<_>>();
-        let mut response=json!({"actor":a,"organization":organization,"scheduled_rules":active,"policy_rev":p.rev,"networks":networks,"accounts":accounts,
+    pending.retain(|u| {
+        a.can("devices:read")
+            && u["networks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|n| a.can_network(n.as_str().unwrap()))
+            && accounts.iter().any(|acc| {
+                acc["id"] == u["owner"] && (acc["can_enroll"] == true || a.role == Role::Auditor)
+            })
+    });
+    for item in &mut pending {
+        item["fingerprint"] = json!(digest(item["fingerprint"].as_str().unwrap()));
+    }
+    let resources = p
+        .resources
+        .values()
+        .filter(|r| a.can("resources:read") && a.visible_resource(r))
+        .collect::<Vec<_>>();
+    let rules = db
+        .prepare_cached("SELECT id FROM rule WHERE tenant=? ORDER BY rowid DESC")?
+        .query_map([t], |r| r.get::<_, String>(0))?
+        .map(|id| id.map(|key| &p.rules[&key]))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let rules = rules
+        .into_iter()
+        .filter(|r| a.can("policies:read") && a.visible_rule(r, &p.resources[&r.resource]))
+        .collect::<Vec<_>>();
+    let organization: String =
+        db.query_row("SELECT name FROM tenant WHERE id=?", [t], |r| r.get(0))?;
+    let timestamp = now();
+    let active = rules
+        .iter()
+        .filter(|r| r.scheduled(timestamp))
+        .map(|r| &r.id)
+        .collect::<Vec<_>>();
+    let mut response = json!({"actor":a,"organization":organization,"scheduled_rules":active,"policy_rev":p.rev,"networks":networks,"accounts":accounts,
             "groups":groups,"devices":devices,"pending":pending,"rules":rules,"resources":resources,"edition":"community","tenant_limit":3});
-        if matches!(a.role,Role::Admin|Role::Auditor){
-            response["delegations"]=json!(rows(db,t,"SELECT json_object('id',id,'operator',operator,'scopes',json(scopes),
-                'expires',expires,'revoked',revoked) FROM delegation WHERE tenant=?")?);
-            response["credentials"]=json!(rows(db,t,"SELECT json_object('id',digest,'owner',owner,'networks',json(networks),
+    response["summary"] = json!({
+        "satellites_total":satellites.len(),"satellites_online":satellites.iter().filter(|v|v["online"]==true).count(),
+        "devices_total":devices.len(),"devices_online":devices.iter().filter(|v|v["online"]==true).count(),
+        "pending_enrollments":pending.len(),"networks_total":networks.len(),"resources_total":resources.len(),"rules_total":rules.len()
+    });
+    response["satellites"] = json!(satellites);
+    response["permission_catalog"] = json!(rbac::catalog());
+    if a.can("members:read") || a.can("members:admin") {
+        response["roles"] = json!(rbac::roles(db, a)?);
+    }
+    if a.can("members:read") || a.can("settings:read") {
+        response["token_profiles"] = json!(rbac::profiles(db, a)?);
+    }
+    if a.require_global("settings:read").is_ok() {
+        response["delegations"] = json!(rows(
+            db,
+            t,
+            "SELECT json_object('id',id,'operator',operator,'scopes',json(scopes),
+                'expires',expires,'revoked',revoked) FROM delegation WHERE tenant=?"
+        )?);
+    }
+    if a.require_global("devices:read").is_ok() && (a.can("members:read") || a.can("devices:admin"))
+    {
+        response["credentials"]=json!(rows(db,t,"SELECT json_object('id',digest,'owner',owner,'networks',json(networks),
                 'kind',kind,'remaining',remaining,'expires',expires,'disabled',disabled) FROM enrollment_key WHERE tenant=?")?);
-        }
-        Ok(Json(response))
-    })
+    }
+    Ok(Json(response))
 }
 
 pub fn router(c: Center) -> Router {
     let tenant = Router::new()
+        .route("/roles", get(rbac::list).post(rbac::create))
+        .route("/roles/{id}", put(rbac::update).delete(rbac::delete_role))
+        .route("/roles/{id}/clone", post(rbac::clone_role))
+        .route(
+            "/token-profiles",
+            get(rbac::list_profiles).post(rbac::create_profile),
+        )
+        .route("/token-profiles/{id}", delete(rbac::delete_profile))
+        .route("/satellites", get(satellites::list))
+        .route("/satellites/{id}", put(satellites::update))
+        .route("/satellites/{id}/promote", post(satellites::promote))
+        .route("/satellites/{id}/demote", delete(satellites::demote))
+        .route("/satellites/deploy-plan", post(satellites::deploy))
         .route("/me", get(me))
         .route("/inventory", get(inventory))
         .route("/audit", get(audit_log))

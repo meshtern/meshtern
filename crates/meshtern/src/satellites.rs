@@ -1,0 +1,549 @@
+use crate::{
+    api::{Reply, Tenant, rows},
+    auth::{Actor, label},
+    control::Center,
+    enroll::{self, KeyInput},
+    error::{DENIED, MISSING, Result, conflict, invalid},
+    network,
+    policy::{Policy, Transport},
+    store::{advance, audit, digest, json_column, now},
+};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+#[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Capabilities {
+    pub relay: bool,
+    pub p2p: bool,
+    pub gateway: bool,
+    pub exit: bool,
+}
+
+impl Capabilities {
+    pub(crate) fn from_tags(tags: &[String]) -> Self {
+        let has = |tag: &str| tags.iter().any(|v| v == tag);
+        Self {
+            relay: has("relay"),
+            p2p: has("p2p"),
+            gateway: has("gateway"),
+            exit: has("exit"),
+        }
+    }
+
+    fn sync(&self, tags: &mut Vec<String>) {
+        tags.retain(|v| !matches!(v.as_str(), "relay" | "p2p" | "gateway" | "exit"));
+        for (tag, on) in [
+            ("relay", self.relay),
+            ("p2p", self.p2p),
+            ("gateway", self.gateway),
+            ("exit", self.exit),
+        ] {
+            if on {
+                tags.push(tag.into())
+            }
+        }
+    }
+}
+
+pub(crate) struct Inventory {
+    pub devices: Vec<Value>,
+    pub satellites: Vec<Value>,
+}
+
+fn visible(a: &Actor, id: &str, satellite: bool, groups: &[String]) -> bool {
+    (!satellite || a.resource_scopes.satellites.is_empty() || a.can_satellite(id))
+        && (a.resource_scopes.groups.is_empty() || groups.iter().any(|g| a.can_group(g)))
+}
+
+pub(crate) fn hidden_devices(db: &Connection, a: &Actor) -> Result<BTreeSet<String>> {
+    let mut hidden = BTreeSet::new();
+    if a.resource_scopes.satellites.is_empty() && a.resource_scopes.groups.is_empty() {
+        return Ok(hidden);
+    }
+    let mut query = db.prepare_cached(
+        "SELECT d.id,d.tags,s.device IS NOT NULL,u.groups_json FROM device d
+         JOIN account u ON u.tenant=d.tenant AND u.id=d.owner
+         LEFT JOIN satellite_meta s ON s.tenant=d.tenant AND s.device=d.id WHERE d.tenant=?",
+    )?;
+    let mut rows = query.query([&a.tenant])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let satellite = row.get::<_, bool>(2)?
+            || Capabilities::from_tags(&json_column::<Vec<String>>(row, 1)?)
+                != Capabilities::default();
+        if !visible(a, &id, satellite, &json_column::<Vec<String>>(row, 3)?) {
+            hidden.insert(id);
+        }
+    }
+    Ok(hidden)
+}
+
+pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Inventory> {
+    let t = &a.tenant;
+    let mut result = Inventory {
+        devices: vec![],
+        satellites: vec![],
+    };
+    if !a.can("devices:read") && !a.can("satellites:read") {
+        return Ok(result);
+    }
+    let devices=rows(db,t,"SELECT json_object('id',d.id,'name',d.name,'owner',owner,'version',version,'os',os,'status',status,
+        'tags',json(tags),'compliant',compliant,'transports',json(transports),'endpoint',endpoint,
+        'binding',binding,'session',session,'approver',log.actor,'region',s.region,'note',s.note,'groups',json(u.groups_json))
+        FROM device d JOIN account u ON u.tenant=d.tenant AND u.id=d.owner
+        LEFT JOIN satellite_meta s ON s.tenant=d.tenant AND s.device=d.id
+        LEFT JOIN audit log ON log.tenant=d.tenant AND log.action='enrollment.approved' AND log.object=d.id
+        WHERE d.tenant=? AND status!='deleted' ORDER BY d.name,d.id")?;
+    for mut d in devices {
+        let groups = serde_json::from_value::<Vec<String>>(
+            d.as_object_mut().unwrap().remove("groups").unwrap(),
+        )?;
+        let id = d["id"].as_str().unwrap();
+        let caps =
+            Capabilities::from_tags(&serde_json::from_value::<Vec<String>>(d["tags"].clone())?);
+        let satellite = !d["region"].is_null() || caps != Capabilities::default();
+        if !visible(a, id, satellite, &groups) {
+            continue;
+        }
+        let mut members = network::memberships(db, t, id)?;
+        members.retain(|m| a.can_network(&m.network));
+        if a.network_scoped() && members.is_empty() {
+            continue;
+        }
+        let last = members
+            .iter()
+            .filter_map(|m| c.last_probe(t, id, &m.network, d["session"].as_u64().unwrap()))
+            .max();
+        d["online"] = json!(last.is_some_and(|time| time > now() - 3000));
+        d["last_seen"] = json!(last);
+        d["memberships"] = json!(members);
+        if satellite && a.can("satellites:read") {
+            let mut sat = d.clone();
+            for field in ["owner", "binding", "session", "approver"] {
+                sat.as_object_mut().unwrap().remove(field);
+            }
+            if sat["region"].is_null() {
+                sat["region"] = json!("");
+                sat["note"] = json!("")
+            }
+            sat["capabilities"] = json!(caps);
+            sat["compliant"] = json!(d["compliant"] == 1);
+            result.satellites.push(sat);
+        }
+        if a.can("devices:read") {
+            for field in ["region", "note", "endpoint"] {
+                d.as_object_mut().unwrap().remove(field);
+            }
+            result.devices.push(d);
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) async fn list(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
+    a.require("satellites:read")?;
+    c.store.read(|db|{
+        let satellites=inventory(db,&c,&a)?.satellites;
+        let mut summary=json!({"total":satellites.len(),"online":satellites.iter().filter(|s|s["online"]==true).count()});
+        for field in ["relay","p2p","gateway","exit"] {
+            summary[field]=json!(satellites.iter().filter(|s|s["capabilities"][field]==true).count());
+        }
+        Ok(Json(json!({"satellites":satellites,"summary":summary})))
+    })
+}
+
+pub(crate) struct Device {
+    pub tags: Vec<String>,
+    pub satellite: bool,
+    os: String,
+    status: String,
+    region: String,
+    note: String,
+    transports: BTreeSet<Transport>,
+    compliant: bool,
+}
+
+pub(crate) fn target(db: &Connection, a: &Actor, id: &str) -> Result<Device> {
+    let (device, groups) = db.query_row(
+        "SELECT d.tags,d.os,d.status,d.transports,d.compliant,s.region,s.note,u.groups_json
+        FROM device d JOIN account u ON u.tenant=d.tenant AND u.id=d.owner
+        LEFT JOIN satellite_meta s ON s.tenant=d.tenant AND s.device=d.id
+        WHERE d.tenant=? AND d.id=? AND d.status!='deleted'",
+        params![a.tenant, id],
+        |r| {
+            let tags: Vec<String> = json_column(r, 0)?;
+            let region: Option<String> = r.get(5)?;
+            let satellite =
+                region.is_some() || Capabilities::from_tags(&tags) != Capabilities::default();
+            Ok((
+                Device {
+                    tags,
+                    satellite,
+                    os: r.get(1)?,
+                    status: r.get(2)?,
+                    transports: json_column(r, 3)?,
+                    compliant: r.get(4)?,
+                    region: region.unwrap_or_default(),
+                    note: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                },
+                json_column::<Vec<String>>(r, 7)?,
+            ))
+        },
+    )?;
+    if device.satellite && !a.can_satellite(id)
+        || a.group_scoped() && (groups.is_empty() || groups.iter().any(|g| !a.can_group(g)))
+    {
+        return Err(DENIED);
+    }
+    if a.network_scoped() {
+        let members = network::memberships(db, &a.tenant, id)?;
+        if members.is_empty() || members.iter().any(|m| !a.can_network(&m.network)) {
+            return Err(DENIED);
+        }
+    }
+    Ok(device)
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Update {
+    region: Option<String>,
+    note: Option<String>,
+    capabilities: Option<Capabilities>,
+    transports: Option<BTreeSet<Transport>>,
+    compliant: Option<bool>,
+}
+
+enum Action {
+    Promote,
+    Update,
+    Demote,
+}
+
+fn apply(
+    db: &Connection,
+    t: &str,
+    id: &str,
+    mut device: Device,
+    input: Update,
+    action: Action,
+) -> Result<bool> {
+    let initial = Capabilities::from_tags(&device.tags);
+    let caps = input.capabilities.unwrap_or_else(|| initial.clone());
+    if matches!(action, Action::Demote) {
+        if !device.satellite {
+            return Err(MISSING);
+        }
+        let policy = Policy::load(db, t)?;
+        if policy
+            .resources
+            .values()
+            .any(|r| r.executors.iter().any(|d| d == id))
+        {
+            return Err(conflict("SATELLITE_RESOURCE_IN_USE"));
+        }
+        if policy.rules.values().any(|r| {
+            !r.disabled
+                && r.expires.is_none_or(|end| end > now())
+                && r.via
+                    .as_ref()
+                    .is_some_and(|v| v.hops.iter().any(|d| d == id))
+        }) {
+            return Err(conflict("SATELLITE_RELAY_IN_USE"));
+        }
+        db.execute(
+            "DELETE FROM satellite_meta WHERE tenant=? AND device=?",
+            params![t, id],
+        )?;
+    }
+    if !matches!(action, Action::Demote) {
+        if matches!(action, Action::Promote) && (device.os != "linux" || device.status != "active")
+        {
+            return Err(invalid("ACTIVE_LINUX_DEVICE_REQUIRED"));
+        }
+        if matches!(action, Action::Update) && !device.satellite {
+            return Err(MISSING);
+        }
+        db.execute("INSERT INTO satellite_meta VALUES(?,?,?,?,?,?) ON CONFLICT(tenant,device) DO UPDATE SET
+            region=excluded.region,note=excluded.note,p2p_assist=excluded.p2p_assist,updated_at=excluded.updated_at",
+            params![t,id,input.region.unwrap_or(device.region),input.note.unwrap_or(device.note),caps.p2p,now()])?;
+    }
+    let compliant = input.compliant.unwrap_or(device.compliant);
+    let transports = input.transports.as_ref().unwrap_or(&device.transports);
+    if initial == caps && compliant == device.compliant && transports == &device.transports {
+        return Ok(false);
+    }
+    caps.sync(&mut device.tags);
+    db.execute(
+        "UPDATE device SET tags=?,transports=?,compliant=? WHERE tenant=? AND id=?",
+        params![
+            serde_json::to_string(&device.tags)?,
+            serde_json::to_string(transports)?,
+            compliant,
+            t,
+            id
+        ],
+    )?;
+    Ok(true)
+}
+
+fn edit(c: &Center, a: Actor, id: String, input: Update, action: Action) -> Reply {
+    let (permission, event) = match action {
+        Action::Promote => ("satellites:write", "satellite.promoted"),
+        Action::Update => ("satellites:write", "satellite.updated"),
+        Action::Demote => ("satellites:admin", "satellite.demoted"),
+    };
+    a.require(permission)?;
+    if !a.can_satellite(&id) {
+        return Err(DENIED);
+    }
+    c.store.change(|db| {
+        let device = target(db, &a, &id)?;
+        if apply(db, &a.tenant, &id, device, input, action)? {
+            advance(db, &a.tenant)?;
+        }
+        audit(db, &a.tenant, &a.id, event, &id)?;
+        Ok(Json(json!({"id":id})))
+    })
+}
+
+pub(crate) async fn update(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((_, id)): Path<(String, String)>,
+    Json(input): Json<Update>,
+) -> Reply {
+    edit(&c, a, id, input, Action::Update)
+}
+
+pub(crate) async fn promote(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((_, id)): Path<(String, String)>,
+    Json(input): Json<Update>,
+) -> Reply {
+    edit(&c, a, id, input, Action::Promote)
+}
+
+pub(crate) async fn demote(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((_, id)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    let _ = edit(
+        &c,
+        a,
+        id,
+        Update {
+            capabilities: Some(Capabilities::default()),
+            ..Default::default()
+        },
+        Action::Demote,
+    )?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Deploy {
+    name: String,
+    #[serde(default)]
+    region: String,
+    network: String,
+    #[serde(default)]
+    capabilities: Capabilities,
+    transports: Option<BTreeSet<Transport>>,
+    server_url: Option<String>,
+    grpc_url: Option<String>,
+    #[serde(default)]
+    create_key: bool,
+    ttl_secs: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct EnrollmentPlan {
+    name: String,
+    settings: Update,
+}
+
+impl EnrollmentPlan {
+    pub(crate) fn activate(
+        self,
+        db: &Connection,
+        actor: &Actor,
+        device: &str,
+        name: &str,
+    ) -> Result<()> {
+        if self.name != name {
+            return Err(invalid("SATELLITE_NAME_MISMATCH"));
+        }
+        let target = target(db, actor, device)?;
+        apply(
+            db,
+            &actor.tenant,
+            device,
+            target,
+            self.settings,
+            Action::Promote,
+        )?;
+        audit(db, &actor.tenant, &actor.id, "satellite.promoted", device)
+    }
+}
+
+fn https_url(value: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(value).map_err(|_| invalid("INVALID_SERVER_URL"))?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid("INVALID_SERVER_URL"));
+    }
+    Ok(url)
+}
+
+pub(crate) async fn deploy(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Json(plan): Json<Deploy>,
+) -> Reply {
+    a.require("satellites:deploy")?;
+    if !a.can_network(&plan.network)
+        || !a.resource_scopes.satellites.is_empty()
+        || a.group_scoped() && (a.groups.is_empty() || a.groups.iter().any(|g| !a.can_group(g)))
+    {
+        return Err(DENIED);
+    }
+    label(&plan.name)?;
+    let server = https_url(
+        plan.server_url
+            .as_deref()
+            .unwrap_or("https://localhost:3001"),
+    )?;
+    let grpc = match plan.grpc_url {
+        Some(url) => https_url(&url)?,
+        None => {
+            let mut url = server.clone();
+            url.set_path("");
+            url.set_port(Some(28444))
+                .map_err(|_| invalid("INVALID_SERVER_URL"))?;
+            url
+        }
+    };
+    let t = &a.tenant;
+    let (key, expires) = c.store.change(|db| {
+        db.query_row(
+            "SELECT 1 FROM network WHERE tenant=? AND id=?",
+            params![t, plan.network],
+            |_| Ok(()),
+        )?;
+        if !plan.create_key {
+            return Ok((None, None));
+        }
+        let ttl = plan.ttl_secs.unwrap_or(3600);
+        let at = now();
+        if ttl == 0 || ttl > ((i64::MAX - at) / 1000) as u64 {
+            return Err(invalid("INVALID_TTL"));
+        }
+        let expires = at + ttl as i64 * 1000;
+        let key = enroll::mint(
+            db,
+            &a,
+            &KeyInput {
+                owner: a.id.clone(),
+                networks: [plan.network].into(),
+                kind: "one_time".into(),
+                expires,
+                uses: 1,
+                manual: false,
+            },
+        )?;
+        let settings = Update {
+            region: Some(plan.region),
+            capabilities: Some(plan.capabilities),
+            transports: plan.transports,
+            ..Default::default()
+        };
+        let enrollment = EnrollmentPlan {
+            name: plan.name.clone(),
+            settings,
+        };
+        db.execute(
+            "UPDATE enrollment_key SET satellite_plan=? WHERE tenant=? AND digest=?",
+            params![serde_json::to_string(&enrollment)?, t, digest(&key)],
+        )?;
+        audit(db, t, &a.id, "satellite.deploy_plan", &plan.name)?;
+        Ok((Some(key), Some(expires)))
+    })?;
+    let server = server.as_str().trim_end_matches('/');
+    let grpc = grpc.as_str().trim_end_matches('/');
+    let credential = key.as_deref().unwrap_or("REPLACE_WITH_ENROLLMENT_KEY");
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
+    let command = format!(
+        "MESHTERN_ENROLLMENT_KEY={} meshtern enroll --ca ./ca.pem --server {} --grpc {} --tenant {} --name={} && meshtern agent --listen 0.0.0.0:31000",
+        quote(credential),
+        quote(server),
+        quote(grpc),
+        quote(t),
+        quote(&plan.name)
+    );
+    let yaml_string = |s: &str| json!(s.replace('$', "$$")).to_string();
+    let compose = format!(
+        r#"services:
+  satellite:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM ghcr.io/r1172464137/meshtern:0.0.1-beta.2
+        USER root
+        RUN apt-get update && apt-get install -y --no-install-recommends iproute2 nftables ca-certificates
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        if [ ! -f /var/lib/meshtern-agent/device.json ]; then
+          meshtern enroll --tenant "$$MESHTERN_TENANT" --name="$$MESHTERN_NAME"
+        fi
+        unset MESHTERN_ENROLLMENT_KEY
+        exec meshtern agent --listen 0.0.0.0:31000
+    environment:
+      MESHTERN_HOME: /var/lib/meshtern-agent
+      MESHTERN_URL: {server}
+      MESHTERN_GRPC: {grpc}
+      MESHTERN_CA: /etc/meshtern/ca.pem
+      MESHTERN_TENANT: {tenant}
+      MESHTERN_NAME: {name}
+      MESHTERN_ENROLLMENT_KEY: {credential}
+    volumes:
+      - state:/var/lib/meshtern-agent
+      - ./ca.pem:/etc/meshtern/ca.pem:ro
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/run, /tmp]
+    ports: ["31000:31000/udp", "31000:31000/tcp"]
+    restart: unless-stopped
+volumes:
+  state:
+"#,
+        server = yaml_string(server),
+        grpc = yaml_string(grpc),
+        tenant = yaml_string(t),
+        name = yaml_string(&plan.name),
+        credential = yaml_string(credential)
+    );
+    Ok(Json(
+        json!({"compose_yaml":compose,"cli_command":command,"enrollment_key":key,"expires_at":expires,
+        "ports":{"http":3000,"https":3001,"grpc":28444,"discovery_udp":28444,"agent":31000}}),
+    ))
+}

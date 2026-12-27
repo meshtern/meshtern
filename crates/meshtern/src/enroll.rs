@@ -58,8 +58,10 @@ pub fn issue_key(db: &Connection, actor: &Actor, k: &KeyInput) -> Result<String>
         .flat_map(|p| p.networks)
         .collect::<BTreeSet<_>>();
     for n in &k.networks {
-        if !self_service || !allowed.contains(n) {
-            actor.manage(n)?;
+        let administrative =
+            actor.delegated() || actor.can("devices:deploy") || actor.can("devices:admin");
+        if !actor.can_network(n) || !(administrative || self_service && allowed.contains(n)) {
+            return Err(DENIED);
         }
         db.query_row(
             "SELECT 1 FROM network WHERE tenant=? AND id=?",
@@ -70,12 +72,17 @@ pub fn issue_key(db: &Connection, actor: &Actor, k: &KeyInput) -> Result<String>
     if !self_service
         && !actor.can_enroll(
             &owner.id,
-            owner.role.name(),
+            &owner.role_id,
             owner.groups.iter().map(String::as_str),
         )
     {
         return Err(DENIED);
     }
+    mint(db, actor, k)
+}
+
+pub(crate) fn mint(db: &Connection, actor: &Actor, k: &KeyInput) -> Result<String> {
+    let t = &actor.tenant;
     let key = secret();
     db.execute(
         "INSERT INTO enrollment_key(tenant,digest,owner,networks,kind,expires,remaining,manual)
@@ -168,6 +175,7 @@ struct Credential {
     owner: String,
     networks: Vec<String>,
     manual: bool,
+    plan: Option<crate::satellites::EnrollmentPlan>,
 }
 
 fn eligible(
@@ -176,10 +184,10 @@ fn eligible(
     hash: &str,
     approver: Option<&Actor>,
 ) -> Result<Credential> {
-    let mut k=db.query_row("SELECT k.owner,k.networks,k.manual,k.kind FROM enrollment_key k
+    let mut k=db.query_row("SELECT k.owner,k.networks,k.manual,k.kind,k.satellite_plan FROM enrollment_key k
         JOIN tenant t ON t.id=k.tenant WHERE t.id=? AND t.status='active' AND k.digest=? AND k.expires>?
         AND k.remaining>0 AND k.disabled=0",params![i.tenant,hash,now()],|r| Ok(Credential {
-            owner:r.get(0)?,networks:json_column(r,1)?,manual:r.get(2)?,kind:r.get(3)?
+            owner:r.get(0)?,networks:json_column(r,1)?,manual:r.get(2)?,kind:r.get(3)?,plan:r.get::<_,Option<String>>(4)?.map(|_|json_column(r,4)).transpose()?
         })).optional()?.ok_or(match approver {
             Some(_) => MISSING,
             None => UNAUTHENTICATED,
@@ -188,9 +196,9 @@ fn eligible(
     if let Some(a) = approver
         && (!a.can_enroll(
             &actor.id,
-            actor.role.name(),
+            &actor.role_id,
             actor.groups.iter().map(String::as_str),
-        ) || k.networks.iter().any(|n| !a.can_read(n)))
+        ) || k.networks.iter().any(|n| !a.can_network(n)))
     {
         return Err(MISSING);
     }
@@ -279,6 +287,9 @@ fn activate(
     )?;
     for n in k.networks {
         network::join(db, t, &n, &d, None)?;
+    }
+    if let Some(plan) = k.plan {
+        plan.activate(db, &account(db, t, &k.owner)?, &d, &i.name)?;
     }
     db.execute(
         "UPDATE enrollment SET status='active',device=? WHERE tenant=? AND request=?",
@@ -377,7 +388,11 @@ pub fn rotate(store: &Store, ca: &Issuer, proof: Proof, peer_cert: &str) -> Resu
 }
 
 pub fn set_status(db: &Connection, a: &Actor, d: &str, status: &str) -> Result<()> {
-    a.ensure_admin()?;
+    a.require("devices:admin")?;
+    let target = crate::satellites::target(db, a, d)?;
+    if target.satellite {
+        a.require("satellites:admin")?;
+    }
     if !matches!(status, "deleted" | "revoked" | "active" | "disabled") {
         return Err(invalid("INVALID_DEVICE_STATE"));
     }

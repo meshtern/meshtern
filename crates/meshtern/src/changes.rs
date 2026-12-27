@@ -1,5 +1,5 @@
 use crate::{
-    auth::{Actor, Role, label},
+    auth::{Actor, label},
     enroll,
     error::{DENIED, MISSING, Result, conflict, invalid},
     policy::{Access, Compiled, Kind, Policy, Resource, Rule, Target},
@@ -98,7 +98,17 @@ impl Batch {
         for change in &self.changes {
             match change {
                 Change::PutResource { resource: r } => {
-                    actor.ensure_admin()?;
+                    actor.require("resources:write")?;
+                    if !actor.visible_resource(r)
+                        || p.resources
+                            .get(&r.id)
+                            .is_some_and(|old| !actor.visible_resource(old))
+                        || p.rules
+                            .values()
+                            .any(|rule| rule.resource == r.id && !actor.visible_rule(rule, r))
+                    {
+                        return Err(DENIED);
+                    }
                     let mut resource = r.clone();
                     if matches!(r.kind, Kind::Subnet | Kind::Dns) {
                         crate::mapping::assign(
@@ -116,7 +126,10 @@ impl Batch {
                     p.resources.insert(r.id.clone(), resource);
                 }
                 Change::RemoveResource { resource_id } => {
-                    actor.ensure_admin()?;
+                    actor.require("resources:admin")?;
+                    if !actor.visible_resource(p.resources.get(resource_id).ok_or(MISSING)?) {
+                        return Err(DENIED);
+                    }
                     if p.rules.values().any(|r| r.resource == *resource_id)
                         || p.requires_exit(resource_id)
                         || p.resources
@@ -128,11 +141,14 @@ impl Batch {
                     p.resources.remove(resource_id).ok_or(MISSING)?;
                 }
                 Change::PutRule { rule } => {
+                    if !actor.delegated() {
+                        actor.require("policies:write")?;
+                    }
                     if let Some(old) = p.rules.get(&rule.id) {
-                        old.check_access(actor, &p.resources[&old.resource])?;
+                        old.check_scope(actor, &p.resources[&old.resource])?;
                     }
                     let resource = p.resources.get(&rule.resource).ok_or(MISSING)?;
-                    rule.check_access(actor, resource)?;
+                    rule.check_scope(actor, resource)?;
                     rule.validate()?;
                     rule.check_target(resource)?;
                     db.query_row(
@@ -174,8 +190,11 @@ impl Batch {
                     p.generations.insert(rule.id.clone(), id());
                 }
                 Change::RemoveRule { rule_id } => {
+                    if !actor.delegated() {
+                        actor.require("policies:admin")?;
+                    }
                     let old = p.rules.remove(rule_id).ok_or(MISSING)?;
-                    old.check_access(actor, &p.resources[&old.resource])?;
+                    old.check_scope(actor, &p.resources[&old.resource])?;
                     p.generations.remove(rule_id);
                 }
             }
@@ -248,6 +267,7 @@ pub fn preview(db: &Connection, actor: &Actor, batch: &Batch) -> Result<Preview>
     let at = now();
     let mut policy = Policy::load(db, &actor.tenant)?;
     let old = policy.compile(at)?;
+    let hidden = crate::satellites::hidden_devices(db, actor)?;
     batch.apply(db, actor, &mut policy)?;
     let new = policy.compile(at)?;
     new.check_changes(&old)?;
@@ -260,15 +280,18 @@ pub fn preview(db: &Connection, actor: &Actor, batch: &Batch) -> Result<Preview>
         conflicts: vec![],
     };
     let visible = |key: &Access| {
-        actor.can_read(&key.network)
+        actor.can_network(&key.network)
+            && !hidden.contains(&key.source)
             && policy
                 .resources
                 .get(&key.resource)
-                .is_none_or(|r| actor.can_read(&r.network))
+                .is_none_or(|r| actor.visible_resource(r))
     };
     for key in old.reasons.keys().filter(|k| visible(k)) {
         if new.reasons.contains_key(key) {
-            preview.retained.push(key.clone());
+            if actor.can("policies:read") {
+                preview.retained.push(key.clone());
+            }
             continue;
         }
         preview.lost.push(key.clone());
@@ -282,7 +305,11 @@ pub fn preview(db: &Connection, actor: &Actor, batch: &Batch) -> Result<Preview>
     preview.conflicts.extend(
         new.views
             .values()
-            .filter(|v| v.restrictions.conflict && actor.can_read(&v.local.network))
+            .filter(|v| {
+                v.restrictions.conflict
+                    && actor.can_network(&v.local.network)
+                    && !hidden.contains(&v.local.device)
+            })
             .map(|v| v.local.device.clone()),
     );
     Ok(preview)
@@ -295,7 +322,9 @@ pub fn status(db: &Connection, a: &Actor, operation: &str) -> Result<Progress> {
         params![t, operation],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    if creator != a.id && !matches!(a.role, Role::Admin | Role::Auditor) {
+    if a.permissions.is_empty() && !a.delegated()
+        || creator != a.id && a.require_global("audit:read").is_err()
+    {
         return Err(MISSING);
     }
     let targets=db.prepare_cached(
@@ -319,7 +348,11 @@ pub fn status(db: &Connection, a: &Actor, operation: &str) -> Result<Progress> {
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if targets.iter().any(|v| !a.can_read(&v.network_id)) {
+    let hidden = crate::satellites::hidden_devices(db, a)?;
+    if targets
+        .iter()
+        .any(|v| !a.can_network(&v.network_id) || hidden.contains(&v.device_id))
+    {
         return Err(MISSING);
     }
     let applied_executors = targets.iter().filter(|v| v.applied_at.is_some()).count();
@@ -344,12 +377,11 @@ pub enum Mutation {
     Revoke(String),
 }
 
-pub fn track(
+pub(crate) fn track(
     store: &Store,
     a: &Actor,
     change: impl FnOnce(&Connection) -> Result<()>,
 ) -> Result<Progress> {
-    a.ensure_admin()?;
     store.change(|db| {
         let (op, ()) = track_in_transaction(db, a, change)?;
         status(db, a, &op)
@@ -413,8 +445,21 @@ fn deliveries(
 }
 
 pub fn submit(store: &Store, a: &Actor, idem: &str, action: Mutation, at: i64) -> Result<Progress> {
-    if matches!(a.role, Role::Member | Role::Auditor) {
-        return Err(DENIED);
+    match &action {
+        Mutation::Revoke(_) => a.require("devices:admin")?,
+        Mutation::Policy(batch, _) if !a.delegated() => {
+            for change in &batch.changes {
+                match change {
+                    Change::PutRule { .. } | Change::RemoveRule { .. } => {
+                        a.require("policies:deploy")?
+                    }
+                    Change::PutResource { .. } | Change::RemoveResource { .. } => {
+                        a.require("resources:deploy")?
+                    }
+                }
+            }
+        }
+        _ => {}
     }
     label(idem)?;
     let signature = match &action {

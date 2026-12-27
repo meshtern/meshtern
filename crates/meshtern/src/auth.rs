@@ -1,5 +1,6 @@
 use crate::{
     error::{DENIED, MISSING, Result, UNAUTHENTICATED, UNAVAILABLE, conflict, invalid},
+    rbac::{self, ResourceScopes},
     store::{Store, advance, audit, digest, id, json_column, now, secret},
 };
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
@@ -15,6 +16,7 @@ use subtle::ConstantTimeEq;
 pub enum Role {
     Admin,
     GroupAdmin,
+    SatelliteOps,
     Auditor,
     Member,
     Support,
@@ -24,6 +26,7 @@ impl Role {
     pub fn name(self) -> &'static str {
         match self {
             Self::Admin => "admin",
+            Self::SatelliteOps => "satellite_ops",
             Self::GroupAdmin => "group_admin",
             Self::Auditor => "auditor",
             Self::Member => "member",
@@ -73,25 +76,72 @@ pub struct Actor {
     pub role: Role,
     pub groups: Vec<String>,
     pub scope: Vec<String>,
+    #[serde(default)]
+    pub role_id: String,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub resource_scopes: ResourceScopes,
 }
 
 impl Actor {
-    pub fn ensure_admin(&self) -> Result<()> {
-        if self.role != Role::Admin {
+    pub fn delegated(&self) -> bool {
+        matches!(self.role, Role::Support | Role::GroupAdmin)
+    }
+
+    pub fn can(&self, perm: &str) -> bool {
+        if self.role == Role::Support {
+            return matches!(
+                perm,
+                "networks:read" | "devices:read" | "resources:read" | "policies:read"
+            );
+        }
+        if self.role == Role::Auditor {
+            return perm.ends_with(":read") && self.permissions.iter().any(|p| p == perm);
+        }
+        self.permissions.iter().any(|p| p == perm)
+    }
+
+    pub fn require(&self, perm: &str) -> Result<()> {
+        if !self.can(perm) {
             return Err(DENIED);
         }
         Ok(())
     }
 
-    pub fn can_read(&self, object: &str) -> bool {
-        matches!(self.role, Role::Admin | Role::Auditor) || self.scope.iter().any(|s| s == object)
-    }
-
-    pub fn manage(&self, object: &str) -> Result<()> {
-        if matches!(self.role, Role::Auditor | Role::Member) || !self.can_read(object) {
+    pub fn require_global(&self, perm: &str) -> Result<()> {
+        if self.delegated() || !self.resource_scopes.unrestricted() {
             return Err(DENIED);
         }
-        Ok(())
+        self.require(perm)
+    }
+
+    pub fn network_scoped(&self) -> bool {
+        self.delegated() || !self.resource_scopes.networks.is_empty()
+    }
+
+    pub fn group_scoped(&self) -> bool {
+        self.delegated() || !self.resource_scopes.groups.is_empty()
+    }
+
+    fn within(&self, allowed: &[String], object: &str) -> bool {
+        if self.delegated() && (!self.scope.is_empty() || self.role == Role::Support) {
+            return self.scope.iter().any(|s| s == object)
+                && (allowed.is_empty() || allowed.iter().any(|s| s == object));
+        }
+        (!self.delegated() && allowed.is_empty()) || allowed.iter().any(|s| s == object)
+    }
+
+    pub fn can_network(&self, n: &str) -> bool {
+        self.within(&self.resource_scopes.networks, n)
+    }
+    pub fn can_group(&self, g: &str) -> bool {
+        self.within(&self.resource_scopes.groups, g)
+    }
+    pub fn can_satellite(&self, d: &str) -> bool {
+        self.role != Role::Support
+            && (self.resource_scopes.satellites.is_empty()
+                || self.resource_scopes.satellites.iter().any(|s| s == d))
     }
 
     pub fn can_enroll<'a>(
@@ -100,15 +150,20 @@ impl Actor {
         role: &str,
         groups: impl Iterator<Item = &'a str>,
     ) -> bool {
-        if self.role == Role::Admin {
-            return role != Role::Auditor.name();
+        if !self.delegated() {
+            return (self.can("devices:deploy") || self.can("devices:admin"))
+                && role != Role::Auditor.name()
+                && (!self.group_scoped() || {
+                    let groups = groups.collect::<Vec<_>>();
+                    !groups.is_empty() && groups.iter().all(|g| self.can_group(g))
+                });
         }
         let mut groups = groups.peekable();
         matches!(self.role, Role::GroupAdmin | Role::Support)
             && self.id != owner
             && role == Role::Member.name()
             && groups.peek().is_some()
-            && groups.all(|g| self.can_read(g))
+            && groups.all(|g| self.can_group(g))
     }
 }
 
@@ -117,7 +172,10 @@ impl Actor {
 pub struct AccountInput {
     pub login: String,
     pub password: Option<String>,
-    pub role: Role,
+    pub role: Option<Role>,
+    pub role_id: Option<String>,
+    #[serde(default)]
+    pub resource_scopes: ResourceScopes,
     #[serde(default)]
     pub groups: Vec<String>,
     #[serde(default)]
@@ -212,18 +270,21 @@ fn password_hash(password: &str) -> Result<String> {
 }
 
 pub fn account(db: &Connection, t: &str, owner: &str) -> Result<Actor> {
-    Ok(db.query_row(
-        "SELECT login,role,groups_json,scope_json FROM account WHERE tenant=? AND id=? AND active=1 AND (expires IS NULL OR expires>?)",
+    let (mut actor,assigned)=db.query_row(
+        "SELECT a.login,a.role,a.groups_json,a.scope_json,coalesce(b.role_id,a.role),coalesce(b.resource_scopes,'{}')
+         FROM account a LEFT JOIN account_rbac b ON b.tenant=a.tenant AND b.account=a.id
+         WHERE a.tenant=? AND a.id=? AND a.active=1 AND (a.expires IS NULL OR a.expires>?)",
         params![t,owner,now()],|r|{
             let role=match r.get::<_,String>(1)?.as_str() {
-                "admin"=>Role::Admin,
-                "group_admin"=>Role::GroupAdmin,
-                "auditor"=>Role::Auditor,
-                "member"=>Role::Member,
+                "admin"=>Role::Admin,"group_admin"=>Role::GroupAdmin,"auditor"=>Role::Auditor,
+                "member"=>Role::Member,"satellite_ops"=>Role::SatelliteOps,
                 _=>return Err(rusqlite::Error::InvalidQuery),
             };
-            Ok(Actor {tenant:t.into(),id:owner.into(),login:r.get(0)?,role,groups:json_column(r,2)?,scope:json_column(r,3)?})
-        })?)
+            Ok((Actor {tenant:t.into(),id:owner.into(),login:r.get(0)?,role,groups:json_column(r,2)?,scope:json_column(r,3)?,
+                role_id:r.get(4)?,permissions:vec![],resource_scopes:ResourceScopes::default()},json_column(r,5)?))
+        })?;
+    rbac::resolve(db, &mut actor, assigned)?;
+    Ok(actor)
 }
 
 pub fn group_policies(db: &Connection, actor: &Actor) -> Result<Vec<Group>> {
@@ -254,8 +315,13 @@ pub fn create_account(
     hash: Option<&str>,
 ) -> Result<Actor> {
     label(&input.login)?;
-    if input.role == Role::Support
-        || (input.role != Role::GroupAdmin && !input.scope.is_empty())
+    let key = input
+        .role_id
+        .as_deref()
+        .or(input.role.map(Role::name))
+        .ok_or(invalid("INVALID_ROLE"))?;
+    if key == "support"
+        || (key != "group_admin" && !input.scope.is_empty())
         || (hash.is_none() && input.issuer.is_none())
         || input.issuer.is_some() != input.subject.is_some()
     {
@@ -269,11 +335,13 @@ pub fn create_account(
         return Err(invalid("INVALID_TOTP_SECRET"));
     }
     check_scope(db, tenant, &input.scope)?;
+    let role = rbac::assignment(db, tenant, key, &input.resource_scopes, None)?;
     let uid = id();
     db.execute("INSERT INTO account(tenant,id,login,password,role,groups_json,scope_json,totp,issuer,subject)
         VALUES(?,?,?,?,?,?,?,?,?,?)",
-        params![tenant,uid,input.login,hash,input.role.name(),serde_json::to_string(&input.groups)?,
+        params![tenant,uid,input.login,hash,role.name(),serde_json::to_string(&input.groups)?,
             serde_json::to_string(&input.scope)?,input.totp,input.issuer,input.subject])?;
+    rbac::bind(db, tenant, &uid, key, &input.resource_scopes)?;
     let actor = account(db, tenant, &uid)?;
     group_policies(db, &actor)?;
     Ok(actor)
@@ -334,13 +402,16 @@ fn insert_tenant(
         "INSERT INTO tenant(id,name,creation,digest) VALUES(?,?,?,?)",
         params![tenant, input.name, idem, signature],
     )?;
+    rbac::seed(db, &tenant)?;
     let actor = create_account(
         db,
         &tenant,
         &AccountInput {
             login: input.login,
             password: None,
-            role: Role::Admin,
+            role: Some(Role::Admin),
+            role_id: None,
+            resource_scopes: ResourceScopes::default(),
             groups: vec![],
             scope: vec![],
             totp,
@@ -377,10 +448,15 @@ pub fn setup(store: &Store, input: TenantInput, totp: Option<String>) -> Result<
 }
 
 pub fn add_user(store: &Store, admin: &Actor, input: AccountInput) -> Result<Actor> {
-    admin.ensure_admin()?;
+    admin.require_global("members:admin")?;
     let hash = input.password.as_deref().map(password_hash).transpose()?;
     store.change(|db| {
         let actor = create_account(db, &admin.tenant, &input, hash.as_deref())?;
+        if actor.permissions.iter().any(|p| !admin.can(p))
+            || actor.role == Role::Admin && admin.role != Role::Admin
+        {
+            return Err(DENIED);
+        }
         audit(db, &admin.tenant, &admin.id, "account.created", &actor.id)?;
         advance(db, &admin.tenant)?;
         Ok(actor)
