@@ -2,5 +2,8 @@ import type { ComponentProps } from "react";
 import { cn } from "./cn";
 
 export function Badge({ className, ...props }: ComponentProps<"span">) {
-  return <span className={cn("badge", className)} {...props} />;
+  return <span data-slot="badge" className={cn(
+    "inline-flex w-fit shrink-0 items-center gap-1.5 rounded-md border border-transparent bg-secondary px-2 py-0.5 text-xs font-medium whitespace-nowrap text-secondary-foreground",
+    className,
+  )} {...props} />;
 }

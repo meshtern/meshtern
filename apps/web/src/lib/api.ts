@@ -16,10 +16,64 @@ export interface BootstrapStatus {
   organization: string | null;
   tenant: string | null;
   oidc: boolean;
+  captcha_mode: Settings["captcha_mode"];
+  captcha_required: boolean;
+}
+
+export interface Captcha {
+  id: string;
+  svg: string;
+}
+
+export type LoginResult = Session | { mfa_required: true; mfa_token: string; organization: string };
+
+export const protocols = ["udp", "tcp"] as const;
+
+export interface Settings {
+  organization: string;
+  version: string;
+  public_url: string | null;
+  public_grpc: string | null;
+  default_language: "zh-CN" | "en-US";
+  captcha_mode: "off" | "on_failure" | "always";
+  captcha_threshold: number;
+  require_admin_mfa: boolean;
+  min_password_len: number;
+  session_ttl_hours: number;
+  trusted_proxies: string;
+  default_transports: Device["transports"];
+  default_approval: Group["policy"]["approval"];
+  max_lease_secs: number;
+  oidc_enabled: boolean;
+  oidc_configured: boolean;
+  updated_at: number;
+}
+
+export type TimeRange = "24h" | "7d" | "30d";
+
+interface FleetReading {
+  ts_ms: number;
+  p2p_peers: number;
+  relay_peers: number;
+  p2p_ratio: number;
+}
+
+interface SatelliteReading {
+  ts_ms: number;
+  online: boolean;
+  latency_ms: number | null;
+  load_pct: number | null;
+}
+
+export interface Telemetry {
+  range: TimeRange;
+  fleet: FleetReading[];
+  satellites: Record<string, SatelliteReading[]>;
 }
 
 export interface Device {
   satellite: boolean;
+  subnet_router: boolean;
   id: string;
   name: string;
   owner: string;
@@ -175,7 +229,8 @@ export interface Delivery {
 
 export interface Inventory {
   endpoints: { control_port: number; public_grpc: string | null; public_url: string | null };
-  settings: { default_transports: Device["transports"] };
+  settings: Pick<Settings, "default_transports" | "default_language" | "default_approval" | "max_lease_secs">;
+  telemetry?: { fleet: FleetReading; satellites: Record<string, SatelliteReading> };
   satellites: Satellite[];
   roles?: Role[];
   permission_catalog: Record<string, string[]>;
@@ -282,12 +337,13 @@ interface Options {
   key?: string;
   revision?: number;
   signal?: AbortSignal;
+  download?: string;
 }
 
 export function client(auth?: { token: string; actor?: Actor }) {
   const prefix = auth?.actor ? `/tenants/${encodeURIComponent(auth.actor.tenant)}` : "";
   return async function request<T = void>(path: string, options: Options = {}): Promise<T> {
-    const headers = new Headers({ Accept: "application/json" });
+    const headers = new Headers({ Accept: options.download ? "*/*" : "application/json" });
     if (auth) headers.set("Authorization", `Bearer ${auth.token}`);
     if (options.body !== undefined) headers.set("Content-Type", "application/json");
     if (options.key) headers.set("Idempotency-Key", options.key);
@@ -305,6 +361,14 @@ export function client(auth?: { token: string; actor?: Actor }) {
       const body = response.headers.get("content-type")?.includes("application/json")
         ? await response.json() : { code: "INVALID_INPUT" };
       throw new Failure(response.status, body.code);
+    }
+    if (options.download) {
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(await response.blob());
+      link.download = options.download;
+      link.click();
+      URL.revokeObjectURL(link.href);
+      return undefined as T;
     }
     const operation = response.headers.get("x-operation-id");
     if (operation) return request<T>(`/operations/${encodeURIComponent(operation)}`);

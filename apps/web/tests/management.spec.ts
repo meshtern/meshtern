@@ -1,4 +1,4 @@
-import { test, expect } from "./center";
+import { test, expect, chooseOption } from "./center";
 import type { Inventory } from "@/lib/api";
 
 test("T34 a tenant can restrict support to one network and end a live session", async ({ center, page }) => {
@@ -16,6 +16,7 @@ test("T34 a tenant can restrict support to one network and end a live session", 
   const headers = { Authorization: "Bearer " + center.operator };
   expect((await center.api.get(center.base + path + "/inventory", { headers })).status()).toBe(401);
   await page.getByRole("navigation").getByText("设置").click();
+  await page.getByRole("tab", { name: "证书与运维" }).click();
   await page.getByRole("button", { name: "授权代维" }).click();
   await page.getByLabel("平台操作人 ID").fill(operator);
   await page.getByLabel("研发网络").check();
@@ -51,37 +52,45 @@ test("access check shows each matching rule and its expiry", async ({ center, pa
   } }]);
   await center.signIn(page);
   await page.getByRole("navigation").getByText("设备").click();
-  await page.getByRole("article").filter({ hasText: "笔记本" }).getByText("详情").click();
+  await page.getByRole("row").filter({ hasText: "笔记本" }).getByText("详情").click();
   const modal = page.getByRole("dialog");
   await modal.getByText("核对访问权限").click();
-  await modal.getByLabel("目标资源").selectOption({ label: "GitLab" });
+  await chooseOption(modal, "目标资源", "GitLab");
   await modal.getByRole("button", { name: "查询" }).click();
   const time = await page.evaluate(ms => new Date(ms).toLocaleString(), expires);
   await expect(modal.getByRole("status")).toContainText("临时访问 · 到期时间 " + time);
   await expect(modal.getByRole("status")).toContainText("代码托管 · 无到期时间");
 });
 
-test("T49 a device can be restricted to WSS without changing its tags", async ({ center, page }) => {
+test("T49 device protocol changes expose UDP and TCP while metadata edits preserve hidden transports", async ({ center, page }) => {
   await center.seed();
+  const laptop = async () => (await center.inventory()).devices.find(d => d.name === "笔记本")!;
+  await center.scoped("PUT", `/devices/${(await laptop()).id}/posture`, { transports: ["udp", "tcp", "wss"] });
   await center.signIn(page);
   await page.getByRole("navigation").getByText("设备").click();
-  await page.getByRole("article").filter({ hasText: "笔记本" }).getByText("详情").click();
+  const row = page.getByRole("row").filter({ hasText: "笔记本" });
+  await expect(row).not.toContainText("WSS");
+  await row.getByText("详情").click();
   const modal = page.getByRole("dialog");
+  await expect(modal.getByRole("button", { name: "提升为卫星" })).toHaveCount(0);
+  await modal.getByText("隧道协议、标签与合规状态").click();
+  await expect(modal.getByRole("checkbox", { name: "WSS" })).toHaveCount(0);
+  await modal.getByLabel("设备标签").fill("office");
+  await modal.getByRole("button", { name: "更新设备" }).click();
+  await expect.poll(laptop).toMatchObject({ transports: expect.arrayContaining(["wss"]), tags: ["office"] });
+  await page.keyboard.press("Escape");
+  await row.getByText("详情").click();
   await modal.getByText("隧道协议、标签与合规状态").click();
   await modal.getByRole("checkbox", { name: "UDP" }).uncheck();
-  await modal.getByRole("checkbox", { name: "TCP" }).uncheck();
-  await expect(modal.getByRole("checkbox", { name: "WSS" })).toBeChecked();
   await modal.getByRole("button", { name: "更新设备" }).click();
-  const laptop = async () => (await center.inventory()).devices.find(d => d.name === "笔记本");
-  await expect.poll(laptop).toMatchObject({ transports: ["wss"], tags: [] });
-  const device = await laptop();
-  await center.scoped("PUT", `/devices/${device!.id}/posture`, { compliant: true, tags: ["office"] });
-  expect(await laptop()).toMatchObject({ transports: ["wss"], tags: ["office"] });
+  await expect.poll(laptop).toMatchObject({ transports: ["tcp"], tags: ["office"] });
 });
 
 test("first visit sets up the organization and enters the console immediately", async ({ center, page }) => {
   await page.goto(center.url);
   await expect(page.getByRole("heading", { name: "初始化 MeshTern" })).toBeVisible();
+  await expect(page.locator("main .card")).toHaveCSS("max-width", "400px");
+  await expect(page.locator("main input:not([placeholder])")).toHaveCount(0);
   await page.getByLabel("初始化口令").fill("wrong");
   await page.getByLabel("组织名称").fill("星云科技");
   await page.getByLabel("管理员账号").fill("林晨");
@@ -94,7 +103,7 @@ test("first visit sets up the organization and enters the console immediately", 
   await expect(page.getByRole("heading", { name: "总览" })).toBeVisible();
   await page.getByRole("button", { name: "林晨" }).click();
   await page.getByRole("button", { name: "退出账号" }).click();
-  await expect(page.getByRole("heading", { name: "登录组织" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "星云科技" })).toBeVisible();
   await expect(page.getByText("星云科技")).toBeVisible();
   await expect(page.getByLabel("组织 ID")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "平台管理" })).toHaveCount(0);
@@ -118,7 +127,7 @@ test("leaving the console discards the consumed OIDC callback", async ({ center,
   await page.getByRole("button", { name: "登录", exact: true }).click();
   await page.getByRole("button", { name: "林晨", exact: true }).click();
   await page.getByRole("button", { name: "退出账号" }).click();
-  await expect(page.getByRole("heading", { name: "登录组织" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "星云科技" })).toBeVisible();
   await expect(page.getByLabel("组织 ID")).toHaveCount(0);
 });
 
@@ -143,13 +152,15 @@ test("T46 only Linux devices can serve an independent DNS gateway", async ({ cen
   await page.getByRole("button", { name: "新建资源" }).click();
   const modal = page.getByRole("dialog");
   await modal.getByLabel("资源名称").fill("北京 DNS");
-  await modal.getByLabel("类型").selectOption("dns");
+  await chooseOption(modal, "类型", "DNS 上游");
   if (resolver.os !== "linux") {
-    await expect(modal.getByLabel("添加网关").locator("option[value]:not([value=''])")).toHaveCount(0);
+    await modal.getByRole("combobox", { name: "添加网关" }).click();
+    await expect(modal.getByRole("option")).toHaveCount(0);
+    await page.keyboard.press("Escape");
     await expect(modal.getByLabel("添加网关")).toContainText("Linux");
     return;
   }
-  await modal.getByLabel("添加网关").selectOption(resolver.id);
+  await chooseOption(modal, "添加网关", resolver.name);
   await modal.getByLabel("解析器地址").fill("192.168.1.53/32");
   await modal.getByLabel("分流域").fill("bj.corp.example");
   await modal.getByLabel("北京子网").check();
@@ -170,7 +181,7 @@ test("a stale policy preview requires fresh consent before submission", async ({
   await page.getByRole("button", { name: "新建策略" }).click();
   const modal = page.getByRole("dialog");
   await modal.getByLabel("策略名称").fill("研发归档");
-  await modal.getByLabel("目标资源").selectOption("site-0");
+  await chooseOption(modal, "目标资源", "北京 NAS · 研发网络");
   await modal.getByRole("group", { name: "任一成员组" }).getByLabel("研发组").check();
   await modal.getByLabel("端口或类型").fill("8443");
   await modal.getByRole("button", { name: "预览影响" }).click();

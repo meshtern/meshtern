@@ -1,10 +1,9 @@
-import { test, expect, repositoryRoot } from "./center";
+import { test, expect, chooseOption } from "./center";
 import { join } from "node:path";
 import { mkdirSync, writeFileSync } from "node:fs";
 
-const screenshots = join(repositoryRoot, "out");
-
-test("policy overview, graph and responsive keyboard controls", async ({ center, page }) => {
+test("policy overview, graph and responsive keyboard controls", async ({ center, page }, info) => {
+  const screenshots = info.outputDir;
   await center.seed();
   await center.signIn(page);
   await page.getByRole("navigation").getByText("访问策略").click();
@@ -23,7 +22,7 @@ test("policy overview, graph and responsive keyboard controls", async ({ center,
   await expect(page.locator(".policy")).toHaveCount(1);
   await page.getByRole("searchbox").clear();
   await page.getByRole("button", { name: "筛选" }).click();
-  await page.getByLabel("状态", { exact: true }).selectOption("paused");
+  await chooseOption(page, "状态", "已停用");
   await expect(page.locator(".policy")).toHaveCount(0);
   await page.getByRole("button", { name: "重置" }).click();
   await page.getByRole("button", { name: "筛选" }).click();
@@ -41,7 +40,8 @@ test("policy overview, graph and responsive keyboard controls", async ({ center,
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
 });
 
-test("zoom keeps English and Chinese navigation, paths and policy actions distinct", async ({ center, page }) => {
+test("zoom keeps English and Chinese navigation, paths and policy actions distinct", async ({ center, page }, info) => {
+  const screenshots = info.outputDir;
   mkdirSync(screenshots, { recursive: true });
   await center.seed();
   await center.signIn(page);
@@ -105,7 +105,7 @@ test("T33 group administrators can preview and submit only delegated batches", a
   await page.getByRole("button", { name: "批量管理" }).click();
   await expect(page.getByRole("checkbox", { name: "设计素材" })).toBeDisabled();
   await page.getByRole("checkbox", { name: "全选" }).check();
-  await expect(page.locator(".policy input:checked")).toHaveCount(2);
+  await expect(page.locator(".policy [role=checkbox][aria-checked=true]")).toHaveCount(2);
   await page.getByRole("button", { name: "停用", exact: true }).click();
   await expect(page.getByRole("dialog")).toContainText("收回 2");
   await expect(page.getByRole("dialog")).toContainText("北京 NAS");
