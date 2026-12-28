@@ -23,6 +23,7 @@ struct Data {
     entries: HashMap<String, (String, Instant)>,
     commands: Vec<Vec<String>>,
     disconnect: bool,
+    close_after_ping: bool,
     stall: bool,
 }
 
@@ -103,6 +104,9 @@ async fn respond(
             sleep(Duration::from_secs(3)).await;
         }
         socket.write_all(reply.as_bytes()).await?;
+        if reply == "+PONG\r\n" && data.lock().close_after_ping {
+            return Ok(());
+        }
     }
 }
 
@@ -156,6 +160,45 @@ fn urls_and_errors_do_not_disclose_credentials() {
     assert!(help.status.success());
     let stdout = String::from_utf8(help.stdout).unwrap();
     assert!(stdout.contains("--redis-url") && !stdout.contains("private"));
+}
+
+#[test]
+fn rediss_rejects_missing_or_invalid_explicit_ca() -> Result<()> {
+    if std::env::var_os("MESHTERN_TEST_BAD_CA").is_some() {
+        let error = Redis::parse("rediss://localhost").unwrap_err();
+        assert!(error.to_string().contains("SSL_CERT_FILE"));
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("bundle.pem");
+    for content in [
+        None,
+        Some("-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n"),
+    ] {
+        if let Some(pem) = content {
+            std::fs::write(&file, pem)?;
+        }
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "rediss_rejects_missing_or_invalid_explicit_ca"])
+            .env("MESHTERN_TEST_BAD_CA", "1")
+            .env("SSL_CERT_FILE", &file)
+            .status()?;
+        assert!(status.success());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_connection_reconnects_once_and_reselects_database() -> Result<()> {
+    let mock = Mock::start().await?;
+    let redis = Redis::parse(&format!("redis://{}/4", mock.addr))?;
+    mock.data.lock().close_after_ping = true;
+    redis.ping().await?;
+    redis.ping().await?;
+    let data = mock.data.lock();
+    let commands: Vec<_> = data.commands.iter().map(|args| args[0].as_str()).collect();
+    assert_eq!(commands, ["SELECT", "PING", "SELECT", "PING"]);
+    Ok(())
 }
 
 #[tokio::test]

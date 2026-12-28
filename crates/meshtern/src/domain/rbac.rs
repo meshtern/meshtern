@@ -3,17 +3,17 @@ use crate::{
     auth::{Actor, Role, label},
     control::Center,
     error::{DENIED, Result, conflict, invalid},
-    store::{advance, audit_event, id, json_column, now},
+    store::{advance, audit_event, audit_source_ip, id, json_column, now},
 };
 use axum::{
     Json,
-    extract::{ConnectInfo, Path, State},
+    extract::{Path, State},
     http::StatusCode,
 };
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, net::SocketAddr};
+use std::collections::BTreeMap;
 
 const FULL: &[&str] = &["read", "write", "deploy", "admin"];
 const STANDARD: &[&str] = &["read", "write", "admin"];
@@ -313,7 +313,6 @@ fn save(
     key: Option<&str>,
     source: Option<&str>,
     input: RoleInput,
-    peer: SocketAddr,
 ) -> Result<Definition> {
     a.require_global("members:admin")?;
     let t = &a.tenant;
@@ -391,7 +390,7 @@ fn save(
         action,
         &role_id,
         "ok",
-        &peer.ip().to_canonical().to_string(),
+        &audit_source_ip(),
         &json!({"before":old, "after":role}),
     )?;
     Ok(role)
@@ -400,17 +399,15 @@ fn save(
 pub(crate) async fn create(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(input): Json<RoleInput>,
 ) -> Created {
-    let role = c.store.change(|db| save(db, &a, None, None, input, peer))?;
+    let role = c.store.change(|db| save(db, &a, None, None, input))?;
     Ok((StatusCode::CREATED, Json(json!(role))))
 }
 
 pub(crate) async fn update(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((_, key)): Path<(String, String)>,
     Json(input): Json<RoleInput>,
 ) -> Reply {
@@ -419,15 +416,13 @@ pub(crate) async fn update(
         &a,
         Some(&key),
         None,
-        input,
-        peer
+        input
     ))?)))
 }
 
 pub(crate) async fn clone_role(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((_, key)): Path<(String, String)>,
     input: Option<Json<RoleInput>>,
 ) -> Created {
@@ -438,7 +433,6 @@ pub(crate) async fn clone_role(
             None,
             Some(&key),
             input.map(|i| i.0).unwrap_or_default(),
-            peer,
         )
     })?;
     Ok((StatusCode::CREATED, Json(json!(role))))
@@ -447,7 +441,6 @@ pub(crate) async fn clone_role(
 pub(crate) async fn delete_role(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((t, key)): Path<(String, String)>,
 ) -> Result<StatusCode> {
     a.require_global("members:admin")?;
@@ -468,7 +461,7 @@ pub(crate) async fn delete_role(
             "role.deleted",
             &key,
             "ok",
-            &peer.ip().to_canonical().to_string(),
+            &audit_source_ip(),
             &json!({"before":role,"after":null}),
         )
     })?;
@@ -515,7 +508,6 @@ fn manage_profiles(a: &Actor) -> Result<()> {
 pub(crate) async fn create_profile(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(input): Json<ProfileInput>,
 ) -> Created {
     manage_profiles(&a)?;
@@ -549,7 +541,7 @@ pub(crate) async fn create_profile(
             "token_profile.created",
             &key,
             "ok",
-            &peer.ip().to_canonical().to_string(),
+            &audit_source_ip(),
             &json!({"before":null,"after":input}),
         )
     })?;
@@ -563,7 +555,6 @@ pub(crate) async fn create_profile(
 pub(crate) async fn delete_profile(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((t, key)): Path<(String, String)>,
 ) -> Result<StatusCode> {
     manage_profiles(&a)?;
@@ -589,7 +580,7 @@ pub(crate) async fn delete_profile(
             "token_profile.deleted",
             &key,
             "ok",
-            &peer.ip().to_canonical().to_string(),
+            &audit_source_ip(),
             &json!({"before":before,"after":null}),
         )
     })?;

@@ -2,7 +2,9 @@ pub use crate::policy::ExitControl;
 use crate::{
     error::{DENIED, Fault, MISSING, Result, UNAUTHENTICATED, UNAVAILABLE, conflict, invalid},
     rbac::{self, ResourceScopes},
-    store::{Store, advance, audit, audit_event, digest, id, json_column, now, secret},
+    store::{
+        Store, advance, audit, audit_event, audit_source_ip, digest, id, json_column, now, secret,
+    },
 };
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use data_encoding::BASE32_NOPAD;
@@ -477,7 +479,7 @@ pub fn bootstrap(
 pub fn setup(store: &Store, input: TenantInput, totp: Option<String>) -> Result<Session> {
     store.change(|db| {
         let actor = bootstrap(db, input, totp)?.ok_or(conflict("ALREADY_INITIALIZED"))?;
-        new_session(db, actor, "setup", false, "")
+        new_session(db, actor, "setup", false, &audit_source_ip())
     })
 }
 
@@ -597,7 +599,7 @@ pub fn issue_session(
     if let Some(key) = &key {
         verify_mfa(db, &actor, key, code.ok_or(invalid("MFA_REQUIRED"))?)?;
     }
-    new_session(db, actor, method, key.is_some(), "")
+    new_session(db, actor, method, key.is_some(), &audit_source_ip())
 }
 
 fn new_session(

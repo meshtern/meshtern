@@ -11,7 +11,7 @@ use crate::{
     control::Center,
     error::{DENIED, Fault, INVALID_PLATFORM_TOKEN, MISSING, Result, UNAUTHENTICATED, invalid},
     rbac, satellites,
-    store::{audit, digest, json_column, now},
+    store::{AUDIT_IP, audit, digest, json_column, now},
 };
 use axum::{
     Json, Router,
@@ -28,6 +28,14 @@ use subtle::ConstantTimeEq;
 
 pub(crate) type Reply = Result<Json<Value>>;
 pub(crate) type Created = Result<(StatusCode, Json<Value>)>;
+
+// Blocking tasks do not inherit the request's task-local audit context.
+fn spawn_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let ip = AUDIT_IP.get();
+    tokio::task::spawn_blocking(move || AUDIT_IP.sync_scope(ip, work))
+}
 
 pub async fn listen(
     center: Center,
@@ -271,15 +279,15 @@ pub fn router(c: Center) -> Router {
         .route("/challenge", post(devices::challenge))
         .route("/enroll", post(devices::enroll))
         .route_layer(from_fn_with_state(c.clone(), sessions::limit_public))
-        .route("/logout", post(sessions::logout))
-        .route_layer(from_fn_with_state(c.clone(), sessions::source));
+        .route("/logout", post(sessions::logout));
     let v1 = Router::new()
         .merge(public)
-        .route("/health", get(health))
         .route("/tenants", get(admin::tenants).post(admin::create))
         .route("/tenants/{t}", delete(admin::delete_tenant))
         .route("/tenants/{t}/status", put(admin::tenant_status))
         .route("/session", get(sessions::current))
-        .nest("/tenants/{t}", tenant);
+        .nest("/tenants/{t}", tenant)
+        .route_layer(from_fn_with_state(c.clone(), sessions::source))
+        .route("/health", get(health));
     Router::new().nest("/api/v1", v1).with_state(c)
 }

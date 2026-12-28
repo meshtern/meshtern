@@ -267,7 +267,7 @@ export function Networks() {
         <Plus />{t("newNetwork")}</Button>}
     </div>
     <ListTable items={data.networks} searchLabel={t("findNetworks")} empty={t("noNetworks")}
-      batch={can("networks:write") && {
+      batch={can("networks:admin", true) && {
         label: net => net.name,
         selectable: net => !counts.has(net.id) && !data.resources.some(resource => resource.network === net.id),
         toolbar: (rows, clear) => <BatchActions entity="networks" rows={rows} clear={clear} actions={["delete"]} />,

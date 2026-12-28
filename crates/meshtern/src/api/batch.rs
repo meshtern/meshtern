@@ -8,16 +8,13 @@ use crate::{
     network,
     policy::ensure_router_unused,
     rbac, satellites,
-    store::{advance, audit_event, now},
+    store::{advance, audit_event, audit_source_ip, now},
 };
-use axum::{
-    Json,
-    extract::{ConnectInfo, State},
-};
+use axum::{Json, extract::State};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::BTreeSet, net::SocketAddr};
+use std::collections::BTreeSet;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -35,7 +32,6 @@ impl Batch {
         &self,
         c: &Center,
         actor: &Actor,
-        peer: SocketAddr,
         entity: &str,
         apply: impl FnOnce(&Connection, &BTreeSet<String>) -> Result<()>,
     ) -> Reply {
@@ -57,7 +53,7 @@ impl Batch {
                 &format!("{entity}.batch"),
                 &self.action,
                 "ok",
-                &peer.ip().to_canonical().to_string(),
+                &audit_source_ip(),
                 &json!(self),
             )
         })?;
@@ -68,12 +64,11 @@ impl Batch {
 pub(super) async fn devices(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(batch): Json<Batch>,
 ) -> Reply {
     a.require("devices:write")?;
     let t = &a.tenant;
-    batch.execute(&c, &a, peer, "devices", |db, _| {
+    batch.execute(&c, &a, "devices", |db, _| {
         if let Some(network) = &batch.network {
             a.require("networks:write")?;
             if !a.can_network(network) {
@@ -107,24 +102,29 @@ pub(super) async fn devices(
 pub(super) async fn networks(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(batch): Json<Batch>,
 ) -> Reply {
-    a.require("networks:write")?;
+    a.require_global("networks:admin")?;
     if batch.action != "delete" {
         return Err(invalid("INVALID_INPUT"));
     }
     let t = &a.tenant;
-    batch.execute(&c, &a, peer, "networks", |db, _| {
+    batch.execute(&c, &a, "networks", |db, _| {
         for id in &batch.ids {
-            if !a.can_network(id) || network::pools(db, t, id)?.iter()
-                .any(|pool| !pool.group.is_empty() && !a.can_group(&pool.group))
-            {
-                return Err(DENIED);
-            }
             if db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM member WHERE tenant=?1 AND network=?2)
                     OR EXISTS(SELECT 1 FROM resource WHERE tenant=?1 AND network=?2)
+                    OR EXISTS(SELECT 1 FROM rule WHERE tenant=?1 AND json_extract(spec,'$.network')=?2)
+                    OR EXISTS(SELECT 1 FROM rbac_role r, json_each(r.resource_scopes,'$.networks') n
+                        WHERE r.tenant=?1 AND n.value=?2)
+                    OR EXISTS(SELECT 1 FROM account_rbac a, json_each(a.resource_scopes,'$.networks') n
+                        WHERE a.tenant=?1 AND n.value=?2)
+                    OR EXISTS(SELECT 1 FROM account a, json_each(a.scope_json) n
+                        WHERE a.tenant=?1 AND n.value=?2)
+                    OR EXISTS(SELECT 1 FROM api_token_profile a, json_each(a.resource_scopes,'$.networks') n
+                        WHERE a.tenant=?1 AND n.value=?2)
+                    OR EXISTS(SELECT 1 FROM delegation d, json_each(d.scopes) n
+                        WHERE d.tenant=?1 AND n.value=?2 AND d.revoked=0 AND d.expires>?3)
                     OR EXISTS(SELECT 1 FROM group_policy g, json_each(g.policy,'$.networks') n
                         WHERE g.tenant=?1 AND n.value=?2)
                     OR EXISTS(SELECT 1 FROM enrollment_key k, json_each(k.networks) n
@@ -147,7 +147,6 @@ pub(super) async fn networks(
 pub(super) async fn resources(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(batch): Json<Batch>,
 ) -> Reply {
     a.require("resources:write")?;
@@ -155,7 +154,7 @@ pub(super) async fn resources(
     if batch.action != "delete" {
         return Err(invalid("INVALID_INPUT"));
     }
-    batch.execute(&c, &a, peer, "resources", |db, online| {
+    batch.execute(&c, &a, "resources", |db, online| {
         if a.group_scoped() {
             let mut executors = db.prepare_cached(
                 "SELECT DISTINCT e.value FROM resource r, json_each(r.spec,'$.executors') e
@@ -192,7 +191,6 @@ pub(super) async fn resources(
 pub(super) async fn accounts(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(batch): Json<Batch>,
 ) -> Reply {
     a.require("members:write")?;
@@ -203,11 +201,11 @@ pub(super) async fn accounts(
         "set_groups" => json!({"groups":batch.groups}),
         _ => return Err(invalid("INVALID_INPUT")),
     };
-    batch.execute(&c, &a, peer, "accounts", |db, _| {
+    batch.execute(&c, &a, "accounts", |db, _| {
         if batch.action == "disable" && batch.ids.contains(&a.id) {
             return Err(DENIED);
         }
-        let source_ip = peer.ip().to_canonical().to_string();
+        let source_ip = audit_source_ip();
         for id in &batch.ids {
             rbac::edit_account(
                 db,

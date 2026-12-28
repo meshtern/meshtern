@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore,
     pki_types::{CertificateDer, ServerName, pem::PemObject},
@@ -91,11 +91,37 @@ impl Redis {
         };
         let tls = match url.scheme() {
             "rediss" => {
-                let path = std::env::var_os("SSL_CERT_FILE")
-                    .unwrap_or_else(|| "/etc/ssl/certs/ca-certificates.crt".into());
                 let mut roots = RootCertStore::empty();
-                if let Ok(certs) = CertificateDer::pem_file_iter(path) {
-                    roots.add_parsable_certificates(certs.flatten());
+                match std::env::var_os("SSL_CERT_FILE").filter(|path| !path.is_empty()) {
+                    Some(path) => {
+                        let pem = std::fs::read(path).context("Cannot read Redis SSL_CERT_FILE")?;
+                        roots.add_parsable_certificates(
+                            CertificateDer::pem_slice_iter(&pem).flatten(),
+                        );
+                        ensure!(
+                            !roots.is_empty(),
+                            "No valid certificates in Redis SSL_CERT_FILE"
+                        );
+                    }
+                    None => {
+                        for path in [
+                            "/etc/ssl/certs/ca-certificates.crt",
+                            "/etc/pki/tls/certs/ca-bundle.crt",
+                            "/etc/ssl/cert.pem",
+                            "/etc/ssl/ca-bundle.pem",
+                        ] {
+                            if let Ok(certs) = CertificateDer::pem_file_iter(path) {
+                                roots.add_parsable_certificates(certs.flatten());
+                                if !roots.is_empty() {
+                                    break;
+                                }
+                            }
+                        }
+                        ensure!(
+                            !roots.is_empty(),
+                            "No trusted system CA certificates for Redis TLS"
+                        );
+                    }
                 }
                 crate::client::configure_tls();
                 Some(Arc::new(
@@ -158,10 +184,12 @@ impl Redis {
         // Cancellation or a timeout can leave a partial frame or an already
         // executed command. Only reuse the connection after a complete reply.
         let result = timeout_at(deadline, async {
-            let mut connection = match state.connection.take() {
-                Some(connection) => connection,
-                None => self.connect().await?,
-            };
+            if let Some(mut connection) = state.connection.take()
+                && let Ok(reply) = connection.execute(args).await
+            {
+                return Ok((connection, reply));
+            }
+            let mut connection = self.connect().await?;
             let reply = connection.execute(args).await?;
             Ok::<_, anyhow::Error>((connection, reply))
         })

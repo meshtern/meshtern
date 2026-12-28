@@ -4,11 +4,11 @@ use crate::{
     control::{Center, Redis},
     error::{INVALID_SETUP_TOKEN, RATE_LIMITED, Result, UNAUTHENTICATED, UNAVAILABLE},
     oidc,
-    store::{digest, now},
+    store::{AUDIT_IP, digest, now},
 };
 use axum::{
     Extension, Json,
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, Path, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -32,12 +32,32 @@ fn client_ip(peer: IpAddr, headers: &HeaderMap, proxies: &[ipnet::IpNet]) -> IpA
             .ok()
             .map(|ip| ip.to_canonical())
     };
+    let name = match headers.contains_key("x-forwarded-for") {
+        true => "x-forwarded-for",
+        false => "forwarded",
+    };
     let chain = headers
-        .get_all("x-forwarded-for")
+        .get_all(name)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
-        .filter_map(parse);
+        .filter_map(|entry| {
+            if name == "x-forwarded-for" {
+                return parse(entry);
+            }
+            let value = entry.split(';').find_map(|pair| {
+                let (key, value) = pair.trim().split_once('=')?;
+                key.trim()
+                    .eq_ignore_ascii_case("for")
+                    .then(|| value.trim().trim_matches('"'))
+            })?;
+            parse(value.trim_matches(['[', ']'])).or_else(|| {
+                value
+                    .parse::<SocketAddr>()
+                    .ok()
+                    .map(|addr| addr.ip().to_canonical())
+            })
+        });
     let mut leftmost = None;
     for ip in chain.rev() {
         if !trusted(&ip) {
@@ -77,16 +97,21 @@ impl Tls {
 pub(super) async fn source(
     State(c): State<Center>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(params): Path<std::collections::BTreeMap<String, String>>,
     tls: Option<Extension<Tls>>,
     mut request: Request,
     next: Next,
 ) -> Result<Response> {
     let (ip, secure) = {
         let runtime = c.runtime()?;
-        let proxies = match runtime.len() {
-            1 => &runtime.first_key_value().unwrap().1.trusted_proxies,
-            _ => &c.trusted_proxies,
-        };
+        let proxies = match params.get("t") {
+            Some(tenant) => runtime.get(tenant).map(|s| &s.trusted_proxies),
+            None if runtime.len() == 1 => {
+                Some(&runtime.first_key_value().unwrap().1.trusted_proxies)
+            }
+            None => None,
+        }
+        .unwrap_or(&c.trusted_proxies);
         let forwarded = request
             .headers()
             .get("x-forwarded-proto")
@@ -101,7 +126,7 @@ pub(super) async fn source(
     };
     request.extensions_mut().insert(ip);
     request.extensions_mut().insert(Tls(secure));
-    Ok(next.run(request).await)
+    Ok(AUDIT_IP.scope(ip, next.run(request)).await)
 }
 
 pub(super) async fn limit_public(
@@ -193,7 +218,7 @@ pub(super) async fn bootstrap_init(
         password: input.password,
     };
     let store = c.store.clone();
-    let session = tokio::task::spawn_blocking(move || auth::setup(&store, tenant, input.totp))
+    let session = super::spawn_blocking(move || auth::setup(&store, tenant, input.totp))
         .await
         .map_err(|_| UNAVAILABLE)??;
     c.settings.write().take();
@@ -241,7 +266,7 @@ pub(super) async fn login(
         .try_acquire_owned()
         .map_err(|_| RATE_LIMITED)?;
     let store = c.store.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = super::spawn_blocking(move || {
         let _permit = permit;
         auth::login_from(&store, &tenant, input, &source_ip)
     })
@@ -441,8 +466,19 @@ pub(super) async fn begin_oidc(State(c): State<Center>, Json(input): Json<Tenant
 pub(super) async fn finish_oidc(
     State(c): State<Center>,
     Extension(tls): Extension<Tls>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(input): Json<oidc::Authorization>,
 ) -> Result<Response> {
-    let session = oidc::complete(&c.store, input, |tenant| c.online(tenant, now())).await?;
+    let settings = c
+        .tenant_settings(&input.tenant)
+        .map_err(|_| UNAUTHENTICATED)?;
+    let ip = client_ip(peer.ip(), &headers, &settings.trusted_proxies);
+    let session = AUDIT_IP
+        .scope(
+            ip,
+            oidc::complete(&c.store, input, |tenant| c.online(tenant, now())),
+        )
+        .await?;
     Ok(tls.signed_in(&c, session).await)
 }

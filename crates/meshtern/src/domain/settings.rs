@@ -4,7 +4,7 @@ use crate::{
     error::{MISSING, Result, conflict, invalid},
     policy::Transport,
     satellites::https_url,
-    store::{advance, audit, audit_event, json_column, now},
+    store::{advance, audit, audit_event, audit_source_ip, json_column, now},
 };
 use anyhow::Context;
 use ipnet::IpNet;
@@ -320,27 +320,44 @@ impl Update {
             ],
         )?;
         if let Some(days) = self.audit_retention_days {
-            let deleted = prune_audit(db, t, days)?;
-            if deleted > 0 {
-                audit_event(
-                    db,
-                    t,
-                    &actor.id,
-                    "audit.pruned",
-                    t,
-                    "ok",
-                    "",
-                    &json!({"retention_days":days, "deleted":deleted}),
-                )?;
-            }
+            prune_audit(db, t, days, &actor.id)?;
         }
         audit(db, t, &actor.id, "settings.updated", t)
     }
 }
 
-fn prune_audit(db: &Connection, tenant: &str, retention_days: u32) -> Result<usize> {
-    Ok(db.execute(
+impl Center {
+    pub(crate) fn prune_expired_audit(&self) -> Result<()> {
+        self.store.write(|db| {
+            let mut query = db.prepare_cached(
+                "SELECT s.tenant,s.audit_retention_days FROM settings s
+                 JOIN tenant t ON s.tenant=t.id WHERE t.status='active'",
+            )?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                prune_audit(db, &row.get::<_, String>(0)?, row.get(1)?, "system")?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn prune_audit(db: &Connection, tenant: &str, retention_days: u32, actor: &str) -> Result<()> {
+    let deleted = db.execute(
         "DELETE FROM audit WHERE tenant=? AND at_ms<?",
         params![tenant, now() - i64::from(retention_days) * 86_400_000],
-    )?)
+    )?;
+    if deleted > 0 {
+        audit_event(
+            db,
+            tenant,
+            actor,
+            "audit.pruned",
+            tenant,
+            "ok",
+            &audit_source_ip(),
+            &json!({"retention_days":retention_days, "deleted":deleted}),
+        )?;
+    }
+    Ok(())
 }

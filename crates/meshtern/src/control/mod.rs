@@ -53,6 +53,7 @@ pub async fn listen(
         tokio::select! {
             result = server => result,
             _ = center.sample_telemetry() => unreachable!(),
+            _ = center.maintain_audit() => unreachable!(),
             _ = center.mirror_presence(), if center.redis.is_some() => unreachable!(),
         }
     };
@@ -220,6 +221,17 @@ impl Center {
     pub fn with_redis(mut self, redis: Option<Arc<Redis>>) -> Self {
         self.redis = redis;
         self
+    }
+
+    async fn maintain_audit(&self) {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if let Err(error) = self.prune_expired_audit() {
+                eprintln!("Audit retention failed: {error}");
+            }
+        }
     }
 
     async fn mirror_presence(&self) {

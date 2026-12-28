@@ -50,9 +50,9 @@ impl Console {
             .json(&body)
     }
 
-    async fn create_group(&self) -> Result<()> {
+    async fn create_group(&self, group: &str) -> Result<()> {
         self.http
-            .put(format!("{}/groups/staff", self.base))
+            .put(format!("{}/groups/{group}", self.base))
             .bearer_auth(&self.token)
             .json(&json!({}))
             .send()
@@ -279,6 +279,180 @@ async fn mixed_scope_and_read_only_batches_cannot_change_any_item() -> Result<()
 }
 
 #[tokio::test]
+async fn deleting_an_empty_network_requires_global_network_admin() -> Result<()> {
+    let lab = Lab::new("10.1.0.0/24")?;
+    let remote = lab.start().await?;
+    let admin = Console::new(&lab, &remote, lab.admin.clone())?;
+    admin.create_group("eng").await?;
+    let delete = json!({"action":"delete","ids":[lab.network]});
+    for (login, permission, groups) in [
+        ("scoped_writer", "networks:write", vec!["eng"]),
+        ("writer", "networks:write", vec![]),
+        ("scoped_admin", "networks:admin", vec!["eng"]),
+    ] {
+        let role = admin
+            .post(
+                "roles",
+                json!({
+                    "name":login, "permissions":[permission], "resource_scopes":{"groups":groups}
+                }),
+            )
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        let actor = auth::add_user(
+            &lab.store,
+            &lab.admin,
+            serde_json::from_value(json!({"login":login,"role_id":role["id"],"password":id()}))?,
+        )?;
+        let response = Console::new(&lab, &remote, actor)?
+            .batch("networks", delete.clone(), 403)
+            .await?;
+        assert_eq!(response["code"], "DENIED");
+    }
+    admin.batch("networks", delete, 200).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn network_references_block_deletion_and_preserve_account_and_role_edits() -> Result<()> {
+    let lab = Lab::new("10.1.0.0/24")?;
+    let remote = lab.start().await?;
+    let admin = Console::new(&lab, &remote, lab.admin.clone())?;
+    let create = |name: &str, octet: u8| {
+        let input = serde_json::from_value(
+            json!({"name":name,"pool":{"cidr":format!("10.{octet}.0.0/24")}}),
+        )?;
+        lab.store
+            .change(|db| network::create(db, &lab.admin, input))
+    };
+    let role_net = create("role", 2)?;
+    let account_net = create("account", 3)?;
+    let group_net = create("group", 4)?;
+    let token_net = create("profile", 5)?;
+    let support_net = create("support", 6)?;
+    let rule_net = create("source", 7)?;
+    let role = admin
+        .post(
+            "roles",
+            json!({
+                "name":"Reader", "permissions":["networks:read"],
+                "resource_scopes":{"networks":[role_net]}
+            }),
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    let member = auth::add_user(
+        &lab.store,
+        &lab.admin,
+        serde_json::from_value(json!({
+            "login":"reader","password":id(),"role":"member","resource_scopes":{"networks":[account_net]}
+        }))?,
+    )?;
+    let manager = auth::add_user(
+        &lab.store,
+        &lab.admin,
+        serde_json::from_value(json!({
+            "login":"manager","password":id(),"role":"group_admin","scope":[group_net]
+        }))?,
+    )?;
+    admin
+        .post(
+            "token-profiles",
+            json!({
+                "name":"API", "permissions":["networks:read"],
+                "resource_scopes":{"networks":[token_net]}, "max_ttl_secs":600
+            }),
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+    let grant = admin
+        .post(
+            "delegations",
+            json!({"operator":lab.ca.operator_hash,"scopes":[support_net],"expires":now()+60000}),
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    let server = lab.profile(&remote, &lab.key(1, "setup")?, "server")?;
+    let batch = serde_json::from_value(json!({"changes":[
+        {"action":"put_resource","resource":{"id":"app","name":"app","network":lab.network,
+            "executors":[server.registration.device]}},
+        {"action":"put_rule","rule":{"id":"access","resource":"app","network":rule_net,
+            "subjects":{},"services":[{"protocol":"tcp","port":443}]}}
+    ]}))?;
+    let preview = lab
+        .store
+        .read(|db| changes::preview(db, &lab.admin, &batch))?;
+    changes::submit(
+        &lab.store,
+        &lab.admin,
+        &id(),
+        Mutation::Policy(batch, preview.base_policy_rev),
+        now(),
+    )?;
+    for network in [
+        &role_net,
+        &account_net,
+        &group_net,
+        &token_net,
+        &support_net,
+        &rule_net,
+    ] {
+        let blocked = admin
+            .batch("networks", json!({"action":"delete","ids":[network]}), 409)
+            .await?;
+        assert_eq!(blocked["code"], "NETWORK_IN_USE");
+    }
+    admin
+        .batch(
+            "accounts",
+            json!({"action":"disable","ids":[member.id,manager.id]}),
+            200,
+        )
+        .await?;
+    admin
+        .http
+        .put(format!(
+            "{}/roles/{}",
+            admin.base,
+            role["id"].as_str().unwrap()
+        ))
+        .bearer_auth(&admin.token)
+        .json(&json!({"description":"Updated"}))
+        .send()
+        .await?
+        .error_for_status()?;
+    admin
+        .http
+        .delete(format!(
+            "{}/delegations/{}",
+            admin.base,
+            grant["id"].as_str().unwrap()
+        ))
+        .bearer_auth(&admin.token)
+        .send()
+        .await?
+        .error_for_status()?;
+    admin
+        .batch(
+            "networks",
+            json!({"action":"delete","ids":[support_net]}),
+            200,
+        )
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn referenced_resources_block_the_whole_batch() -> Result<()> {
     let lab = Lab::new("10.1.0.0/24")?;
     let remote = lab.start().await?;
@@ -308,7 +482,7 @@ async fn referenced_resources_block_the_whole_batch() -> Result<()> {
         Mutation::Policy(batch, preview.base_policy_rev),
         now(),
     )?;
-    admin.create_group().await?;
+    admin.create_group("staff").await?;
     let role: Value = admin.post("roles", json!({
         "name":"Staff", "permissions":["resources:write","resources:deploy","resources:admin"],
         "resource_scopes":{"groups":["staff"]}
@@ -357,7 +531,7 @@ async fn account_batches_preserve_the_last_admin_and_prevent_self_disable() -> R
         serde_json::from_value(json!({"login":"user","password":id(),"role":"member"}))?,
     )?;
     let ids = [other.id, member.id];
-    admin.create_group().await?;
+    admin.create_group("staff").await?;
     admin
         .batch("accounts", json!({"action":"set_groups","ids":ids}), 400)
         .await?;
@@ -386,7 +560,7 @@ async fn account_batches_preserve_the_last_admin_and_prevent_self_disable() -> R
 }
 
 #[tokio::test]
-async fn relay_rates_follow_probe_deltas_and_ignore_counter_resets() -> Result<()> {
+async fn fleet_counts_relay_traffic_once_across_two_endpoints_and_a_satellite() -> Result<()> {
     let lab = Lab::new("10.1.0.0/24")?;
     control::configure_tls();
     let home = lab._dir.path();
@@ -436,44 +610,54 @@ async fn relay_rates_follow_probe_deltas_and_ignore_counter_resets() -> Result<(
         )?;
         Ok(())
     })?;
-    let (tx, input) = mpsc::channel(8);
-    let mut rx = edge
-        .channel()
-        .await?
-        .sync(ReceiverStream::new(input))
-        .await?
-        .into_inner();
-    let mut scope = rx.message().await?.context("welcome")?.scope.unwrap();
-    scope.network_id = lab.network.clone();
-    let frame = |event| AgentFrame {
-        scope: Some(scope.clone()),
-        event: Some(event),
-    };
-    tx.send(frame(Event::Resume(Resume::default()))).await?;
-    let Some(Received::Update(view)) = rx.message().await?.context("view")?.event else {
-        anyhow::bail!("missing update");
-    };
+    let key = lab.key(2, "setup")?;
+    let sender = lab.profile(&remote, &key, "sender")?;
+    let receiver = lab.profile(&remote, &key, "receiver")?;
+    let mut streams = Vec::new();
+    for profile in [&edge, &sender, &receiver] {
+        let (tx, input) = mpsc::channel(8);
+        let mut rx = profile
+            .channel()
+            .await?
+            .sync(ReceiverStream::new(input))
+            .await?
+            .into_inner();
+        let mut scope = rx.message().await?.context("welcome")?.scope.unwrap();
+        scope.network_id = lab.network.clone();
+        let frame = move |event| AgentFrame {
+            scope: Some(scope.clone()),
+            event: Some(event),
+        };
+        tx.send(frame(Event::Resume(Resume::default()))).await?;
+        let Some(Received::Update(view)) = rx.message().await?.context("view")?.event else {
+            anyhow::bail!("missing update");
+        };
+        streams.push((tx, rx, frame, view.view_seq));
+    }
     for (nonce, received, sent, rx_delta, tx_delta) in [
         (1, 100, 200, 0.0, 0.0),
         (2, 1100, 2200, 1000.0, 2000.0),
         (3, 5, 4, 0.0, 0.0),
     ] {
-        tx.send(frame(Event::Probe(Probe {
-            nonce: vec![nonce; 16],
-            last_applied_seq: view.view_seq,
-            telemetry: Some(PeerSample {
-                relay_rx_bytes: received,
-                relay_tx_bytes: sent,
-                qos_throttled: 7,
+        let counters = [(received, sent), (0, received), (sent, 0)];
+        for ((tx, rx, frame, seq), (rx_bytes, tx_bytes)) in streams.iter_mut().zip(counters) {
+            tx.send(frame(Event::Probe(Probe {
+                nonce: vec![nonce; 16],
+                last_applied_seq: *seq,
+                telemetry: Some(PeerSample {
+                    relay_rx_bytes: rx_bytes,
+                    relay_tx_bytes: tx_bytes,
+                    qos_throttled: 7,
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        })))
-        .await?;
-        let ack = timeout(Duration::from_secs(3), rx.message())
-            .await??
-            .context("confirmation")?;
-        assert!(matches!(ack.event, Some(Received::Confirmation(_))));
+            })))
+            .await?;
+            let ack = timeout(Duration::from_secs(3), rx.message())
+                .await??
+                .context("confirmation")?;
+            assert!(matches!(ack.event, Some(Received::Confirmation(_))));
+        }
         if nonce == 1 {
             center.record_telemetry()?;
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -481,6 +665,8 @@ async fn relay_rates_follow_probe_deltas_and_ignore_counter_resets() -> Result<(
         }
         for range in ["24h", "7d", "30d"] {
             let data = admin.get(&format!("telemetry?range={range}")).await?;
+            assert_eq!(data["fleet"][1]["online_devices"], 2);
+            assert_eq!(data["fleet"][1]["online_satellites"], 1);
             let start = data["fleet"][0]["ts_ms"].as_i64().unwrap();
             let end = data["fleet"][1]["ts_ms"].as_i64().unwrap();
             let seconds = (end - start) as f64 / 1000.0;
@@ -494,7 +680,12 @@ async fn relay_rates_follow_probe_deltas_and_ignore_counter_resets() -> Result<(
     }
     let inventory = admin.get("inventory").await?;
     for key in ["devices", "satellites"] {
-        let item = &inventory[key][0];
+        let item = inventory[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == device)
+            .unwrap();
         assert_eq!(item["rx_bps"], 700);
         assert_eq!(item["tx_bps"], 900);
         assert_eq!(item["relay_rx_bytes"], 5);

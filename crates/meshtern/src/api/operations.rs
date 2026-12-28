@@ -6,17 +6,17 @@ use crate::{
     error::{DENIED, MISSING, invalid},
     policy::{Policy, Protocol},
     satellites,
-    store::now,
+    store::{audit_source_ip, now},
 };
 use axum::{
     Json,
-    extract::{ConnectInfo, Path, Query, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
 };
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, net::SocketAddr};
+use std::collections::BTreeMap;
 
 pub(super) async fn preview(
     State(c): State<Center>,
@@ -40,7 +40,6 @@ pub(super) async fn submit(
     State(c): State<Center>,
     Tenant(a): Tenant,
     h: HeaderMap,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(input): Json<Submit>,
 ) -> Created {
     let base = h
@@ -60,14 +59,10 @@ pub(super) async fn submit(
         },
         base,
     );
-    submit_from(&c, &a, &h, action, &peer.ip().to_canonical().to_string())
+    submit_change(&c, &a, &h, action)
 }
 
 pub(super) fn submit_change(c: &Center, a: &Actor, h: &HeaderMap, action: Mutation) -> Created {
-    submit_from(c, a, h, action, "")
-}
-
-fn submit_from(c: &Center, a: &Actor, h: &HeaderMap, action: Mutation, source_ip: &str) -> Created {
     let at = now();
     let result = changes::submit_with_relays(
         &c.store,
@@ -76,7 +71,7 @@ fn submit_from(c: &Center, a: &Actor, h: &HeaderMap, action: Mutation, source_ip
         action,
         at,
         Some(&c.online(&a.tenant, at)),
-        source_ip,
+        &audit_source_ip(),
     )?;
     Ok((
         StatusCode::ACCEPTED,

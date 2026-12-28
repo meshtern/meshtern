@@ -6,17 +6,16 @@ use crate::{
     error::{MISSING, Result, UNAVAILABLE, invalid},
     oidc::Provider,
     rbac,
-    store::{advance, audit, audit_event, changed, id, json_column, now},
+    store::{advance, audit, audit_event, audit_source_ip, changed, id, json_column, now},
 };
 use axum::{
     Json,
-    extract::{ConnectInfo, Path, Query, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, HeaderName, StatusCode, header},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::net::SocketAddr;
 
 pub(super) async fn tenants(State(c): State<Center>, h: HeaderMap) -> Reply {
     let operator = platform(&c, &h)?;
@@ -36,7 +35,7 @@ pub(super) async fn create(
     platform(&c, &h)?;
     let key = idem(&h)?.to_string();
     let store = c.store.clone();
-    let actor = tokio::task::spawn_blocking(move || auth::create_tenant(&store, input, &key))
+    let actor = super::spawn_blocking(move || auth::create_tenant(&store, input, &key))
         .await
         .map_err(|_| UNAVAILABLE)??;
     c.settings.write().take();
@@ -127,7 +126,6 @@ pub(super) async fn delete_tenant(
 pub(super) async fn provider(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(p): Json<Provider>,
 ) -> Result<StatusCode> {
     c.store.change(|db| {
@@ -148,10 +146,9 @@ pub(super) async fn provider(
         p.save(db, &a)?;
         // Provider::save writes oidc.updated last, on this transaction's connection.
         changed(db.execute(
-            "UPDATE audit SET source_ip=?,detail_json=?
+            "UPDATE audit SET detail_json=?
             WHERE id=last_insert_rowid() AND tenant=? AND action='oidc.updated'",
             params![
-                peer.ip().to_canonical().to_string(),
                 json!({"before":before.as_ref().map(snapshot),"after":snapshot(&p)}).to_string(),
                 a.tenant
             ],
@@ -163,27 +160,24 @@ pub(super) async fn provider(
 pub(super) async fn user(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(input): Json<auth::AccountInput>,
 ) -> Created {
-    let actor = tokio::task::spawn_blocking(move || {
-        auth::add_user_from(&c.store, &a, input, &peer.ip().to_canonical().to_string())
-    })
-    .await
-    .map_err(|_| UNAVAILABLE)??;
+    let actor =
+        super::spawn_blocking(move || auth::add_user_from(&c.store, &a, input, &audit_source_ip()))
+            .await
+            .map_err(|_| UNAVAILABLE)??;
     Ok((StatusCode::CREATED, Json(json!(actor))))
 }
 
 pub(super) async fn update_user(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((t, u)): Path<(String, String)>,
     Json(input): Json<rbac::AccountUpdate>,
 ) -> Reply {
     let online = c.online(&t, now());
     let progress = changes::track(&c.store, &a, Some(&online), |db| {
-        rbac::edit_account(db, &a, &u, input, &peer.ip().to_canonical().to_string())
+        rbac::edit_account(db, &a, &u, input, &audit_source_ip())
     })?;
     Ok(Json(json!(c.progress(&t, progress))))
 }
@@ -191,7 +185,6 @@ pub(super) async fn update_user(
 pub(super) async fn group(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((t, g)): Path<(String, String)>,
     Json(input): Json<Group>,
 ) -> Reply {
@@ -239,7 +232,7 @@ pub(super) async fn group(
             "group.updated",
             &g,
             "ok",
-            &peer.ip().to_canonical().to_string(),
+            &audit_source_ip(),
             &json!({"before":before,"after":input}),
         )?;
         advance(db, &t)?;
@@ -258,7 +251,6 @@ pub(super) struct Delegation {
 pub(super) async fn delegate(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(input): Json<Delegation>,
 ) -> Created {
     a.require_global("settings:admin")?;
@@ -278,7 +270,7 @@ pub(super) async fn delegate(
                 input.expires
             ],
         )?;
-        audit_event(db, &a.tenant, &a.id, "delegation.created", &k, "ok", &peer.ip().to_canonical().to_string(),
+        audit_event(db, &a.tenant, &a.id, "delegation.created", &k, "ok", &audit_source_ip(),
             &json!({"before":null,"after":{"scopes":input.scopes,"expires":input.expires,"revoked":false}}))
     })?;
     Ok((StatusCode::CREATED, Json(json!({"id":k}))))
@@ -287,7 +279,6 @@ pub(super) async fn delegate(
 pub(super) async fn undelegate(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((t, k)): Path<(String, String)>,
 ) -> Result<StatusCode> {
     a.require_global("settings:admin")?;
@@ -317,7 +308,7 @@ pub(super) async fn undelegate(
             "delegation.revoked",
             &k,
             "ok",
-            &peer.ip().to_canonical().to_string(),
+            &audit_source_ip(),
             &json!({"before":{"scopes":scopes,"expires":expires,"revoked":revoked},
                     "after":{"scopes":scopes,"expires":expires,"revoked":true}}),
         )
@@ -423,11 +414,10 @@ fn audit_csv(entries: &[Value]) -> Vec<u8> {
 pub(super) async fn export_audit(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Query(page): Query<AuditPage>,
 ) -> Result<([(HeaderName, &'static str); 3], Vec<u8>)> {
     a.require_global("audit:read")?;
-    tokio::task::spawn_blocking(move || {
+    super::spawn_blocking(move || {
         let format = page.format.as_deref().unwrap_or("json");
         let (content_type, disposition) = match format {
             "csv" => (
@@ -450,7 +440,7 @@ pub(super) async fn export_audit(
                 "audit.exported",
                 &a.tenant,
                 "ok",
-                &peer.ip().to_canonical().to_string(),
+                &audit_source_ip(),
                 &json!({"format":format, "row_count":entries.len(), "filters":page}),
             )
         })?;

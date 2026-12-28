@@ -128,6 +128,7 @@ impl Sample {
             ts_ms: self.ts_ms,
             ..Default::default()
         };
+        let has_satellites = targets.iter().any(|target| target.satellite);
         let mut satellites = BTreeMap::new();
         let mut sum = 0;
         let mut count = 0;
@@ -174,7 +175,9 @@ impl Sample {
                     reports += 1_u64;
                 }
             }
-            if let Some(rate) = &device.throughput {
+            if (target.satellite || !has_satellites)
+                && let Some(rate) = &device.throughput
+            {
                 let total = fleet.throughput.get_or_insert_default();
                 total.relay_rx_bps += rate.relay_rx_bps;
                 total.relay_tx_bps += rate.relay_tx_bps;

@@ -408,10 +408,20 @@ impl Store {
 }
 
 #[cfg(feature = "center")]
+tokio::task_local! {
+    pub(crate) static AUDIT_IP: std::net::IpAddr;
+}
+
+#[cfg(feature = "center")]
+pub(crate) fn audit_source_ip() -> String {
+    AUDIT_IP.try_with(ToString::to_string).unwrap_or_default()
+}
+
+#[cfg(feature = "center")]
 pub fn audit(db: &Connection, tenant: &str, actor: &str, action: &str, object: &str) -> Result<()> {
     db.execute(
-        "INSERT INTO audit(tenant,actor,action,object,at_ms) VALUES(?,?,?,?,?)",
-        params![tenant, actor, action, object, now()],
+        "INSERT INTO audit(tenant,actor,action,object,at_ms,source_ip) VALUES(?,?,?,?,?,?)",
+        params![tenant, actor, action, object, now(), audit_source_ip()],
     )?;
     Ok(())
 }

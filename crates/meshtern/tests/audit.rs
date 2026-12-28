@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/oidc.rs"]
+mod oidc;
 #[path = "common/rpc.rs"]
 mod rpc;
 #[path = "common/totp.rs"]
@@ -11,9 +13,11 @@ use meshtern::{
     client::Remote,
     store::{audit_event, id, now},
 };
-use reqwest::{Client, Method, RequestBuilder};
+use reqwest::{Client, Method, RequestBuilder, Url};
 use rusqlite::params;
 use serde_json::{Value, json};
+use std::{collections::BTreeMap, process::Stdio, time::Duration};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 struct Console {
     http: Client,
@@ -62,6 +66,223 @@ impl Console {
             .json()
             .await?)
     }
+}
+
+#[tokio::test]
+async fn trusted_proxy_attributes_management_and_oidc_events_to_the_client() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    meshtern::control::configure_tls();
+    let home = lab._dir.path();
+    let issuer = oidc::serve(home).await?;
+    let token = lab
+        .store
+        .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?
+        .token;
+    let device = lab
+        .register(
+            &lab.key(1, "setup")?,
+            &meshtern::identity::Keys::generate()?,
+            "edge",
+        )?
+        .device
+        .unwrap();
+    lab.store.write(|db| {
+        db.execute(
+            "INSERT INTO audit(tenant,actor,action,object,at_ms) VALUES(?,'system','old','old',?)",
+            params![lab.admin.tenant, now() - 8 * 86_400_000],
+        )?;
+        Ok(())
+    })?;
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_meshtern"))
+        .arg("--home")
+        .arg(home)
+        .args(["serve", "--https", "127.0.0.1:0", "--grpc", "127.0.0.1:0"])
+        .env("MESHTERN_TRUSTED_PROXIES", "127.0.0.1/32")
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut line = String::new();
+    BufReader::new(server.stderr.take().unwrap())
+        .read_line(&mut line)
+        .await?;
+    assert!(line.starts_with("MeshTern HTTPS "), "{line}");
+    let remote = Remote {
+        https: format!("https://{}", line.split_whitespace().nth(2).unwrap()),
+        grpc: format!("https://{}", line.split_whitespace().last().unwrap()),
+        ca: std::fs::read_to_string(home.join("ca.pem"))?,
+    };
+    let api = Console {
+        http: remote.http()?,
+        base: format!("{}/api/v1/tenants/{}", remote.https, lab.admin.tenant),
+        token,
+        remote,
+    };
+    let client = "198.51.100.42";
+    let request = |method, path: &str| api.request(method, path).header("x-forwarded-for", client);
+    for (method, path, data) in [
+        (Method::PUT, "groups/eng", json!({})),
+        (
+            Method::POST,
+            "roles",
+            json!({"name":"Read","permissions":["audit:read"]}),
+        ),
+        (Method::PUT, "settings", json!({"audit_retention_days":7})),
+        (
+            Method::POST,
+            "devices/batch",
+            json!({"action":"disable","ids":[device]}),
+        ),
+        (
+            Method::PUT,
+            "provider",
+            json!({
+                "issuer":issuer,"authorization_endpoint":format!("{issuer}/authorize"),
+                "redirect_uri":format!("{}/",api.remote.https),"token_endpoint":format!("{issuer}/token"),
+                "client_id":"lab","jwks_uri":format!("{issuer}/keys"),"ca":api.remote.ca,
+                "group_mapping":{"enterprise":"eng"}
+            }),
+        ),
+        (
+            Method::POST,
+            "accounts",
+            json!({"login":"sso","role":"member","issuer":issuer,"subject":"linked"}),
+        ),
+    ] {
+        request(method, path)
+            .json(&data)
+            .send()
+            .await?
+            .error_for_status()?;
+    }
+    request(Method::POST, &format!("devices/{device}/revoke"))
+        .header("idempotency-key", id())
+        .send()
+        .await?
+        .error_for_status()?;
+    request(Method::POST, "settings/backup")
+        .send()
+        .await?
+        .error_for_status()?;
+    request(Method::GET, "audit/export")
+        .send()
+        .await?
+        .error_for_status()?;
+    let start: Value = api.remote.post("oidc/start", json!({})).await?;
+    let url = Url::parse(start["url"].as_str().unwrap())?;
+    let q = url.query_pairs().into_owned().collect::<BTreeMap<_, _>>();
+    let code = format!("{}|linked|{}|valid", q["code_challenge"], q["nonce"]);
+    api.http
+        .post(format!("{}/api/v1/oidc/complete", api.remote.https))
+        .header("x-forwarded-for", client)
+        .json(&json!({"tenant":lab.admin.tenant, "state":q["state"], "code":code}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let events = api.get("audit").await?;
+    for action in [
+        "group.updated",
+        "role.created",
+        "settings.updated",
+        "audit.pruned",
+        "devices.batch",
+        "device.status",
+        "policy.changed",
+        "oidc.updated",
+        "account.created",
+        "audit.exported",
+        "settings.backup_exported",
+        "oidc.groups_changed",
+        "login",
+    ] {
+        let event = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["action"] == action)
+            .unwrap_or_else(|| panic!("missing {action}"));
+        assert_eq!(event["source_ip"], client, "{action}");
+    }
+    api.request(Method::PUT, "groups/eng")
+        .header("forwarded", r#"for="[2001:db8::42]:1234";proto=https"#)
+        .json(&json!({}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        api.get("audit?action=group.updated").await?[0]["source_ip"],
+        "2001:db8::42"
+    );
+    request(Method::PUT, "settings")
+        .json(&json!({"trusted_proxies":"192.0.2.0/24"}))
+        .send()
+        .await?
+        .error_for_status()?;
+    request(Method::PUT, "groups/eng")
+        .json(&json!({}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        api.get("audit?action=group.updated").await?[0]["source_ip"],
+        "127.0.0.1"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn maintenance_prunes_only_active_tenants_using_their_retention_periods() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    Lab::organization(
+        lab.store.clone(),
+        lab._dir.clone(),
+        "Other",
+        "100.65.0.0/24",
+    )?;
+    Lab::organization(
+        lab.store.clone(),
+        lab._dir.clone(),
+        "Suspended",
+        "100.66.0.0/24",
+    )?;
+    lab.store.write(|db| {
+        db.execute(
+            "UPDATE tenant SET status='suspended' WHERE name='Suspended'",
+            [],
+        )?;
+        db.execute(
+            "UPDATE settings SET audit_retention_days=7 WHERE tenant IN
+            (SELECT id FROM tenant WHERE name!='Other')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO audit(tenant,actor,action,object,at_ms)
+            SELECT id,'system','test',name,? FROM tenant",
+            [now() - 8 * 86_400_000],
+        )?;
+        Ok(())
+    })?;
+    let api = Console::start(&lab).await?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let rows = api.get("audit?action=audit.pruned").await?;
+            if rows[0]["actor"] == "system" {
+                assert_eq!(rows[0]["detail"]["deleted"], 1);
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    lab.store.read(|db| {
+        let mut query =
+            db.prepare("SELECT object FROM audit WHERE action='test' ORDER BY object")?;
+        let kept = query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(kept, ["Other", "Suspended"]);
+        Ok(())
+    })?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -161,6 +382,8 @@ async fn role_and_policy_snapshots_match_committed_state_and_skip_replays() -> R
         Method::PUT,
         &format!("roles/{}", role["id"].as_str().unwrap()),
     )
+    .header("x-forwarded-for", "198.51.100.42")
+    .header("forwarded", "for=198.51.100.42")
     .json(&json!({"permissions":["devices:read"],"resource_scopes":{"networks":[lab.network]}}))
     .send()
     .await?
@@ -415,12 +638,13 @@ async fn retention_validates_bounds_and_prunes_only_expired_tenant_entries() -> 
 async fn normal_pages_and_exports_have_separate_caps() -> Result<()> {
     let lab = Lab::new("100.64.0.0/24")?;
     let api = Console::start(&lab).await?;
+    let latest = now();
     lab.store.write(|db| {
         db.execute(
             "WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM series WHERE n<10001)
              INSERT INTO audit(tenant,actor,action,object,at_ms)
-             SELECT ?1,'system','sample','batch',n FROM series",
-            [&lab.admin.tenant],
+             SELECT ?1,'system','sample','batch',?2+n FROM series",
+            params![lab.admin.tenant, latest - 10001],
         )?;
         Ok(())
     })?;
@@ -431,7 +655,7 @@ async fn normal_pages_and_exports_have_separate_caps() -> Result<()> {
     ] {
         let rows = api.get(path).await?;
         assert_eq!(rows.as_array().unwrap().len(), count);
-        assert_eq!(rows[0]["at_ms"], 10001);
+        assert_eq!(rows[0]["at_ms"], latest);
     }
     Ok(())
 }

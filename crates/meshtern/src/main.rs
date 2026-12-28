@@ -276,6 +276,7 @@ async fn run(options: Options) -> Result<()> {
             let _guard = lock(&home)?;
             let redis = redis_url
                 .as_deref()
+                .filter(|url| !url.trim().is_empty())
                 .map(Redis::parse)
                 .transpose()?
                 .map(Arc::new);
