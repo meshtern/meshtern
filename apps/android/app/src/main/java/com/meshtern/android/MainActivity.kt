@@ -86,6 +86,10 @@ class MainActivity : ComponentActivity() {
         startForegroundService(vpnIntent)
     }
 
+    private fun disconnectVpn() {
+        startService(Intent(this, MeshTernVpnService::class.java).setAction(MeshTernVpnService.ACTION_DISCONNECT))
+    }
+
     @Composable
     private fun MeshTern(model: MeshViewModel = viewModel()) {
         val status by NativeBridge.status.collectAsStateWithLifecycle()
@@ -129,7 +133,10 @@ class MainActivity : ComponentActivity() {
                     Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                     if (current != null && current.state != "signed_out" && !current.locked) {
-                        TextButton(onClick = model::signOut, enabled = !model.busy) {
+                        TextButton(onClick = {
+                            if (current.running) disconnectVpn()
+                            model.signOut()
+                        }, enabled = !model.busy) {
                             val label = when (current.state) {
                                 "password", "mfa_required", "sso" -> R.string.change_server
                                 else -> R.string.sign_out
@@ -145,7 +152,7 @@ class MainActivity : ComponentActivity() {
                     Home(current, model) {
                         NativeBridge.error.value = null
                         when {
-                            current.running -> stopService(vpnIntent)
+                            current.running -> disconnectVpn()
                             Build.VERSION.SDK_INT >= 33 -> notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
                             else -> prepare()
                         }

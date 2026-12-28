@@ -22,6 +22,10 @@ import org.json.JSONObject
 import java.io.IOException
 
 class MeshTernVpnService : VpnService() {
+    companion object {
+        const val ACTION_DISCONNECT = "com.meshtern.android.ACTION_DISCONNECT"
+    }
+
     private val changes = Channel<Unit>(Channel.CONFLATED)
     private var session: Job? = null
     private val callback = object : ConnectivityManager.NetworkCallback() {
@@ -70,7 +74,12 @@ class MeshTernVpnService : VpnService() {
             .build()
     }
 
+    @Synchronized
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_DISCONNECT) {
+            disconnect()
+            return START_NOT_STICKY
+        }
         if (session != null) return START_NOT_STICKY
         val notifications = getSystemService(NotificationManager::class.java)
         notifications.createNotificationChannel(
@@ -79,7 +88,7 @@ class MeshTernVpnService : VpnService() {
         startForeground(1, notification(R.string.connecting))
         val connectivity = getSystemService(ConnectivityManager::class.java)
         connectivity.registerDefaultNetworkCallback(callback)
-        session = CoroutineScope(Dispatchers.IO).launch {
+        val job = CoroutineScope(Dispatchers.IO).launch {
             try {
                 var uplink = connectivity.uplink()
                 NativeBridge.prepareTunnel(uplink.toJson())
@@ -115,22 +124,39 @@ class MeshTernVpnService : VpnService() {
                 NativeBridge.error.value = "VPN_CONFIG"
             } catch (error: IllegalArgumentException) {
                 NativeBridge.error.value = "VPN_CONFIG"
-            } finally {
-                connectivity.unregisterNetworkCallback(callback)
+            }
+        }
+        session = job
+        // Run once, even when cancellation precedes the first coroutine dispatch.
+        job.invokeOnCompletion {
+            connectivity.unregisterNetworkCallback(callback)
+            try {
                 NativeBridge.stopTunnel()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                NativeBridge.refresh()
+            } catch (error: BridgeFailure) {
+                NativeBridge.error.value = error.code
+            } finally {
+                synchronized(this) {
+                    session = null
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
         }
         return START_NOT_STICKY
     }
 
+    @Synchronized
+    private fun disconnect() {
+        session?.cancel() ?: stopSelf()
+    }
+
     override fun onRevoke() {
-        stopSelf()
+        disconnect()
     }
 
     override fun onDestroy() {
-        session?.cancel()
+        disconnect()
         super.onDestroy()
     }
 }
