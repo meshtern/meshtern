@@ -350,13 +350,14 @@ async fn satellite_ops_deploys_a_single_linux_node_without_account_or_policy_acc
     assert_eq!(result["ports"]["agent"], 32100);
     let control_port = reqwest::Url::parse(&remote.grpc)?.port().unwrap();
     assert_eq!(result["ports"]["grpc"], control_port);
+    let compose = result["compose_yaml"].as_str().unwrap();
+    assert!(compose.contains(concat!(
+        "FROM ghcr.io/meshtern/meshtern:",
+        env!("CARGO_PKG_VERSION")
+    )));
+    assert!(compose.contains("RUN apk add --no-cache iproute2 nftables ca-certificates"));
     for protocol in ["tcp", "udp"] {
-        assert!(
-            result["compose_yaml"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("32100:32100/{protocol}"))
-        );
+        assert!(compose.contains(&format!("32100:32100/{protocol}")));
     }
     for field in ["compose_yaml", "cli_command"] {
         let rendered = result[field].as_str().unwrap();

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag (e.g. v0.0.1-alpha.3)
+        description: Existing release tag (e.g. v0.0.1-alpha.4)
         required: true
         type: string
 
@@ -57,12 +57,12 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           ## MeshTern $TAG
 
-          普通 Linux 和 Windows 设备可共享子网。Windows 与 Android 客户端支持配置服务器、两步登录、刷新延迟和复制诊断信息。
+          控制台刷新后保持登录，策略可选常用端口预设。直连失败时，同一网络的在线卫星可自动中转。Linux 提供静态 musl 发行包和 Alpine 镜像，Windows 安装程序和 ZIP 均包含 Wintun。
 
-          Linux and Windows devices can route subnets. The Windows and Android clients support server setup, two-step sign-in, latency refresh and diagnostic reports.
+          The console keeps you signed in across reloads and offers policy presets for common ports. Online satellites can relay connections when direct paths fail. Linux ships static musl binaries and an Alpine image. Both the Windows installer and ZIP include Wintun.
 
           - [安装与升级 / Setup and migration](https://github.com/$GH_REPO/blob/$TAG/docs/deployment.md) · [OpenWrt](https://github.com/$GH_REPO/blob/$TAG/apps/openwrt/README.md) · [Android](https://github.com/$GH_REPO/blob/$TAG/apps/android/README.md)
-          - 升级前请备份数据。Windows 安装程序和 ZIP 已包含 Wintun。 / Back up your data before upgrading. The Windows installer and ZIP include Wintun.
+          - 升级前请备份数据。 / Back up your data before upgrading.
           - Docker (amd64, arm64): \`$IMAGE\`
           - SHA-256: \`sha256sum -c SHA256SUMS.txt\` · [许可和源码 / Licenses and source](https://github.com/$GH_REPO/blob/$TAG/NOTICE)
           EOF
@@ -98,9 +98,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/easytier.sh
+      - &musl-amd64
+        name: Install the OpenWrt 24.10.5 x86_64 musl toolchain
+        working-directory: ${{ runner.temp }}
+        run: |
+          file=openwrt-toolchain-24.10.5-x86-64_gcc-13.3.0_musl.Linux-x86_64.tar.zst
+          curl -fsSLO "https://downloads.openwrt.org/releases/24.10.5/targets/x86/64/$file"
+          echo "25d4af62a9c445aab876cbc0fc764603bbb681386370ac06371f86da91a2b721  $file" | sha256sum -c -
+          mkdir -p x86_64/staging_dir
+          tar --zstd -xf "$file" --strip-components=1 -C x86_64/staging_dir
       - name: Build and check Linux amd64
         id: build
-        run: bash .github/scripts/build-center.sh x86_64-unknown-linux-gnu
+        run: bash .github/scripts/build-center.sh x86_64-unknown-linux-musl
       - &upload
         name: Upload bundle to the draft
         env:
@@ -111,16 +120,22 @@ jobs:
   linux-arm64:
     needs: prepare
     runs-on: ubuntu-latest
-    env:
-      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
     steps:
       - *checkout
       - *node
       - *easytier
-      - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - &musl-arm64
+        name: Install the OpenWrt 24.10.5 aarch64 musl toolchain
+        working-directory: ${{ runner.temp }}
+        run: |
+          file=openwrt-toolchain-24.10.5-armsr-armv8_gcc-13.3.0_musl.Linux-x86_64.tar.zst
+          curl -fsSLO "https://downloads.openwrt.org/releases/24.10.5/targets/armsr/armv8/$file"
+          echo "b6cd9d46849d94dc9543d0707e15caa233ac1781d3e9c7093320e933e3778758  $file" | sha256sum -c -
+          mkdir -p aarch64/staging_dir
+          tar --zstd -xf "$file" --strip-components=1 -C aarch64/staging_dir
       - name: Cross-compile and check Linux arm64
         id: build
-        run: bash .github/scripts/build-center.sh aarch64-unknown-linux-gnu
+        run: bash .github/scripts/build-center.sh aarch64-unknown-linux-musl
       - *upload
 
   windows-service:
@@ -164,7 +179,9 @@ jobs:
           if ((& ./bundle/service/meshtern.exe --version) -ne "meshtern $($env:TAG.Substring(1))") {
             throw 'Service version mismatch'
           }
-          Copy-Item -Recurse apps/desktop/.nsh/out/MeshTern bundle/desktop
+          New-Item -ItemType Directory bundle/desktop
+          Copy-Item apps/desktop/.nsh/out/MeshTern/MeshTern.exe bundle/desktop/
+          Copy-Item -Recurse apps/desktop/.nsh/out/MeshTern/nsh bundle/desktop/
           New-Item -ItemType Directory bundle/third-party/NSH
           Copy-Item "$env:RUNNER_TEMP/nsh/LICENSE-APACHE" bundle/third-party/NSH/
           Get-Item bundle/desktop/MeshTern.exe, bundle/desktop/nsh/bundle.nshc, bundle/deploy/install-service.ps1
@@ -194,22 +211,14 @@ jobs:
     steps:
       - *checkout
       - *easytier
-      - name: Install OpenWrt 24.10.5 musl compilers and build LuCI po2lmo
+      - *musl-amd64
+      - *musl-arm64
+      - name: Install Rust targets and build LuCI po2lmo
         working-directory: ${{ runner.temp }}
         shell: bash
         run: |
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-          for platform in x86/64 armsr/armv8; do
-            file="openwrt-toolchain-24.10.5-${platform/\//-}_gcc-13.3.0_musl.Linux-x86_64.tar.zst"
-            curl -fsSLO "https://downloads.openwrt.org/releases/24.10.5/targets/$platform/$file"
-          done
-          sha256sum -c <<'EOF'
-          25d4af62a9c445aab876cbc0fc764603bbb681386370ac06371f86da91a2b721  openwrt-toolchain-24.10.5-x86-64_gcc-13.3.0_musl.Linux-x86_64.tar.zst
-          b6cd9d46849d94dc9543d0707e15caa233ac1781d3e9c7093320e933e3778758  openwrt-toolchain-24.10.5-armsr-armv8_gcc-13.3.0_musl.Linux-x86_64.tar.zst
-          EOF
-          mkdir -p {x86_64,aarch64}/staging_dir luci
-          tar --zstd -xf openwrt-toolchain-*-x86-64_*.tar.zst --strip-components=1 -C x86_64/staging_dir
-          tar --zstd -xf openwrt-toolchain-*-armsr-armv8_*.tar.zst --strip-components=1 -C aarch64/staging_dir
+          mkdir -p luci
           curl -fsSL https://codeload.github.com/openwrt/luci/tar.gz/b8921ddb13b104fde317ae3c4bc5dd1bed2a9620 |
             tar -xz --strip-components=4 -C luci --wildcards '*/modules/luci-base/src/*'
           make -C luci po2lmo
