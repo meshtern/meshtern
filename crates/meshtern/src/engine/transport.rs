@@ -35,6 +35,7 @@ use tokio::{
 
 pub struct Socket {
     pub udp: UdpSocket,
+    pub(super) stun: super::stun::Binding,
     pub dual_stack: bool,
     pub candidates: RwLock<HashSet<SocketAddr>>,
 }
@@ -62,9 +63,13 @@ impl VirtualUdpSocket for Socket {
         self.udp.send_to(bytes, self.destination(addr)).await
     }
     async fn recv_from(&self, bytes: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let (count, mut addr) = self.udp.recv_from(bytes).await?;
-        addr.set_ip(addr.ip().to_canonical());
-        Ok((count, addr))
+        loop {
+            let (count, mut addr) = self.udp.recv_from(bytes).await?;
+            addr.set_ip(addr.ip().to_canonical());
+            if !self.handle_stun(&bytes[..count], addr).await {
+                return Ok((count, addr));
+            }
+        }
     }
 }
 

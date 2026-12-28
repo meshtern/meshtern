@@ -155,23 +155,26 @@ impl Interface {
         }
     }
 
-    pub fn local_subnets(&self) -> Result<Vec<IpNet>> {
+    pub(super) fn physical_interfaces(
+        &self,
+    ) -> Result<impl Iterator<Item = getifaddrs::Interface> + '_> {
         use getifaddrs::{InterfaceFlags, getifaddrs};
-        if let Some(network) = &self.vpn_network {
-            return Ok(network.subnets.clone());
-        }
-        let mut ranges = Vec::new();
-        for interface in getifaddrs()? {
+        Ok(getifaddrs()?.filter(|interface| {
             #[cfg(windows)]
             let own = interface.index == Some(self.index);
             #[cfg(any(target_os = "linux", target_os = "android"))]
             let own = interface.name == self.name;
-            if own
-                || !interface.flags.contains(InterfaceFlags::UP)
-                || interface.flags.contains(InterfaceFlags::LOOPBACK)
-            {
-                continue;
-            }
+            !own && interface.flags.contains(InterfaceFlags::UP)
+                && !interface.flags.contains(InterfaceFlags::LOOPBACK)
+        }))
+    }
+
+    pub fn local_subnets(&self) -> Result<Vec<IpNet>> {
+        if let Some(network) = &self.vpn_network {
+            return Ok(network.subnets.clone());
+        }
+        let mut ranges = Vec::new();
+        for interface in self.physical_interfaces()? {
             if let (Some(ip), Some(mask)) =
                 (interface.address.ip_addr(), interface.address.netmask())
             {

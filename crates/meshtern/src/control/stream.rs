@@ -197,6 +197,9 @@ impl Center {
                         {
                             session.last_seen = at;
                         }
+                        if self.discovery.report(&scope, &p, &catalog.compiled.pools) {
+                            self.store.changed.send_modify(|n| *n += 1);
+                        }
                         let mut probes = self.probes.lock();
                         let obs = probes
                             .entry((s.tenant_id.clone(), s.device_id.clone(), n))
@@ -219,15 +222,18 @@ impl Center {
                     && at >= next_discovery
                     && view.local.transports.contains(&Transport::Udp)
                     && let Some(remote) = remote
-                    && view
-                        .neighbors()
-                        .any(|(p, _)| p.transports.contains(&Transport::Udp))
+                    && (view.p2p_stun_enabled
+                        || view
+                            .neighbors()
+                            .any(|(p, _)| p.transports.contains(&Transport::Udp)))
                     && let Some(challenge) = self.discovery.issue(&s, remote.ip())
                 {
                     send(tx, &scope, CenterEvent::UdpChallenge(challenge.to_vec())).await?;
                     next_discovery = at + 12_000;
                 }
-                let candidates = self.discovery.candidates(&s, view, remote);
+                let candidates = self
+                    .discovery
+                    .candidates(&scope, view, remote, &catalog.compiled);
                 let pending = sub.rev != catalog.rev && self.store.read(|db| {
                     if check(db, &scope)? != catalog.rev {
                         return Ok(true);
@@ -239,13 +245,13 @@ impl Center {
                 if !pending
                     && sub.renew > at
                     && sub.view.as_ref() == Some(view)
-                    && sub.observed_endpoints == candidates
+                    && sub.candidates == candidates
                 {
                     sub.rev = catalog.rev;
                     next_check = next_check.min(sub.renew);
                     continue;
                 }
-                sub.observed_endpoints = candidates;
+                sub.candidates = candidates;
                 let update = match self.snapshot(&scope, &catalog, view, at, sub, pending) {
                     Ok(u) => u,
                     Err(e) if e.1 == "STALE_COMPILE" => {

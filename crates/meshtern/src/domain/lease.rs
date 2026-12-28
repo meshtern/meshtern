@@ -207,7 +207,7 @@ impl Network {
         Probe {
             nonce,
             last_applied_seq: self.last_seq,
-            telemetry: None,
+            ..Default::default()
         }
     }
 

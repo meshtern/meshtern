@@ -1,14 +1,17 @@
+#[cfg(feature = "center")]
 use crate::error::{RATE_LIMITED, Result};
 use parking_lot::Mutex;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     hash::Hash,
-    net::IpAddr,
-    sync::Arc,
     time::{Duration, Instant},
 };
+#[cfg(feature = "center")]
+use std::{collections::VecDeque, net::IpAddr, sync::Arc};
+#[cfg(feature = "center")]
 use tokio::sync::Semaphore;
 
+#[cfg(feature = "center")]
 pub(crate) struct Limits {
     pub source: RateLimit<IpAddr>,
     pub public: RateLimit<()>,
@@ -18,6 +21,7 @@ pub(crate) struct Limits {
     pub sync: RateLimit<String>,
 }
 
+#[cfg(feature = "center")]
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -31,6 +35,7 @@ impl Default for Limits {
     }
 }
 
+#[cfg(feature = "center")]
 impl Limits {
     pub fn take_login(&self, tenant: &str, per_minute: u32) -> Result<()> {
         let mut logins = self.login.lock();
@@ -62,7 +67,7 @@ struct Buckets<K> {
 }
 
 impl<K: Eq + Hash> RateLimit<K> {
-    fn new(burst: u32, interval: Duration) -> Self {
+    pub(crate) fn new(burst: u32, interval: Duration) -> Self {
         Self {
             burst,
             interval,
@@ -73,48 +78,50 @@ impl<K: Eq + Hash> RateLimit<K> {
         }
     }
 
+    #[cfg(feature = "center")]
     pub fn take(&self, key: K) -> Result<()> {
-        self.take_at(key, Instant::now())
+        self.allow(key, Instant::now())
+            .then_some(())
+            .ok_or(RATE_LIMITED)
     }
 
-    fn take_at(&self, key: K, now: Instant) -> Result<()> {
+    pub(crate) fn allow(&self, key: K, now: Instant) -> bool {
         let mut buckets = self.state.lock();
         if now >= buckets.sweep {
             buckets.next.retain(|_, due| *due > now);
             buckets.sweep = now + Duration::from_secs(1);
         }
         if buckets.next.len() >= 8192 && !buckets.next.contains_key(&key) {
-            return Err(RATE_LIMITED);
+            return false;
         }
         // Each accepted request consumes one refill interval. A rejection never extends the wait.
         let due = buckets.next.entry(key).or_insert(now);
         let next = now.max(*due) + self.interval;
         if next > now + self.interval * self.burst {
-            return Err(RATE_LIMITED);
+            return false;
         }
         *due = next;
-        Ok(())
+        true
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "center"))]
 mod tests {
     use super::*;
 
     #[test]
-    fn bursts_are_isolated_and_rejections_do_not_extend_the_wait() -> Result<()> {
+    fn bursts_are_isolated_and_rejections_do_not_extend_the_wait() {
         let limit = RateLimit::new(2, Duration::from_secs(1));
         let now = Instant::now();
-        limit.take_at("one", now)?;
-        limit.take_at("one", now)?;
-        assert_eq!(limit.take_at("one", now).unwrap_err().0, RATE_LIMITED.0);
-        limit.take_at("two", now)?;
+        assert!(limit.allow("one", now));
+        assert!(limit.allow("one", now));
+        assert!(!limit.allow("one", now));
+        assert!(limit.allow("two", now));
         let next = now + Duration::from_secs(1);
-        limit.take_at("one", next)?;
-        assert!(limit.take_at("one", next).is_err());
-        limit.take_at("three", next + Duration::from_secs(2))?;
+        assert!(limit.allow("one", next));
+        assert!(!limit.allow("one", next));
+        assert!(limit.allow("three", next + Duration::from_secs(2)));
         assert_eq!(limit.state.lock().next.len(), 1);
-        Ok(())
     }
 
     #[cfg(feature = "engine")]

@@ -4,8 +4,9 @@ mod view;
 
 pub use rules::{Resource, Rule, Schedule, Selector, Via};
 pub use view::{
-    Balance, DnsMapping, ExitControl, Grade, Grant, Inbound, Kind, Limit, ObservedEndpoint,
-    Outbound, Peer, Protocol, RelayPath, Restrictions, Service, Transit, Transport, View,
+    Balance, CandidateKind, DnsMapping, ExitControl, Grade, Grant, Inbound, Kind, Limit,
+    MAX_LOCAL_ENDPOINTS, MAX_REFLECTED_ENDPOINTS, ObservedEndpoint, Outbound, Peer, Protocol,
+    RelayPath, Restrictions, Service, Transit, Transport, View, candidate_ip,
 };
 
 use crate::{
@@ -47,13 +48,41 @@ pub struct Access {
 #[derive(Default)]
 pub struct Compiled {
     pub views: BTreeMap<Target, View>,
-    pub(crate) relays: BTreeMap<String, bool>,
+    pub(crate) satellites: BTreeMap<String, bool>,
+    assistants: BTreeMap<String, Vec<Assistant>>,
+    pub(crate) pools: BTreeSet<IpNet>,
     pub reasons: BTreeMap<Access, BTreeMap<String, Option<i64>>>,
     pub transition: Option<i64>,
     conflicts: BTreeMap<(String, String), &'static str>,
 }
 
+struct Assistant {
+    device: String,
+    binding: u64,
+    endpoint: Option<SocketAddr>,
+}
+
 impl Compiled {
+    pub(crate) fn assistant_addresses(
+        &self,
+        local: &Peer,
+        observed: impl Fn(&str, u64, Option<SocketAddr>) -> Option<SocketAddr>,
+    ) -> Vec<SocketAddr> {
+        let mut addresses = Vec::new();
+        for assistant in self.assistants.get(&local.network).into_iter().flatten() {
+            if assistant.device == local.device {
+                continue;
+            }
+            if let Some(addr) = observed(&assistant.device, assistant.binding, assistant.endpoint)
+                .or(assistant.endpoint)
+                && !addresses.contains(&addr)
+            {
+                addresses.push(addr);
+            }
+        }
+        addresses
+    }
+
     pub fn check_changes(&self, before: &Self) -> Result<()> {
         for (key, code) in &self.conflicts {
             if before.conflicts.get(key) != Some(code) {
@@ -201,6 +230,9 @@ impl Policy {
                         addr
                     }),
                     observed: None,
+                    local_endpoints: Vec::new(),
+                    reflected_endpoints: Vec::new(),
+                    nat_symmetric: false,
                     transports: json_column(r, 14)?,
                 };
                 Ok((

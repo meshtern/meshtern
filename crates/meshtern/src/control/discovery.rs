@@ -1,10 +1,14 @@
 use crate::{
-    policy::{ObservedEndpoint, Transport, View},
-    wire::Scope,
+    policy::{
+        Compiled, MAX_LOCAL_ENDPOINTS, MAX_REFLECTED_ENDPOINTS, ObservedEndpoint, Peer, Transport,
+        View, candidate_ip,
+    },
+    wire::{Probe, Scope},
 };
+use ipnet::IpNet;
 use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
@@ -16,12 +20,59 @@ struct Challenge {
     expires: Instant,
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Report {
+    local: Vec<SocketAddr>,
+    reflected: Vec<SocketAddr>,
+    symmetric: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct Candidates {
+    pub observed: BTreeMap<String, ObservedEndpoint>,
+    reports: BTreeMap<String, Report>,
+    assistants: Vec<SocketAddr>,
+}
+
+impl Candidates {
+    pub fn apply(&self, mut view: View) -> View {
+        view.p2p_assistants.clone_from(&self.assistants);
+        let attach = |peer: &mut Peer| {
+            if let Some(report) = self.reports.get(&peer.membership) {
+                peer.local_endpoints.clone_from(&report.local);
+                peer.reflected_endpoints.clone_from(&report.reflected);
+                peer.nat_symmetric = report.symmetric;
+            }
+        };
+        for grant in view
+            .incoming
+            .iter_mut()
+            .map(|i| &mut i.grant)
+            .chain(view.outgoing.iter_mut().map(|o| &mut o.grant))
+        {
+            if let Some(path) = &mut grant.path {
+                attach(&mut path.adjacent);
+                if path.required {
+                    continue;
+                }
+            }
+            attach(&mut grant.peer);
+        }
+        for hop in &mut view.transit {
+            attach(&mut hop.previous);
+            attach(&mut hop.next);
+        }
+        view
+    }
+}
+
 struct Candidate {
     binding: u64,
     session: u64,
-    source: IpAddr,
+    source: Option<IpAddr>,
     connected: bool,
     udp: Option<(u16, Instant)>,
+    reports: HashMap<String, Report>,
 }
 
 #[derive(Default)]
@@ -42,10 +93,7 @@ impl Directory {
         if old.is_some_and(|c| c.session > scope.session_epoch) {
             return;
         }
-        let Some(source) = source.map(|ip| ip.to_canonical()) else {
-            devices.remove(&scope.device_id);
-            return;
-        };
+        let source = source.map(|ip| ip.to_canonical());
         let udp = old
             .filter(|c| c.binding == scope.binding_ver && c.source == source)
             .and_then(|c| c.udp);
@@ -57,8 +105,57 @@ impl Directory {
                 source,
                 connected: true,
                 udp,
+                reports: HashMap::new(),
             },
         );
+    }
+
+    pub fn report(&self, scope: &Scope, probe: &Probe, pools: &BTreeSet<IpNet>) -> bool {
+        let parse = |values: &[String], reflected, cap| {
+            let mut endpoints = Vec::new();
+            for value in values {
+                let Ok(addr) = value.parse::<SocketAddr>() else {
+                    continue;
+                };
+                let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+                if addr.port() == 0
+                    || !candidate_ip(addr.ip(), reflected)
+                    || pools.iter().any(|pool| pool.contains(&addr.ip()))
+                    || endpoints.contains(&addr)
+                {
+                    continue;
+                }
+                endpoints.push(addr);
+                if endpoints.len() == cap {
+                    break;
+                }
+            }
+            endpoints
+        };
+        let report = Report {
+            local: parse(&probe.local_endpoints, false, MAX_LOCAL_ENDPOINTS),
+            reflected: parse(&probe.reflected_endpoints, true, MAX_REFLECTED_ENDPOINTS),
+            symmetric: probe.nat_symmetric,
+        };
+        let mut entries = self.0.lock();
+        let Some(candidate) = entries
+            .tenants
+            .get_mut(&scope.tenant_id)
+            .and_then(|devices| devices.get_mut(&scope.device_id))
+            .filter(|c| {
+                c.connected && c.session == scope.session_epoch && c.binding == scope.binding_ver
+            })
+        else {
+            return false;
+        };
+        if report == Report::default() {
+            return candidate.reports.remove(&scope.network_id).is_some();
+        }
+        if candidate.reports.get(&scope.network_id) == Some(&report) {
+            return false;
+        }
+        candidate.reports.insert(scope.network_id.clone(), report);
+        true
     }
 
     pub fn disconnect(&self, scope: &Scope) {
@@ -70,6 +167,7 @@ impl Directory {
             && candidate.session == scope.session_epoch
         {
             candidate.connected = false;
+            candidate.reports.clear();
             if candidate.udp.is_none() {
                 devices.remove(&scope.device_id);
             }
@@ -121,39 +219,61 @@ impl Directory {
         scope: &Scope,
         view: &View,
         remote: Option<SocketAddr>,
-    ) -> BTreeMap<String, ObservedEndpoint> {
-        let mut result = BTreeMap::new();
+        compiled: &Compiled,
+    ) -> Candidates {
+        let mut result = Candidates::default();
         let entries = self.0.lock();
         let Some(devices) = entries.tenants.get(&scope.tenant_id) else {
+            result.assistants.clone_from(&view.p2p_assistants);
             return result;
         };
         let now = Instant::now();
+        result.assistants = compiled.assistant_addresses(&view.local, |id, binding, endpoint| {
+            let candidate = devices.get(id)?;
+            let (port, expires) = candidate.udp?;
+            let ip = candidate.source?;
+            if candidate.binding != binding
+                || now >= expires
+                || endpoint.is_some() && remote.is_some_and(|addr| addr.ip().to_canonical() == ip)
+            {
+                return None;
+            }
+            Some(SocketAddr::new(ip, port))
+        });
         for (peer, _) in view.neighbors() {
             let Some(candidate) = devices.get(&peer.device) else {
                 continue;
             };
-            // A shared public IP can require hairpin NAT. Keep the LAN endpoint there.
-            if candidate.binding != peer.binding
-                || remote.is_some_and(|a| a.ip().to_canonical() == candidate.source)
-            {
+            if candidate.binding != peer.binding {
                 continue;
             }
             let shared = |t| view.local.transports.contains(&t) && peer.transports.contains(&t);
+            if shared(Transport::Udp)
+                && let Some(report) = candidate.reports.get(&peer.network)
+            {
+                result
+                    .reports
+                    .insert(peer.membership.clone(), report.clone());
+            }
+            let Some(source) = candidate.source else {
+                continue;
+            };
+            // A shared public IP can require hairpin NAT. Keep the LAN endpoint there.
+            if remote.is_some_and(|a| a.ip().to_canonical() == source) {
+                continue;
+            }
             let udp_port = candidate
                 .udp
                 .filter(|(_, expires)| now < *expires && shared(Transport::Udp))
                 .map(|(port, _)| port);
-            let endpoint = ObservedEndpoint {
-                source: candidate.source,
-                udp_port,
-            };
+            let endpoint = ObservedEndpoint { source, udp_port };
             // A NAT client can initiate a stream to a public listener even when
             // it cannot reach the UDP reflector. Never infer a TCP listen port.
             let stream_source = candidate.connected
                 && (shared(Transport::Tcp) || shared(Transport::Wss))
-                && peer.endpoint.is_some_and(|e| e.ip() != candidate.source);
+                && peer.endpoint.is_some_and(|e| e.ip() != source);
             if stream_source || (udp_port.is_some() && endpoint.udp() != peer.endpoint) {
-                result.insert(peer.device.clone(), endpoint);
+                result.observed.insert(peer.device.clone(), endpoint);
             }
         }
         result
@@ -239,7 +359,11 @@ mod tests {
             addr.port()
         );
         directory.resume(&scope, None);
-        assert!(directory.0.lock().tenants["team"].is_empty());
+        assert!(
+            directory.0.lock().tenants["team"]["workstation"]
+                .udp
+                .is_none()
+        );
         directory.resume(&scope, Some(addr.ip()));
         let pending = directory.issue(&scope, addr.ip()).unwrap();
         directory.forget("team");

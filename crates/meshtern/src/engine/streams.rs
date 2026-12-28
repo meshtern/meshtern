@@ -279,6 +279,7 @@ mod tests {
             udp: UdpSocket::bind(address).await?,
             dual_stack: false,
             candidates: Default::default(),
+            stun: Default::default(),
         });
         let local = Local {
             tenant: "tenant".into(),
@@ -301,6 +302,9 @@ mod tests {
             data_key: public,
             endpoint: Some(local.streams.listener.local_addr()?),
             observed: None,
+            local_endpoints: Vec::new(),
+            reflected_endpoints: Vec::new(),
+            nat_symmetric: false,
             transports: [Transport::Tcp].into(),
         };
         Ok((local, peer))

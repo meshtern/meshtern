@@ -413,7 +413,7 @@ pub async fn sync(
         profile,
         state,
         None,
-        |_, _| None,
+        |_, _, _| {},
         |nets, _| install(nets),
     )
     .await
@@ -424,7 +424,7 @@ pub async fn stream(
     profile: &Profile,
     state: &State,
     discovery: Option<(&tokio::net::UdpSocket, SocketAddr)>,
-    observe: impl Fn(&Live, Time) -> Option<wire::PeerSample>,
+    observe: impl Fn(&Live, Time, &mut wire::Probe),
     install: impl Fn(&Networks, Option<&str>) -> Result<()>,
 ) -> Result<()> {
     let (tx, rx) = mpsc::channel(64);
@@ -456,9 +456,11 @@ pub async fn stream(
                         .filter(|net| Some(net.scope.session_epoch) == session)
                         .map(|net| {
                             let mut probe = net.probe(at);
-                            probe.telemetry = net.current.as_ref()
+                            if let Some(live) = net.current.as_ref()
                                 .filter(|live| !live.suspended && !live.resuming)
-                                .and_then(|live| observe(live, at));
+                            {
+                                observe(live, at, &mut probe);
+                            }
                             (net.scope.clone(), probe)
                         })
                         .collect::<Vec<_>>()

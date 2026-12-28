@@ -14,7 +14,7 @@ use crate::{
     identity::Issuer,
     infra::captcha::Captcha,
     limits::Limits,
-    policy::{Compiled, ObservedEndpoint, Policy, View},
+    policy::{Compiled, Policy, View},
     store::{Store, advance, audit, digest, now},
     wire::{self, AgentFrame, CenterFrame, Scope, control_server::Control},
 };
@@ -128,7 +128,7 @@ pub struct Center {
 #[derive(Default)]
 struct Subscription {
     view: Option<View>,
-    observed_endpoints: BTreeMap<String, ObservedEndpoint>,
+    candidates: discovery::Candidates,
     reserved: u64,
     acknowledged: bool,
     use_reserved: bool,
@@ -269,11 +269,11 @@ impl Center {
             .collect()
     }
 
-    fn relay_changed(&self, scope: &Scope) {
+    fn satellite_changed(&self, scope: &Scope) {
         let mut policies = self.policies.lock();
         if policies
             .get(&scope.tenant_id)
-            .is_some_and(|c| c.compiled.relays.contains_key(&scope.device_id))
+            .is_some_and(|c| c.compiled.satellites.contains_key(&scope.device_id))
         {
             policies.remove(&scope.tenant_id);
             self.store.changed.send_modify(|n| *n += 1);
@@ -289,7 +289,7 @@ impl Center {
         {
             let sessions = self.sessions.lock();
             let tenant = sessions.get(&s.tenant_id);
-            if c.compiled.relays.iter().all(|(id, online)| {
+            if c.compiled.satellites.iter().all(|(id, online)| {
                 *online
                     == tenant
                         .and_then(|devices| devices.get(id))
@@ -364,7 +364,7 @@ impl Center {
             },
         );
         drop(sessions);
-        self.relay_changed(&scope);
+        self.satellite_changed(&scope);
         if concurrent {
             eprintln!(
                 "Concurrent control login for device {} in tenant {}",
@@ -386,7 +386,7 @@ impl Center {
         {
             devices.remove(&scope.device_id);
             drop(sessions);
-            self.relay_changed(scope);
+            self.satellite_changed(scope);
         }
     }
 }

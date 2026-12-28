@@ -10,7 +10,7 @@ use meshtern::{
     client::Profile,
     lease::{Network, Time},
     network,
-    policy::{Grade, Limit},
+    policy::{CandidateKind, Grade, Limit, ObservedEndpoint},
     store::{advance, id, now},
     wire::{
         AgentFrame, Applied, CenterFrame, Confirmation, PeerSample, Probe, Resume, Scope,
@@ -96,6 +96,162 @@ impl Stream {
         )
         .await
     }
+}
+
+#[tokio::test]
+async fn online_p2p_satellite_and_peer_candidates_reach_signed_views() -> Result<()> {
+    let lab = Lab::new("10.0.0.0/24")?;
+    let remote = lab.start().await?;
+    let key = lab.key(3, "setup")?;
+    let source = lab.profile(&remote, &key, "client")?;
+    let target = lab.profile(&remote, &key, "server")?;
+    let satellite = lab.profile(&remote, &key, "satellite")?;
+    let network = &lab.network;
+    lab.store.change(|db| {
+        db.execute(
+            r#"UPDATE device SET tags='["p2p"]',endpoint='192.0.2.10:31000' WHERE tenant=? AND id=?"#,
+            params![lab.admin.tenant, satellite.registration.device],
+        )?;
+        advance(db, &lab.admin.tenant)
+    })?;
+    let batch: Batch = serde_json::from_value(json!({"changes":[
+        {"action":"put_resource","resource":{"id":"nas","name":"NAS","network":network,
+            "executors":[target.registration.device]}},
+        {"action":"put_rule","rule":{"id":"read","network":network,"resource":"nas",
+            "subjects":{"devices":[source.registration.device]},"services":[{"protocol":"tcp","port":443}]}}
+    ]}))?;
+    let preview = lab
+        .store
+        .read(|db| changes::preview(db, &lab.admin, &batch))?;
+    changes::submit(
+        &lab.store,
+        &lab.admin,
+        &id(),
+        Mutation::Policy(batch, preview.base_policy_rev),
+        now(),
+    )?;
+
+    let next =
+        async |stream: &mut Stream, profile: &Profile| -> Result<meshtern::control::Snapshot> {
+            let frame = timeout(Duration::from_secs(3), stream.rx.message())
+                .await??
+                .context("stream closed")?;
+            let Some(Received::Update(update)) = frame.event else {
+                anyhow::bail!("missing update")
+            };
+            meshtern::control::Snapshot::verify(
+                &update,
+                &frame.scope.unwrap(),
+                &profile.registration.verify_key,
+            )
+        };
+    let mut client = Stream::connect(&source).await?;
+    client
+        .event(network, Event::Resume(Resume::default()))
+        .await?;
+    let initial = next(&mut client, &source).await?;
+    assert!(initial.view.p2p_assistants.is_empty());
+    assert!(!initial.view.p2p_stun_enabled);
+    let mut server = Stream::connect(&satellite).await?;
+    server
+        .event(network, Event::Resume(Resume::default()))
+        .await?;
+    let own = next(&mut server, &satellite).await?;
+    assert!(own.view.p2p_stun_enabled);
+    assert!(own.view.p2p_assistants.is_empty());
+    let assisted = next(&mut client, &source).await?;
+    assert_eq!(
+        assisted.view.p2p_assistants,
+        ["192.0.2.10:31000".parse::<std::net::SocketAddr>()?]
+    );
+
+    let mut peer = Stream::connect(&target).await?;
+    let update = peer.get(&BTreeMap::new()).await?.remove(network).unwrap();
+    let mut report = Probe {
+        nonce: vec![1; 16],
+        last_applied_seq: update.view_seq,
+        local_endpoints: [
+            "bad",
+            "127.0.0.1:2",
+            "0.0.0.0:3",
+            "169.254.1.1:9",
+            "10.0.0.42:4",
+            "[fd77:4d54::1]:5",
+            "[fe80::1]:6",
+            "192.168.1.1:0",
+            "192.168.1.1:31000",
+        ]
+        .map(String::from)
+        .to_vec(),
+        reflected_endpoints: [
+            "10.1.0.1:1",
+            "192.168.5.2:2",
+            "100.64.0.1:3",
+            "[::ffff:127.0.0.1]:4",
+            "[::]:5",
+            "[fd00::1]:6",
+            "[fe80::1]:7",
+            "169.254.1.2:8",
+        ]
+        .map(String::from)
+        .to_vec(),
+        nat_symmetric: true,
+        ..Default::default()
+    };
+    let local = (1..=10)
+        .map(|i| format!("192.168.1.{i}:31000"))
+        .collect::<Vec<_>>();
+    let public = (1..=6)
+        .map(|i| format!("203.0.113.1:3100{i}"))
+        .collect::<Vec<_>>();
+    report.local_endpoints.extend(local.clone());
+    report.reflected_endpoints.extend(public.clone());
+    peer.event(network, Event::Probe(report.clone())).await?;
+    let updated = next(&mut client, &source).await?;
+    assert!(updated.seq > assisted.seq);
+    let mut reported = updated.view.outgoing[0].grant.peer.clone();
+    assert_eq!(
+        reported
+            .local_endpoints
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        local[..8]
+    );
+    assert_eq!(
+        reported
+            .reflected_endpoints
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        public[..4]
+    );
+    assert!(reported.nat_symmetric);
+    reported.endpoint = Some(reported.local_endpoints[0]);
+    reported.observed = Some(ObservedEndpoint {
+        source: "203.0.113.2".parse()?,
+        udp_port: Some(40000),
+    });
+    let candidates = reported.direct_candidates();
+    assert_eq!(candidates.len(), 13);
+    assert_eq!(candidates[0].1, CandidateKind::Lan);
+    assert_eq!(candidates[8].1, CandidateKind::Reflected);
+    assert_eq!(candidates[12].1, CandidateKind::Observed);
+    report.local_endpoints.clear();
+    report.reflected_endpoints.clear();
+    report.nat_symmetric = false;
+    peer.event(network, Event::Probe(report)).await?;
+    let cleared = next(&mut client, &source).await?;
+    assert_eq!(cleared.view.outgoing, initial.view.outgoing);
+    drop(server);
+    assert!(
+        next(&mut client, &source)
+            .await?
+            .view
+            .p2p_assistants
+            .is_empty()
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -312,6 +468,7 @@ async fn telemetry_samples_only_visible_networks_and_current_control_sessions() 
                     nonce: vec![5; 16],
                     last_applied_seq: view.view_seq,
                     telemetry: sample,
+                    ..Default::default()
                 }),
             )
             .await?;
