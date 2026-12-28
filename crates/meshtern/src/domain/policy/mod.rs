@@ -47,6 +47,7 @@ pub struct Access {
 #[derive(Default)]
 pub struct Compiled {
     pub views: BTreeMap<Target, View>,
+    pub(crate) relays: BTreeMap<String, bool>,
     pub reasons: BTreeMap<Access, BTreeMap<String, Option<i64>>>,
     pub transition: Option<i64>,
     conflicts: BTreeMap<(String, String), &'static str>,

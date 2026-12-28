@@ -15,6 +15,14 @@ use std::{
 
 impl Policy {
     pub fn compile(&self, at: i64) -> Result<Compiled> {
+        self.compile_with_relays(at, None)
+    }
+
+    pub(crate) fn compile_with_relays(
+        &self,
+        at: i64,
+        online_relays: Option<&BTreeSet<String>>,
+    ) -> Result<Compiled> {
         let mut out = Compiled::default();
         let mut relays = BTreeMap::<&str, BTreeMap<_, _>>::new();
         for (key, m) in &self.members {
@@ -24,7 +32,12 @@ impl Policy {
                 }
                 out.wake(expiry);
             }
-            if m.tags.contains("relay") {
+            let relay = m.tags.contains("relay");
+            let online = online_relays.is_none_or(|ids| ids.contains(&key.0));
+            if relay {
+                out.relays.insert(key.0.clone(), online);
+            }
+            if relay && online {
                 let unknown = m.peer.endpoint.is_none() && m.peer.observed.is_none();
                 relays.entry(&key.1).or_default().insert(
                     (unknown, &key.0),

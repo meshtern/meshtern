@@ -106,6 +106,7 @@ foreach ($option in @('server','grpc')) {
         $commandLine += ' --{0} "{1}"' -f $option, $uri.GetLeftPart('Authority')
         continue
     }
+    if ($option -eq 'grpc' -and $Server -and !$Ca) { continue }
     if ($existing.PathName -match (' --' + $option + ' "https://[^"]+"')) {
         $commandLine += $Matches[0]
     }

@@ -15,8 +15,8 @@ pub(super) struct Connection {
     /// Management URL (defaults to https://localhost:3001).
     #[arg(long, visible_alias = "url", env = "MESHTERN_URL")]
     server: Option<String>,
-    #[arg(long, env = "MESHTERN_GRPC", default_value = "https://localhost:28444")]
-    grpc: String,
+    #[arg(long, env = "MESHTERN_GRPC")]
+    grpc: Option<String>,
     #[arg(long, env = "MESHTERN_CA")]
     ca: Option<PathBuf>,
 }
@@ -48,11 +48,12 @@ impl Connection {
         if self.server.is_none() && ca.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Remote {
-            ca,
-            https,
-            grpc: self.grpc,
-        }))
+        let grpc = match self.grpc {
+            Some(grpc) => grpc,
+            None if ca.trim().is_empty() => String::new(),
+            None => "https://localhost:28444".into(),
+        };
+        Ok(Some(Remote { ca, https, grpc }))
     }
 }
 

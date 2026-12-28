@@ -25,8 +25,7 @@ class Employee(Agent):
     def start(self):
         with self.net.enter():
             self.proc = subprocess.Popen([self.center.exe, "--home", self.home, "desktop",
-                "--server", f"https://{self.center.addr}:3001", "--grpc", f"https://{self.center.addr}:28444",
-                "--ca", self.center.home / "ca.pem", "--name", "intern-laptop"])
+                "--server", f"https://{self.center.addr}:3001", "--name", "intern-laptop"])
         self.center.stack.callback(stop, self.proc)
         path = self.ipc / "service.json"
         wait_for(path.exists, "desktop IPC")
@@ -49,8 +48,11 @@ def scenario(exe):
         nas.start()
         user = Employee(center)
         signed_out = {"state": "signed_out", "server": f"https://{center.addr}:3001",
-                      "grpc": f"https://{center.addr}:28444"}
-        check(user.local() == signed_out, "profile reused")
+                      "grpc": f"https://{center.addr}:28444", "configured": True}
+        check(user.local() == {**signed_out, "grpc": None, "configured": False}, "server without CA")
+        user.local("fetch_captcha", expected=(412,))
+        user.local("sign_in", login="lin", password=credentials["lin"], expected=(412,))
+        user.local("start_sso", expected=(412,))
         configured = user.local("configure_server", server=signed_out["server"],
                                 ca=(center.home / "ca.pem").read_text())
         check(configured == {**signed_out, "organization": "Workshop", "captcha_required": False},

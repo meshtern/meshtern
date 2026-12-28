@@ -524,7 +524,7 @@ async fn desktop_sign_in_refreshes_captcha_and_keeps_mfa_token_inside_service() 
             .send()
             .await?
             .status(),
-        409
+        412
     );
     let configured = response(configure()).await?;
     assert_eq!(configured["configured"], true);

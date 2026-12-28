@@ -53,6 +53,26 @@ test("first run requests only a server before password or captcha", async () => 
   app.dispose();
 });
 
+test("first run submits service-suggested endpoints before asking for credentials", async () => {
+  const app = await open("./Client.tsx", {
+    ...screen, storage: { language: "en" },
+    network: { [endpoint](request) {
+      const command: Command = JSON.parse(request.body!);
+      if (command.action === "configure_server") {
+        expect(command).toEqual({ action: "configure_server", server: signedOut.server, grpc: signedOut.grpc });
+        return { body: signedOut };
+      }
+      expect(command.action).toBe("status");
+      return { body: { ...signedOut, configured: false } };
+    } },
+  });
+  await app.waitFor("Save and connect");
+  expect(app.texts()).not.toContain("Password");
+  await app.press("Save and connect");
+  await app.waitFor("Password");
+  app.dispose();
+});
+
 test("server settings discover a new origin without carrying credentials across servers", async () => {
   const server = signedOut.server + ":8443";
   let state: SignedOut = signedOut;

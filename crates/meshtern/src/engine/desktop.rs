@@ -79,11 +79,18 @@ struct Desktop {
     agent: Option<Instance>,
 }
 
+impl Config {
+    fn configured_remote(&self) -> Option<&Remote> {
+        self.remote
+            .as_ref()
+            .filter(|remote| !remote.ca.trim().is_empty())
+    }
+}
+
 impl Desktop {
     fn remote(&self) -> Result<&Remote> {
         self.config
-            .remote
-            .as_ref()
+            .configured_remote()
             .context("Configure server first")
     }
 
@@ -204,7 +211,8 @@ impl Desktop {
     fn signed_out(&self) -> Value {
         let remote = self.config.remote.as_ref();
         json!({"state":"signed_out","server":remote.map(|r| &r.https),
-            "grpc":remote.map(|r| &r.grpc),"configured":remote.is_some()})
+            "grpc":remote.map(|r| &r.grpc).filter(|grpc| !grpc.is_empty()),
+            "configured":self.config.configured_remote().is_some()})
     }
 
     async fn account(&mut self, action: Account) -> Result<Option<Value>, StatusCode> {
@@ -216,7 +224,10 @@ impl Desktop {
         {
             return Err(StatusCode::CONFLICT);
         }
-        let remote = self.config.remote.as_ref().ok_or(StatusCode::CONFLICT);
+        let remote = self
+            .config
+            .configured_remote()
+            .ok_or(StatusCode::PRECONDITION_FAILED);
         match action {
             Account::ConfigureServer { server, grpc, ca } => {
                 let (remote, bootstrap) = Remote::discover(&server, grpc.as_deref(), ca.as_deref())
@@ -396,7 +407,7 @@ pub async fn serve(
         selected: None,
         agent: None,
     };
-    if desktop.config.remote.is_some() && active.is_file() {
+    if desktop.config.configured_remote().is_some() && active.is_file() {
         let selected: Option<Selection> = serde_json::from_slice(&fs::read(active)?)?;
         if let Some(selection) = selected {
             match desktop.start(&selection, selection.auto_connect).await {

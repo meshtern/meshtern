@@ -185,8 +185,9 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
     fun selectExit(resource: String?) = request { NativeBridge.selectExit(resource) }
     fun refresh() = request { NativeBridge.refresh() }
     fun diagnose() = request { diagnostics = NativeBridge.diagnose() }
-    fun signOut() = request {
+    fun signOut(onSuccess: () -> Unit) = request {
         NativeBridge.signOut()
+        onSuccess()
         sso.clear()
         username = ""
         captcha = null

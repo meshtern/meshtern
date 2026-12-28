@@ -99,6 +99,117 @@ impl Stream {
 }
 
 #[tokio::test]
+async fn automatic_relay_tracks_live_sessions_without_blocking_delivery() -> Result<()> {
+    let lab = Lab::new("10.0.0.0/24")?;
+    let remote = lab.start().await?;
+    let key = lab.key(4, "setup")?;
+    let source = lab.profile(&remote, &key, "client")?;
+    let target = lab.profile(&remote, &key, "server")?;
+    let mut relays = [
+        lab.profile(&remote, &key, "east")?,
+        lab.profile(&remote, &key, "west")?,
+    ];
+    relays.sort_by_key(|r| r.registration.device.clone());
+    let [low, high] = &relays;
+    let promote = |relay: &Profile| {
+        lab.store.change(|db| {
+            db.execute(
+                r#"UPDATE device SET tags='["relay"]',endpoint='127.0.0.1:31000' WHERE tenant=? AND id=?"#,
+                params![lab.admin.tenant, relay.registration.device],
+            )?;
+            advance(db, &lab.admin.tenant)
+        })
+    };
+    promote(low)?;
+    let http = remote.http()?;
+    let token = lab
+        .store
+        .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?
+        .token;
+    let base = format!("{}/api/v1/tenants/{}", remote.https, lab.admin.tenant);
+    let network = &lab.network;
+    let changes = json!({"changes":[
+        {"action":"put_resource","resource":{"id":"nas","name":"NAS","network":network,
+            "executors":[target.registration.device]}},
+        {"action":"put_rule","rule":{"id":"read","network":network,"resource":"nas",
+            "subjects":{"devices":[source.registration.device]},"services":[{"protocol":"tcp","port":443}]}}
+    ]});
+    let post = |path: &str| {
+        http.post(format!("{base}/policy/{path}"))
+            .bearer_auth(&token)
+            .json(&changes)
+    };
+    let preview: Value = post("preview")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(preview["required_executors"], 1);
+    let operation: changes::Progress = post("changes")
+        .header("If-Match", preview["base_policy_rev"].to_string())
+        .header("Idempotency-Key", id())
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(operation.required_executors, 1);
+    let mut executor = Stream::connect(&target).await?;
+    let pending = executor
+        .get(&BTreeMap::new())
+        .await?
+        .remove(network)
+        .unwrap();
+    executor
+        .applied(network, &pending, &operation.operation_id)
+        .await?;
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let progress = lab
+                .store
+                .read(|db| changes::status(db, &lab.admin, &operation.operation_id))?;
+            if progress.state == "applied" {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+
+    promote(high)?;
+    let higher = Stream::connect(high).await?;
+    let mut stream = Stream::connect(&source).await?;
+    stream
+        .event(network, Event::Resume(Resume::default()))
+        .await?;
+    let mut expect_relay = async |expected: Option<&str>| -> Result<()> {
+        let frame = timeout(Duration::from_secs(3), stream.rx.message())
+            .await??
+            .context("stream closed")?;
+        let Some(Received::Update(update)) = frame.event else {
+            anyhow::bail!("expected a refreshed source view")
+        };
+        let snapshot = meshtern::control::Snapshot::verify(
+            &update,
+            &frame.scope.unwrap(),
+            &source.registration.verify_key,
+        )?;
+        let path = snapshot.view.outgoing[0].grant.path.as_ref();
+        assert_eq!(path.map(|p| p.adjacent.device.as_str()), expected);
+        Ok(())
+    };
+    expect_relay(high.registration.device.as_deref()).await?;
+    let lower = Stream::connect(low).await?;
+    expect_relay(low.registration.device.as_deref()).await?;
+    drop(lower);
+    expect_relay(high.registration.device.as_deref()).await?;
+    drop(higher);
+    expect_relay(None).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn telemetry_samples_only_visible_networks_and_current_control_sessions() -> Result<()> {
     let lab = Lab::new("10.0.0.0/24")?;
     let remote = lab.start().await?;

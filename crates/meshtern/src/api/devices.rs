@@ -1,4 +1,4 @@
-use super::{Created, Reply, Status, Tenant, idem};
+use super::{Created, Reply, Status, Tenant, operations};
 use crate::{
     changes::{self, Mutation},
     control::Center,
@@ -272,9 +272,5 @@ pub(super) async fn revoke(
     Path((_, d)): Path<(String, String)>,
     h: HeaderMap,
 ) -> Created {
-    let result = changes::submit(&c.store, &a, idem(&h)?, Mutation::Revoke(d), now())?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!(c.progress(&a.tenant, result))),
-    ))
+    operations::submit_change(&c, &a, &h, Mutation::Revoke(d))
 }

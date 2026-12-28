@@ -278,7 +278,11 @@ function App() {
   }, [tenant, refresh]);
   async function signOut() {
     inFlight.current?.abort();
-    await client()("/logout", { method: "POST" });
+    try {
+      await client()("/logout", { method: "POST" });
+    } catch (failure) {
+      if (!(failure instanceof Failure && failure.status === 401)) throw failure;
+    }
     document.title = "MeshTern";
     setView(undefined);
     setMessage("");

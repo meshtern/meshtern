@@ -267,12 +267,21 @@ impl Batch {
 }
 
 pub fn preview(db: &Connection, actor: &Actor, batch: &Batch) -> Result<Preview> {
+    preview_with_relays(db, actor, batch, None)
+}
+
+pub(crate) fn preview_with_relays(
+    db: &Connection,
+    actor: &Actor,
+    batch: &Batch,
+    online: Option<&BTreeSet<String>>,
+) -> Result<Preview> {
     let at = now();
     let mut policy = Policy::load(db, &actor.tenant)?;
-    let old = policy.compile(at)?;
+    let old = policy.compile_with_relays(at, online)?;
     let hidden = crate::satellites::hidden_devices(db, actor)?;
     batch.apply(db, actor, &mut policy)?;
-    let new = policy.compile(at)?;
+    let new = policy.compile_with_relays(at, online)?;
     new.check_changes(&old)?;
     let mut preview = Preview {
         base_policy_rev: policy.rev,
@@ -448,6 +457,17 @@ fn deliveries(
 }
 
 pub fn submit(store: &Store, a: &Actor, idem: &str, action: Mutation, at: i64) -> Result<Progress> {
+    submit_with_relays(store, a, idem, action, at, None)
+}
+
+pub(crate) fn submit_with_relays(
+    store: &Store,
+    a: &Actor,
+    idem: &str,
+    action: Mutation,
+    at: i64,
+    online: Option<&BTreeSet<String>>,
+) -> Result<Progress> {
     match &action {
         Mutation::Revoke(_) => a.require("devices:admin")?,
         Mutation::Policy(batch, _) if !a.delegated() => {
@@ -485,7 +505,7 @@ pub fn submit(store: &Store, a: &Actor, idem: &str, action: Mutation, at: i64) -
             return status(db, a, &op);
         }
         let mut p = Policy::load(db, t)?;
-        let old = p.compile(at)?;
+        let old = p.compile_with_relays(at, online)?;
         let policy_edit = matches!(action, Mutation::Policy(..));
         let rev = match action {
             Mutation::Policy(b, base) => {
@@ -502,7 +522,7 @@ pub fn submit(store: &Store, a: &Actor, idem: &str, action: Mutation, at: i64) -
                 p.rev
             }
         };
-        let current = p.compile(at)?;
+        let current = p.compile_with_relays(at, online)?;
         if policy_edit {
             current.check_changes(&old)?;
         }

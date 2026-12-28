@@ -1,5 +1,6 @@
 use super::{Created, Reply, Tenant, idem};
 use crate::{
+    auth::Actor,
     changes::{self, Batch, Mutation},
     control::Center,
     error::{DENIED, MISSING, invalid},
@@ -22,7 +23,9 @@ pub(super) async fn preview(
     Tenant(a): Tenant,
     Json(input): Json<Batch>,
 ) -> Reply {
-    let result = c.store.read(|db| changes::preview(db, &a, &input))?;
+    let result = c.store.read(|db| {
+        changes::preview_with_relays(db, &a, &input, Some(&c.online(&a.tenant, now())))
+    })?;
     Ok(Json(json!(result)))
 }
 
@@ -56,7 +59,19 @@ pub(super) async fn submit(
         },
         base,
     );
-    let result = changes::submit(&c.store, &a, idem(&h)?, action, now())?;
+    submit_change(&c, &a, &h, action)
+}
+
+pub(super) fn submit_change(c: &Center, a: &Actor, h: &HeaderMap, action: Mutation) -> Created {
+    let at = now();
+    let result = changes::submit_with_relays(
+        &c.store,
+        a,
+        idem(h)?,
+        action,
+        at,
+        Some(&c.online(&a.tenant, at)),
+    )?;
     Ok((
         StatusCode::ACCEPTED,
         Json(json!(c.progress(&a.tenant, result))),
@@ -122,7 +137,8 @@ pub(super) async fn explain(
             .get(&q.resource)
             .filter(|r| a.visible_resource(r))
             .ok_or(MISSING)?;
-        let compiled = p.compile(now())?;
+        let at = now();
+        let compiled = p.compile_with_relays(at, Some(&c.online(&a.tenant, at)))?;
         let reasons = compiled
             .reasons
             .iter()

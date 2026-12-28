@@ -149,8 +149,7 @@ class MainActivity : ComponentActivity() {
                         fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                     if (current != null && current.state != "signed_out" && !current.locked) {
                         TextButton(onClick = {
-                            if (current.running) disconnectVpn()
-                            model.signOut()
+                            model.signOut { if (current.running) disconnectVpn() }
                         }, enabled = !model.busy) {
                             val label = when (current.state) {
                                 "password", "mfa_required", "sso" -> R.string.change_server

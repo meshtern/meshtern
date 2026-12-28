@@ -9,7 +9,7 @@ import { Online } from "./satellites";
 import { statusText } from "@/i18n";
 import { useState } from "react";
 import { Check, Download, Laptop, Network as NetworkIcon, Plus, QrCode, X } from "lucide-react";
-import { protocols, type Device, type Network, type Progress } from "@/lib/api";
+import { enrollmentUrls, protocols, type Device, type Network, type Progress } from "@/lib/api";
 import { Action, ActionForm, ActionSwitch, dateTime, Modal, useBoard, useText, value } from "@/components/shared/ui";
 import { DeviceActions } from "@/components/shared/device-actions";
 import { CopyValue } from "@/components/shared/auth";
@@ -18,7 +18,7 @@ import { Qr } from "@/components/shared/qr";
 function ConnectClient({ close }: { close: () => void }) {
   const { data, request } = useBoard();
   const t = useText();
-  const server = data.endpoints.public_url || window.location.origin;
+  const server = enrollmentUrls(data.endpoints).server;
   const link = `meshtern://connect?server=${encodeURIComponent(server)}`;
   return <Modal title={t("connectClient")} close={close}>
     <Qr value={link} label={t("scanClient")} />

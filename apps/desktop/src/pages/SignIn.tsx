@@ -11,8 +11,8 @@ export function SignIn(props: { model: Model }) {
   const model = props.model;
   const editing = signal(!model.signedOut()?.configured);
   const advanced = signal(false);
-  const server = signal("");
-  const grpc = signal("");
+  const server = signal(model.signedOut()?.server ?? "");
+  const grpc = signal(model.signedOut()?.grpc ?? "");
   const ca = signal("");
   const login = signal("");
   const password = signal("");
