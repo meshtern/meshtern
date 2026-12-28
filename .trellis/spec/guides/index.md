@@ -23,6 +23,7 @@ These guides help you **ask the right questions before coding**.
 |-------|---------|-------------|
 | [Code Reuse Thinking Guide](./code-reuse-thinking-guide.md) | Identify patterns and reduce duplication | When you notice repeated patterns |
 | [Cross-Layer Thinking Guide](./cross-layer-thinking-guide.md) | Think through data flow across layers | Features spanning multiple layers |
+| [Parallel Orchestration](./parallel-orchestration.md) | Split independent work across isolated worktrees without conflicts | Multi-module milestones or parallel multi-client batches |
 | [Review Governance](./review-governance.md) | Grade findings, verify evidence and set release gates | Planning a review or accepting milestone fixes |
 
 ---
