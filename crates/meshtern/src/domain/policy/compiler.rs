@@ -1,7 +1,7 @@
 use super::{
-    Access, Assistant, Balance, Compiled, DnsMapping, Grant, Inbound, Kind, Limit, Outbound, Peer,
-    Policy, RelayPath, Resource, Restrictions, Rule, Target, Transit, Transport, Via, View,
-    check_capability,
+    Access, Assistant, Balance, BandwidthLimit, Compiled, DnsMapping, Grant, Inbound, Kind, Limit,
+    Outbound, Peer, Policy, RelayPath, Resource, Restrictions, Rule, Target, Transit, Transport,
+    Via, View, check_capability,
 };
 use crate::{
     auth::ExitControl,
@@ -102,7 +102,16 @@ impl Policy {
                     local: m.peer.clone(),
                     p2p_assistants: Vec::new(),
                     p2p_stun_enabled,
-                    bandwidth: Default::default(),
+                    bandwidth: BandwidthLimit {
+                        rx_bps: m
+                            .bandwidth
+                            .rx_bps
+                            .or_else(|| policies.iter().filter_map(|g| g.rx_bps).min()),
+                        tx_bps: m
+                            .bandwidth
+                            .tx_bps
+                            .or_else(|| policies.iter().filter_map(|g| g.tx_bps).min()),
+                    },
                     restrictions,
                     internal: BTreeSet::new(),
                     enforced: BTreeSet::new(),
@@ -380,12 +389,16 @@ impl Policy {
                 ))?);
                 for (idx, h) in hops.iter().enumerate() {
                     let key = (h.device.clone(), h.network.clone());
+                    let bandwidth = self.members[&key].bandwidth;
                     out.views.get_mut(&key).unwrap().transit.push(Transit {
                         route: route.clone(),
                         previous: idx.checked_sub(1).map_or(source, |i| hops[i]).clone(),
                         next: hops.get(idx + 1).copied().unwrap_or(target).clone(),
                         limit: limit.clone(),
-                        bytes_per_second: v.bytes_per_second,
+                        bytes_per_second: [bandwidth.rx_bps, bandwidth.tx_bps]
+                            .into_iter()
+                            .flatten()
+                            .fold(v.bytes_per_second, u64::min),
                         quota_bytes: v.quota_bytes,
                     });
                 }

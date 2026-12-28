@@ -25,6 +25,7 @@ use std::{
 
 struct Member {
     peer: Peer,
+    bandwidth: BandwidthLimit,
     owner: String,
     groups: BTreeSet<String>,
     tags: BTreeSet<String>,
@@ -33,6 +34,17 @@ struct Member {
     os: String,
     version: Option<Version>,
     expires: Option<i64>,
+}
+
+impl BandwidthLimit {
+    pub(crate) fn validate(self) -> Result<Self> {
+        for rate in [self.rx_bps, self.tx_bps].into_iter().flatten() {
+            if !(1024..=10_000_000_000).contains(&rate) {
+                return Err(invalid("INVALID_BANDWIDTH"));
+            }
+        }
+        Ok(self)
+    }
 }
 
 pub type Target = (String, String);
@@ -210,7 +222,8 @@ impl Policy {
         )?;
         let mut q = db.prepare_cached(
             "SELECT m.device,m.network,m.id,m.address,d.binding,d.data_key,d.endpoint,
-            d.owner,a.groups_json,d.tags,d.compliant,d.os,d.version,a.expires,d.transports,d.subnet_router FROM member m
+            d.owner,a.groups_json,d.tags,d.compliant,d.os,d.version,a.expires,d.transports,d.subnet_router,
+            d.rx_bps,d.tx_bps FROM member m
             JOIN device d ON m.tenant=d.tenant AND m.device=d.id
             JOIN account a ON d.tenant=a.tenant AND d.owner=a.id
             WHERE d.tenant=? AND d.status='active' AND a.active=1 AND a.role!='auditor'",
@@ -247,14 +260,25 @@ impl Policy {
                         version: r.get::<_, String>(12)?.parse().ok(),
                         expires: r.get(13)?,
                         subnet_router: r.get(15)?,
+                        bandwidth: BandwidthLimit {
+                            rx_bps: r.get(16)?,
+                            tx_bps: r.get(17)?,
+                        },
                     },
                 ))
             })?
             .collect::<rusqlite::Result<_>>()?;
-        let groups = db
+        let groups: BTreeMap<String, Group> = db
             .prepare_cached("SELECT name,policy FROM group_policy WHERE tenant=?")?
             .query_map([t], |r| Ok((r.get(0)?, json_column(r, 1)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        for group in groups.values() {
+            BandwidthLimit {
+                rx_bps: group.rx_bps,
+                tx_bps: group.tx_bps,
+            }
+            .validate()?;
+        }
         let rules = db
             .prepare_cached("SELECT id,spec FROM rule WHERE tenant=?")?
             .query_map([t], |r| Ok((r.get(0)?, json_column(r, 1)?)))?

@@ -127,10 +127,8 @@ impl Node {
         }
     }
 
-    fn queue(&mut self, device: &str, hop: Hop, permit: &Arc<()>, until: i64) {
-        let Some(link) = self.links.get(device) else {
-            return;
-        };
+    fn queue(&mut self, device: &str, hop: Hop, permit: &Arc<()>, until: i64) -> Option<()> {
+        let link = self.links.get(device)?;
         if link
             .tx
             .try_send(Queued {
@@ -142,13 +140,14 @@ impl Node {
             .is_err()
         {
             self.stats.queue_drops += 1;
+            return None;
         }
+        Some(())
     }
 
-    pub(super) fn send_hop(&mut self, peer: &str, hop: Hop, until: i64) {
-        if let Some(permit) = self.permits.get(&hop.route).cloned() {
-            self.queue(peer, hop, &permit, until)
-        }
+    pub(super) fn send_hop(&mut self, peer: &str, hop: Hop, until: i64) -> Option<()> {
+        let permit = self.permits.get(&hop.route)?.clone();
+        self.queue(peer, hop, &permit, until)
     }
 
     pub(in crate::engine) fn send_business(
@@ -167,15 +166,13 @@ impl Node {
                 .get_mut(route)?
                 .seal(route, &business, at.tick)
                 .ok()?;
-            self.queue(&path.adjacent.device, hop, permit, end);
-            return Some(());
+            return self.queue(&path.adjacent.device, hop, permit, end);
         }
         let hop = Hop {
             payload: business.encode_to_vec(),
             ..Default::default()
         };
-        self.queue(&g.peer.device, hop, permit, end);
-        Some(())
+        self.queue(&g.peer.device, hop, permit, end)
     }
 
     pub(in crate::engine) fn tick(

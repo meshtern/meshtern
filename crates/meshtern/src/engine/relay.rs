@@ -1,8 +1,5 @@
 use super::transport::{Business, Hop, Kind, ReplayWindow};
-use crate::{
-    identity::noise,
-    policy::{Peer, Transit},
-};
+use crate::{identity::noise, policy::Peer};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use prost::Message;
@@ -127,26 +124,84 @@ impl EndToEnd {
 }
 
 #[derive(Default)]
+pub(super) struct BandwidthLimiter {
+    pub rate: Option<u64>,
+    tick: i64,
+    // Milli-bytes retain fractional credits even with one packet per millisecond.
+    credit: u64,
+}
+
+impl BandwidthLimiter {
+    pub fn configure(&mut self, rate: Option<u64>, tick: i64) {
+        if self.rate == rate {
+            return;
+        }
+        self.rate = rate;
+        self.tick = tick;
+        self.credit = self.capacity();
+    }
+
+    fn capacity(&self) -> u64 {
+        self.rate
+            .unwrap_or_default()
+            .max(16 * 1024)
+            .saturating_mul(1000)
+    }
+
+    pub fn admit(&mut self, bytes: u64, tick: i64) -> bool {
+        let Some(rate) = self.rate else {
+            return true;
+        };
+        let elapsed = tick.saturating_sub(self.tick).max(0) as u64;
+        self.tick = self.tick.max(tick);
+        self.credit = self
+            .credit
+            .saturating_add(rate.saturating_mul(elapsed))
+            .min(self.capacity());
+        let Some(remaining) = self.credit.checked_sub(bytes * 1000) else {
+            return false;
+        };
+        self.credit = remaining;
+        true
+    }
+}
+
+#[derive(Default)]
 pub struct Meter {
     pub bytes: u64,
-    window: i64,
-    used: u64,
+    rate: BandwidthLimiter,
 }
 
 impl Meter {
-    pub fn admit(&mut self, permit: &Transit, hop: &Hop, tick: i64) -> bool {
-        if tick - self.window >= 1000 {
-            self.window = tick;
-            self.used = 0;
+    pub fn admit(&mut self, rate: u64, size: u64, tick: i64) -> bool {
+        self.rate.configure(Some(rate), tick);
+        self.rate.admit(size, tick)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BandwidthLimiter;
+
+    #[test]
+    fn token_bucket_preserves_fractional_refills_and_live_configuration() {
+        let mut limiter = BandwidthLimiter::default();
+        assert!(limiter.admit(100_000, 0));
+        limiter.configure(Some(1024), 0);
+        assert!(limiter.admit(16 * 1024, 0));
+        limiter.configure(Some(1024), 0);
+        assert!(!limiter.admit(1, 0));
+        for tick in 1..=1000 {
+            assert!(limiter.admit(1, tick));
         }
-        let size = hop.encoded_len() as u64;
-        if size > permit.bytes_per_second.saturating_sub(self.used)
-            || size > permit.quota_bytes.saturating_sub(self.bytes)
-        {
-            return false;
-        }
-        self.bytes += size;
-        self.used += size;
-        true
+        assert!(limiter.admit(24, 1000));
+        assert!(!limiter.admit(1, 1000));
+        limiter.configure(Some(32_768), 1000);
+        assert!(limiter.admit(32_768, 1000));
+        assert!(!limiter.admit(16_385, 1500));
+        assert!(limiter.admit(16_384, 1500));
+        assert!(!limiter.admit(32_769, 10_000));
+        limiter.configure(None, 10_000);
+        assert!(limiter.admit(100_000, 10_000));
     }
 }

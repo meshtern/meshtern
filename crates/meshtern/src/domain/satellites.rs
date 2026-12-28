@@ -1,11 +1,12 @@
 use crate::{
     api::{Reply, Tenant, rows},
     auth::{Actor, label},
+    changes,
     control::{Center, telemetry::Target},
     enroll::{self, KeyInput},
     error::{DENIED, MISSING, Result, conflict, invalid},
     network,
-    policy::{Policy, Transport, ensure_router_unused},
+    policy::{BandwidthLimit, Policy, Transport, ensure_router_unused},
     store::{advance, audit, digest, json_column, now},
 };
 use axum::{
@@ -99,7 +100,7 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
     }
     let devices=rows(db,t,"SELECT json_object('id',d.id,'name',d.name,'owner',owner,'version',version,'os',os,'status',status,
         'tags',json(tags),'compliant',compliant,'transports',json(transports),'endpoint',endpoint,
-        'subnet_router',json(iif(d.subnet_router,'true','false')),
+        'subnet_router',json(iif(d.subnet_router,'true','false')),'rx_bps',d.rx_bps,'tx_bps',d.tx_bps,
         'binding',binding,'session',session,'approver',log.actor,'region',s.region,'note',s.note,'groups',json(u.groups_json))
         FROM device d JOIN account u ON u.tenant=d.tenant AND u.id=d.owner
         LEFT JOIN satellite_meta s ON s.tenant=d.tenant AND s.device=d.id
@@ -173,6 +174,7 @@ pub(crate) async fn list(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
 }
 
 pub(crate) struct Device {
+    pub bandwidth: BandwidthLimit,
     pub tags: Vec<String>,
     pub satellite: bool,
     pub os: String,
@@ -186,7 +188,7 @@ pub(crate) struct Device {
 
 pub(crate) fn device(db: &Connection, tenant: &str, id: &str) -> Result<(Device, Vec<String>)> {
     Ok(db.query_row(
-        "SELECT d.tags,d.os,d.status,d.transports,d.compliant,s.region,s.note,u.groups_json,d.subnet_router
+        "SELECT d.tags,d.os,d.status,d.transports,d.compliant,s.region,s.note,u.groups_json,d.subnet_router,d.rx_bps,d.tx_bps
         FROM device d JOIN account u ON u.tenant=d.tenant AND u.id=d.owner
         LEFT JOIN satellite_meta s ON s.tenant=d.tenant AND s.device=d.id
         WHERE d.tenant=? AND d.id=? AND d.status!='deleted'",
@@ -198,6 +200,10 @@ pub(crate) fn device(db: &Connection, tenant: &str, id: &str) -> Result<(Device,
                 region.is_some() || Capabilities::from_tags(&tags) != Capabilities::default();
             Ok((
                 Device {
+                    bandwidth: BandwidthLimit {
+                        rx_bps: r.get(9)?,
+                        tx_bps: r.get(10)?,
+                    },
                     tags,
                     satellite,
                     os: r.get(1)?,
@@ -230,9 +236,61 @@ pub(crate) fn target(db: &Connection, a: &Actor, id: &str) -> Result<Device> {
     Ok(device)
 }
 
+pub(crate) fn rate<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<Option<u64>>, D::Error> {
+    Option::deserialize(input).map(Some)
+}
+
+pub(crate) fn track_device(
+    c: &Center,
+    a: &Actor,
+    id: &str,
+    change: impl FnOnce(&Connection) -> Result<bool>,
+) -> Result<changes::Progress> {
+    let online = c.online(&a.tenant, now());
+    c.store.change(|db| {
+        let (operation, networks) =
+            changes::track_in_transaction(db, a, Some(&online), |db, old| {
+                let bandwidth_changed = change(db)?;
+                if !bandwidth_changed {
+                    return Ok(Vec::new());
+                }
+                Ok(old
+                    .views
+                    .keys()
+                    .filter(|(device, _)| device == id)
+                    .map(|(_, network)| network.clone())
+                    .collect())
+            })?;
+        // Executor tracking only compares grants, transit and transports. A bandwidth
+        // change also needs a receipt from each source-only membership.
+        for network in networks {
+            db.execute(
+                "INSERT INTO delivery(tenant,operation,device,network) VALUES(?,?,?,?)
+                 ON CONFLICT(tenant,operation,device,network) DO NOTHING",
+                params![a.tenant, operation, id, network],
+            )?;
+        }
+        changes::status(db, a, &operation)
+    })
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Update {
+    #[serde(
+        default,
+        deserialize_with = "rate",
+        skip_serializing_if = "Option::is_none"
+    )]
+    rx_bps: Option<Option<u64>>,
+    #[serde(
+        default,
+        deserialize_with = "rate",
+        skip_serializing_if = "Option::is_none"
+    )]
+    tx_bps: Option<Option<u64>>,
     region: Option<String>,
     note: Option<String>,
     capabilities: Option<Capabilities>,
@@ -299,16 +357,29 @@ fn apply(
     }
     let compliant = input.compliant.unwrap_or(device.compliant);
     let transports = input.transports.as_ref().unwrap_or(&device.transports);
-    if initial == caps && compliant == device.compliant && transports == &device.transports {
+    let bandwidth = BandwidthLimit {
+        rx_bps: input.rx_bps.unwrap_or(device.bandwidth.rx_bps),
+        tx_bps: input.tx_bps.unwrap_or(device.bandwidth.tx_bps),
+    }
+    .validate()?;
+    if initial == caps
+        && compliant == device.compliant
+        && transports == &device.transports
+        && bandwidth == device.bandwidth
+    {
         return Ok(false);
     }
-    caps.sync(&mut device.tags);
+    if initial != caps {
+        caps.sync(&mut device.tags);
+    }
     db.execute(
-        "UPDATE device SET tags=?,transports=?,compliant=? WHERE tenant=? AND id=?",
+        "UPDATE device SET tags=?,transports=?,compliant=?,rx_bps=?,tx_bps=? WHERE tenant=? AND id=?",
         params![
             serde_json::to_string(&device.tags)?,
             serde_json::to_string(transports)?,
             compliant,
+            bandwidth.rx_bps,
+            bandwidth.tx_bps,
             t,
             id
         ],
@@ -326,14 +397,23 @@ fn edit(c: &Center, a: Actor, id: String, input: Update, action: Action) -> Repl
     if !a.can_satellite(&id) {
         return Err(DENIED);
     }
-    c.store.change(|db| {
+    let edits_bandwidth = input.rx_bps.is_some() || input.tx_bps.is_some();
+    let change = |db: &Connection| {
         let device = target(db, &a, &id)?;
+        let bandwidth_changed = input.rx_bps.is_some_and(|rx| rx != device.bandwidth.rx_bps)
+            || input.tx_bps.is_some_and(|tx| tx != device.bandwidth.tx_bps);
         if apply(db, &a.tenant, &id, device, input, action)? {
             advance(db, &a.tenant)?;
         }
         audit(db, &a.tenant, &a.id, event, &id)?;
-        Ok(Json(json!({"id":id})))
-    })
+        Ok(bandwidth_changed)
+    };
+    if edits_bandwidth {
+        let progress = track_device(c, &a, &id, change)?;
+        return Ok(Json(json!({"id":id,"operation_id":progress.operation_id})));
+    }
+    c.store.change(change)?;
+    Ok(Json(json!({"id":id})))
 }
 
 pub(crate) async fn update(
