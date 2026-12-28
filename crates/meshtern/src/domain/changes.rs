@@ -3,10 +3,11 @@ use crate::{
     enroll,
     error::{DENIED, MISSING, Result, conflict, invalid},
     policy::{Access, Compiled, Kind, Policy, Resource, Rule, Target},
-    store::{Store, advance, audit, digest, id, now},
+    store::{Store, advance, audit_event, digest, id, now},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 #[derive(Serialize, Deserialize)]
@@ -91,6 +92,27 @@ fn affected(before: &Compiled, after: &Compiled) -> BTreeSet<Target> {
 }
 
 impl Batch {
+    fn audit_snapshot(&self, policy: &Policy) -> Value {
+        let mut snapshot = json!({"rules":{}, "resources":{}});
+        for change in &self.changes {
+            match change {
+                Change::PutRule { rule } => {
+                    snapshot["rules"][&rule.id] = json!(policy.rules.get(&rule.id))
+                }
+                Change::RemoveRule { rule_id } => {
+                    snapshot["rules"][rule_id] = json!(policy.rules.get(rule_id))
+                }
+                Change::PutResource { resource } => {
+                    snapshot["resources"][&resource.id] = json!(policy.resources.get(&resource.id))
+                }
+                Change::RemoveResource { resource_id } => {
+                    snapshot["resources"][resource_id] = json!(policy.resources.get(resource_id))
+                }
+            }
+        }
+        snapshot
+    }
+
     fn apply(&self, db: &Connection, actor: &Actor, p: &mut Policy) -> Result<()> {
         if self.changes.is_empty() {
             return Err(invalid("EMPTY_BATCH"));
@@ -460,7 +482,7 @@ fn deliveries(
 }
 
 pub fn submit(store: &Store, a: &Actor, idem: &str, action: Mutation, at: i64) -> Result<Progress> {
-    submit_with_relays(store, a, idem, action, at, None)
+    submit_with_relays(store, a, idem, action, at, None, "")
 }
 
 pub(crate) fn submit_with_relays(
@@ -470,6 +492,7 @@ pub(crate) fn submit_with_relays(
     action: Mutation,
     at: i64,
     online: Option<&BTreeSet<String>>,
+    source_ip: &str,
 ) -> Result<Progress> {
     match &action {
         Mutation::Revoke(_) => a.require("devices:admin")?,
@@ -510,19 +533,23 @@ pub(crate) fn submit_with_relays(
         let mut p = Policy::load(db, t)?;
         let old = p.compile_with_relays(at, online)?;
         let policy_edit = matches!(action, Mutation::Policy(..));
-        let rev = match action {
+        let (rev, detail) = match action {
             Mutation::Policy(b, base) => {
                 if p.rev != base {
                     return Err(conflict("STALE_PREVIEW"));
                 }
+                let before = b.audit_snapshot(&p);
                 b.apply(db, a, &mut p)?;
                 b.save(db, t, &p)?;
-                advance(db, t)?
+                (
+                    advance(db, t)?,
+                    json!({"before":before,"after":b.audit_snapshot(&p)}),
+                )
             }
             Mutation::Revoke(device) => {
                 enroll::set_status(db, a, &device, "revoked")?;
                 p = Policy::load(db, t)?;
-                p.rev
+                (p.rev, json!({"revoked_device":device}))
             }
         };
         let current = p.compile_with_relays(at, online)?;
@@ -534,7 +561,16 @@ pub(crate) fn submit_with_relays(
             "INSERT INTO operation VALUES(?,?,?,?,?,?,?)",
             params![t, operation, a.id, idem, signature, rev, at],
         )?;
-        audit(db, t, &a.id, "policy.changed", &operation)?;
+        audit_event(
+            db,
+            t,
+            &a.id,
+            "policy.changed",
+            &operation,
+            "ok",
+            source_ip,
+            &detail,
+        )?;
         deliveries(db, t, &operation, &old, &current, at)?;
         status(db, a, &operation)
     })

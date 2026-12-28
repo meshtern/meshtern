@@ -230,6 +230,7 @@ pub fn router(c: Center) -> Router {
         .route("/settings/ca.pem", get(settings::ca))
         .route("/settings/backup", post(settings::backup))
         .route("/audit", get(admin::audit_log))
+        .route("/audit/export", get(admin::export_audit))
         .route("/enrollment-keys", post(devices::key))
         .route("/enrollment-keys/{id}", delete(devices::disable_key))
         .route("/enrollments/{e}/approve", post(devices::approve))

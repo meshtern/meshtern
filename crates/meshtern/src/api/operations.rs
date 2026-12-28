@@ -10,13 +10,13 @@ use crate::{
 };
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{HeaderMap, StatusCode},
 };
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, net::SocketAddr};
 
 pub(super) async fn preview(
     State(c): State<Center>,
@@ -40,6 +40,7 @@ pub(super) async fn submit(
     State(c): State<Center>,
     Tenant(a): Tenant,
     h: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(input): Json<Submit>,
 ) -> Created {
     let base = h
@@ -59,10 +60,14 @@ pub(super) async fn submit(
         },
         base,
     );
-    submit_change(&c, &a, &h, action)
+    submit_from(&c, &a, &h, action, &peer.ip().to_canonical().to_string())
 }
 
 pub(super) fn submit_change(c: &Center, a: &Actor, h: &HeaderMap, action: Mutation) -> Created {
+    submit_from(c, a, h, action, "")
+}
+
+fn submit_from(c: &Center, a: &Actor, h: &HeaderMap, action: Mutation, source_ip: &str) -> Created {
     let at = now();
     let result = changes::submit_with_relays(
         &c.store,
@@ -71,6 +76,7 @@ pub(super) fn submit_change(c: &Center, a: &Actor, h: &HeaderMap, action: Mutati
         action,
         at,
         Some(&c.online(&a.tenant, at)),
+        source_ip,
     )?;
     Ok((
         StatusCode::ACCEPTED,

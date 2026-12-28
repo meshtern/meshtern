@@ -4,8 +4,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useEffect, useState, type ReactNode } from "react";
-import { Check, Clock3, DatabaseBackup, Download, FileKey2, Plus, RefreshCw } from "lucide-react";
-import { protocols, type Audit, type Settings } from "@/lib/api";
+import { Check, Clock3, DatabaseBackup, Download, FileKey2, Plus } from "lucide-react";
+import { protocols, type Settings as ApiSettings } from "@/lib/api";
 import { CopyValue } from "@/components/shared/auth";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
@@ -14,60 +14,13 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs } from "@/components/ui/tabs";
 import { approvalOptions } from "./groups";
 import {
-  Action, ActionForm, ActionSwitch, Alert, changedProtocols, Checks, dateTime, Empty, errorText, list, localDate, Modal, Query,
+  Action, ActionForm, ActionSwitch, Alert, changedProtocols, Checks, dateTime, Empty, errorText, list, localDate, Modal,
   time, useBoard, useText, value,
 } from "@/components/shared/ui";
 
-export function AuditLog() {
-  const { data, request } = useBoard();
-  const t = useText();
-  const [log, setLog] = useState<Audit[]>([]);
-  const [more, setMore] = useState(false);
-  const [query, search] = useState("");
-  const [error, setError] = useState("");
-  useEffect(() => {
-    const controller = new AbortController();
-    request<Audit[]>("/audit", { signal: controller.signal }).then(page => {
-      setLog(page);
-      setMore(page.length === 200);
-    }).catch(failure => {
-      if (!controller.signal.aborted) setError(errorText(t, failure));
-    });
-    return () => controller.abort();
-  }, [request, t]);
-  const accounts = new Map(data.accounts.map(user => [user.id, user.login]));
-  const matches = log.filter(entry =>
-    [entry.actor, accounts.get(entry.actor), entry.action, entry.object].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
-  return <>
-    <div className="page-title">
-      <h1>{t("audit")}</h1>
-      <Action className="push" run={async () => {
-        const page = await request<Audit[]>("/audit");
-        setLog(page);
-        setMore(page.length === 200);
-        setError("");
-      }}>
-        <RefreshCw />{t("refresh")}</Action>
-    </div>
-    <Query label={t("auditSearch")}
-      value={query} change={search} />
-    <Alert message={error} />
-    <div className="records">
-      {matches.map(entry => <article key={entry.id}>
-        <time className="grow">{dateTime(entry.at_ms)}</time>
-        <span className="grow">{accounts.get(entry.actor) ?? entry.actor}</span>
-        <strong className="grow">{entry.action}</strong>
-        <code className="grow">{entry.object}</code>
-      </article>)}
-      {!matches.length && !error && <Empty title={t("noMatchingAuditEvents")} />}
-    </div>
-    {more && <Action run={async () => {
-      const page = await request<Audit[]>(`/audit?before=${log[log.length - 1].id}`);
-      setLog([...log, ...page]);
-      setMore(page.length === 200);
-    }}>{t("loadOlderEvents")}</Action>}
-  </>;
-}
+export { AuditLog } from "./audit";
+
+type Settings = ApiSettings & { audit_retention_days: number };
 
 function Provider({ close, reload }: { close: () => void; reload: () => Promise<void> }) {
   const { data, request } = useBoard();
@@ -300,6 +253,7 @@ export function OrganizationSettings() {
     min_password_len: Number(form.get("min_password_len")),
     session_ttl_hours: Number(form.get("session_ttl_hours")),
     login_rate_per_min: Number(form.get("login_rate_per_min")),
+    audit_retention_days: Number(form.get("audit_retention_days")),
     trusted_proxies: list(form, "trusted_proxies").join(","),
   })}>
     <CaptchaPolicy config={config} />
@@ -315,6 +269,11 @@ export function OrganizationSettings() {
     </Label>
     <Label>{t("sessionHours")}
       <Input type="number" name="session_ttl_hours" min={1} max={720} required defaultValue={config.session_ttl_hours} />
+    </Label>
+    <Label>
+      <span>{t("auditV2.retention")}<small id="retention-hint">{t("auditV2.retentionHint")}</small></span>
+      <Input type="number" name="audit_retention_days" min={7} max={3650} required
+        aria-describedby="retention-hint" defaultValue={config.audit_retention_days} />
     </Label>
     <Label>{t("trustedProxies")}
       <Textarea name="trusted_proxies" defaultValue={config.trusted_proxies.split(",").join("\n")}

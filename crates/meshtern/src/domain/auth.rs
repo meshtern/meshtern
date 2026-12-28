@@ -2,13 +2,14 @@ pub use crate::policy::ExitControl;
 use crate::{
     error::{DENIED, Fault, MISSING, Result, UNAUTHENTICATED, UNAVAILABLE, conflict, invalid},
     rbac::{self, ResourceScopes},
-    store::{Store, advance, audit, digest, id, json_column, now, secret},
+    store::{Store, advance, audit, audit_event, digest, id, json_column, now, secret},
 };
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, Mac};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha1::Sha1;
 use subtle::ConstantTimeEq;
 
@@ -476,11 +477,20 @@ pub fn bootstrap(
 pub fn setup(store: &Store, input: TenantInput, totp: Option<String>) -> Result<Session> {
     store.change(|db| {
         let actor = bootstrap(db, input, totp)?.ok_or(conflict("ALREADY_INITIALIZED"))?;
-        new_session(db, actor, "setup", false)
+        new_session(db, actor, "setup", false, "")
     })
 }
 
 pub fn add_user(store: &Store, admin: &Actor, input: AccountInput) -> Result<Actor> {
+    add_user_from(store, admin, input, "")
+}
+
+pub(crate) fn add_user_from(
+    store: &Store,
+    admin: &Actor,
+    input: AccountInput,
+    source_ip: &str,
+) -> Result<Actor> {
     admin.require_global("members:admin")?;
     let hash = input
         .password
@@ -494,7 +504,10 @@ pub fn add_user(store: &Store, admin: &Actor, input: AccountInput) -> Result<Act
         {
             return Err(DENIED);
         }
-        audit(db, &admin.tenant, &admin.id, "account.created", &actor.id)?;
+        audit_event(db, &admin.tenant, &admin.id, "account.created", &actor.id, "ok", source_ip,
+            &json!({"before":null,"after":{"login":actor.login,"role_id":actor.role_id,
+                "groups":actor.groups,"scope":actor.scope,"resource_scopes":input.resource_scopes,
+                "active":true,"expires":null,"mfa":input.totp.is_some(),"oidc":input.issuer.is_some()}}))?;
         advance(db, &admin.tenant)?;
         Ok(actor)
     })
@@ -584,10 +597,16 @@ pub fn issue_session(
     if let Some(key) = &key {
         verify_mfa(db, &actor, key, code.ok_or(invalid("MFA_REQUIRED"))?)?;
     }
-    new_session(db, actor, method, key.is_some())
+    new_session(db, actor, method, key.is_some(), "")
 }
 
-fn new_session(db: &Connection, actor: Actor, method: &str, mfa: bool) -> Result<Session> {
+fn new_session(
+    db: &Connection,
+    actor: Actor,
+    method: &str,
+    mfa: bool,
+    source_ip: &str,
+) -> Result<Session> {
     let (organization, hours): (String, i64) = db.query_row(
         "SELECT t.name,s.session_ttl_hours FROM tenant t JOIN settings s ON s.tenant=t.id WHERE t.id=?",
         [&actor.tenant], |r| Ok((r.get(0)?, r.get(1)?)),
@@ -609,12 +628,27 @@ fn new_session(db: &Connection, actor: Actor, method: &str, mfa: bool) -> Result
             mfa
         ],
     )?;
-    audit(
+    if mfa {
+        audit_event(
+            db,
+            &session.actor.tenant,
+            &session.actor.id,
+            "mfa",
+            method,
+            "ok",
+            source_ip,
+            &json!({"method":method}),
+        )?;
+    }
+    audit_event(
         db,
         &session.actor.tenant,
         &session.actor.id,
         "login",
         method,
+        "ok",
+        source_ip,
+        &json!({"method":method,"mfa":mfa}),
     )?;
     Ok(session)
 }
@@ -627,6 +661,56 @@ pub(crate) fn login_account(db: &Connection, tenant: &str, owner: &str) -> Resul
 }
 
 pub fn login(store: &Store, tenant: &str, login: Login) -> Result<LoginResponse> {
+    login_from(store, tenant, login, "")
+}
+
+pub fn record_login_lockout(store: &Store, tenant: &str, source_ip: &str) -> Result<()> {
+    store.write(|db| {
+        audit_event(
+            db,
+            tenant,
+            "anonymous",
+            "login.lockout",
+            "local",
+            "denied",
+            source_ip,
+            &json!({"reason":"RATE_LIMITED"}),
+        )
+    })
+}
+
+fn record_failure(
+    store: &Store,
+    tenant: &str,
+    owner: &str,
+    action: &str,
+    source_ip: &str,
+    fault: &Fault,
+) -> Result<()> {
+    let result = match fault.0 == DENIED.0 {
+        true => "denied",
+        false => "failed",
+    };
+    store.write(|db| {
+        audit_event(
+            db,
+            tenant,
+            owner,
+            action,
+            "local",
+            result,
+            source_ip,
+            &json!({"reason":fault.1}),
+        )
+    })
+}
+
+pub fn login_from(
+    store: &Store,
+    tenant: &str,
+    login: Login,
+    source_ip: &str,
+) -> Result<LoginResponse> {
     let identity = store.read(|db| {
         Ok(db
             .query_row(
@@ -643,21 +727,33 @@ pub fn login(store: &Store, tenant: &str, login: Login) -> Result<LoginResponse>
         Argon2::default()
             .hash_password(login.password.as_bytes(), &salt)
             .map_err(|_| UNAVAILABLE)?;
+        record_failure(
+            store,
+            tenant,
+            "anonymous",
+            "login",
+            source_ip,
+            &UNAUTHENTICATED,
+        )?;
         return Err(UNAUTHENTICATED);
     };
     let parsed = PasswordHash::new(&hash).map_err(|_| UNAUTHENTICATED)?;
-    Argon2::default()
+    if Argon2::default()
         .verify_password(login.password.as_bytes(), &parsed)
-        .map_err(|_| UNAUTHENTICATED)?;
-    store.write(|db| {
+        .is_err()
+    {
+        record_failure(store, tenant, &owner, "login", source_ip, &UNAUTHENTICATED)?;
+        return Err(UNAUTHENTICATED);
+    }
+    let code = login.code.as_deref().filter(|s| !s.is_empty());
+    let result = store.write(|db| {
         let actor = login_account(db, tenant, &owner)?;
-        let code = login.code.as_deref().filter(|s| !s.is_empty());
-        if let Some(code) = code {
-            return issue_session(db, actor, "local", Some(code))
-                .map(|session| LoginResponse::SignedIn(Box::new(session)));
-        }
-        if login_factor(db, &actor, "local")?.is_none() {
-            return new_session(db, actor, "local", false)
+        let key = login_factor(db, &actor, "local")?;
+        if key.is_none() || code.is_some() {
+            if let (Some(key), Some(code)) = (&key, code) {
+                verify_mfa(db, &actor, key, code)?;
+            }
+            return new_session(db, actor, "local", key.is_some(), source_ip)
                 .map(|session| LoginResponse::SignedIn(Box::new(session)));
         }
         let at = now();
@@ -667,13 +763,31 @@ pub fn login(store: &Store, tenant: &str, login: Login) -> Result<LoginResponse>
             "INSERT INTO mfa_challenge(id,tenant,account,expires) VALUES(?,?,?,?)",
             params![digest(&mfa_token), tenant, owner, at + 300_000],
         )?;
+        audit_event(
+            db,
+            tenant,
+            &owner,
+            "mfa.challenge",
+            "local",
+            "ok",
+            source_ip,
+            &json!({"expires":at + 300_000}),
+        )?;
         Ok(LoginResponse::Challenge {
             mfa_required: true,
             mfa_token,
             organization: db
                 .query_row("SELECT name FROM tenant WHERE id=?", [tenant], |r| r.get(0))?,
         })
-    })
+    });
+    if let Err(fault) = &result {
+        let action = match code {
+            Some(_) if fault.0 == UNAUTHENTICATED.0 => "mfa",
+            _ => "login",
+        };
+        record_failure(store, tenant, &owner, action, source_ip, fault)?;
+    }
+    result
 }
 
 pub(crate) fn consume_mfa(store: &Store, token: &str) -> Result<(String, String, String)> {
@@ -688,12 +802,26 @@ pub(crate) fn consume_mfa(store: &Store, token: &str) -> Result<(String, String,
 }
 
 pub(crate) fn finish_mfa(store: &Store, tenant: &str, owner: &str, code: &str) -> Result<Session> {
-    store.write(|db| {
+    finish_mfa_from(store, tenant, owner, code, "")
+}
+
+pub fn finish_mfa_from(
+    store: &Store,
+    tenant: &str,
+    owner: &str,
+    code: &str,
+    source_ip: &str,
+) -> Result<Session> {
+    let result = store.write(|db| {
         let actor = login_account(db, tenant, owner)?;
         let key = login_factor(db, &actor, "local")?.ok_or(UNAUTHENTICATED)?;
         verify_mfa(db, &actor, &key, code)?;
-        new_session(db, actor, "local", true)
-    })
+        new_session(db, actor, "local", true, source_ip)
+    });
+    if let Err(fault) = &result {
+        record_failure(store, tenant, owner, "mfa", source_ip, fault)?;
+    }
+    result
 }
 
 pub fn authenticate(db: &Connection, token: &str, tenant: &str) -> Result<Actor> {
