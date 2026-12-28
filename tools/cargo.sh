@@ -55,7 +55,7 @@ if [[ ! -x "$protoc_dir/bin/protoc" ]]; then
 fi
 export PROTOC="$protoc_dir/bin/protoc" PROTOC_INCLUDE="$protoc_dir/include"
 export CARGO_NET_GIT_FETCH_WITH_CLI=${CARGO_NET_GIT_FETCH_WITH_CLI:-true}
-if [[ -z "${RUSTC_WRAPPER:-}" && -z "${MESHTERN_NO_SCCACHE:-}" ]]; then
+if [[ -z "${RUSTC_WRAPPER:-}" && "${MESHTERN_SCCACHE:-0}" == "1" ]]; then
     for candidate in "$HOME/.local/bin/sccache" "$HOME/.cargo/bin/sccache" "$(command -v sccache 2>/dev/null || true)"; do
         if [[ -n "$candidate" && -x "$candidate" ]]; then
             export RUSTC_WRAPPER="$candidate"
