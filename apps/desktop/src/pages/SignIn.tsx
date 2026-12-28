@@ -1,4 +1,4 @@
-import { Image, Scroll, signal, Text, View } from "nsh";
+import { effect, Image, Scroll, signal, Text, untracked, View } from "nsh";
 import { Button } from "nsh/base";
 import { changeLanguage, t } from "../lib/language";
 import type { Model } from "../lib/model";
@@ -20,6 +20,13 @@ export function SignIn(props: { model: Model }) {
   const code = signal("");
   const answer = signal("");
   const passwordStep = () => !model.sso() && !model.mfa();
+
+  let previousServer = server();
+  effect(() => {
+    const current = server();
+    if (current !== previousServer && !untracked(advanced)) grpc.set("");
+    previousServer = current;
+  });
 
   async function saveServer() {
     if (!await model.configureServer(server(), grpc(), ca())) return;

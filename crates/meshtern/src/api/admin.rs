@@ -149,7 +149,10 @@ pub(super) async fn update_user(
     Path((t, u)): Path<(String, String)>,
     Json(input): Json<rbac::AccountUpdate>,
 ) -> Reply {
-    let progress = changes::track(&c.store, &a, |db| rbac::edit_account(db, &a, &u, input))?;
+    let online = c.online(&t, now());
+    let progress = changes::track(&c.store, &a, Some(&online), |db| {
+        rbac::edit_account(db, &a, &u, input)
+    })?;
     Ok(Json(json!(c.progress(&t, progress))))
 }
 
@@ -161,7 +164,8 @@ pub(super) async fn group(
 ) -> Reply {
     a.require_global("members:write")?;
     auth::label(&g)?;
-    let progress = changes::track(&c.store, &a, |db| {
+    let online = c.online(&t, now());
+    let progress = changes::track(&c.store, &a, Some(&online), |db| {
         if db.query_row(
             "SELECT EXISTS(SELECT 1 FROM network WHERE tenant=? AND id=?)",
             params![t, g],

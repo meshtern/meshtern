@@ -73,6 +73,32 @@ test("first run submits service-suggested endpoints before asking for credential
   app.dispose();
 });
 
+test("editing the suggested server drops the hidden gRPC override", async () => {
+  for (const server of [
+    "https://new.example",
+    "meshtern://connect?server=https://new.example&grpc=https://new-control.example",
+  ]) {
+    const app = await open("./Client.tsx", {
+      ...screen, storage: { language: "en" },
+      network: { [endpoint](request) {
+        const command: Command = JSON.parse(request.body!);
+        if (command.action === "configure_server") {
+          expect(command).toEqual({ action: "configure_server", server });
+          return { body: signedOut };
+        }
+        expect(command.action).toBe("status");
+        return { body: { ...signedOut, configured: false } };
+      } },
+    });
+    await app.waitFor("Save and connect");
+    await app.clear("id:HTTPS URL or MeshTern link");
+    await app.type("id:HTTPS URL or MeshTern link", server);
+    await app.press("Save and connect");
+    await app.waitFor("Password");
+    app.dispose();
+  }
+});
+
 test("server settings discover a new origin without carrying credentials across servers", async () => {
   const server = signedOut.server + ":8443";
   let state: SignedOut = signedOut;

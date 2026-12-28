@@ -392,10 +392,11 @@ pub enum Mutation {
 pub(crate) fn track(
     store: &Store,
     a: &Actor,
+    online_relays: Option<&BTreeSet<String>>,
     change: impl FnOnce(&Connection) -> Result<()>,
 ) -> Result<Progress> {
     store.change(|db| {
-        let (op, ()) = track_in_transaction(db, a, change)?;
+        let (op, ()) = track_in_transaction(db, a, online_relays, change)?;
         status(db, a, &op)
     })
 }
@@ -403,18 +404,20 @@ pub(crate) fn track(
 pub(crate) fn track_in_transaction<T>(
     db: &Connection,
     a: &Actor,
+    online_relays: Option<&BTreeSet<String>>,
     change: impl FnOnce(&Connection) -> Result<T>,
 ) -> Result<(String, T)> {
     let at = now();
-    let old = Policy::load(db, &a.tenant)?.compile(at)?;
+    let old = Policy::load(db, &a.tenant)?.compile_with_relays(at, online_relays)?;
     let result = change(db)?;
     let policy = Policy::load(db, &a.tenant)?;
+    let current = policy.compile_with_relays(at, online_relays)?;
     let op = id();
     db.execute(
         "INSERT INTO operation VALUES(?,?,?,?,?,?,?)",
         params![a.tenant, op, a.id, op, op, policy.rev, at],
     )?;
-    deliveries(db, &a.tenant, &op, &old, &policy.compile(at)?, at)?;
+    deliveries(db, &a.tenant, &op, &old, &current, at)?;
     Ok((op, result))
 }
 

@@ -106,7 +106,7 @@ foreach ($option in @('server','grpc')) {
         $commandLine += ' --{0} "{1}"' -f $option, $uri.GetLeftPart('Authority')
         continue
     }
-    if ($option -eq 'grpc' -and $Server -and !$Ca) { continue }
+    if ($option -eq 'grpc' -and $Server) { continue }
     if ($existing.PathName -match (' --' + $option + ' "https://[^"]+"')) {
         $commandLine += $Matches[0]
     }
@@ -120,5 +120,8 @@ if ($existing) {
 }
 if (!$existing) {
     New-Service -Name MeshTern -BinaryPathName $commandLine -DisplayName 'MeshTern' -StartupType Automatic
+}
+if ($Server -and !$Ca -and (Test-Path -LiteralPath "$service\ca.pem")) {
+    Remove-Item -LiteralPath "$service\ca.pem" -Force
 }
 Start-Service -Name MeshTern

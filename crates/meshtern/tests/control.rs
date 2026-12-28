@@ -164,18 +164,29 @@ async fn automatic_relay_tracks_live_sessions_without_blocking_delivery() -> Res
     executor
         .applied(network, &pending, &operation.operation_id)
         .await?;
-    timeout(Duration::from_secs(3), async {
-        loop {
-            let progress = lab
-                .store
-                .read(|db| changes::status(db, &lab.admin, &operation.operation_id))?;
-            if progress.state == "applied" {
-                return Ok::<_, anyhow::Error>(());
+    let progress = async |op: &str| -> Result<changes::Progress> {
+        Ok(http
+            .get(format!("{base}/operations/{op}"))
+            .bearer_auth(&token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    };
+    let wait_applied = async |op: &str| -> Result<()> {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if progress(op).await?.state == "applied" {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
+        })
+        .await?
+    };
+    wait_applied(&operation.operation_id).await?;
+    drop(executor);
 
     promote(high)?;
     let higher = Stream::connect(high).await?;
@@ -206,6 +217,29 @@ async fn automatic_relay_tracks_live_sessions_without_blocking_delivery() -> Res
     expect_relay(high.registration.device.as_deref()).await?;
     drop(higher);
     expect_relay(None).await?;
+
+    let mut higher = Stream::connect(high).await?;
+    expect_relay(high.registration.device.as_deref()).await?;
+    let mut executor = Stream::connect(&target).await?;
+    let response = http
+        .put(format!("{base}/devices/{}/status", stream.scope.device_id))
+        .bearer_auth(&token)
+        .json(&json!({"status":"disabled"}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let op = response.headers()["x-operation-id"].to_str()?;
+    let pending = progress(op).await?;
+    let targets = |id: &str| pending.targets.iter().any(|d| d.device_id == id);
+    assert!(targets(&higher.scope.device_id));
+    assert!(!targets(low.registration.device.as_deref().unwrap()));
+    assert_eq!(pending.required_executors, 2);
+    for recipient in [&mut higher, &mut executor] {
+        let updates = recipient.get(&BTreeMap::new()).await?;
+        assert_eq!(updates[network].operation_ids, [op]);
+        recipient.applied(network, &updates[network], op).await?;
+    }
+    wait_applied(op).await?;
     Ok(())
 }
 

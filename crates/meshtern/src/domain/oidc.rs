@@ -1,5 +1,6 @@
 use crate::{
     auth::{self, Actor, Session},
+    changes::track_in_transaction,
     error::{DENIED, Result, UNAUTHENTICATED, UNAVAILABLE, invalid},
     store::{Store, advance, audit, digest, json_column, now, secret},
 };
@@ -202,7 +203,11 @@ async fn exchange(p: &Provider, code: &str, verifier: &str, nonce: &str) -> Resu
     Ok(claims)
 }
 
-pub async fn complete(store: &Store, auth: Authorization) -> Result<Session> {
+pub async fn complete(
+    store: &Store,
+    auth: Authorization,
+    online_relays: impl FnOnce(&str) -> BTreeSet<String>,
+) -> Result<Session> {
     let t = &auth.tenant;
     let (p,verifier,nonce)=store.write(|db|{
         let values=db.query_row("DELETE FROM oidc_flow WHERE state=? AND tenant=? AND expires>? RETURNING verifier,nonce",
@@ -237,7 +242,8 @@ pub async fn complete(store: &Store, auth: Authorization) -> Result<Session> {
             if previous != mapped {
                 actor.groups.retain(|g| !managed.contains(g));
                 actor.groups.extend(mapped.into_iter().cloned());
-                let (operation, ()) = crate::changes::track_in_transaction(db, &actor, |db| {
+                let online = online_relays(t);
+                let (operation, ()) = track_in_transaction(db, &actor, Some(&online), |db| {
                     db.execute(
                         "UPDATE account SET groups_json=? WHERE tenant=? AND id=?",
                         params![serde_json::to_string(&actor.groups)?, t, owner],

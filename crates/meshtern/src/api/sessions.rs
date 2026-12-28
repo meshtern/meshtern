@@ -316,5 +316,6 @@ pub(super) async fn finish_oidc(
     Extension(tls): Extension<Tls>,
     Json(input): Json<oidc::Authorization>,
 ) -> Result<Response> {
-    Ok(tls.signed_in(oidc::complete(&c.store, input).await?))
+    let session = oidc::complete(&c.store, input, |tenant| c.online(tenant, now())).await?;
+    Ok(tls.signed_in(session))
 }
