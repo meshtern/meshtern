@@ -46,6 +46,8 @@ def check_path(source, target, protocol, path="direct", name="files"):
         return item and item["transport"] == protocol and item["path"] == path
 
     wait_for(match, f"{protocol} over {path}")
+    scope = source.ready(name)["direct_kind"]
+    check(scope in ("lan", "public") if path == "direct" else scope is None, "incorrect direct scope")
     check(exchange(source, target, target.address) == source.address, "source identity changed")
     with listen(target.net, DNS, False) as server, source.net.socket(socket.SOCK_DGRAM) as client:
         server.settimeout(2)
@@ -86,19 +88,26 @@ def reorder(source, target):
 def transports(exe):
     with ExitStack() as stack:
         center = Center(stack, exe, 4)
+
+        def peer_counts():
+            fleet = center.api("GET", "inventory")["telemetry"]["fleet"]
+            return fleet["p2p_peers"], fleet["relay_peers"]
+
         source, target = center.enroll(1), center.enroll(2)
-        relay, other = center.enroll(3, relay=True), center.enroll(4)
+        relay, other = center.enroll(3), center.enroll(4)
         for agent in center.devices.values():
             agent.start()
         services = [("tcp", WEB), ("udp", DNS)]
         center.confirm(center.policy(resource("files", center.net, [target]),
                                      rule("access", center.net, "files", [source], services)))
         check_path(source, target, "udp")
+        wait_for(lambda: peer_counts() == (1, 0), "direct peer telemetry")
         reorder(source, target)
         # Drop on arrival so that senders cannot use a local socket error to detect the outage.
         rule_args = ("INPUT", "-p", "udp", "--dport", "31000", "-j", "DROP")
         for fallback in ["tcp", "wss"]:
             if fallback == "wss":
+                set_protocols(target, ["udp", "wss"])
                 set_protocols(source, ["udp", "wss"])
             check_path(source, target, "udp")
             start = ms()
@@ -106,8 +115,19 @@ def transports(exe):
                 agent.command("iptables", "-I", *rule_args)
             check_path(source, target, fallback)
             emit("fallback", blocked="udp", selected=fallback, traffic_restored_ms=ms()-start)
-            for agent in [source, target]:
-                agent.command("iptables", "-D", *rule_args)
+            with listen(target.net, WEB) as listener, source.tcp(target.address, WEB) as client:
+                with listener.accept()[0] as peer:
+                    peer.settimeout(3)
+                    client.sendall(b"a")
+                    check(peer.recv(1) == b"a", "missing stream before upgrade")
+                    for agent in [source, target]:
+                        agent.command("iptables", "-D", *rule_args)
+                    wait_for(lambda: (source.ready("files") or {}).get("transport") == "udp",
+                             "automatic UDP upgrade", 25)
+                    client.sendall(b"b")
+                    check(peer.recv(1) == b"b", "upgrade lost the existing TCP session")
+            check_path(source, target, "udp")
+            emit("upgrade", previous=fallback, selected="udp")
         set_protocols(target, ["tcp"])
         unavailable(source, target, "no_common_transport")
         set_protocols(source, [])
@@ -155,6 +175,7 @@ def transports(exe):
         set_protocols(relay, ["tcp", "wss"], relay=True)
         center.confirm(center.policy(rule("access", center.net, "files", [source], services, [relay])))
         check_path(source, target, "tcp", "relay")
+        wait_for(lambda: peer_counts() == (0, 1), "relay peer telemetry")
         check(relay.local("diagnose")["transports"] == {"tcp": 1, "wss": 1}, "wrong relay transports")
         emit("mixed_relay", first="tcp", second="wss", tcp_business=True, udp_business=True)
         set_protocols(source, ["udp"])
@@ -162,6 +183,18 @@ def transports(exe):
         set_protocols(relay, ["udp"], relay=True)
         check_path(source, target, "udp", "relay")
         reorder(source, target)
+        direct = ("OUTPUT", "-p", "udp", "-d", target.ip, "--dport", "31000", "-j", "DROP")
+        source.command("iptables", "-I", *direct)
+        optional = rule("access", center.net, "files", [source], services, [relay])
+        optional["rule"]["via"]["required"] = False
+        center.confirm(center.policy(optional))
+        check_path(source, target, "udp", "relay")
+        source.command("iptables", "-D", *direct)
+        wait_for(lambda: (source.ready("files") or {}).get("path") == "direct",
+                 "automatic relay to UDP upgrade", 25)
+        check_path(source, target, "udp")
+        wait_for(lambda: peer_counts() == (1, 0), "upgraded peer telemetry")
+        emit("upgrade", previous="relay", selected="udp")
         center.confirm(center.policy(
             rule("access", center.net, "files", [source], services),
             resource("secondary", center.net, [relay]),
@@ -200,6 +233,7 @@ def nat_streams(exe):
         wait_for(lambda: all(host.ready() for host in center.devices.values()), "local announcements")
         set_protocols(source, ["udp", "tcp"])
         set_protocols(target, ["udp", "wss"])
+        set_protocols(relay, ["udp", "tcp", "wss"], relay=True)
         center.confirm(center.policy(resource("files", center.net, [target]),
                                      rule("access", center.net, "files", [source],
                                           [("tcp", WEB), ("udp", DNS)], [relay])))
@@ -242,6 +276,7 @@ def automatic_control(exe, ipv6, delayed):
         center.confirm(center.policy(resource("files", center.net, [target]),
                                      rule("access", center.net, "files", [source],
                                           [("tcp", WEB), ("udp", DNS)])))
+        set_protocols(target, ["udp", "tcp", "wss"])
         for protocol in ("udp", "tcp", "wss"):
             set_protocols(source, [protocol])
             check_path(source, target, protocol)

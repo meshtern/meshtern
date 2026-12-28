@@ -242,7 +242,7 @@ mod tests {
         let socket = Socket {
             udp: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
             dual_stack: false,
-            candidates: Default::default(),
+            admission: Default::default(),
             stun: Binding::default(),
         };
         socket.stun.enabled.store(enabled, Ordering::Relaxed);

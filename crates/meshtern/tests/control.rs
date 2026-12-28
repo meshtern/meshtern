@@ -1155,3 +1155,75 @@ async fn signatures_heartbeats_and_hard_deadlines_survive_replay() -> Result<()>
     ensure!(net.current.unwrap().suspended);
     Ok(())
 }
+
+#[cfg(all(unix, feature = "engine"))]
+#[tokio::test]
+async fn direct_status_upgrades_tcp_to_udp_without_disconnect() -> Result<()> {
+    use meshtern::engine::{Action, mobile::Tunnel};
+
+    let lab = Lab::new("100.72.1.0/24")?;
+    let mut remote = lab.start().await?;
+    remote.grpc = remote.grpc.replace("localhost", "127.0.0.1");
+    let key = lab.key(2, "setup")?;
+    let source = lab.profile(&remote, &key, "source")?;
+    let target = lab.profile(&remote, &key, "target")?;
+    let set_transports = |protocols: &str| {
+        lab.store.change(|db| {
+            db.execute(
+                "UPDATE device SET transports=? WHERE tenant=? AND id=?",
+                params![protocols, lab.admin.tenant, source.registration.device],
+            )?;
+            advance(db, &lab.admin.tenant)
+        })
+    };
+    set_transports(r#"["tcp"]"#)?;
+    let batch: Batch = serde_json::from_value(json!({"changes":[
+        {"action":"put_resource","resource":{"id":"files","name":"Files","network":lab.network,
+            "executors":[target.registration.device]}},
+        {"action":"put_rule","rule":{"id":"read","network":lab.network,"resource":"files",
+            "subjects":{"devices":[source.registration.device]},"services":[{"protocol":"tcp","port":443}]}}
+    ]}))?;
+    let preview = lab
+        .store
+        .read(|db| changes::preview(db, &lab.admin, &batch))?;
+    changes::submit(
+        &lab.store,
+        &lab.admin,
+        &id(),
+        Mutation::Policy(batch, preview.base_policy_rev),
+        now(),
+    )?;
+    let client_home = tempfile::tempdir()?;
+    let server_home = tempfile::tempdir()?;
+    source.save(client_home.path())?;
+    target.save(server_home.path())?;
+    let mut client = Tunnel::prepare(client_home.path(), Default::default()).await?;
+    let server = Tunnel::prepare(server_home.path(), Default::default()).await?;
+    timeout(Duration::from_secs(12), async {
+        let mut upgrading = false;
+        loop {
+            let status = client.execute(Action::Status).await?;
+            let service = &status["services"][0];
+            if upgrading {
+                assert_eq!(service["path"], "direct");
+                if service["transport"] == "udp" {
+                    assert!(matches!(
+                        service["direct_kind"].as_str(),
+                        Some("lan" | "public")
+                    ));
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+            if service["transport"] == "tcp" && !upgrading {
+                assert_eq!(service["path"], "direct");
+                set_transports(r#"["udp","tcp"]"#)?;
+                upgrading = true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    client.stop().await;
+    server.stop().await;
+    Ok(())
+}

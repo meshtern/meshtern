@@ -206,6 +206,7 @@ async fn control(
                 let mut node = shared.node.lock();
                 if node.local.streams.update_uplink(uplink, pin_v6)? {
                     node.links.clear();
+                    node.dials.clear();
                 }
             }
             let endpoint = match (advertise, profile.intent.endpoint) {
@@ -264,6 +265,10 @@ async fn control(
                     );
                     probe.reflected_endpoints = reflected.iter().map(ToString::to_string).collect();
                     probe.nat_symmetric = symmetric;
+                    shared
+                        .node
+                        .lock()
+                        .set_symmetric(&live.view.local.network, symmetric);
                 },
                 |nets, certificate| {
                     let mut node = shared.node.lock();
@@ -305,7 +310,9 @@ async fn control(
                 announced = None;
                 refresh = true;
                 shared.state.write().disconnect(Time::sample());
-                shared.node.lock().links.clear();
+                let mut node = shared.node.lock();
+                node.links.clear();
+                node.dials.clear();
                 continue;
             }
         };
@@ -420,7 +427,7 @@ async fn start(
         udp,
         stun: Default::default(),
         dual_stack,
-        candidates: Default::default(),
+        admission: Default::default(),
     });
     let state = State::default();
     let local = Arc::new(Local {
@@ -436,6 +443,7 @@ async fn start(
             .context("Device missing")?,
         binding: profile.registration.binding,
         private: URL_SAFE_NO_PAD.decode(&profile.keys.data)?,
+        udp_hint: transport::udp_hint(&profile.keys.public),
         streams: streams::Streams::bind(
             address,
             dual_stack,
@@ -481,7 +489,8 @@ async fn start(
         incoming,
         peers: Default::default(),
         ambiguous: Default::default(),
-        reverse_after: Default::default(),
+        dials: Default::default(),
+        symmetric: Default::default(),
         links: Default::default(),
         relay: Default::default(),
         meters: Default::default(),
@@ -509,6 +518,7 @@ async fn start(
         reconnect: Default::default(),
     };
     let mut workers = JoinSet::new();
+    workers.spawn(transport::serve(shared.clone(), local.clone()));
     workers.spawn(streams::serve(shared.clone(), local.clone()));
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if !vpn_service {
@@ -555,14 +565,13 @@ async fn start(
                     let enabled = node.connected && node::live_views(&nets)
                         .any(|live| live.online(at) && live.view.p2p_stun_enabled);
                     local.socket.stun.enabled.store(enabled, Ordering::Relaxed);
-                    if let Err(error) = node.tick(&nets, at) {
+                    if let Err(error) = node.tick(&nets, at, &resolver) {
                         if node.last_error.as_deref() != Some("network_installation_failed") {
                             eprintln!("Network installation failed: {error:#}");
                         }
                         node.last_error = Some("network_installation_failed".into());
                     }
                 }
-                session = local.layer.accept() => node.lock().accept(session?),
                 Some(msg) = rx.recv() => {
                     let nets = state.read();
                     let mut node = node.lock();

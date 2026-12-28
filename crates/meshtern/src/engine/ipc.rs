@@ -210,7 +210,10 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
                 None => None,
             };
             let latency = link.map(|l| l.latency.load(Ordering::Relaxed));
-            let transport = link.and_then(|l| l.protocol.get());
+            let transport = link.map(|l| l.protocol);
+            let direct_kind = link
+                .filter(|_| matches!(choice, Some(None)))
+                .map(|l| l.direct_kind);
             let healthy = view
                 .outgoing
                 .iter()
@@ -222,7 +225,7 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
             services.insert(key,json!({"id":g.resource,"name":target.name,"kind":g.kind,
                 "healthy_executors":healthy,
                 "names":target.names,"address":g.destination,"services":g.services,"reachable":choice.is_some(),
-                "path":path,"transport":transport,"latency_ms":latency,"active":node.exit_active(live,target),"mandatory":target.mandatory}));
+                "path":path,"direct_kind":direct_kind,"transport":transport,"latency_ms":latency,"active":node.exit_active(live,target),"mandatory":target.mandatory}));
         }
     }
     let online = networks.iter().any(|v| v["online"] == true);
@@ -242,9 +245,7 @@ fn diagnostics(
     let stats = &node.stats;
     let mut transports = BTreeMap::new();
     for link in node.links.values().filter(|l| l.available(at)) {
-        if let Some(protocol) = link.protocol.get() {
-            *transports.entry(protocol).or_insert(0u32) += 1;
-        }
+        *transports.entry(link.protocol).or_insert(0u32) += 1;
     }
     let mut summary = json!({"control_online":live_views(nets).any(|v|v.online(at)),
         "connected":node.connected,"transports":transports,"delivered":stats.delivered,"denied":stats.denied,
