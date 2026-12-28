@@ -358,7 +358,10 @@ impl Instance {
     #[cfg(feature = "center")]
     fn uplink(&self) -> Option<routes::Uplink> {
         let node = self.shared.node.lock();
-        node.local.streams.uplink().filter(|_| node.connected)
+        node.local
+            .streams
+            .uplink()
+            .filter(|_| node.connected || !node.tun.applied.protected.is_empty())
     }
 
     fn network_switched(&self, network: &str) -> Result<()> {

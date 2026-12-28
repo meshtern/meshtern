@@ -483,6 +483,7 @@ async fn online_p2p_satellite_and_peer_candidates_reach_signed_views() -> Result
     report.local_endpoints.clear();
     report.reflected_endpoints.clear();
     report.nat_symmetric = false;
+    server.event(network, Event::Probe(report.clone())).await?;
     peer.event(network, Event::Probe(report)).await?;
     let cleared = next(&mut client, &source).await?;
     assert_eq!(cleared.view.outgoing, initial.view.outgoing);

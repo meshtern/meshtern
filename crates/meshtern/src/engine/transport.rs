@@ -53,8 +53,9 @@ impl Admission {
     fn allow_syn(&self, ip: IpAddr, length: usize, now: Instant) -> bool {
         length >= 16
             && self.enabled.load(Ordering::Relaxed)
-            && self.global.allow((), now)
+            && self.global.has_budget(&(), now)
             && self.source.allow(ip, now)
+            && self.global.allow((), now)
     }
 }
 
@@ -664,11 +665,13 @@ fn udp_admission_requires_authorization_and_limits_both_budgets() {
     for _ in 0..16 {
         assert!(admission.allow_syn(ip, 16, now));
     }
-    assert!(!admission.allow_syn(ip, 16, now));
-    for host in 2..49 {
+    for _ in 0..64 {
+        assert!(!admission.allow_syn(ip, 16, now));
+    }
+    for host in 2..50 {
         assert!(admission.allow_syn(IpAddr::from([192, 0, 2, host]), 16, now));
     }
-    assert!(!admission.allow_syn(IpAddr::from([192, 0, 2, 49]), 16, now));
+    assert!(!admission.allow_syn(IpAddr::from([192, 0, 2, 50]), 16, now));
     assert!(admission.allow_syn(ip, 16, now + Duration::from_millis(200)));
 }
 

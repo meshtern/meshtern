@@ -127,7 +127,7 @@ impl Default for Binding {
 
 impl Binding {
     fn allow(&self, ip: IpAddr, now: Instant) -> bool {
-        self.global.allow((), now) && self.source.allow(ip, now)
+        self.global.has_budget(&(), now) && self.source.allow(ip, now) && self.global.allow((), now)
     }
 }
 

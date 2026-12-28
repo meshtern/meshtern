@@ -89,6 +89,12 @@ impl<K: Eq + Hash> RateLimit<K> {
             .ok_or(RATE_LIMITED)
     }
 
+    pub(crate) fn has_budget(&self, key: &K, now: Instant) -> bool {
+        let buckets = self.state.lock();
+        let due = buckets.next.get(key).copied().unwrap_or(now);
+        now.max(due) + self.interval <= now + self.interval * self.burst
+    }
+
     pub(crate) fn allow(&self, key: K, now: Instant) -> bool {
         let mut buckets = self.state.lock();
         if now >= buckets.sweep {
