@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag (e.g. v0.0.1-alpha.3)
+        description: Release tag (e.g. v0.0.1-alpha.4)
         type: string
         required: true
 
@@ -22,6 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
 
       - name: Resolve image version and owner
@@ -50,9 +51,13 @@ jobs:
           sha256sum -c --ignore-missing SHA256SUMS.txt > verified
           grep -Fx "$amd64: OK" verified
           grep -Fx "$arm64: OK" verified
-          tar -xzf "$amd64" -C container/linux-amd64 meshtern
-          tar -xzf "$arm64" -C container/linux-arm64 meshtern
-          tar -xzf "$amd64" -C container --wildcards LICENSE NOTICE 'third-party/*'
+          for arch in amd64 arm64; do
+            tar -xzf "MeshTern-$TAG-Linux-$arch.tar.gz" -C "container/linux-$arch" meshtern LICENSE NOTICE third-party
+            cmp ../LICENSE "container/linux-$arch/LICENSE"
+            cmp ../NOTICE "container/linux-$arch/NOTICE"
+          done
+          diff -qr container/linux-{amd64,arm64}/third-party
+          cp -R container/linux-amd64/{LICENSE,NOTICE,third-party} container/
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:

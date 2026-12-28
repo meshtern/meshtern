@@ -14,13 +14,27 @@ android {
         applicationId = "com.meshtern.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.0.1-alpha.3"
+        versionCode = 4
+        versionName = "0.0.1-alpha.4"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64").filter {
                 nativeLibs.resolve("$it/libmeshtern_android.so").isFile
             }
         }
+    }
+
+    val keystore = System.getenv("ANDROID_KEYSTORE_PATH")
+    if (!keystore.isNullOrBlank()) {
+        signingConfigs.create("release") {
+            storeFile = file(keystore)
+            storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+            keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+        }
+    }
+    buildTypes.getByName("release") {
+        isMinifyEnabled = false
+        signingConfig = signingConfigs.findByName("release")
     }
 
     buildFeatures { compose = true }

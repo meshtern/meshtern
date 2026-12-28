@@ -152,7 +152,7 @@ export function Policies() {
       resume: t("previewEnablingPolicies"),
       delete: t("previewDeletion"),
     }[action];
-    await preview(changes, title, inspect);
+    await preview(changes, title, inspect ? "inspect" : undefined);
     open(undefined);
   }
   const active = (row: Row) => row.active ? t("active")
@@ -201,11 +201,11 @@ export function Policies() {
     </div>}
     {!rows.length && <Empty title={data.rules.length ? t("noMatchingPolicies")
       : t("noPoliciesYet")}>
-      {!data.resources.length && (data.networks.length
-        ? can("resources:read") && can("resources:write")
-        : can("networks:read") && can("networks:write", true)) && <Button variant="outline" onClick={() => show(data.networks.length ? "resources" : "networks")}>
-        {data.networks.length ? t("addAResource") : t("createANetwork")}
-      </Button>}
+      {!data.networks.length && can("networks:read") && can("networks:write", true) &&
+        <Button variant="outline" onClick={() => show("networks")}>{t("createANetwork")}</Button>}
+      {!!data.networks.length && !data.resources.length && !data.devices.some(device => device.status === "active") &&
+        can("resources:read") && can("resources:write") &&
+        <Button variant="outline" onClick={() => show("resources")}>{t("addAResource")}</Button>}
     </Empty>}
     {graph && rows.length > 0 && <Graph rows={rows} inspect={row => {
       expand(row.rule.id);

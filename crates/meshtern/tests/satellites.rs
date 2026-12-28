@@ -30,6 +30,15 @@ fn submit(lab: &Lab, changes: Value) -> Result<()> {
 
 #[tokio::test]
 async fn linux_subnet_router_keeps_its_device_identity_and_protects_live_routes() -> Result<()> {
+    check_subnet_router("linux").await
+}
+
+#[tokio::test]
+async fn windows_subnet_router_accepts_subnet_and_dns_resources() -> Result<()> {
+    check_subnet_router("windows").await
+}
+
+async fn check_subnet_router(platform: &str) -> Result<()> {
     let lab = Lab::new("100.64.0.0/24")?;
     let remote = lab.start().await?;
     let http = remote.http()?;
@@ -63,17 +72,43 @@ async fn linux_subnet_router_keeps_its_device_identity_and_protects_live_routes(
     let initial: Value = inventory().send().await?.error_for_status()?.json().await?;
     assert_eq!(initial["devices"][0]["subnet_router"], false);
     assert_eq!(initial["devices"][0]["transports"], json!(["udp", "tcp"]));
+    for (os, status) in [("android", "active"), ("windows", "disabled")] {
+        lab.store.write(|db| {
+            db.execute(
+                "UPDATE device SET os=?,status=? WHERE id=?",
+                [os, status, &gateway],
+            )?;
+            Ok(())
+        })?;
+        let rejected = toggle(true).send().await?;
+        assert!(rejected.status().is_client_error());
+        assert_eq!(
+            rejected.json::<Value>().await?["code"],
+            "ACTIVE_LINUX_DEVICE_REQUIRED"
+        );
+    }
+    lab.store.write(|db| {
+        db.execute(
+            "UPDATE device SET os=?,status='active' WHERE id=?",
+            [platform, &gateway],
+        )?;
+        Ok(())
+    })?;
     let resources = json!([
         {"action":"put_resource","resource":{"id":"site","name":"site","network":lab.network,
             "kind":"subnet","backend":"10.50.0.0/24","executors":[gateway]}},
         {"action":"put_resource","resource":{"id":"names","name":"names","network":lab.network,
             "kind":"dns","backend":"10.51.0.1/32","names":["office.example"],"executors":[gateway]}}
     ]);
+    let expected = match platform {
+        "windows" => "UNSUPPORTED_EXECUTOR_PLATFORM",
+        _ => "MISSING_EXECUTOR_CAPABILITY",
+    };
     assert!(
         submit(&lab, resources.clone())
             .unwrap_err()
             .to_string()
-            .contains("MISSING_EXECUTOR_CAPABILITY")
+            .contains(expected)
     );
     toggle(true).send().await?.error_for_status()?;
     let current: Value = inventory().send().await?.error_for_status()?.json().await?;
@@ -315,13 +350,14 @@ async fn satellite_ops_deploys_a_single_linux_node_without_account_or_policy_acc
     assert_eq!(result["ports"]["agent"], 32100);
     let control_port = reqwest::Url::parse(&remote.grpc)?.port().unwrap();
     assert_eq!(result["ports"]["grpc"], control_port);
+    let compose = result["compose_yaml"].as_str().unwrap();
+    assert!(compose.contains(concat!(
+        "FROM ghcr.io/meshtern/meshtern:",
+        env!("CARGO_PKG_VERSION")
+    )));
+    assert!(compose.contains("RUN apk add --no-cache iproute2 nftables ca-certificates"));
     for protocol in ["tcp", "udp"] {
-        assert!(
-            result["compose_yaml"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("32100:32100/{protocol}"))
-        );
+        assert!(compose.contains(&format!("32100:32100/{protocol}")));
     }
     for field in ["compose_yaml", "cli_command"] {
         let rendered = result[field].as_str().unwrap();

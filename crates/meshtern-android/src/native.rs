@@ -120,9 +120,10 @@ fn invoke(command: Result<Command>) -> String {
         Err(error) => {
             let detail = error.to_string();
             let code = match detail.as_str() {
-                "INVALID_URL" | "ORG_UNAVAILABLE" | "INVALID_STATE" | "SIGN_IN_FAILED"
-                | "CAPTCHA_REQUIRED" | "SSO_REQUIRED" | "RATE_LIMITED" | "MANAGED_EXIT"
-                | "ENGINE_STOPPED" | "MFA_REQUIRED" | "NO_MEMBERSHIP" | "ACTION_DENIED" => &detail,
+                "INVALID_URL" | "INVALID_CA" | "CA_REQUIRED" | "ORG_UNAVAILABLE"
+                | "INVALID_STATE" | "SIGN_IN_FAILED" | "CAPTCHA_REQUIRED" | "SSO_REQUIRED"
+                | "RATE_LIMITED" | "MANAGED_EXIT" | "ENGINE_STOPPED" | "MFA_REQUIRED"
+                | "NO_MEMBERSHIP" | "ACTION_DENIED" => &detail,
                 _ => "REQUEST_FAILED",
             };
             json!({"error_code":code}).to_string()

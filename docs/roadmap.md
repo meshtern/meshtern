@@ -313,7 +313,7 @@ P3 至 P5 每次变更授权、传输或持久层后，至少复跑对应正向�
 - 按 `.trellis/spec/` 中的目录和代码规范清理临时脚本与冗余产物路径，修正文档中过时的引用，方便新贡献者和协作模型定位各模块入口。
 - 在 `tools/preflight.py` 中检查必需文件、目录边界和文档链接，通过 `.github/workflows/ci.yml` 自动执行这些基础检查。重构前后运行现有测试套件，确认行为一致。
 
-### 当前版本 `v0.0.1-alpha.3`
+### 已发布 `v0.0.1-alpha.3`
 
 **普通设备子网代理（Subnet Router）与卫星分工**
 
@@ -364,9 +364,9 @@ P3 至 P5 每次变更授权、传输或持久层后，至少复跑对应正向�
 - 总览展示 P2P 直连率、直连与卫星中转连接数趋势。卫星详情展示邻居时延与队列负载，图表支持 `24h / 7d / 30d` 时间窗和采样明细。
 - 设备、网络、资源与成员列表支持分页、搜索和组合筛选。
 
-### 规划版本 `v0.0.1-alpha.4`（核心连通 + 全端体验翻身 + 轻量镜像）
+### 当前版本 `v0.0.1-alpha.4`（连接稳定性、客户端体验与轻量镜像）
 
-> 聚焦解决实机验收暴露的阻断问题与全端上手体验，开发按模块独立提交并由自动化测试兜底，合流后统一做一次真机验收。
+> 本版修复 NAT 场景下的 TCP 握手和 Android 断开问题，支持自动中转、控制台会话保持和 Windows 子网代理，精简 Linux、Windows 发行包与 Docker 镜像。合流后统一进行真机验收。
 
 **品牌迁移至 GitHub 组织 `https://github.com/meshtern`（已完成）**
 
@@ -397,8 +397,8 @@ P3 至 P5 每次变更授权、传输或持久层后，至少复跑对应正向�
 
 **Alpine 轻量 Docker 镜像与发行包瘦身**
 
-- 将 `deploy/Dockerfile` 从 `ubuntu:24.04`（326 MB）切换为 **静态 musl 二进制 + `alpine` 基底**（含 `ca-certificates`、`tzdata`），目标体积压缩至 **~25–30 MB**，保持只读根文件系统、非 root 运行与多架构（`linux/amd64` + `linux/arm64`）发布。
-- 精简 Windows 与 Linux 发行压缩包结构：清理 `.github/scripts/build-center.sh`，仅保留对应平台运行所需的二进制文件、安装脚本及合规必需的 `LICENSE`、`NOTICE`、`third-party/`，移除夹带进发行包的仓库 `docs/`、`apps/`、`tools/`、`Cargo.lock` 与 `DESIGN.md`。
+- Linux amd64 和 arm64 使用静态 musl 可执行文件。控制中心镜像基于 Alpine 3.21，包含 `ca-certificates` 和 `tzdata`，以非 root 用户运行，支持只读根文件系统和移除全部 Linux 权能。卫星部署模板使用 `apk` 安装网络工具。
+- Linux 发行包保留可执行文件、Dockerfile 和 Compose 配置。Windows ZIP 保留服务、Wintun、桌面端、NSH 运行时和服务安装脚本。两者均随附 `LICENSE`、`NOTICE` 和 `third-party/`，文档与构建工具通过源码包提供。
 
 ### 规划版本 `v0.0.1-alpha.5`（架构扩展 + 运维治理与审计）
 

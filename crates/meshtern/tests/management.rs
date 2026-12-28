@@ -63,21 +63,27 @@ async fn management_login_works_over_https_and_plain_http_behind_a_proxy() -> Re
         &lab.store,
         &lab.admin,
         serde_json::from_value(json!({
-            "login":"employee", "role":"member", "password":password
+            "login":"employee", "role":"auditor", "password":password
         }))?,
     )?;
     let tls = lab.start().await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let plain = format!("http://{}", listener.local_addr()?);
+    let mut center = Center::new(lab.store.clone(), lab.ca);
+    center.trusted_proxies = ["127.0.0.1/32".parse()?].into();
     tokio::spawn(api::listen(
-        Center::new(lab.store.clone(), lab.ca),
+        center,
         lab._dir.path().into(),
         listener,
         None,
         true,
     ));
     let http = reqwest::Client::builder().no_proxy().build()?;
-    for (client, url) in [(tls.http()?, tls.https), (http, plain)] {
+    for (client, url, proto, secure) in [
+        (tls.http()?, tls.https, "http", true),
+        (http.clone(), plain.clone(), "http", false),
+        (http, plain, "https", true),
+    ] {
         let api = format!("{url}/api/v1");
         let health = client
             .get(format!("{api}/health"))
@@ -87,16 +93,42 @@ async fn management_login_works_over_https_and_plain_http_behind_a_proxy() -> Re
             .json::<Value>()
             .await?;
         assert_eq!(health["ready"], true);
-        let session = client
+        let login = client
             .post(format!("{api}/login"))
+            .header("x-forwarded-proto", proto)
             .header("origin", "https://console.example.org")
             .header("host", "10.0.0.1:3000")
             .json(&json!({"tenant":employee.tenant,"login":employee.login,"password":password}))
             .send()
             .await?
-            .error_for_status()?
-            .json::<Session>()
-            .await?;
+            .error_for_status()?;
+        let set_cookie = login.headers()["set-cookie"].to_str()?;
+        let cookie = set_cookie.split(';').next().unwrap().to_owned();
+        assert!(set_cookie.contains("; Path=/api/v1; HttpOnly; SameSite=Strict; Max-Age="));
+        assert_eq!(set_cookie.ends_with("; Secure"), secure);
+        let session = login.json::<Session>().await?;
+        assert_eq!(cookie, format!("meshtern_session={}", session.token));
+        let current = || {
+            client
+                .get(format!("{api}/session"))
+                .header("cookie", format!("other=1; {cookie}"))
+        };
+        let inventory = || {
+            client
+                .get(format!("{api}/tenants/{}/inventory", employee.tenant))
+                .header("cookie", &cookie)
+        };
+        assert_eq!(
+            current()
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?,
+            json!({"tenant":employee.tenant,"organization":"Acme","expires":session.expires})
+        );
+        assert_eq!(current().bearer_auth("invalid").send().await?.status(), 401);
+        inventory().send().await?.error_for_status()?;
         let me = client
             .get(format!("{api}/tenants/{}/me", employee.tenant))
             .bearer_auth(session.token)
@@ -106,6 +138,21 @@ async fn management_login_works_over_https_and_plain_http_behind_a_proxy() -> Re
             .json::<Value>()
             .await?;
         assert_eq!(me["actor"]["id"], employee.id);
+        let logout = client
+            .post(format!("{api}/logout"))
+            .header("cookie", &cookie)
+            .header("x-forwarded-proto", proto)
+            .send()
+            .await?;
+        assert_eq!(logout.status(), 204);
+        let cleared = logout.headers()["set-cookie"].to_str()?;
+        assert_eq!(cleared.ends_with("; Secure"), secure);
+        assert_eq!(
+            cleared.trim_end_matches("; Secure"),
+            "meshtern_session=; Path=/api/v1; HttpOnly; SameSite=Strict; Max-Age=0"
+        );
+        assert_eq!(current().send().await?.status(), 401);
+        assert_eq!(inventory().send().await?.status(), 401);
     }
     Ok(())
 }

@@ -278,6 +278,7 @@ async fn setup_is_atomic_and_returns_the_first_live_session() -> Result<()> {
         status().await?.json::<Value>().await?,
         json!({
             "initialized":false, "suspended":false, "tenant":null, "organization":null, "oidc":false,
+            "public_url":null, "public_grpc":null, "ca_pem":null,
             "oidc_enabled":false,"captcha_mode":"on_failure","captcha_required":false,"captcha_url":"/api/v1/captcha"
         })
     );
@@ -328,6 +329,7 @@ async fn setup_is_atomic_and_returns_the_first_live_session() -> Result<()> {
         status().await?.json::<Value>().await?,
         json!({
             "initialized":true, "suspended":false, "tenant":session.actor.tenant, "organization":"Acme", "oidc":false,
+            "public_url":null, "public_grpc":null, "ca_pem":null,
             "oidc_enabled":false,"captcha_mode":"on_failure","captcha_required":false,"captcha_url":"/api/v1/captcha"
         })
     );
@@ -365,6 +367,7 @@ async fn setup_is_atomic_and_returns_the_first_live_session() -> Result<()> {
     assert_eq!(
         status().await?.json::<Value>().await?,
         json!({"initialized":true, "suspended":true, "tenant":session.actor.tenant, "organization":"Acme", "oidc":false,
+            "public_url":null, "public_grpc":null, "ca_pem":null,
             "oidc_enabled":false,"captcha_mode":"on_failure","captcha_required":false,"captcha_url":"/api/v1/captcha"})
     );
     let second = http
@@ -399,6 +402,12 @@ async fn serve_provisions_once_and_ignores_later_bootstrap_credentials() -> Resu
         ("MESHTERN_TRUSTED_PROXIES", "10.0.0.0/8"),
     ];
     let (mut server, api, port) = serve_api(home.path(), &vars).await?;
+    let forwarded = || {
+        http.get(format!("{api}/bootstrap/status"))
+            .header("x-forwarded-proto", "https")
+            .send()
+    };
+    assert!(forwarded().await?.json::<Value>().await?["ca_pem"].is_null());
     let login = |api: &str| {
         http.post(format!("{api}/login"))
             .json(&json!({"login":"admin","password":password}))
@@ -425,6 +434,16 @@ async fn serve_provisions_once_and_ignores_later_bootstrap_credentials() -> Resu
     );
     assert_eq!(inventory["tenant_limit"], 1);
     assert_eq!(inventory["settings"]["trusted_proxies"], vars[4].1);
+    http.put(format!("{base}/settings"))
+        .bearer_auth(&session.token)
+        .json(&json!({"trusted_proxies":"127.0.0.1/32"}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        forwarded().await?.json::<Value>().await?["ca_pem"],
+        fs::read_to_string(home.path().join("ca.pem"))?
+    );
     http.put(format!("{base}/settings"))
         .bearer_auth(&session.token)
         .json(&json!({"public_url":"https://updated.example","trusted_proxies":""}))

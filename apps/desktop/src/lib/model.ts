@@ -5,6 +5,10 @@ import { t } from "./language";
 
 export function createModel(request: (command: Command) => Promise<Reply>) {
   const status = signal<Status>();
+  const signedOut = computed(() => {
+    const value = status();
+    return value?.state === "signed_out" ? value : undefined;
+  });
   const active = computed(() => {
     const value = status();
     return value?.state === "active" ? value : undefined;
@@ -112,15 +116,28 @@ export function createModel(request: (command: Command) => Promise<Reply>) {
         if (command.action === "join") pending.set(command.network);
         return;
       }
+      if (command.action === "configure_server" && reply.state === "signed_out") {
+        batch(() => {
+          reset();
+          update(reply);
+          message.set(reply.organization ?? "");
+        });
+        if (reply.captcha_required) await checkCaptcha(ticket);
+        return true;
+      }
       const entering = reply.state === "signed_out" &&
         (status()?.state !== "signed_out" || command.action === "sign_out");
       batch(() => {
         if (offline() || fault() === 503 || status()?.state !== reply.state) fault.set(0);
         update(reply);
       });
-      if (entering) await checkCaptcha(ticket);
+      if (entering && reply.configured) await checkCaptcha(ticket);
     } catch (e) {
       if (ticket !== serial) return;
+      if (command.action === "configure_server" && e instanceof Rejection && e.status === 502) {
+        message.set(t("checkServerSettings"));
+        return;
+      }
       if (e instanceof Rejection && (!refresh || e.status === 503)) {
         fault.set(e.status);
         if (command.action === "sign_in" || command.action === "login_mfa") {
@@ -145,7 +162,12 @@ export function createModel(request: (command: Command) => Promise<Reply>) {
     }
   }
 
-  return { status, active, choosing, busy, feedback, offline, sso, mfa, captcha, pending,
+  function configureServer(server: string, grpc: string, ca: string) {
+    return send({ action: "configure_server", server: server.trim(), grpc: grpc.trim() || undefined,
+      ca: ca.trim() || undefined });
+  }
+
+  return { status, signedOut, configureServer, active, choosing, busy, feedback, offline, sso, mfa, captcha, pending,
     diagnostic, fault, page, selected, search, send, copy,
     dispose() { serial++; clearTimeout(toast); },
   };

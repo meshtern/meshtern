@@ -219,6 +219,91 @@ fn mapped_ipv6_prefix_cannot_cover_the_local_virtual_address() -> Result<()> {
 }
 
 #[test]
+fn rules_without_via_prefer_an_addressable_relay_and_keep_direct_access() -> Result<()> {
+    let lab = Lab::new("100.70.0.0/24")?;
+    let key = lab.key(4, "setup")?;
+    let register = |name: &str| -> Result<String> {
+        Ok(lab
+            .register(&key, &Keys::generate()?, name)?
+            .device
+            .unwrap())
+    };
+    let source = register("source")?;
+    let target = register("target")?;
+    let mut relays = [register("relay-a")?, register("relay-b")?];
+    relays.sort();
+    let [first, second] = relays;
+    let batch = serde_json::from_value(json!({"changes":[
+        {"action":"put_resource","resource":{"id":"service","name":"service",
+            "network":lab.network,"executors":[target]}},
+        {"action":"put_rule","rule":{"id":"allow","network":lab.network,"resource":"service",
+            "subjects":{"devices":[source]},"services":[{"protocol":"tcp","port":443}]}}
+    ]}))?;
+    let rev = lab.store.change(|db| {
+        db.execute(
+            "UPDATE device SET tags='[\"relay\"]' WHERE id IN (?,?)",
+            [&source, &target],
+        )?;
+        Ok(Policy::load(db, &lab.admin.tenant)?.rev)
+    })?;
+    changes::submit(
+        &lab.store,
+        &lab.admin,
+        "allow",
+        Mutation::Policy(batch, rev),
+        now(),
+    )?;
+    let compile = || {
+        lab.store
+            .read(|db| Policy::load(db, &lab.admin.tenant)?.compile(now()))
+    };
+    let view = |device: &str| (device.to_owned(), lab.network.clone());
+    assert!(
+        compile()?.views[&view(&source)].outgoing[0]
+            .grant
+            .path
+            .is_none()
+    );
+
+    lab.store.change(|db| {
+        db.execute(
+            "UPDATE device SET tags='[\"relay\"]' WHERE id IN (?,?)",
+            [&first, &second],
+        )?;
+        db.execute(
+            "UPDATE device SET endpoint='192.0.2.1:443' WHERE id=?",
+            [&second],
+        )?;
+        Ok(())
+    })?;
+    let compiled = compile()?;
+    let outgoing = &compiled.views[&view(&source)].outgoing[0].grant;
+    let incoming = &compiled.views[&view(&target)].incoming[0].grant;
+    let path = outgoing.path.as_ref().unwrap();
+    assert!(!path.required);
+    assert_eq!(path.adjacent.device, second);
+    assert_eq!(incoming.path, outgoing.path);
+    assert!(compiled.views[&view(&first)].transit.is_empty());
+    let transit = &compiled.views[&view(&second)].transit;
+    assert_eq!(transit.len(), 1);
+    assert_eq!(transit[0].route, path.route);
+    assert_eq!(transit[0].previous, incoming.peer);
+    assert_eq!(transit[0].next, outgoing.peer);
+    assert_eq!(transit[0].limit, outgoing.limit);
+    assert_eq!(transit[0].bytes_per_second, 100 * 1024 * 1024);
+    assert_eq!(transit[0].quota_bytes, 10 * 1024 * 1024 * 1024);
+
+    lab.store.change(|db| {
+        db.execute("UPDATE device SET endpoint=NULL WHERE id=?", [&second])?;
+        Ok(())
+    })?;
+    let tied = compile()?;
+    assert_eq!(tied.views[&view(&first)].transit.len(), 1);
+    assert!(tied.views[&view(&second)].transit.is_empty());
+    Ok(())
+}
+
+#[test]
 fn scheduled_conflicts_withdraw_only_ambiguous_grants_and_can_be_repaired() -> Result<()> {
     let lab = Lab::new("100.70.0.0/24")?;
     let t = &lab.admin.tenant;

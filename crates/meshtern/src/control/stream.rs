@@ -188,6 +188,15 @@ impl Center {
                         if p.last_applied_seq != sub.seq && at - sub.sent_at >= 2_000 {
                             sub.renew = 0
                         }
+                        if let Some(session) = self
+                            .sessions
+                            .lock()
+                            .get_mut(&s.tenant_id)
+                            .and_then(|devices| devices.get_mut(&s.device_id))
+                            && session.epoch == s.session_epoch
+                        {
+                            session.last_seen = at;
+                        }
                         let mut probes = self.probes.lock();
                         let obs = probes
                             .entry((s.tenant_id.clone(), s.device_id.clone(), n))

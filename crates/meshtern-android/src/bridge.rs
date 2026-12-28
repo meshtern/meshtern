@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use meshtern::{
-    client::{self, Bootstrap, Captcha, Login, Profile, Rejection, Remote},
+    client::{self, Captcha, Login, Profile, Rejection, Remote},
     engine::{
         Action,
         employee::{Choosing, Enrollment, Selection, Session, Sso},
@@ -8,7 +8,6 @@ use meshtern::{
     },
     store::{directory, now, write_file},
 };
-use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -52,21 +51,6 @@ pub struct Bridge {
     tunnel: Option<Tunnel>,
 }
 
-fn origin(input: &str) -> Result<String> {
-    let url = Url::parse(input).context("INVALID_URL")?;
-    ensure!(
-        url.scheme() == "https"
-            && url.host().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.path() == "/"
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "INVALID_URL"
-    );
-    Ok(url.origin().ascii_serialization())
-}
-
 fn login_error(error: anyhow::Error) -> anyhow::Error {
     match error.downcast_ref::<Rejection>().map(|e| e.code.as_str()) {
         Some("INVALID_CAPTCHA" | "CAPTCHA_REQUIRED") => anyhow::anyhow!("CAPTCHA_REQUIRED"),
@@ -105,12 +89,9 @@ impl Bridge {
             "INVALID_STATE"
         );
         self.state = State::SignedOut;
-        let remote = Remote {
-            https: origin(server)?,
-            grpc: origin(grpc)?,
-            ca,
-        };
-        let bootstrap: Bootstrap = remote.get("bootstrap/status").await.map_err(login_error)?;
+        let (remote, bootstrap) = Remote::discover(server, Some(grpc), Some(&ca))
+            .await
+            .map_err(login_error)?;
         ensure!(
             bootstrap.initialized && !bootstrap.suspended,
             "ORG_UNAVAILABLE"
@@ -335,7 +316,7 @@ impl Bridge {
         let status = match &self.state {
             State::SignedOut => json!({"state":"signed_out"}),
             State::Password(sign_in) => json!({
-                "state":"password", "organization":sign_in.organization,
+                "state":"password", "organization":sign_in.organization, "server":sign_in.remote.https,
                 "captcha_required":sign_in.captcha_required, "oidc_enabled":sign_in.oidc_enabled
             }),
             State::Sso(sign_in, _) => json!({
@@ -416,17 +397,35 @@ mod tests {
         }
     }
 
-    #[test]
-    fn accepts_only_https_origins_without_credentials_or_paths() {
-        assert_eq!(origin("https://[::1]:3001/").unwrap(), "https://[::1]:3001");
+    #[tokio::test]
+    async fn rejects_invalid_discovery_inputs_before_sign_in() {
+        let home = tempfile::tempdir().unwrap();
+        let mut bridge = Bridge::open(home.path()).unwrap();
         for url in [
             "http://vpn.test",
             "https://user@vpn.test",
             "https://vpn.test/api",
             "https://vpn.test/?key=a",
         ] {
-            assert!(origin(url).is_err());
+            assert_eq!(
+                bridge
+                    .bootstrap_status(url, "", String::new())
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "INVALID_URL"
+            );
         }
+        let link = "meshtern://connect?server=https%3A%2F%2F%5B%3A%3A1%5D%3A3001";
+        assert_eq!(
+            bridge
+                .bootstrap_status(link, "", "bad pem".into())
+                .await
+                .unwrap_err()
+                .to_string(),
+            "INVALID_CA"
+        );
+        assert_eq!(bridge.status_json().await.unwrap()["state"], "signed_out");
     }
 
     #[tokio::test]
@@ -459,7 +458,7 @@ mod tests {
         });
         assert_eq!(
             bridge.status_json().await.unwrap(),
-            json!({"state":"password","organization":"Tern","captcha_required":true,"oidc_enabled":false})
+            json!({"state":"password","organization":"Tern","server":"https://vpn.test","captcha_required":true,"oidc_enabled":false})
         );
         let response: Login<Session> = serde_json::from_value(
             json!({"mfa_required":true,"mfa_token":"one-shot","organization":"Tern"}),

@@ -1,4 +1,4 @@
-use super::{Created, Reply, Status, Tenant, idem};
+use super::{Created, Reply, Status, Tenant, operations};
 use crate::{
     changes::{self, Mutation},
     control::Center,
@@ -124,7 +124,8 @@ pub(super) async fn join(
     }
     c.store.change(|db| {
         satellites::target(db, &a, &d)?;
-        let (op, member) = changes::track_in_transaction(db, &a, |db| {
+        let online = c.online(&t, now());
+        let (op, member) = changes::track_in_transaction(db, &a, Some(&online), |db| {
             let member = network::join(db, &t, &n, &d, body.address)?;
             advance(db, &t)?;
             audit(db, &t, &a.id, "member.joined", &member.id)?;
@@ -141,7 +142,8 @@ pub(super) async fn leave(
     Tenant(a): Tenant,
     Path((t, n, d)): Path<(String, String, String)>,
 ) -> Tracked {
-    let progress = changes::track(&c.store, &a, |db| {
+    let online = c.online(&t, now());
+    let progress = changes::track(&c.store, &a, Some(&online), |db| {
         a.require("networks:write")?;
         if !a.can_network(&n) {
             return Err(DENIED);
@@ -172,7 +174,8 @@ pub(super) async fn migrate(
     Json(body): Json<Migration>,
 ) -> MembershipReply {
     c.store.change(|db| {
-        let (op, member) = changes::track_in_transaction(db, &a, |db| {
+        let online = c.online(&a.tenant, now());
+        let (op, member) = changes::track_in_transaction(db, &a, Some(&online), |db| {
             network::migrate(db, &a, &n, body.address, &body.previous, &body.replacement)
         })?;
         Ok(([("x-operation-id", op)], Json(member)))
@@ -194,10 +197,13 @@ pub(super) async fn posture(
     Path((t, d)): Path<(String, String)>,
     Json(input): Json<Posture>,
 ) -> Reply {
-    let progress = changes::track(&c.store, &a, |db| {
+    let online = c.online(&t, now());
+    let progress = changes::track(&c.store, &a, Some(&online), |db| {
         a.require("devices:write")?;
         let target = satellites::target(db, &a, &d)?;
-        if input.subnet_router.is_some() && (target.os != "linux" || target.status != "active") {
+        if input.subnet_router.is_some()
+            && (!matches!(target.os.as_str(), "linux" | "windows") || target.status != "active")
+        {
             return Err(invalid("ACTIVE_LINUX_DEVICE_REQUIRED"));
         }
         let caps = satellites::Capabilities::from_tags(input.tags.as_ref().unwrap_or(&target.tags));
@@ -255,7 +261,8 @@ pub(super) async fn set_status(
     if input.status == "revoked" {
         return Err(invalid("USE_REVOKE_OPERATION"));
     }
-    let progress = changes::track(&c.store, &a, |db| {
+    let online = c.online(&a.tenant, now());
+    let progress = changes::track(&c.store, &a, Some(&online), |db| {
         enroll::set_status(db, &a, &d, &input.status)
     })?;
     Ok((
@@ -270,9 +277,5 @@ pub(super) async fn revoke(
     Path((_, d)): Path<(String, String)>,
     h: HeaderMap,
 ) -> Created {
-    let result = changes::submit(&c.store, &a, idem(&h)?, Mutation::Revoke(d), now())?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(json!(c.progress(&a.tenant, result))),
-    ))
+    operations::submit_change(&c, &a, &h, Mutation::Revoke(d))
 }

@@ -77,7 +77,7 @@ impl Desktop {
         meshtern::store::directory(&home)?;
         let _guard = lock(&home)?;
         let config = engine::desktop::Config {
-            remote: self.connection.load(&home)?,
+            remote: self.connection.load_optional_ca(&home)?,
             ipc: self.ipc.unwrap_or_else(|| home.join("ipc")),
             home,
             name: self.name,

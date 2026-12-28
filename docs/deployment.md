@@ -187,15 +187,13 @@ These system settings persist across sign-out and service stops so private names
 
 ## Build locally
 
-The [Dockerfile](../deploy/Dockerfile) takes a prebuilt Linux executable for each target architecture plus the license files. Build the [current binary](../README.md#start-a-local-center) for the target architecture. Extract the [Linux amd64 bundle](../README.md#releases) into `out/v0.0.1-alpha.3/Linux-amd64` for its license files. For arm64, use the matching bundle and `Linux-arm64` directory, and set `arch=arm64` below.
+The [Dockerfile](../deploy/Dockerfile) uses Alpine 3.21 with CA certificates and time zone data. Run these commands from the [extracted Linux bundle](../README.md#releases) for your host architecture. Set `arch=arm64` for an arm64 host. Use the bundled static musl executable here. The default Ubuntu debug build depends on glibc.
 
 ```sh
 arch=amd64
-bundle="out/v0.0.1-alpha.3/Linux-$arch"
 mkdir -p "out/container/linux-$arch"
-install -m 755 target/debug/meshtern "out/container/linux-$arch/meshtern"
-cp "$bundle/LICENSE" "$bundle/NOTICE" out/container/
-cp -R "$bundle/third-party" out/container/
+install -m 755 meshtern "out/container/linux-$arch/meshtern"
+cp -R LICENSE NOTICE third-party out/container/
 export MESHTERN_IMAGE=meshtern:local
 docker compose -f deploy/compose.yaml build
 ```
@@ -256,7 +254,7 @@ Start the center with its original listener settings. Review the restored config
 
 ## Release reference
 
-Run `./meshtern --version` on Linux or `.\service\meshtern.exe --version` on Windows. Keep `desktop\MeshTern.exe` with its `nsh` directory, separate from the service. The Windows bundle excludes Wintun and deployment credentials. The [release](https://github.com/meshtern/meshtern/releases/tag/v0.0.1-alpha.3) includes matching EasyTier source as `MeshTern-EasyTier-5676650b1997.tar.gz`. See [NOTICE](../NOTICE) for rebuild instructions.
+Run `./meshtern --version` on Linux or `.\service\meshtern.exe --version` on Windows. Keep `desktop\MeshTern.exe` with its `nsh` directory and `service\meshtern.exe` with `service\wintun.dll`. The Windows ZIP includes `deploy\install-service.ps1`. Both platforms include `LICENSE`, `NOTICE` and `third-party/`. The [release](https://github.com/meshtern/meshtern/releases/tag/v0.0.1-alpha.4) includes matching EasyTier source as `MeshTern-EasyTier-5676650b1997.tar.gz`. See [NOTICE](../NOTICE) for rebuild instructions.
 
 The center, agent, console and desktop app share a version. Releases progress through four maturity stages: early preview builds use `-alpha.N`, public beta builds use `-beta.N`, feature-frozen release candidates use `-rc.N` (each starting at 1), and production releases drop the prerelease suffix (`vX.Y.Z`). During 0.x, compatible fixes increment the patch number. New capabilities or breaking changes increment the minor number. Release notes document migrations. Published tags and binaries are immutable.
 

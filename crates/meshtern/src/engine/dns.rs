@@ -493,7 +493,12 @@ async fn write_frame(socket: &mut TcpStream, raw: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn lookup(address: SocketAddr, q: &Query, tcp: bool) -> Result<(ResponseCode, Vec<IpAddr>)> {
+async fn lookup(
+    address: SocketAddr,
+    q: &Query,
+    tcp: bool,
+    #[cfg(windows)] index: u32,
+) -> Result<(ResponseCode, Vec<IpAddr>)> {
     let id = rand::random();
     let bytes = Message::new()
         .set_id(id)
@@ -502,7 +507,13 @@ async fn lookup(address: SocketAddr, q: &Query, tcp: bool) -> Result<(ResponseCo
         .to_vec()?;
     let data = match tcp {
         true => {
-            let mut socket = TcpStream::connect(address).await?;
+            let socket = match address {
+                SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+                SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+            };
+            #[cfg(windows)]
+            super::windows::pin(&socket, index, address.is_ipv6())?;
+            let mut socket = socket.connect(address).await?;
             write_frame(&mut socket, &bytes).await?;
             read_frame(&mut socket).await?
         }
@@ -512,6 +523,8 @@ async fn lookup(address: SocketAddr, q: &Query, tcp: bool) -> Result<(ResponseCo
                 false => "[::]:0",
             };
             let socket = UdpSocket::bind(bind).await?;
+            #[cfg(windows)]
+            super::windows::pin(&socket, index, address.is_ipv6())?;
             socket.connect(address).await?;
             socket.send(&bytes).await?;
             let mut data = vec![0; 4096];
@@ -580,6 +593,8 @@ async fn forward(shared: Shared, request: Forward) -> Option<()> {
             ))
         })?
     };
+    #[cfg(windows)]
+    let index = shared.node.lock().destinations.interface(upstream.ip())?;
     let mut result = None;
     for over_tcp in [false, true] {
         if over_tcp && !tcp || !over_tcp && !udp {
@@ -587,7 +602,13 @@ async fn forward(shared: Shared, request: Forward) -> Option<()> {
         }
         if let Ok(Ok(response)) = timeout(
             Duration::from_millis(650),
-            lookup(upstream, &request.query, over_tcp),
+            lookup(
+                upstream,
+                &request.query,
+                over_tcp,
+                #[cfg(windows)]
+                index,
+            ),
         )
         .await
         {

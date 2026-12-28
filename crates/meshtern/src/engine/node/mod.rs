@@ -31,6 +31,8 @@ pub struct Counters {
 }
 
 pub struct Node {
+    #[cfg(windows)]
+    pub(super) proxy_replies: mpsc::Sender<super::proxy::Reply>,
     pub session: u64,
     pub local: Arc<Local>,
     pub resolver: mpsc::Sender<super::dns::Forward>,
@@ -47,7 +49,7 @@ pub struct Node {
     pub permits: HashMap<String, Arc<()>>,
     pub flows: Flows,
     pub forwarding: HashSet<String>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(super) destinations: super::gateway::Destinations,
     pub conflicts: HashSet<String>,
     pub reports: HashMap<String, HashMap<String, (bool, i64)>>,

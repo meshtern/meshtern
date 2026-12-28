@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class StatusTest {
+    @Test fun acceptsConsoleLinksWithAnOptionalControlAddress() {
+        val link = "meshtern://connect?server=https%3A%2F%2Fvpn.example%3A3001"
+        assertEquals(ConnectionLink("https://vpn.example:3001", ""), parseConnectionLink(link))
+        assertEquals(ConnectionLink("https://vpn.example:3001", "https://control.example"),
+            parseConnectionLink("$link&grpc=https%3A%2F%2Fcontrol.example"))
+        assertNull(parseConnectionLink("meshtern://other?server=https://vpn.example"))
+        assertNull(parseConnectionLink("meshtern://connect?server=http://vpn.example"))
+        assertNull(parseConnectionLink("$link&server=https://other.example"))
+        assertNull(parseConnectionLink("$link&ca=bad"))
+        assertNull(parseConnectionLink("$link%"))
+    }
+
     @Test fun offersSsoForEnabledProvidersAndMembersRequiredToUseIt() {
         val password = Status.from(decodeReply("""{"state":"password","captcha_required":true}"""))
         assertFalse(password.canStartSso(null))

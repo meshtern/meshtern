@@ -20,7 +20,11 @@ use crate::{
 };
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    sync::Arc,
+};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
@@ -88,6 +92,21 @@ struct Observation {
 }
 
 type Observations = BTreeMap<(String, String, String), Observation>;
+
+struct Session {
+    epoch: u64,
+    binding: u64,
+    last_seen: i64,
+}
+
+impl Session {
+    fn online(&self, at: i64) -> bool {
+        self.last_seen > at - 3000
+    }
+}
+
+type Sessions = BTreeMap<String, BTreeMap<String, Session>>;
+
 #[derive(Clone)]
 pub struct Center {
     pub store: Store,
@@ -99,7 +118,7 @@ pub struct Center {
     pub(crate) settings: Arc<RwLock<Option<crate::domain::settings::Runtime>>>,
     pub(crate) limits: Arc<Limits>,
     pub(crate) captcha: Arc<Mutex<Captcha>>,
-    sessions: Arc<Mutex<BTreeMap<String, u64>>>,
+    sessions: Arc<Mutex<Sessions>>,
     policies: Arc<Mutex<BTreeMap<String, Arc<Catalog>>>>,
     probes: Arc<Mutex<Observations>>,
     history: Arc<Mutex<BTreeMap<String, telemetry::History>>>,
@@ -196,6 +215,7 @@ impl Center {
     pub(crate) fn forget_tenant(&self, tenant: &str) {
         self.settings.write().take();
         self.discovery.forget(tenant);
+        self.sessions.lock().remove(tenant);
         self.policies.lock().remove(tenant);
         self.probes.lock().retain(|(t, _, _), _| t != tenant);
         self.history.lock().remove(tenant);
@@ -238,6 +258,28 @@ impl Center {
         progress
     }
 
+    pub(crate) fn online(&self, tenant: &str, at: i64) -> BTreeSet<String> {
+        self.sessions
+            .lock()
+            .get(tenant)
+            .into_iter()
+            .flatten()
+            .filter(|(_, session)| session.online(at))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn relay_changed(&self, scope: &Scope) {
+        let mut policies = self.policies.lock();
+        if policies
+            .get(&scope.tenant_id)
+            .is_some_and(|c| c.compiled.relays.contains_key(&scope.device_id))
+        {
+            policies.remove(&scope.tenant_id);
+            self.store.changed.send_modify(|n| *n += 1);
+        }
+    }
+
     fn catalog(&self, db: &Connection, s: &Scope, at: i64) -> Result<Arc<Catalog>> {
         let rev = check(db, s)?;
         let mut policies = self.policies.lock();
@@ -245,9 +287,20 @@ impl Center {
             && c.rev == rev
             && c.compiled.transition.is_none_or(|next| next > at)
         {
-            return Ok(c.clone());
+            let sessions = self.sessions.lock();
+            let tenant = sessions.get(&s.tenant_id);
+            if c.compiled.relays.iter().all(|(id, online)| {
+                *online
+                    == tenant
+                        .and_then(|devices| devices.get(id))
+                        .is_some_and(|session| session.online(at))
+            }) {
+                return Ok(c.clone());
+            }
+            self.store.changed.send_modify(|n| *n += 1);
         }
-        let compiled = Policy::load(db, &s.tenant_id)?.compile(at)?;
+        let compiled = Policy::load(db, &s.tenant_id)?
+            .compile_with_relays(at, Some(&self.online(&s.tenant_id, at)))?;
         let mut networks = BTreeMap::<String, Vec<String>>::new();
         for (d, n) in compiled.views.keys() {
             networks.entry(d.clone()).or_default().push(n.clone());
@@ -263,9 +316,7 @@ impl Center {
 
     fn open(&self, cert: &str) -> Result<(Scope, String)> {
         self.limits.sync.take(cert.to_owned())?;
-        let mut sessions = self.sessions.lock();
-        let concurrent = sessions.contains_key(cert);
-        let (scope, csr) = self.store.write(|db| {
+        let (scope, csr, concurrent, mut sessions) = self.store.write(|db| {
             let (s, csr) = db
                 .query_row(
                     "UPDATE device SET session=session+1 WHERE fingerprint=? AND status='active'
@@ -288,6 +339,11 @@ impl Center {
                 .optional()?
                 .ok_or_else(|| inactive_certificate(db, cert))?;
             check(db, &s)?;
+            let sessions = self.sessions.lock();
+            let concurrent = sessions
+                .get(&s.tenant_id)
+                .and_then(|devices| devices.get(&s.device_id))
+                .is_some_and(|session| session.binding == s.binding_ver);
             if concurrent {
                 audit(
                     db,
@@ -297,9 +353,18 @@ impl Center {
                     &s.device_id,
                 )?;
             }
-            Ok((s, csr))
+            Ok((s, csr, concurrent, sessions))
         })?;
-        sessions.insert(cert.to_owned(), scope.session_epoch);
+        sessions.entry(scope.tenant_id.clone()).or_default().insert(
+            scope.device_id.clone(),
+            Session {
+                epoch: scope.session_epoch,
+                binding: scope.binding_ver,
+                last_seen: now(),
+            },
+        );
+        drop(sessions);
+        self.relay_changed(&scope);
         if concurrent {
             eprintln!(
                 "Concurrent control login for device {} in tenant {}",
@@ -307,6 +372,22 @@ impl Center {
             );
         }
         Ok((scope, csr))
+    }
+
+    fn close(&self, scope: &Scope) {
+        self.discovery.disconnect(scope);
+        let mut sessions = self.sessions.lock();
+        let Some(devices) = sessions.get_mut(&scope.tenant_id) else {
+            return;
+        };
+        if devices
+            .get(&scope.device_id)
+            .is_some_and(|session| session.epoch == scope.session_epoch)
+        {
+            devices.remove(&scope.device_id);
+            drop(sessions);
+            self.relay_changed(scope);
+        }
     }
 }
 
@@ -332,13 +413,7 @@ impl Control for Center {
                     &tx,
                 )
                 .await;
-            center.discovery.disconnect(&scope);
-            {
-                let mut sessions = center.sessions.lock();
-                if sessions.get(&cert) == Some(&scope.session_epoch) {
-                    sessions.remove(&cert);
-                }
-            }
+            center.close(&scope);
             if let Err(err) = result {
                 let _ = tx.send(Err(status(err))).await;
             }

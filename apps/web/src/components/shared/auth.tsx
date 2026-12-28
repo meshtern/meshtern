@@ -8,7 +8,7 @@ import { Label } from "@/components/ui/label";
 import { Action, ActionForm, Alert, errorText, ThemeButton, useText, value } from "./ui";
 
 export function SignIn({ enter, language, message }: {
-  enter: (auth: Session) => Promise<void>; language: () => void; message: string;
+  enter: (tenant: string) => Promise<void>; language: () => void; message: string;
 }) {
   const t = useText();
   const [{ callback, code, state, tenant, expectedState }] = useState(() => {
@@ -77,14 +77,15 @@ export function SignIn({ enter, language, message }: {
   async function submit(form: FormData) {
     setFailure(undefined);
     if (mode === "oidc") {
-      return enter(await client()<Session>("/oidc/complete", { body: { tenant, state, code, mfa: value(form, "mfa") || null } }));
+      const session = await client()<Session>("/oidc/complete", { body: { tenant, state, code, mfa: value(form, "mfa") || null } });
+      return enter(session.actor.tenant);
     }
     if (mfa) {
       try {
         const session = await client()<Session>("/login/mfa", {
           body: { mfa_token: mfa, code: value(form, "mfa") },
         });
-        return enter(session);
+        return enter(session.actor.tenant);
       } catch (error) {
         // The center consumes the challenge even when the code fails.
         setMfa(undefined);
@@ -95,9 +96,10 @@ export function SignIn({ enter, language, message }: {
     }
     const credentials = { login: value(form, "login"), password: form.get("password") };
     if (setup) {
-      return enter(await client()<Session>("/bootstrap/init", { body: {
+      const session = await client()<Session>("/bootstrap/init", { body: {
         ...credentials, setup_token: value(form, "setup_token"), organization: value(form, "organization"),
-      } }));
+      } });
+      return enter(session.actor.tenant);
     }
     try {
       const result = await client()<LoginResult>("/login", { body: {
@@ -108,7 +110,7 @@ export function SignIn({ enter, language, message }: {
         setMfa(result.mfa_token);
         return;
       }
-      return enter(result);
+      return enter(result.actor.tenant);
     } catch (error) {
       if (captcha || error instanceof Failure && ["CAPTCHA_REQUIRED", "INVALID_CAPTCHA"].includes(error.message)) {
         setRefresh(n => n + 1);
@@ -191,7 +193,7 @@ export function SignIn({ enter, language, message }: {
   </main>;
 }
 
-export function CopyValue({ text }: { text: string }) {
+export function CopyValue({ text, label }: { text: string; label?: string }) {
   const t = useText();
   const [copied, setCopied] = useState(false);
   return <div className="copy"><code translate="no">{text}</code>
@@ -203,7 +205,7 @@ export function CopyValue({ text }: { text: string }) {
         throw new Failure(0, "COPY_FAILED");
       }
     }}>
-      <Copy />{copied ? t("copied") : t("copy")}
+      <Copy />{copied ? t("copied") : label ?? t("copy")}
     </Action>
   </div>;
 }

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowUpRight, Waypoints, Laptop, Plus, Satellite, ShieldCheck, UserPlus } from "lucide-react";
+import { ArrowUpRight, CircleCheck, Waypoints, Laptop, Plus, Satellite, ShieldCheck, UserPlus, X } from "lucide-react";
 import type { Delivery, Progress } from "@/lib/api";
 import { Action, Alert, dateTime, Empty, errorText, useBoard, useText } from "@/components/shared/ui";
 import { Button } from "@/components/ui/button";
@@ -25,6 +25,19 @@ export function Dashboard() {
     return () => controller.abort();
   }, [request, data.policy_rev, t]);
   const s = data.summary;
+  const preference = `onboarding.dismissed.${data.actor.tenant}.${data.actor.id}`;
+  const [dismissed, dismiss] = useState(() => localStorage.getItem(preference) === "1");
+  const activeDevices = data.devices.filter(device => !device.satellite && device.status === "active").length;
+  const canWrite = can("policies:write") || delegated;
+  const steps = [
+    [Satellite, s.satellites_online ? t("networkReady") : t("deploySatellite"), s.satellites_online > 0,
+      canDeploy || can("satellites:read"), canDeploy ? deploy : () => show("satellites")],
+    [Laptop, t("enrollDevices"), activeDevices >= 2,
+      canEnroll || can("devices:read"), canEnroll ? enroll : () => show("devices")],
+    [ShieldCheck, t("allowServiceAccess"), s.rules_total > 0,
+      canWrite || can("policies:read"), canWrite ? newPolicy : () => show("policies")],
+  ] as const;
+  const onboarding = !dismissed && steps.some(([, , done, available]) => available && !done);
   const metrics = [
     [Satellite, t("onlineSatellites"), s.satellites_online, s.satellites_total, "satellites:read"],
     [Laptop, t("onlineDevices"), s.devices_online, s.devices_total, "devices:read"],
@@ -33,12 +46,26 @@ export function Dashboard() {
   return <>
     <div className="page-title">
       <h1>{t("dashboard")}</h1>
-      <div className="row push">
-        {(can("policies:write") || delegated) && <Button variant="outline" onClick={newPolicy}><ShieldCheck />{t("newPolicy")}</Button>}
+      {!onboarding && <div className="row push">
+        {canWrite && <Button variant="outline" onClick={newPolicy}><ShieldCheck />{t("newPolicy")}</Button>}
         {canEnroll && <Button variant="outline" onClick={enroll}><UserPlus />{t("enrollDevice")}</Button>}
         {canDeploy && <Button onClick={deploy}><Plus />{t("deploySatellite")}</Button>}
-      </div>
+      </div>}
     </div>
+    {onboarding && <Card className="mb-4 flex items-start gap-2 p-3 sm:items-center" aria-label={t("gettingStarted")}>
+      <ol className="m-0 flex flex-1 list-none flex-wrap gap-2 p-0">
+        {steps.map(([Icon, label, done, available, run]) => <li key={label} className="grow">
+          <Button variant="ghost" className="w-full justify-start" disabled={!available} onClick={run}>
+            {done ? <CircleCheck aria-label={t("complete")} /> : <Icon />}{label}
+            {available && !done && <ArrowUpRight className="text-muted-foreground" />}
+          </Button>
+        </li>)}
+      </ol>
+      <Button variant="ghost" size="icon" aria-label={t("dismissOnboarding")} onClick={() => {
+        localStorage.setItem(preference, "1");
+        dismiss(true);
+      }}><X /></Button>
+    </Card>}
     <div className="metrics">
       {metrics.map(([Icon, label, count, total, permission]) => can(permission) &&
         <Card key={permission + label}>

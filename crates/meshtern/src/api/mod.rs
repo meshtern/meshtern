@@ -38,6 +38,7 @@ pub async fn listen(
     use axum_server::tls_rustls::{RustlsConfig, from_tcp_rustls};
     let service = router(center)
         .merge(console(web.as_deref())?)
+        .layer(axum::Extension(sessions::Tls(!plain_http)))
         .into_make_service_with_connect_info::<SocketAddr>();
     if plain_http {
         axum::serve(listener, service).await?;
@@ -110,8 +111,16 @@ fn console(directory: Option<&std::path::Path>) -> anyhow::Result<Router> {
     Ok(routes)
 }
 
-pub(crate) fn bearer(h: &HeaderMap) -> Result<&str> {
-    crate::infra::bearer(h).ok_or(UNAUTHENTICATED)
+fn session_token(h: &HeaderMap) -> Result<&str> {
+    crate::infra::bearer(h)
+        .or_else(|| {
+            h.get_all(axum::http::header::COOKIE)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .flat_map(|cookies| cookies.split(';'))
+                .find_map(|pair| pair.trim().strip_prefix("meshtern_session="))
+        })
+        .ok_or(UNAUTHENTICATED)
 }
 
 fn platform(c: &Center, h: &HeaderMap) -> Result<String> {
@@ -122,7 +131,7 @@ fn platform(c: &Center, h: &HeaderMap) -> Result<String> {
 }
 
 fn operator_token(c: &Center, h: &HeaderMap) -> Result<String> {
-    let token = bearer(h).map_err(|_| INVALID_PLATFORM_TOKEN)?;
+    let token = crate::infra::bearer(h).ok_or(INVALID_PLATFORM_TOKEN)?;
     let hash = digest(token);
     if bool::from(c.ca.operator_hash.as_bytes().ct_eq(hash.as_bytes())) {
         return Ok(hash);
@@ -174,7 +183,7 @@ impl FromRequestParts<Center> for Tenant {
             });
         }
         c.store
-            .read(|db| auth::authenticate(db, bearer(h)?, t).map(Tenant))
+            .read(|db| auth::authenticate(db, session_token(h)?, t).map(Tenant))
     }
 }
 
@@ -255,14 +264,16 @@ pub fn router(c: Center) -> Router {
         .route("/oidc/complete", post(sessions::finish_oidc))
         .route("/challenge", post(devices::challenge))
         .route("/enroll", post(devices::enroll))
-        .route_layer(from_fn_with_state(c.clone(), sessions::limit_public));
+        .route_layer(from_fn_with_state(c.clone(), sessions::limit_public))
+        .route("/logout", post(sessions::logout))
+        .route_layer(from_fn_with_state(c.clone(), sessions::source));
     let v1 = Router::new()
         .merge(public)
         .route("/health", get(health))
         .route("/tenants", get(admin::tenants).post(admin::create))
         .route("/tenants/{t}", delete(admin::delete_tenant))
         .route("/tenants/{t}/status", put(admin::tenant_status))
-        .route("/logout", post(sessions::logout))
+        .route("/session", get(sessions::current))
         .nest("/tenants/{t}", tenant);
     Router::new().nest("/api/v1", v1).with_state(c)
 }

@@ -49,9 +49,13 @@ packages for the original notices.
 
 The Windows desktop app uses the Native Shell (NSH) 0.10.0 runtime from
 Longbridge (Apache License 2.0). See third-party/NSH/LICENSE-APACHE in the
-Windows package. The Windows service requires a separately supplied Wintun
-DLL for tunnel operation. Wintun is available from https://www.wintun.net/
-under its own terms and is excluded from the package.
+Windows package. The Windows installer and ZIP include the unmodified,
+signed amd64 wintun.dll from Wintun 0.14.1 (WireGuard LLC). The Wintun
+source is GPL-2.0. The official prebuilt DLL is distributed alongside
+MeshTern under the Wintun Prebuilt Binaries License, reproduced in
+third-party/Wintun/LICENSE.txt. See https://www.wintun.net/ and
+https://www.wintun.net/builds/wintun-0.14.1.zip.
+Windows subnet routing uses smoltcp 0.14 (0BSD).
 
 The control center includes SQLite through rusqlite. Cargo.lock records the Rust
 dependencies and source revisions. Each dependency retains its own license.

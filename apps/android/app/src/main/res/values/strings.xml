@@ -3,8 +3,12 @@
     <string name="vpn_channel">VPN connection</string>
     <string name="server_title">Connect to your organization</string>
     <string name="server_url">Server URL</string>
-    <string name="grpc_url">gRPC URL</string>
-    <string name="import_ca">Import CA certificate (PEM)</string>
+    <string name="advanced">Advanced options</string>
+    <string name="hide_advanced">Hide advanced options</string>
+    <string name="grpc_url">Control gRPC URL (optional)</string>
+    <string name="import_ca">Import CA certificate (self-signed only)</string>
+    <string name="clear_ca">Remove imported certificate</string>
+    <string name="ca_required">Import the server’s CA certificate under Advanced options.</string>
     <string name="replace_ca">Replace CA certificate</string>
     <string name="continue_label">Continue</string>
     <string name="sign_in">Sign in</string>
@@ -39,7 +43,17 @@
     <string name="control_online">Control online</string>
     <string name="control_offline">Control offline</string>
     <string name="resources">Authorized resources</string>
-    <string name="no_resources">No resources assigned.</string>
+    <string name="copy_ip">Copy IP or subnet</string>
+    <string name="copy_domain">Copy internal domain</string>
+    <string name="copy_diagnostics">Copy diagnostics</string>
+    <string name="refresh_latency">Refresh latency</string>
+    <string name="control_unreachable">Cannot reach the control server. Check your network and server address.</string>
+    <plurals name="policy_denied">
+        <item quantity="one">Policy denied %1$d packet.</item>
+        <item quantity="other">Policy denied %1$d packets.</item>
+    </plurals>
+    <string name="revoked">Device revoked. Sign in again to request access.</string>
+    <string name="no_resources">No resources authorized. Ask your administrator to grant access.</string>
     <string name="wait_control">Waiting for the control plane…</string>
     <string name="direct">Direct</string>
     <string name="relay">Relay</string>
@@ -59,7 +73,7 @@
     <string name="dns">Split DNS</string>
     <string name="available">Available</string>
     <string name="last_error">Last error</string>
-    <string name="invalid_url">Enter an HTTPS server and gRPC address without a path.</string>
+    <string name="invalid_url">Enter an HTTPS address without a path or a MeshTern connection link.</string>
     <string name="invalid_ca">Choose a PEM certificate up to 16 KiB.</string>
     <string name="org_unavailable">This server has no active organization.</string>
     <string name="login_failed">Sign-in failed. Check your credentials and try again.</string>

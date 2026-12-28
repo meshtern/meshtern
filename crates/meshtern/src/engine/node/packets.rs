@@ -292,6 +292,11 @@ impl Node {
             {
                 return None;
             }
+            #[cfg(windows)]
+            let physical = match grant.kind {
+                Kind::Subnet => Some(self.destinations.interface(target.dst)?),
+                _ => None,
+            };
             packet.translate(target.src, target.dst)?;
             let reverse = target.reverse();
             let existing = self.flows.replies.get_mut(&reverse);
@@ -322,9 +327,24 @@ impl Node {
                 };
                 let mut session = Session::new(f, path, body.flow, at.tick);
                 session.remember(live, live.view.incoming.iter().map(|i| &i.grant), grant, at);
+                #[cfg(windows)]
+                if let Some(index) = physical {
+                    session.proxy = Some(crate::engine::proxy::Proxy::start(
+                        target,
+                        index,
+                        self.proxy_replies.clone(),
+                    )?);
+                }
                 self.flows.replies.insert(reverse, session);
             }
-            self.flows.replies.get_mut(&reverse)?.used = at.tick;
+            let session = self.flows.replies.get_mut(&reverse)?;
+            session.used = at.tick;
+            #[cfg(windows)]
+            if grant.kind == Kind::Subnet {
+                session.proxy.as_ref()?.send(packet.bytes)?;
+                self.stats.delivered += 1;
+                return Some(());
+            }
         }
         #[cfg(all(feature = "lab", debug_assertions))]
         self.local.observer.inbound.inspect(&packet.bytes);

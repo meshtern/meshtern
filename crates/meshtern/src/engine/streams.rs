@@ -180,20 +180,7 @@ impl Streams {
         Ok(tunnel)
     }
 
-    fn from_peer(peer: &Peer, addr: SocketAddr) -> bool {
-        let source = addr.ip().to_canonical();
-        peer.endpoint.is_some_and(|ep| ep.ip() == source)
-            || peer
-                .observed
-                .is_some_and(|observed| observed.source == source)
-    }
-
-    async fn accept(
-        &self,
-        shared: &Shared,
-        mut stream: TcpStream,
-        addr: SocketAddr,
-    ) -> Result<(Peer, Established)> {
+    async fn accept(&self, shared: &Shared, mut stream: TcpStream) -> Result<(Peer, Established)> {
         let mut prefix = [0u8; 1];
         stream.peek(&mut prefix).await?;
         let protocol = match prefix[0] {
@@ -201,11 +188,13 @@ impl Streams {
             0x16 => Transport::Wss,
             _ => bail!("Unknown tunnel protocol"),
         };
-        let allowed =
-            |peer: &Peer| peer.transports.contains(&protocol) && Self::from_peer(peer, addr);
+        let allowed = |peer: &Peer| peer.transports.contains(&protocol);
         let local = {
             let node = shared.node.lock();
-            ensure!(node.peers.values().any(allowed), "Unapproved stream source");
+            ensure!(
+                node.peers.values().any(allowed),
+                "Unapproved stream protocol"
+            );
             node.local.clone()
         };
         stream.set_nodelay(true)?;
@@ -245,17 +234,16 @@ pub(super) async fn serve(shared: Shared, local: Arc<Local>) -> Result<()> {
     loop {
         tokio::select! {
             accepted = local.streams.listener.accept(), if pending.len() < 128 => {
-                let (stream, addr) = accepted?;
+                let (stream, _) = accepted?;
                 if !shared.node.lock().peers.values().any(|peer| {
-                    Streams::from_peer(peer, addr)
-                        && peer.transports.iter().any(|p| *p != Transport::Udp)
+                    peer.transports.iter().any(|p| *p != Transport::Udp)
                 }) {
                     continue;
                 }
                 let shared = shared.clone();
                 let local = local.clone();
                 pending.spawn(async move {
-                    let incoming = local.streams.accept(&shared, stream, addr);
+                    let incoming = local.streams.accept(&shared, stream);
                     let (peer, ready) = timeout(Duration::from_secs(4), incoming).await??;
                     shared.node.lock().accept_stream(peer, ready);
                     Ok::<(),anyhow::Error>(())
@@ -267,5 +255,131 @@ pub(super) async fn serve(shared: Shared, local: Arc<Local>) -> Result<()> {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{
+        client::configure_tls,
+        engine::{Node, routes::Interface, transport::Socket},
+        identity::noise,
+        policy::ObservedEndpoint,
+    };
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use easytier_core::socket::udp::UdpSessionLayer;
+    use tokio::{net::UdpSocket, sync::mpsc};
+
+    async fn endpoint(device: &str, ca: &str) -> Result<(Local, Peer)> {
+        let keys = noise().generate_keypair()?;
+        let public = URL_SAFE_NO_PAD.encode(keys.public);
+        let address = "127.0.0.1:0".parse::<SocketAddr>()?;
+        let socket = Arc::new(Socket {
+            udp: UdpSocket::bind(address).await?,
+            dual_stack: false,
+            candidates: Default::default(),
+        });
+        let local = Local {
+            tenant: "tenant".into(),
+            device: device.into(),
+            binding: 1,
+            private: keys.private,
+            streams: Streams::bind(address, false, ca, &public).await?,
+            layer: UdpSessionLayer::new(socket.clone()),
+            socket,
+            state: Default::default(),
+            #[cfg(all(feature = "lab", debug_assertions))]
+            observer: Default::default(),
+        };
+        let peer = Peer {
+            device: device.into(),
+            network: "net".into(),
+            membership: device.into(),
+            address: "100.64.0.1".parse()?,
+            binding: 1,
+            data_key: public,
+            endpoint: Some(local.streams.listener.local_addr()?),
+            observed: None,
+            transports: [Transport::Tcp].into(),
+        };
+        Ok((local, peer))
+    }
+
+    #[tokio::test]
+    async fn tcp_accepts_translated_source_only_with_the_authorized_key() -> Result<()> {
+        configure_tls();
+        let ca = rcgen::generate_simple_self_signed(vec!["localhost".into()])?
+            .cert
+            .pem();
+        let (server, target) = endpoint("server", &ca).await?;
+        let (mut client, mut source) = endpoint("client", &ca).await?;
+        source.endpoint = None;
+        source.observed = Some(ObservedEndpoint {
+            source: "192.0.2.10".parse()?,
+            udp_port: None,
+        });
+        let tun = Interface::vpn_service(Default::default());
+        client
+            .streams
+            .update_uplink(Uplink::new(target.endpoint.unwrap(), &tun)?, false)?;
+        let server = Arc::new(server);
+        let node = Node {
+            local: server.clone(),
+            peers: [(source.device.clone(), source.clone())].into(),
+            tun,
+            resolver: mpsc::channel(1).0,
+            incoming: mpsc::channel(1).0,
+            session: 0,
+            dns_available: false,
+            requests: Default::default(),
+            ambiguous: Default::default(),
+            reverse_after: Default::default(),
+            links: Default::default(),
+            relay: Default::default(),
+            meters: Default::default(),
+            permits: Default::default(),
+            flows: Default::default(),
+            forwarding: Default::default(),
+            #[cfg(target_os = "linux")]
+            destinations: Default::default(),
+            conflicts: Default::default(),
+            reports: Default::default(),
+            checked: 0,
+            serial: 0,
+            stats: Default::default(),
+            preference_file: Default::default(),
+            preferences: Default::default(),
+            exit_status: "local",
+            managed_down: false,
+            last_attempt: 0,
+            last_error: None,
+            connected: true,
+        };
+        let shared = Shared {
+            state: server.state.clone(),
+            node: Arc::new(parking_lot::Mutex::new(node)),
+            reconnect: Default::default(),
+        };
+        let handshake = async |client: &Local| {
+            let tunnel = client.streams.connect(&target, Transport::Tcp).await?;
+            let (stream, addr) = server.streams.listener.accept().await?;
+            assert_ne!(addr.ip(), source.observed.unwrap().source);
+            let (accepted, dialed) = tokio::join!(
+                server.streams.accept(&shared, stream),
+                client.authenticate(&target, tunnel, Transport::Tcp, true)
+            );
+            Ok::<_, anyhow::Error>((accepted, dialed))
+        };
+        let (accepted, dialed) = timeout(Duration::from_secs(4), handshake(&client)).await??;
+        assert_eq!(accepted?.0, source);
+        dialed?;
+
+        // Keep the authorized hint but authenticate with a different static key.
+        client.private = noise().generate_keypair()?.private;
+        let (accepted, dialed) = timeout(Duration::from_secs(4), handshake(&client)).await??;
+        assert_eq!(accepted.err().unwrap().to_string(), "Binding mismatch");
+        assert!(dialed.is_err());
+        Ok(())
     }
 }

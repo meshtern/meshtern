@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, type ReactNode } from "react";
+import { useId, useLayoutEffect, useRef, type MouseEvent, type ReactNode, type SyntheticEvent } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { useText } from "@/i18n";
@@ -12,10 +12,33 @@ export interface DialogProps {
   wide?: boolean;
 }
 
+function onBackdrop(event: MouseEvent<HTMLDialogElement>) {
+  if (event.target !== event.currentTarget) return false;
+  const bounds = event.currentTarget.getBoundingClientRect();
+  return event.clientX < bounds.left || event.clientX >= bounds.right ||
+    event.clientY < bounds.top || event.clientY >= bounds.bottom;
+}
+
 export function Dialog({ title, close, children, wide, className }: DialogProps & { className?: string }) {
   const t = useText();
   const ref = useRef<HTMLDialogElement>(null);
+  const pressedOutside = useRef(false);
+  const dirty = useRef(false);
   const heading = useId();
+  function edited(event: SyntheticEvent<HTMLDialogElement>) {
+    const field = event.target;
+    if (!(field instanceof Element) || field.closest("dialog") !== event.currentTarget) return;
+    if (field.matches(":disabled, [readonly], [type=search], [cmdk-input]")) return;
+    if (field.matches("input, textarea, select")) dirty.current = true;
+  }
+  function click(event: MouseEvent<HTMLDialogElement>) {
+    const dismiss = pressedOutside.current && onBackdrop(event);
+    pressedOutside.current = false;
+    if (event.target instanceof Element && event.target.closest("[data-edit]")?.closest("dialog") === event.currentTarget) {
+      dirty.current = true;
+    }
+    if (dismiss && (!dirty.current || window.confirm(t("discardUnsavedChanges")))) close();
+  }
   useLayoutEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
@@ -26,7 +49,14 @@ export function Dialog({ title, close, children, wide, className }: DialogProps 
     <dialog ref={ref} aria-labelledby={heading} className={cn(
       "fixed inset-0 m-auto max-h-[92dvh] w-[min(510px,96vw)] max-w-full overflow-y-auto overscroll-contain scroll-pt-20 rounded-xl border bg-card p-0 text-foreground shadow-lg backdrop:bg-overlay",
       wide && "w-[min(740px,96vw)]", className,
-    )} onCancel={event => {
+    )}
+    onInputCapture={edited} onChangeCapture={edited}
+    onSubmitCapture={event => {
+      if (event.target.closest("dialog") === event.currentTarget) dirty.current = false;
+    }}
+    onMouseDown={event => { pressedOutside.current = onBackdrop(event); }}
+    onClickCapture={click}
+    onCancel={event => {
       event.preventDefault();
       event.stopPropagation();
       close();

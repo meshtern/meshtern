@@ -174,28 +174,79 @@ test("T46 only Linux devices can serve an independent DNS gateway", async ({ cen
     .toMatchObject({ executors: [resolver.id], dns_subnets: ["lan-0"] });
 });
 
+test("onboarding opens a guarded editor and publishes a device and Ping policy together", async ({ center, page }) => {
+  await center.seed();
+  await center.signIn(page);
+  const start = page.getByRole("button", { name: "放行服务访问" });
+  await start.click();
+  const modal = page.getByRole("dialog");
+  await modal.getByRole("heading").hover();
+  await page.mouse.down();
+  await page.mouse.move(5, 5);
+  await page.mouse.up();
+  await expect(modal).toBeVisible();
+  await page.mouse.click(5, 5);
+  await expect(modal).toHaveCount(0);
+  await start.click();
+  await chooseOption(modal, "目标资源", "笔记本");
+  page.once("dialog", prompt => prompt.dismiss());
+  await page.mouse.click(5, 5);
+  await expect(modal).toBeVisible();
+  const name = "允许测试网 Ping 笔记本";
+  await modal.getByLabel("策略名称").fill(name);
+  page.once("dialog", prompt => prompt.dismiss());
+  await page.mouse.click(5, 5);
+  await expect(modal.getByLabel("策略名称")).toHaveValue(name);
+  await modal.getByLabel("不限成员组").check();
+  await modal.getByRole("button", { name: "Ping (ICMP)" }).click();
+  await modal.getByRole("button", { name: "保存并生效" }).click();
+  await expect(modal).toContainText("下发结果");
+  const data = await center.inventory();
+  const rule = data.rules.find(item => item.id === name)!;
+  expect(rule.services).toEqual(expect.arrayContaining([
+    expect.objectContaining({ protocol: "icmp", port: 8 }),
+    expect.objectContaining({ protocol: "icmpv6", port: 128 }),
+  ]));
+  expect(data.resources.find(item => item.id === rule.resource)).toMatchObject({
+    kind: "device", network: center.network, executors: [data.devices.find(item => item.name === "笔记本")!.id],
+  });
+  await page.keyboard.press("Escape");
+  await start.click();
+  await modal.getByLabel("策略名称").fill("Laptop SSH");
+  await chooseOption(modal, "目标资源", "笔记本");
+  await modal.getByLabel("不限成员组").check();
+  await modal.getByRole("button", { name: "SSH (22)" }).click();
+  await modal.getByRole("button", { name: "保存并生效" }).click();
+  await expect(modal).toContainText("下发结果");
+  const updated = await center.inventory();
+  expect(updated.resources).toHaveLength(data.resources.length);
+  expect(updated.rules.find(item => item.id === "Laptop SSH")?.resource).toBe(rule.resource);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "关闭接入引导" }).click();
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "总览" })).toBeVisible();
+  await expect(start).toHaveCount(0);
+});
+
 test("a stale policy preview requires fresh consent before submission", async ({ center, page }) => {
   await center.seed();
   await center.signIn(page);
   await page.getByRole("navigation").getByText("访问策略").click();
-  await page.getByRole("button", { name: "新建策略" }).click();
+  await page.getByRole("button", { name: "编辑策略" }).click();
   const modal = page.getByRole("dialog");
-  await modal.getByLabel("策略名称").fill("研发归档");
-  await chooseOption(modal, "目标资源", "北京 NAS · 研发网络");
-  await modal.getByRole("group", { name: "任一成员组" }).getByLabel("研发组").check();
   await modal.getByLabel("端口或类型").fill("8443");
-  await modal.getByRole("button", { name: "预览影响" }).click();
-  await expect(modal).toContainText("TCP 8443");
+  await modal.getByRole("button", { name: "保存并生效" }).click();
+  await expect(modal).toContainText("TCP 445");
   await center.change([{ action: "remove_rule", rule_id: "设计素材" }]);
   await modal.getByRole("button", { name: "确认提交" }).click();
   await expect(modal.getByRole("alert")).toContainText("重新预览");
-  expect((await center.inventory()).rules.some(r => r.id === "研发归档")).toBe(false);
+  expect((await center.inventory()).rules.find(r => r.id === "研发文件共享")?.services[0].port).toBe(445);
   await modal.getByRole("button", { name: "重新预览" }).click();
   await expect(modal.getByRole("button", { name: "确认提交" })).toBeEnabled();
   await modal.getByRole("button", { name: "确认提交" }).click();
   await expect(modal).toContainText("下发结果");
   await page.keyboard.press("Escape");
-  await expect(page.locator(".expanded")).toContainText("研发归档");
+  await expect(page.locator(".expanded")).toContainText("TCP 8443");
   await expect(page.locator(".policy").filter({ hasText: "设计素材" })).toHaveCount(0);
 });
 

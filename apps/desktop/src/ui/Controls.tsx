@@ -51,13 +51,16 @@ export function Field(props: {
   label: string;
   value: Signal<string>;
   masked?: boolean;
+  multiline?: boolean;
   onSubmit?: () => void;
 }) {
   return (
     <View class="gap-1.5">
       <Text class="text-sm text-foreground font-medium">{props.label}</Text>
       <Input
-        class="h-10 border border-input rounded-(--radius) bg-background px-3 text-[15px] text-foreground focus:border-ring focus:ring-1 focus:ring-ring"
+        multiline={props.multiline}
+        class={(props.multiline ? "h-24 py-2" : "h-10") +
+          " border border-input rounded-(--radius) bg-background px-3 text-[15px] text-foreground focus:border-ring focus:ring-1 focus:ring-ring"}
         accessibilityLabel={props.label}
         testID={props.label}
         autoCapitalize="none"

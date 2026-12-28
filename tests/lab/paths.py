@@ -51,10 +51,8 @@ def paths(exe):
 
         cut(source, target)
         cut(target, source)
-        wait_for(lambda: not source.ready("files"), "direct outage")
-        with listen(target.net, WEB):
-            denied(source, target.address, WEB)
-        check(diag(relay)["relay_forwarded"] == 0, "unapproved transit")
+        via("relay")
+        check(any(diag(node)["relay_forwarded"] > 0 for node in (relay, relay2)), "automatic relay not traversed")
         center.confirm(center.policy(access([relay], required=False)))
         via("relay")
         initial = diag(relay)["relay_forwarded"]
@@ -91,7 +89,7 @@ def paths(exe):
             result="ok",
             direct=True,
             direct_failure=True,
-            unauthorized_relay=False,
+            automatic_relay=True,
             untagged_rejected=True,
             over_hops_rejected=True,
             allowed_hops=[1, 2],

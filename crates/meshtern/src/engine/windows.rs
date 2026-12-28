@@ -25,7 +25,7 @@ use windows_sys::{
     core::GUID,
 };
 
-fn check(code: u32) -> io::Result<()> {
+pub(super) fn check(code: u32) -> io::Result<()> {
     if code == 0 {
         return Ok(());
     }

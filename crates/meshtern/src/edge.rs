@@ -15,8 +15,8 @@ pub(super) struct Connection {
     /// Management URL (defaults to https://localhost:3001).
     #[arg(long, visible_alias = "url", env = "MESHTERN_URL")]
     server: Option<String>,
-    #[arg(long, env = "MESHTERN_GRPC", default_value = "https://localhost:28444")]
-    grpc: String,
+    #[arg(long, env = "MESHTERN_GRPC")]
+    grpc: Option<String>,
     #[arg(long, env = "MESHTERN_CA")]
     ca: Option<PathBuf>,
 }
@@ -31,14 +31,29 @@ impl Connection {
     }
 
     pub(super) fn load(self, home: &Path) -> Result<Remote> {
-        let https = self.server(false).to_owned();
-        let ca = fs::read_to_string(self.ca.unwrap_or_else(|| home.join("ca.pem")))
+        let remote = self
+            .load_optional_ca(home)?
             .context("Supply the deployment CA using --ca")?;
-        Ok(Remote {
-            ca,
-            https,
-            grpc: self.grpc,
-        })
+        ensure!(!remote.ca.is_empty(), "Supply the deployment CA using --ca");
+        Ok(remote)
+    }
+
+    pub(super) fn load_optional_ca(self, home: &Path) -> Result<Option<Remote>> {
+        let https = self.server(false).to_owned();
+        let ca = match fs::read_to_string(self.ca.unwrap_or_else(|| home.join("ca.pem"))) {
+            Ok(pem) => pem,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error).context("Supply the deployment CA using --ca"),
+        };
+        if self.server.is_none() && ca.is_empty() {
+            return Ok(None);
+        }
+        let grpc = match self.grpc {
+            Some(grpc) => grpc,
+            None if ca.trim().is_empty() => String::new(),
+            None => "https://localhost:28444".into(),
+        };
+        Ok(Some(Remote { ca, https, grpc }))
     }
 }
 

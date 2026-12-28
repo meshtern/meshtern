@@ -83,6 +83,9 @@ test("dashboard, quick search, satellite capabilities and scoped deployment", as
   }
   await chartInSheet.hover();
   await expect(chartInSheet.getByRole("tooltip")).toContainText("负载");
+  await page.mouse.click(8, 80);
+  await expect(dialog).toHaveCount(0);
+  await row.click();
   await dialog.getByRole("tab", { name: "能力与协议" }).click();
   await expect(dialog).toContainText("标记此卫星参与 P2P 直连与 UDP 端点发现");
   const relay = dialog.getByRole("switch", { name: "中转 Relay" });
@@ -140,8 +143,8 @@ test("dashboard, quick search, satellite capabilities and scoped deployment", as
   await expect(page.getByText("功能权限矩阵")).toBeVisible();
   await page.reload();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
-  await page.getByRole("button", { name: "登录", exact: true }).waitFor();
-  await center.signIn(page);
+  await expect(page.getByRole("heading", { name: "总览" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "登录", exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "浅色模式" }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
 });
@@ -188,6 +191,9 @@ test("role matrix, scoped member reassignment, session invalidation and token pr
   await expect(profile).toHaveCount(0);
   const relay = await center.enroll(center.principal, "只读中继");
   await center.scoped("PUT", `/devices/${relay.device}/posture`, { compliant: true, tags: ["relay"] });
+  await page.getByRole("button", { name: "林晨", exact: true }).click();
+  await page.getByRole("button", { name: "退出账号" }).click();
+  await expect(page.getByRole("heading", { name: "星云科技" })).toBeVisible();
   await center.signIn(page, "测试员工");
   await expect(page.getByRole("navigation").getByText("角色与权限")).toHaveCount(0);
   await page.getByRole("navigation").getByText("卫星").click();

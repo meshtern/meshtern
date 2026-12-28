@@ -1,6 +1,6 @@
 use super::{
     Access, Balance, Compiled, DnsMapping, Grant, Inbound, Kind, Limit, Outbound, Peer, Policy,
-    RelayPath, Resource, Restrictions, Rule, Target, Transit, View, check_capability,
+    RelayPath, Resource, Restrictions, Rule, Target, Transit, Via, View, check_capability,
 };
 use crate::{
     auth::ExitControl,
@@ -15,13 +15,40 @@ use std::{
 
 impl Policy {
     pub fn compile(&self, at: i64) -> Result<Compiled> {
+        self.compile_with_relays(at, None)
+    }
+
+    pub(crate) fn compile_with_relays(
+        &self,
+        at: i64,
+        online_relays: Option<&BTreeSet<String>>,
+    ) -> Result<Compiled> {
         let mut out = Compiled::default();
+        let mut relays = BTreeMap::<&str, BTreeMap<_, _>>::new();
         for (key, m) in &self.members {
             if let Some(expiry) = m.expires {
                 if expiry <= at {
                     continue;
                 }
                 out.wake(expiry);
+            }
+            let relay = m.tags.contains("relay");
+            let online = online_relays.is_none_or(|ids| ids.contains(&key.0));
+            if relay {
+                out.relays.insert(key.0.clone(), online);
+            }
+            if relay && online {
+                let unknown = m.peer.endpoint.is_none() && m.peer.observed.is_none();
+                relays.entry(&key.1).or_default().insert(
+                    (unknown, &key.0),
+                    Via {
+                        hops: vec![key.0.clone()],
+                        max_hops: 1,
+                        bytes_per_second: 100 * 1024 * 1024,
+                        quota_bytes: 10 * 1024 * 1024 * 1024,
+                        required: false,
+                    },
+                );
             }
             let policies = m
                 .groups
@@ -121,7 +148,13 @@ impl Policy {
                     if !out.views.contains_key(&dst) {
                         continue;
                     }
-                    self.grant(&mut out, rule, r, src, &dst, end)?;
+                    let path = rule.via.as_ref().or_else(|| {
+                        relays
+                            .get(rule.network.as_str())?
+                            .values()
+                            .find(|v| v.hops[0] != src.0 && v.hops[0] != dst.0)
+                    });
+                    self.grant(&mut out, rule, r, (src, &dst), end, path)?;
                 }
             }
         }
@@ -271,9 +304,9 @@ impl Policy {
         out: &mut Compiled,
         rule: &Rule,
         r: &Resource,
-        src: &Target,
-        dst: &Target,
+        (src, dst): (&Target, &Target),
         end: Option<i64>,
+        path: Option<&Via>,
     ) -> Result<()> {
         let m = &self.members[dst];
         if check_capability(m, r.kind).is_err() {
@@ -295,7 +328,7 @@ impl Policy {
             end,
         };
         let mut via = None;
-        if let Some(v) = &rule.via {
+        if let Some(v) = path {
             let hops: Vec<_> = v
                 .hops
                 .iter()
