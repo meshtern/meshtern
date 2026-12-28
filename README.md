@@ -3,7 +3,7 @@
   <h1>MeshTern</h1>
   <p>A self-hosted Zero Trust mesh VPN with per-service access enforced at the destination.</p>
   <p>
-    <a href="https://github.com/meshtern/meshtern/releases"><img src="https://img.shields.io/badge/release-v0.0.1--alpha.4-18181b" alt="Release v0.0.1-alpha.4" /></a>
+    <a href="https://github.com/meshtern/meshtern/releases"><img src="https://img.shields.io/badge/release-v0.0.1--alpha.5-18181b" alt="Release v0.0.1-alpha.5" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0_%2F_LGPL--3.0-526471" alt="License AGPL-3.0 / LGPL-3.0" /></a>
     <a href="#start-a-local-center"><img src="https://img.shields.io/badge/built_with-Rust_%2B_TypeScript-2672a5" alt="Built with Rust + TypeScript" /></a>
     <a href="#container-deployment"><img src="https://img.shields.io/badge/Docker-amd64_%2F_arm64-167891" alt="Docker amd64 / arm64" /></a>
@@ -21,7 +21,7 @@
   </p>
 </div>
 
-**New in `v0.0.1-alpha.4`** — The console keeps you signed in across reloads and offers policy presets for common ports. If a direct connection fails, an online relay satellite on the same network can take over. Windows devices can now share a subnet.
+**New in `v0.0.1-alpha.5`** — Satellites provide built-in STUN, so peers can try LAN and public endpoints without an external STUN server. Connections can switch from TCP, WSS or a relay to direct UDP when available. Windows and Android show the active path and transport and let you switch networks without signing out.
 
 ## Screenshots
 
@@ -89,13 +89,13 @@ Device gRPC trusts only the deployment CA. Application traffic flows directly or
 
 <a name="verification"></a>
 
-`v0.0.1-alpha.4` is a Community alpha prerelease. The [P1–P4 validation report](docs/p1-p4-validation.md) covers development tests and [remaining qualification](docs/p1-p4-validation.md#remaining-qualification).
+`v0.0.1-alpha.5` is a Community alpha prerelease. The [P1–P4 validation report](docs/p1-p4-validation.md) covers development tests and [remaining qualification](docs/p1-p4-validation.md#remaining-qualification).
 
 | Platform | Components | Verification |
 | --- | --- | --- |
 | Linux amd64 | Center, CLI, agent and Satellites | Lifecycle and network namespace tests on WSL2 |
 | Linux arm64 | Center, CLI, agent and Satellites | Lifecycle tested under QEMU. Physical hardware pending |
-| [OpenWrt 23.05 / 24.10](apps/openwrt/README.md) | `meshtern-agent` under procd with optional LuCI settings and status pages | `v0.0.1-alpha.4` provides verified prebuilt `.ipk` packages for `x86_64` and `aarch64` (`aarch64_generic`) and an architecture-independent LuCI package |
+| [OpenWrt 23.05 / 24.10](apps/openwrt/README.md) | `meshtern-agent` under procd with optional LuCI settings and status pages | The `v0.0.1-alpha.5` release workflow builds `.ipk` packages for `x86_64` and `aarch64` (`aarch64_generic`) and an architecture-independent LuCI package |
 | [Android 8.0+](apps/android/README.md) | Kotlin and Jetpack Compose. A foreground `VpnService` passes the TUN file descriptor to Rust through JNI | Verified that the debug APK includes `arm64-v8a` and `x86_64` JNI libraries |
 | Windows x64 | Center, CLI, NSH app and service | UI and foreground service tested without a tunnel. Wintun traffic, WFP enforcement and SCM installation await bare-metal testing |
 | Docker | Center with embedded Web Console v3 | Local amd64 and emulated arm64 builds passed HTTPS, proxy-mode HTTP and first-run checks |
@@ -108,7 +108,7 @@ For an ARM64 source build, set `OPENWRT_ARM_ARCH` to the architecture reported b
 
 ### Releases
 
-Check [GitHub Releases](https://github.com/meshtern/meshtern/releases) for `v0.0.1-alpha.4`. Download the Linux amd64, Linux arm64 or Windows x64 bundle and `SHA256SUMS.txt` from the same release. If the bundles are not yet available, [build from source](#start-a-local-center).
+Check [GitHub Releases](https://github.com/meshtern/meshtern/releases) for `v0.0.1-alpha.5`. Download the Linux amd64, Linux arm64 or Windows x64 bundle and `SHA256SUMS.txt` from the same release. If the bundles are not yet available, [build from source](#start-a-local-center).
 
 The Linux bundles include a static musl executable with the embedded console, a Dockerfile for Alpine 3.21 and a Compose file. The [Windows installer and ZIP](apps/desktop/README.md#install-on-a-new-machine) include the desktop app, service and Wintun. Both platforms ship license notices. Download the source archive for documentation and build tools.
 
@@ -117,7 +117,7 @@ On Linux, verify and extract the bundle in a new directory. Use `arch=arm64` for
 ```sh
 arch=amd64
 sha256sum -c --ignore-missing SHA256SUMS.txt &&
-  tar -xzf "MeshTern-v0.0.1-alpha.4-Linux-$arch.tar.gz"
+  tar -xzf "MeshTern-v0.0.1-alpha.5-Linux-$arch.tar.gz"
 ```
 
 To start a local center, run the binary below or skip to [Docker Compose](#container-deployment). Initialize each home or volume **once**. To [connect remote devices](docs/deployment.md#remote-access), configure the bind address and include the server's public name in `--hosts` before initialization.
@@ -136,7 +136,7 @@ Trust `ca.pem` from the center home and open [https://localhost:3001/](https://l
 
 <a name="build-locally"></a>
 
-The [Compose file](deploy/compose.yaml) uses [`ghcr.io/meshtern/meshtern:0.0.1-alpha.4`](https://github.com/orgs/meshtern/packages/container/package/meshtern) for `linux/amd64` and `linux/arm64`. [Sign in to GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry) with `read:packages` access to pull this private image.
+The [Compose file](deploy/compose.yaml) uses [`ghcr.io/meshtern/meshtern:0.0.1-alpha.5`](https://github.com/orgs/meshtern/packages/container/package/meshtern) for `linux/amd64` and `linux/arm64`. [Sign in to GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry) with `read:packages` access to pull this private image.
 
 Run these commands from the repository root or the extracted Linux bundle. Compose binds to loopback by default. For remote access, set `MESHTERN_LISTEN` and adjust `--hosts` before initialization.
 
