@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag (e.g. v0.0.1-alpha.4)
+        description: Existing release tag (e.g. v0.0.1-alpha.5)
         required: true
         type: string
 
@@ -57,9 +57,9 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           ## MeshTern $TAG
 
-          控制台刷新后保持登录，策略可选常用端口预设。直连失败时，同一网络的在线卫星可自动中转。Linux 提供静态 musl 发行包和 Alpine 镜像，Windows 安装程序和 ZIP 均包含 Wintun。
+          卫星内置 STUN，设备可探测局域网和公网地址。UDP 直连可用后，连接可从 TCP、WSS 或卫星中转切换到 UDP 直连。Windows 和 Android 可查看当前路径和传输协议，切换网络无需退出登录。
 
-          The console keeps you signed in across reloads and offers policy presets for common ports. Online satellites can relay connections when direct paths fail. Linux ships static musl binaries and an Alpine image. Both the Windows installer and ZIP include Wintun.
+          Built-in STUN on satellites helps peers discover LAN and public endpoints. Connections can upgrade from TCP, WSS or a relay to direct UDP. Windows and Android show the active path and transport and let you switch networks without signing out.
 
           - [安装与升级 / Setup and migration](https://github.com/$GH_REPO/blob/$TAG/docs/deployment.md) · [OpenWrt](https://github.com/$GH_REPO/blob/$TAG/apps/openwrt/README.md) · [Android](https://github.com/$GH_REPO/blob/$TAG/apps/android/README.md)
           - 升级前请备份数据。 / Back up your data before upgrading.

@@ -9,6 +9,8 @@ import { Icon, type SymbolName } from "../ui/Icon";
 export function pathName(service: Service) {
   if (service.path === "unavailable") return t("unavailable");
   if (service.path === "relay") return t("relay");
+  if (service.direct_kind === "lan") return t("lanDirect");
+  if (service.direct_kind === "public") return t("publicDirect");
   return t("direct");
 }
 
@@ -49,7 +51,8 @@ function Connection(props: Props) {
     if (!props.account.dns_available) return t("localDnsUnavailable");
     return t("connected");
   };
-  const address = () => props.account.networks[0]?.address;
+  const address = () => props.account.networks.find(network => network.id === props.account.network_id)?.address;
+  const canSwitch = () => props.account.available_networks.length > 1 && !props.account.sign_out_locked;
   return (
     <View>
       <View class={compact() ? "flex-row items-center py-1 gap-2 border-b border-border" : "flex-row items-center gap-4 py-5 border-b border-border"}>
@@ -61,7 +64,30 @@ function Connection(props: Props) {
             <Text class={compact() ? "text-lg text-foreground font-semibold" : "text-[26px] text-foreground font-semibold"}>{state()}</Text>
             <View class={`size-2.5 rounded-full ${ready() ? "bg-positive" : "bg-input"}`} />
           </View>
-          <If when={windowSize().height >= 365}>
+          <If when={canSwitch()}>
+            <View class="flex-row items-center gap-1">
+              <Text class="text-sm text-muted-foreground truncate shrink">{props.account.organization} /</Text>
+              <Select
+                items={props.account.available_networks.map(network => ({ value: network.id, title: network.name }))}
+                value={props.account.network_id}
+                accessibilityLabel={t("switchNetwork")}
+                disabled={model.busy() || !props.account.control_online}
+                class="h-9 max-w-[65%] rounded-(--radius) hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                popupClass="p-1 bg-background border border-border rounded-(--radius) shadow-md min-w-48"
+                itemClass="px-3 h-9 text-foreground text-[15px] hover:bg-accent rounded-(--radius)"
+                trigger={<View class="flex-row items-center gap-1 px-1 h-9">
+                  <Text class="text-[15px] text-foreground font-medium truncate shrink">{props.account.network_name}</Text>
+                  <Icon name="down" size={16} />
+                </View>}
+                onChange={event => {
+                  if (event.value && event.value !== props.account.network_id) {
+                    model.send({ action: "switch_network", network: event.value });
+                  }
+                }}
+              />
+            </View>
+          </If>
+          <If when={!canSwitch() && windowSize().height >= 365}>
             <Text class="text-[15px] text-muted-foreground truncate">
               {props.account.organization}  /  {props.account.network_name}
             </Text>
@@ -236,9 +262,14 @@ export function Home(props: Props) {
                     <Text class="text-muted-foreground text-sm">
                       {props.account.connected ? pathName(item()) : t("notConnected")}
                     </Text>
-                    <Text class="min-w-[72px] text-right text-foreground text-sm">
-                      {props.account.connected && item().reachable && item().latency_ms !== null ? item().latency_ms + " ms" : "—"}
-                    </Text>
+                    <View class="flex-row items-center gap-1">
+                      <If when={props.account.connected ? item().transport : null}>{transport =>
+                        <Text class="text-muted-foreground text-sm">{transport().toUpperCase()}</Text>
+                      }</If>
+                      <Text class={compact() ? "text-right text-foreground text-sm" : "min-w-[56px] text-right text-foreground text-sm"}>
+                        {props.account.connected && item().reachable && item().latency_ms !== null ? item().latency_ms + " ms" : "—"}
+                      </Text>
+                    </View>
                   </View>
                   <Icon name="next" color="muted-foreground" />
                 </Button>

@@ -17,6 +17,7 @@ mod proxy;
 mod relay;
 mod routes;
 mod streams;
+mod stun;
 mod transport;
 #[cfg(windows)]
 mod windows;
@@ -32,18 +33,21 @@ pub struct ExitPref {
 use crate::{
     client::{self, Profile, State},
     lease::Time,
+    policy::{MAX_LOCAL_ENDPOINTS, MAX_REFLECTED_ENDPOINTS, Transport, candidate_ip},
     wire,
 };
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use easytier_core::socket::udp::UdpSessionLayer;
+use futures::{StreamExt, stream};
 use node::Node;
 use packet::Packet;
 use parking_lot::Mutex;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use tokio::{
@@ -91,6 +95,83 @@ impl ControlHost {
     }
 }
 
+#[derive(Default)]
+struct Endpoints {
+    local: Vec<String>,
+    reflected: BTreeMap<SocketAddr, SocketAddr>,
+}
+
+async fn discover(
+    shared: &Shared,
+    socket: &Socket,
+    address: SocketAddr,
+    reports: &Mutex<Endpoints>,
+) {
+    let mut tick = interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut previous = BTreeSet::new();
+    let mut refresh = 0;
+    let supported = |ip: IpAddr| socket.dual_stack || address.is_ipv4() == ip.is_ipv4();
+    loop {
+        tick.tick().await;
+        let at = Time::sample();
+        let assistants = node::live_views(&shared.state.read())
+            .filter(|live| live.online(at) && live.view.local.transports.contains(&Transport::Udp))
+            .flat_map(|live| {
+                live.view
+                    .p2p_assistants
+                    .iter()
+                    .copied()
+                    .filter(|addr| supported(addr.ip()))
+                    .take(MAX_REFLECTED_ENDPOINTS)
+            })
+            .collect::<BTreeSet<_>>();
+        if assistants == previous && at.tick < refresh {
+            continue;
+        }
+        refresh = at.tick + 12_000;
+        let local = {
+            let node = shared.node.lock();
+            let tun = &node.tun;
+            tun.physical_interfaces()
+                .into_iter()
+                .flatten()
+                .filter(|iface| {
+                    !iface
+                        .flags
+                        .contains(getifaddrs::InterfaceFlags::POINTTOPOINT)
+                })
+                .filter_map(|iface| iface.address.ip_addr())
+                .map(|ip| ip.to_canonical())
+                .filter(|ip| {
+                    supported(*ip)
+                        && candidate_ip(*ip, false)
+                        && (address.ip().is_unspecified() || address.ip() == *ip)
+                        && !tun.applied.addresses.contains(ip)
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .take(MAX_LOCAL_ENDPOINTS)
+                .map(|ip| SocketAddr::new(ip, address.port()).to_string())
+                .collect()
+        };
+        reports.lock().local = local;
+        let reflected = stream::iter(assistants.iter().copied())
+            .map(|addr| async move {
+                let mapped = socket.probe(addr).await?;
+                let ip = mapped.ip().to_canonical();
+                (mapped.port() != 0 && candidate_ip(ip, true))
+                    .then_some((addr, SocketAddr::new(ip, mapped.port())))
+            })
+            .buffer_unordered(8)
+            .filter_map(std::future::ready)
+            .collect()
+            .await;
+        reports.lock().reflected = reflected;
+        previous = assistants;
+    }
+}
+
 async fn control(
     shared: Shared,
     profile: Profile,
@@ -125,6 +206,7 @@ async fn control(
                 let mut node = shared.node.lock();
                 if node.local.streams.update_uplink(uplink, pin_v6)? {
                     node.links.clear();
+                    node.dials.clear();
                 }
             }
             let endpoint = match (advertise, profile.intent.endpoint) {
@@ -143,7 +225,7 @@ async fn control(
                 }
             };
 
-            let mut rpc = routes::channel(&profile, uplink).await?;
+            let mut rpc = routes::channel(&profile, Some(uplink)).await?;
             refresh = false;
             if host.url.domain().is_some() && host.verified != Some(grpc) {
                 let data = serde_json::to_vec(&(&host.authority, grpc))?;
@@ -161,12 +243,33 @@ async fn control(
             }
             let discovery = (advertise.is_none() && profile.intent.endpoint.is_none())
                 .then_some((&socket.udp, socket.destination(grpc)));
+            let reports = Mutex::new(Endpoints::default());
             let stream = client::stream(
                 rpc,
                 &profile,
                 &shared.state,
                 discovery,
-                |live, at| Some(shared.node.lock().telemetry(live, at)),
+                |live, at, probe| {
+                    probe.telemetry = Some(shared.node.lock().telemetry(live, at));
+                    if !live.view.local.transports.contains(&Transport::Udp) {
+                        return;
+                    }
+                    let reports = reports.lock();
+                    probe.local_endpoints.clone_from(&reports.local);
+                    let (reflected, symmetric) = stun::classify(
+                        live.view
+                            .p2p_assistants
+                            .iter()
+                            .filter_map(|addr| reports.reflected.get(addr).copied())
+                            .take(MAX_REFLECTED_ENDPOINTS),
+                    );
+                    probe.reflected_endpoints = reflected.iter().map(ToString::to_string).collect();
+                    probe.nat_symmetric = symmetric;
+                    shared
+                        .node
+                        .lock()
+                        .set_symmetric(&live.view.local.network, symmetric);
+                },
                 |nets, certificate| {
                     let mut node = shared.node.lock();
                     if let Some(pem) = certificate {
@@ -177,6 +280,12 @@ async fn control(
                     Ok(())
                 },
             );
+            let stream = async {
+                tokio::select! {
+                    result = stream => result,
+                    _ = discover(&shared, &socket, address, &reports) => unreachable!(),
+                }
+            };
             #[cfg(windows)]
             {
                 tokio::select! {
@@ -201,7 +310,9 @@ async fn control(
                 announced = None;
                 refresh = true;
                 shared.state.write().disconnect(Time::sample());
-                shared.node.lock().links.clear();
+                let mut node = shared.node.lock();
+                node.links.clear();
+                node.dials.clear();
                 continue;
             }
         };
@@ -244,14 +355,36 @@ struct Instance {
 
 #[cfg(any(feature = "center", unix))]
 impl Instance {
+    #[cfg(feature = "center")]
+    fn uplink(&self) -> Option<routes::Uplink> {
+        let node = self.shared.node.lock();
+        node.local
+            .streams
+            .uplink()
+            .filter(|_| node.connected || !node.tun.applied.protected.is_empty())
+    }
+
+    fn network_switched(&self, network: &str) -> Result<()> {
+        let mut nets = self.shared.state.write();
+        nets.by_id.retain(|id, _| id == network);
+        if nets.by_id.is_empty() {
+            self.shared.reconnect.notify_one();
+        }
+        let mut node = self.shared.node.lock();
+        node.preferences = ExitPref::default();
+        // Reconciliation normally preserves guards while awaiting a signed view.
+        if nets.by_id.values().all(|network| network.current.is_none()) {
+            node.tun.apply(Default::default())?;
+        }
+        node.reconcile(&nets, Time::sample())
+    }
+
     fn sign_out_locked(&self) -> bool {
         let nets = self.shared.state.read();
-        let managed = nets.by_id.values().any(|n| {
-            n.current.as_ref().is_some_and(|v| {
-                let policy = &v.view.restrictions;
-                policy.conflict || policy.force_exit.is_some() || !v.view.enforced.is_empty()
-            })
-        });
+        let managed = nets
+            .by_id
+            .values()
+            .any(|n| n.current.as_ref().is_some_and(|v| v.view.sign_out_locked()));
         let unknown = nets.by_id.is_empty() || nets.by_id.values().any(|n| n.current.is_none());
         managed || (unknown && !self.shared.node.lock().tun.applied.protected.is_empty())
     }
@@ -314,8 +447,9 @@ async fn start(
     let address = udp.local_addr()?;
     let socket = Arc::new(Socket {
         udp,
+        stun: Default::default(),
         dual_stack,
-        candidates: Default::default(),
+        admission: Default::default(),
     });
     let state = State::default();
     let local = Arc::new(Local {
@@ -331,6 +465,7 @@ async fn start(
             .context("Device missing")?,
         binding: profile.registration.binding,
         private: URL_SAFE_NO_PAD.decode(&profile.keys.data)?,
+        udp_hint: transport::udp_hint(&profile.keys.public),
         streams: streams::Streams::bind(
             address,
             dual_stack,
@@ -376,7 +511,8 @@ async fn start(
         incoming,
         peers: Default::default(),
         ambiguous: Default::default(),
-        reverse_after: Default::default(),
+        dials: Default::default(),
+        symmetric: Default::default(),
         links: Default::default(),
         relay: Default::default(),
         meters: Default::default(),
@@ -404,6 +540,7 @@ async fn start(
         reconnect: Default::default(),
     };
     let mut workers = JoinSet::new();
+    workers.spawn(transport::serve(shared.clone(), local.clone()));
     workers.spawn(streams::serve(shared.clone(), local.clone()));
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if !vpn_service {
@@ -446,14 +583,17 @@ async fn start(
                 _ = tick.tick() => {
                     let nets = state.read();
                     let mut node = node.lock();
-                    if let Err(error) = node.tick(&nets, Time::sample()) {
+                    let at = Time::sample();
+                    let enabled = node.connected && node::live_views(&nets)
+                        .any(|live| live.online(at) && live.view.p2p_stun_enabled);
+                    local.socket.stun.enabled.store(enabled, Ordering::Relaxed);
+                    if let Err(error) = node.tick(&nets, at, &resolver) {
                         if node.last_error.as_deref() != Some("network_installation_failed") {
                             eprintln!("Network installation failed: {error:#}");
                         }
                         node.last_error = Some("network_installation_failed".into());
                     }
                 }
-                session = local.layer.accept() => node.lock().accept(session?),
                 Some(msg) = rx.recv() => {
                     let nets = state.read();
                     let mut node = node.lock();

@@ -95,6 +95,36 @@ impl ObservedEndpoint {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CandidateKind {
+    Lan,
+    Endpoint,
+    Reflected,
+    Observed,
+}
+
+pub const MAX_LOCAL_ENDPOINTS: usize = 8;
+pub const MAX_REFLECTED_ENDPOINTS: usize = 4;
+
+pub fn candidate_ip(ip: IpAddr, reflected: bool) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v) => {
+            let [a, b, ..] = v.octets();
+            (1..224).contains(&a)
+                && !v.is_link_local()
+                && !(reflected && (v.is_private() || a == 100 && (64..128).contains(&b)))
+        }
+        IpAddr::V6(v) => {
+            !v.is_unicast_link_local()
+                && !v.segments().starts_with(&[0xfd77, 0x4d54, 0, 0, 0, 0])
+                && !(reflected && v.is_unique_local())
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Peer {
     pub device: String,
@@ -104,12 +134,40 @@ pub struct Peer {
     pub binding: u64,
     pub data_key: String,
     pub endpoint: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_endpoints: Vec<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reflected_endpoints: Vec<SocketAddr>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nat_symmetric: bool,
     #[serde(skip)]
     pub observed: Option<ObservedEndpoint>,
     pub transports: BTreeSet<Transport>,
 }
 
 impl Peer {
+    pub fn direct_candidates(&self) -> Vec<(SocketAddr, CandidateKind)> {
+        let mut candidates = Vec::new();
+        let mut add = |address, kind| {
+            if !candidates.iter().any(|&(addr, _)| addr == address) {
+                candidates.push((address, kind));
+            }
+        };
+        for &addr in &self.local_endpoints {
+            add(addr, CandidateKind::Lan);
+        }
+        if let Some(addr) = self.endpoint {
+            add(addr, CandidateKind::Endpoint);
+        }
+        for &addr in &self.reflected_endpoints {
+            add(addr, CandidateKind::Reflected);
+        }
+        if let Some(addr) = self.observed.and_then(ObservedEndpoint::udp) {
+            add(addr, CandidateKind::Observed);
+        }
+        candidates
+    }
+
     pub fn ip(&self, v6: bool) -> IpAddr {
         if !v6 {
             return self.address.into();
@@ -216,6 +274,10 @@ pub struct Transit {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct View {
     pub local: Peer,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub p2p_assistants: Vec<SocketAddr>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub p2p_stun_enabled: bool,
     pub restrictions: Restrictions,
     pub enforced: BTreeSet<IpNet>,
     pub internal: BTreeSet<IpNet>,
@@ -225,6 +287,12 @@ pub struct View {
 }
 
 impl View {
+    pub fn sign_out_locked(&self) -> bool {
+        self.restrictions.conflict
+            || self.restrictions.force_exit.is_some()
+            || !self.enforced.is_empty()
+    }
+
     pub fn neighbors(&self) -> impl Iterator<Item = (&Peer, &Limit)> {
         let grants = self
             .incoming

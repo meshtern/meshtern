@@ -14,7 +14,8 @@ use crate::{
     identity::Issuer,
     infra::captcha::Captcha,
     limits::Limits,
-    policy::{Compiled, ObservedEndpoint, Policy, View},
+    network,
+    policy::{Compiled, Policy, View},
     store::{Store, advance, audit, digest, now},
     wire::{self, AgentFrame, CenterFrame, Scope, control_server::Control},
 };
@@ -128,7 +129,7 @@ pub struct Center {
 #[derive(Default)]
 struct Subscription {
     view: Option<View>,
-    observed_endpoints: BTreeMap<String, ObservedEndpoint>,
+    candidates: discovery::Candidates,
     reserved: u64,
     acknowledged: bool,
     use_reserved: bool,
@@ -269,11 +270,11 @@ impl Center {
             .collect()
     }
 
-    fn relay_changed(&self, scope: &Scope) {
+    fn satellite_changed(&self, scope: &Scope) {
         let mut policies = self.policies.lock();
         if policies
             .get(&scope.tenant_id)
-            .is_some_and(|c| c.compiled.relays.contains_key(&scope.device_id))
+            .is_some_and(|c| c.compiled.satellites.contains_key(&scope.device_id))
         {
             policies.remove(&scope.tenant_id);
             self.store.changed.send_modify(|n| *n += 1);
@@ -289,7 +290,7 @@ impl Center {
         {
             let sessions = self.sessions.lock();
             let tenant = sessions.get(&s.tenant_id);
-            if c.compiled.relays.iter().all(|(id, online)| {
+            if c.compiled.satellites.iter().all(|(id, online)| {
                 *online
                     == tenant
                         .and_then(|devices| devices.get(id))
@@ -364,7 +365,7 @@ impl Center {
             },
         );
         drop(sessions);
-        self.relay_changed(&scope);
+        self.satellite_changed(&scope);
         if concurrent {
             eprintln!(
                 "Concurrent control login for device {} in tenant {}",
@@ -386,7 +387,7 @@ impl Center {
         {
             devices.remove(&scope.device_id);
             drop(sessions);
-            self.relay_changed(scope);
+            self.satellite_changed(scope);
         }
     }
 }
@@ -394,6 +395,76 @@ impl Center {
 #[tonic::async_trait]
 impl Control for Center {
     type SyncStream = ReceiverStream<std::result::Result<CenterFrame, Status>>;
+
+    async fn list_networks(
+        &self,
+        request: Request<wire::Empty>,
+    ) -> std::result::Result<Response<wire::NetworkList>, Status> {
+        let cert = certificate(&request)?;
+        self.limits
+            .list_networks
+            .take(cert.clone())
+            .map_err(status)?;
+        self.store
+            .read(|db| {
+                let device = network::employee_device(db, &cert)?;
+                let current_network_id = device.member.map(|m| m.network).unwrap_or_default();
+                let networks = network::directory(db, &device.actor)?
+                    .into_iter()
+                    .map(|entry| wire::NetworkEntry {
+                        id: entry.id,
+                        name: entry.name,
+                    })
+                    .collect();
+                Ok(Response::new(wire::NetworkList {
+                    networks,
+                    current_network_id,
+                }))
+            })
+            .map_err(status)
+    }
+
+    async fn switch_network(
+        &self,
+        request: Request<wire::SwitchNetworkRequest>,
+    ) -> std::result::Result<Response<wire::SwitchNetworkReply>, Status> {
+        let cert = certificate(&request)?;
+        self.limits
+            .switch_network
+            .take(cert.clone())
+            .map_err(status)?;
+        let network_id = request.into_inner().network_id;
+        let switch = |db: &Connection, device: network::EmployeeDevice| {
+            let online = self.online(&device.actor.tenant, now());
+            network::switch(db, device, &network_id, &online)
+        };
+        let current = self
+            .store
+            .read(|db| {
+                let device = network::employee_device(db, &cert)?;
+                if device
+                    .member
+                    .as_ref()
+                    .is_some_and(|m| m.network == network_id)
+                {
+                    return switch(db, device).map(Some);
+                }
+                Ok(None)
+            })
+            .map_err(status)?;
+        let (network_name, address) = match current {
+            Some(current) => current,
+            None => self
+                .store
+                .change(|db| switch(db, network::employee_device(db, &cert)?))
+                .map_err(status)?,
+        };
+        Ok(Response::new(wire::SwitchNetworkReply {
+            network_id,
+            network_name,
+            address: address.to_string(),
+        }))
+    }
 
     async fn sync(
         &self,

@@ -53,6 +53,10 @@ impl Tunnel {
         self.0.sign_out_locked()
     }
 
+    pub fn network_switched(&self, network: &str) -> Result<()> {
+        self.0.network_switched(network)
+    }
+
     pub async fn execute(&mut self, action: Action) -> Result<Value> {
         if self.0.workers.try_join_next().is_some() {
             self.0.workers.shutdown().await;

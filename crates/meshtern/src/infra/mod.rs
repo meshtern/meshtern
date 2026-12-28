@@ -4,7 +4,7 @@ pub mod client;
 #[cfg(feature = "center")]
 pub mod error;
 pub mod identity;
-#[cfg(feature = "center")]
+#[cfg(any(feature = "center", feature = "engine"))]
 pub(crate) mod limits;
 pub mod store;
 

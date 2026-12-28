@@ -27,6 +27,8 @@ data class Resource(
     val names: List<String>,
     val kind: String,
     val path: String,
+    val directKind: String?,
+    val transport: String?,
     val latency: Long?,
     val active: Boolean,
     val mandatory: Boolean
@@ -47,6 +49,8 @@ data class Status(
     val networks: List<NetworkChoice>,
     val pending: String?,
     val network: String,
+    val networkId: String,
+    val availableNetworks: List<NetworkChoice>,
     val login: String,
     val address: String,
     val running: Boolean,
@@ -64,6 +68,7 @@ data class Status(
 ) {
     fun canStartSso(error: String?) = state == "password" && (oidcEnabled || error == "SSO_REQUIRED")
     val exits get() = services.filter { it.kind == "exit" && !it.mandatory }.distinctBy { it.id }
+    val canSwitchNetwork get() = availableNetworks.size > 1 && !locked
     val canSelectExit get() = exitControl == "choose" && (exits.isNotEmpty() || selectedExit != null)
     val exitBlocked get() = managedUnavailable || exitStatus == "blocked" || exitStatus == "managed_unavailable"
 
@@ -82,6 +87,10 @@ data class Status(
                 },
                 pending = optString("pending").takeUnless { isNull("pending") },
                 network = optString("network_name"),
+                networkId = optString("network_id"),
+                availableNetworks = objects("available_networks").map {
+                    NetworkChoice(it.getString("id"), it.getString("name"))
+                },
                 login = optString("login"),
                 address = optString("address"),
                 running = optBoolean("running"),
@@ -95,6 +104,8 @@ data class Status(
                         service.getString("id"), service.getString("name"), service.getString("address"),
                         service.optJSONArray("names")?.strings().orEmpty(),
                         service.getString("kind"), service.getString("path"),
+                        service.optString("direct_kind").takeUnless { service.isNull("direct_kind") },
+                        service.optString("transport").takeUnless { service.isNull("transport") },
                         service.optLong("latency_ms").takeUnless { service.isNull("latency_ms") },
                         service.getBoolean("active"), service.getBoolean("mandatory")
                     )

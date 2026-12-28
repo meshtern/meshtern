@@ -47,7 +47,8 @@ export function createModel(request: (command: Command) => Promise<Reply>) {
   }
 
   function update(value: Status) {
-    if (value.state !== status()?.state || (value.state === "active" && value.device !== active()?.device)) {
+    if (value.state !== status()?.state || (value.state === "active" &&
+        (value.device !== active()?.device || value.network_id !== active()?.network_id))) {
       reset();
     }
     status.set(value);

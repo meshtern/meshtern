@@ -1,42 +1,69 @@
 use crate::{
     client::State,
     identity::noise,
+    infra::limits::RateLimit,
     lease::Time,
-    policy::{Peer, Transport},
+    policy::{CandidateKind, Peer, Transport},
 };
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use easytier_core::{
-    packet::ZCPacket,
+    packet::{UDPTunnelHeader, UdpPacketType, ZCPacket},
     socket::udp::{UdpSession, UdpSessionLayer, UdpSessionSocket, VirtualUdpSocket},
     tunnel::{SplitTunnel, udp::UdpTunnelUpgrader},
 };
-use futures::{SinkExt, StreamExt};
-use parking_lot::RwLock;
+use futures::{SinkExt, StreamExt, stream::FuturesUnordered};
 use prost::Message;
+use sha2::{Digest, Sha256};
 use snow::StatelessTransportState;
 use std::{
-    collections::HashSet,
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
-        Arc, OnceLock, Weak,
-        atomic::{AtomicI64, Ordering},
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     net::UdpSocket,
     sync::mpsc,
-    task::JoinHandle,
-    time::{interval, timeout},
+    task::{JoinHandle, JoinSet},
+    time::{interval, sleep, timeout},
 };
+
+pub(super) struct Admission {
+    pub enabled: AtomicBool,
+    global: RateLimit<()>,
+    source: RateLimit<IpAddr>,
+}
+
+impl Default for Admission {
+    fn default() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            global: RateLimit::new(64, Duration::from_millis(50)),
+            source: RateLimit::new(16, Duration::from_millis(200)),
+        }
+    }
+}
+
+impl Admission {
+    fn allow_syn(&self, ip: IpAddr, length: usize, now: Instant) -> bool {
+        length >= 16
+            && self.enabled.load(Ordering::Relaxed)
+            && self.global.has_budget(&(), now)
+            && self.source.allow(ip, now)
+            && self.global.allow((), now)
+    }
+}
 
 pub struct Socket {
     pub udp: UdpSocket,
+    pub(super) stun: super::stun::Binding,
     pub dual_stack: bool,
-    pub candidates: RwLock<HashSet<SocketAddr>>,
+    pub(super) admission: Admission,
 }
 
 impl Socket {
@@ -55,16 +82,30 @@ impl VirtualUdpSocket for Socket {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.udp.local_addr()
     }
-    fn allows_session_source(&self, addr: SocketAddr) -> bool {
-        self.candidates.read().contains(&addr)
+    fn allows_session_source(&self, _addr: SocketAddr) -> bool {
+        self.admission.enabled.load(Ordering::Relaxed)
     }
     async fn send_to(&self, bytes: &[u8], addr: SocketAddr) -> io::Result<usize> {
         self.udp.send_to(bytes, self.destination(addr)).await
     }
     async fn recv_from(&self, bytes: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let (count, mut addr) = self.udp.recv_from(bytes).await?;
-        addr.set_ip(addr.ip().to_canonical());
-        Ok((count, addr))
+        loop {
+            let (count, mut addr) = self.udp.recv_from(bytes).await?;
+            addr.set_ip(addr.ip().to_canonical());
+            let packet = &bytes[..count];
+            if self.handle_stun(packet, addr).await {
+                continue;
+            }
+            // EasyTier calls allows_session_source for data and SACKs too. Only
+            // SYNs allocate new mux sessions, so charge them before dispatch.
+            if packet.get(std::mem::offset_of!(UDPTunnelHeader, msg_type))
+                == Some(&(UdpPacketType::Syn as u8))
+                && !self.admission.allow_syn(addr.ip(), count, Instant::now())
+            {
+                continue;
+            }
+            return Ok((count, addr));
+        }
     }
 }
 
@@ -73,6 +114,7 @@ pub struct Local {
     pub device: String,
     pub binding: u64,
     pub private: Vec<u8>,
+    pub udp_hint: (u32, u32),
     pub socket: Arc<Socket>,
     pub layer: UdpSessionLayer<Socket>,
     pub state: State,
@@ -136,15 +178,58 @@ pub struct Incoming {
 }
 
 pub(super) struct Established {
-    protocol: Transport,
+    pub protocol: Transport,
+    pub addr: SocketAddr,
     tunnel: SplitTunnel,
     cipher: StatelessTransportState,
+    confirm_udp: bool,
 }
 
-pub(super) enum Start {
-    Dial,
-    Udp(Box<UdpSession>),
-    Stream(Box<Established>),
+// The v1 IK prologue contains both device IDs and bindings. Route message
+// one using the otherwise unused EasyTier peer IDs, leaving its payload intact.
+// The hint never authorizes a peer. Noise verifies the full static key.
+pub(super) fn udp_hint(public: &str) -> (u32, u32) {
+    let hash = Sha256::digest(public);
+    (
+        u32::from_be_bytes(hash[..4].try_into().unwrap()),
+        u32::from_be_bytes(hash[4..8].try_into().unwrap()),
+    )
+}
+
+pub(super) fn is_lan_address(addr: SocketAddr) -> bool {
+    match addr.ip().to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            ip.is_private()
+                || ip.is_link_local()
+                || ip.is_loopback()
+                || a == 100 && (64..128).contains(&b)
+        }
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local() || ip.is_loopback(),
+    }
+}
+
+fn direct_kind(addr: SocketAddr) -> &'static str {
+    match is_lan_address(addr) {
+        true => "lan",
+        false => "public",
+    }
+}
+
+fn dial_candidates(
+    candidates: &[(SocketAddr, CandidateKind)],
+    protocol: Transport,
+    public: bool,
+) -> impl Iterator<Item = SocketAddr> {
+    candidates.iter().filter_map(move |&(addr, kind)| {
+        let allowed = match protocol {
+            Transport::Udp => public || kind == CandidateKind::Lan || is_lan_address(addr),
+            Transport::Tcp | Transport::Wss => {
+                matches!(kind, CandidateKind::Endpoint | CandidateKind::Lan)
+            }
+        };
+        allowed.then_some(addr)
+    })
 }
 
 pub struct Link {
@@ -154,7 +239,8 @@ pub struct Link {
     pub tx: mpsc::Sender<Queued>,
     pub last: Arc<AtomicI64>,
     pub latency: Arc<AtomicI64>,
-    pub protocol: Arc<OnceLock<Transport>>,
+    pub protocol: Transport,
+    pub direct_kind: &'static str,
     task: JoinHandle<()>,
 }
 
@@ -168,16 +254,17 @@ impl Link {
     pub fn start(
         local: Arc<Local>,
         peer: Peer,
-        start: Start,
+        ready: Established,
+        dialed: bool,
         serial: u64,
         inbound: mpsc::Sender<Incoming>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(1024);
-        let last = Arc::new(AtomicI64::new(0));
+        let last = Arc::new(AtomicI64::new(Time::sample().tick));
         let latency = Arc::new(AtomicI64::new(0));
-        let protocol = Arc::new(OnceLock::new());
+        let protocol = ready.protocol;
+        let direct_kind = direct_kind(ready.addr);
         let worker = Worker {
-            protocol: protocol.clone(),
             local,
             peer: peer.clone(),
             serial,
@@ -186,9 +273,8 @@ impl Link {
             last: last.clone(),
             latency: latency.clone(),
         };
-        let dialed = matches!(start, Start::Dial);
         let task = tokio::spawn(async move {
-            if let Err(e) = worker.run(start).await
+            if let Err(e) = worker.run(ready).await
                 && std::env::var_os("MESHTERN_TRACE").is_some()
             {
                 eprintln!("Transport ended: {e:#}");
@@ -202,6 +288,7 @@ impl Link {
             last,
             latency,
             protocol,
+            direct_kind,
             task,
         }
     }
@@ -243,7 +330,6 @@ impl ReplayWindow {
 }
 
 struct Worker {
-    protocol: Arc<OnceLock<Transport>>,
     local: Arc<Local>,
     peer: Peer,
     serial: u64,
@@ -274,6 +360,7 @@ impl Local {
         mut tunnel: SplitTunnel,
         protocol: Transport,
         dialing: bool,
+        addr: SocketAddr,
     ) -> Result<Established> {
         let here = (&self.device, self.binding);
         let there = (&peer.device, peer.binding);
@@ -298,7 +385,11 @@ impl Local {
         let mut buf = [0; 2048];
         if dialing {
             let size = state.write_message(&[], &mut buf)?;
-            tunnel.1.send(frame(&buf[..size])).await?;
+            let mut first = frame(&buf[..size]);
+            if protocol == Transport::Udp {
+                first.fill_peer_manager_hdr(self.udp_hint.0, self.udp_hint.1, 0);
+            }
+            tunnel.1.send(first).await?;
         }
         let message = tunnel.0.next().await.context("Handshake closed")??;
         state.read_message(payload(&message)?, &mut buf)?;
@@ -306,14 +397,21 @@ impl Local {
             state.get_remote_static() == Some(remote.as_slice()),
             "Binding mismatch"
         );
+        // Zero peer IDs identify legacy v1 UDP frames, which omit confirmation.
+        let confirm_udp = protocol == Transport::Udp
+            && message
+                .peer_manager_header()
+                .is_some_and(|h| h.from_peer_id.get() != 0 || h.to_peer_id.get() != 0);
         if !dialing {
             let size = state.write_message(&[], &mut buf)?;
-            tunnel.1.send(frame(&buf[..size])).await?;
+            let mut reply = frame(&buf[..size]);
+            if confirm_udp {
+                reply.fill_peer_manager_hdr(self.udp_hint.0, self.udp_hint.1, 0);
+            }
+            tunnel.1.send(reply).await?;
         }
         let cipher = state.into_stateless_transport_mode()?;
-        // Complete the stream handshake before it can displace a pending dial.
-        // Application frames start at nonce 1.
-        if protocol != Transport::Udp {
+        if protocol != Transport::Udp || confirm_udp {
             match dialing {
                 true => {
                     let size = cipher.write_message(0, &[], &mut buf)?;
@@ -324,87 +422,183 @@ impl Local {
                         .0
                         .next()
                         .await
-                        .context("Stream closed before confirmation")??;
+                        .context("Tunnel closed before confirmation")??;
                     ensure!(
                         cipher.read_message(0, payload(&ack)?, &mut buf)? == 0,
-                        "Invalid stream confirmation"
+                        "Invalid tunnel confirmation"
                     );
                 }
             }
         }
         Ok(Established {
+            confirm_udp,
+            addr,
             protocol,
             tunnel,
             cipher,
         })
     }
 
-    async fn udp(&self, peer: &Peer, session: UdpSession, dialing: bool) -> Result<Established> {
-        ensure!(
-            Some(session.peer_addr()?) == peer.udp_endpoint(),
-            "Unexpected endpoint"
-        );
-        let tunnel = UdpTunnelUpgrader::new(Default::default())
+    pub(super) async fn accept_udp(
+        &self,
+        shared: &super::Shared,
+        session: UdpSession,
+    ) -> Result<(Peer, Established)> {
+        let addr = session.peer_addr()?;
+        let mut tunnel = UdpTunnelUpgrader::new(Default::default())
             .upgrade(session)?
             .split();
-        self.authenticate(peer, tunnel, Transport::Udp, dialing)
+        let first = tunnel
+            .0
+            .next()
             .await
+            .context("UDP closed before handshake")??;
+        let header = first
+            .peer_manager_header()
+            .context("Missing UDP peer IDs")?;
+        let hint = (header.from_peer_id.get(), header.to_peer_id.get());
+        let peer = shared
+            .node
+            .lock()
+            .peers
+            .values()
+            .find(|p| {
+                p.transports.contains(&Transport::Udp)
+                    && match hint {
+                        (0, 0) => p
+                            .direct_candidates()
+                            .iter()
+                            .any(|&(candidate, _)| candidate == addr),
+                        _ => udp_hint(&p.data_key) == hint,
+                    }
+            })
+            .cloned()
+            .context("Unknown UDP peer")?;
+        tunnel.0 = Box::pin(futures::stream::iter([Ok(first)]).chain(tunnel.0));
+        let ready = self
+            .authenticate(&peer, tunnel, Transport::Udp, false, addr)
+            .await?;
+        Ok((peer, ready))
     }
 
-    async fn dial(&self, peer: &Peer) -> Result<Established> {
+    pub(super) async fn dial(
+        &self,
+        peer: &Peer,
+        candidates: &[(SocketAddr, CandidateKind)],
+        upgrade: bool,
+        public: bool,
+    ) -> Result<Established> {
+        if peer.transports.contains(&Transport::Udp) {
+            for addr in dial_candidates(candidates, Transport::Udp, public) {
+                let _ = self.socket.send_to(b"MeshTern", addr).await;
+            }
+        }
+        // Both peers punch before the lower ID gets a head start. Either
+        // endpoint may be the only one that can reach the other's listener.
+        if self.device > peer.device {
+            sleep(Duration::from_millis(500)).await;
+        }
         for &protocol in &peer.transports {
-            if protocol == Transport::Udp && self.device > peer.device {
+            if upgrade && protocol != Transport::Udp {
                 continue;
             }
-            let connect = async {
-                if protocol == Transport::Udp {
-                    let endpoint = peer.udp_endpoint().context("No UDP endpoint")?;
-                    return self
-                        .udp(peer, self.layer.connect(endpoint).await?, true)
-                        .await;
+            let mut attempts = FuturesUnordered::new();
+            for (index, addr) in dial_candidates(candidates, protocol, public).enumerate() {
+                attempts.push(async move {
+                    // Stagger starts in candidate order within a single transport budget.
+                    if index > 0 {
+                        sleep(Duration::from_millis(index as u64 * 100)).await;
+                    }
+                    if protocol == Transport::Udp {
+                        let session = self.layer.connect(addr).await?;
+                        let remote = session.peer_addr()?;
+                        let tunnel = UdpTunnelUpgrader::new(Default::default())
+                            .upgrade(session)?
+                            .split();
+                        return self
+                            .authenticate(peer, tunnel, protocol, true, remote)
+                            .await;
+                    }
+                    let tunnel = self.streams.connect(peer, protocol, addr).await?;
+                    self.authenticate(peer, tunnel, protocol, true, addr).await
+                });
+            }
+            let race = async {
+                while let Some(result) = attempts.next().await {
+                    match result {
+                        Ok(ready) => return Some(ready),
+                        Err(e) if std::env::var_os("MESHTERN_TRACE").is_some() => {
+                            eprintln!("{protocol:?} connection failed: {e:#}");
+                        }
+                        Err(_) => {}
+                    }
                 }
-                let tunnel = self.streams.connect(peer, protocol).await?;
-                self.authenticate(peer, tunnel, protocol, true).await
+                None
             };
-            let result = timeout(Duration::from_secs(3), connect)
-                .await
-                .context("Handshake timed out")
-                .and_then(|result| result);
-            match result {
-                Ok(ready) => return Ok(ready),
-                Err(e) if std::env::var_os("MESHTERN_TRACE").is_some() => {
-                    eprintln!("{protocol:?} connection failed: {e:#}");
+            if let Ok(Some(mut ready)) = timeout(Duration::from_secs(3), race).await {
+                drop(attempts);
+                if ready.confirm_udp {
+                    // Only an installed responder sends this confirmation. A
+                    // losing simultaneous dial must never replace a live stream.
+                    let ack = timeout(Duration::from_secs(1), ready.tunnel.0.next())
+                        .await?
+                        .context("UDP closed before confirmation")??;
+                    let mut buf = [0; 32];
+                    ensure!(
+                        ready.cipher.read_message(0, payload(&ack)?, &mut buf)? == 0,
+                        "Invalid UDP confirmation"
+                    );
+                    ready.confirm_udp = false;
                 }
-                Err(_) => {}
+                return Ok(ready);
             }
         }
         anyhow::bail!("No permitted tunnel could connect")
     }
 }
 
+pub(super) async fn serve(shared: super::Shared, local: Arc<Local>) -> Result<()> {
+    let mut pending = JoinSet::new();
+    loop {
+        tokio::select! {
+            session = local.layer.accept() => {
+                let session = session?;
+                if pending.len() >= 128 {
+                    continue;
+                }
+                let shared = shared.clone();
+                let local = local.clone();
+                pending.spawn(async move {
+                    let (peer, ready) = timeout(Duration::from_secs(3), local.accept_udp(&shared, session)).await??;
+                    shared.node.lock().install_link(peer, ready, false);
+                    Ok::<_, anyhow::Error>(())
+                });
+            }
+            Some(result) = pending.join_next() => {
+                if let Err(e) = result? && std::env::var_os("MESHTERN_TRACE").is_some() {
+                    eprintln!("UDP handshake rejected: {e:#}");
+                }
+            }
+        }
+    }
+}
+
 impl Worker {
-    async fn run(mut self, start: Start) -> Result<()> {
+    async fn run(mut self, ready: Established) -> Result<()> {
         let Established {
-            protocol,
             mut tunnel,
             cipher,
-        } = match start {
-            Start::Dial => self.local.dial(&self.peer).await?,
-            Start::Udp(session) => {
-                timeout(
-                    Duration::from_secs(3),
-                    self.local.udp(&self.peer, *session, false),
-                )
-                .await??
-            }
-            Start::Stream(ready) => *ready,
-        };
-        self.protocol.set(protocol).expect("one transport per link");
-        self.last.store(Time::sample().tick, Ordering::Relaxed);
+            confirm_udp,
+            ..
+        } = ready;
         let mut sent = 0u64;
         let mut received = ReplayWindow::default();
         let mut out = [0; 4096];
         let mut buf = [0; 4096];
+        if confirm_udp {
+            let size = cipher.write_message(0, &[], &mut out)?;
+            tunnel.1.send(frame(&out[..size])).await?;
+        }
         let mut beat = interval(Duration::from_millis(600));
         loop {
             let hop = tokio::select! {
@@ -455,6 +649,72 @@ impl Worker {
             )
             .await??;
         }
+    }
+}
+
+#[test]
+fn udp_admission_requires_authorization_and_limits_both_budgets() {
+    let admission = Admission::default();
+    let now = Instant::now();
+    let ip = IpAddr::from([192, 0, 2, 1]);
+    assert!(!admission.allow_syn(ip, 16, now));
+    admission.enabled.store(true, Ordering::Relaxed);
+    for length in 0..16 {
+        assert!(!admission.allow_syn(ip, length, now));
+    }
+    for _ in 0..16 {
+        assert!(admission.allow_syn(ip, 16, now));
+    }
+    for _ in 0..64 {
+        assert!(!admission.allow_syn(ip, 16, now));
+    }
+    for host in 2..50 {
+        assert!(admission.allow_syn(IpAddr::from([192, 0, 2, host]), 16, now));
+    }
+    assert!(!admission.allow_syn(IpAddr::from([192, 0, 2, 50]), 16, now));
+    assert!(admission.allow_syn(ip, 16, now + Duration::from_millis(200)));
+}
+
+#[test]
+fn spoofed_syn_sources_cannot_fill_the_table_after_global_exhaustion() {
+    let admission = Admission::default();
+    admission.enabled.store(true, Ordering::Relaxed);
+    let now = Instant::now();
+    for host in 1..=9000 {
+        admission.allow_syn(std::net::Ipv4Addr::from(host).into(), 16, now);
+    }
+    assert!(admission.allow_syn(
+        IpAddr::from([192, 0, 2, 1]),
+        16,
+        now + Duration::from_millis(50)
+    ));
+}
+
+#[test]
+fn streams_use_only_listeners_and_locality_follows_the_connected_address() {
+    let candidates = [
+        ("203.0.113.1:1".parse().unwrap(), CandidateKind::Lan),
+        ("192.168.0.2:2".parse().unwrap(), CandidateKind::Endpoint),
+        ("203.0.113.1:3".parse().unwrap(), CandidateKind::Reflected),
+        ("203.0.113.1:4".parse().unwrap(), CandidateKind::Observed),
+    ];
+    for protocol in [Transport::Tcp, Transport::Wss] {
+        let addresses = dial_candidates(&candidates, protocol, true).collect::<Vec<_>>();
+        assert_eq!(addresses, [candidates[0].0, candidates[1].0]);
+        assert_eq!(direct_kind(addresses[0]), "public");
+        assert_eq!(direct_kind(addresses[1]), "lan");
+    }
+    assert_eq!(
+        dial_candidates(&candidates, Transport::Udp, true).count(),
+        4
+    );
+    for local in [
+        "100.64.1.1:1",
+        "169.254.1.1:1",
+        "[fd00::1]:1",
+        "[fe80::1]:1",
+    ] {
+        assert_eq!(direct_kind(local.parse().unwrap()), "lan");
     }
 }
 

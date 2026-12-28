@@ -118,13 +118,19 @@ private fun Target(resource: Resource) {
         }
         Column(horizontalAlignment = Alignment.End) {
             val path = when (resource.path) {
-                "direct" -> R.string.direct
+                "direct" -> when (resource.directKind) {
+                    "lan" -> R.string.lan_direct
+                    "public" -> R.string.public_direct
+                    else -> R.string.direct
+                }
                 "relay" -> R.string.relay
                 else -> R.string.unavailable
             }
             Text(stringResource(path), style = MaterialTheme.typography.bodyMedium)
-            resource.latency?.let {
-                Text(stringResource(R.string.latency, it), fontFamily = FontFamily.Monospace,
+            val metrics = listOfNotNull(resource.transport?.uppercase(),
+                resource.latency?.let { stringResource(R.string.latency, it) })
+            if (metrics.isNotEmpty()) {
+                Text(metrics.joinToString(" · "), fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
@@ -163,7 +169,29 @@ private fun Diagnostics(data: JSONObject, empty: Boolean, onDismiss: () -> Unit)
 fun Home(status: Status, model: MeshViewModel, toggle: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Column {
-        Text(status.network, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text(status.network, Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.SemiBold)
+            if (status.canSwitchNetwork) {
+                var expanded by remember(status.networkId) { mutableStateOf(false) }
+                val enabled = !model.busy && (!status.running || status.online)
+                Box {
+                    TextButton(onClick = { expanded = true }, enabled = enabled) {
+                        Text(stringResource(R.string.switch_network))
+                    }
+                    DropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false },
+                        containerColor = colors.surface, shape = corners) {
+                        status.availableNetworks.forEach { network ->
+                            DropdownMenuItem(text = { Text(network.name) }, enabled = network.id != status.networkId,
+                                onClick = {
+                                    expanded = false
+                                    model.switchNetwork(network.id)
+                                })
+                        }
+                    }
+                }
+            }
+        }
         Text(status.organization + " · " + status.login, color = colors.onSurfaceVariant)
     }
     Panel {

@@ -1,66 +1,130 @@
 use super::{Node, live_views};
 use crate::{
-    engine::transport::{Business, Established, Hop, Link, Queued, Start},
+    engine::{
+        Shared,
+        transport::{Business, Established, Hop, Link, Queued},
+    },
     lease::{Networks, Time},
     policy::{Grant, Kind, Peer, Transport},
 };
 use anyhow::Result;
-use easytier_core::socket::udp::{UdpSession, UdpSessionSocket};
 use prost::Message;
-use std::sync::Arc;
+use rand::Rng;
+use std::{collections::HashSet, sync::Arc};
+use tokio::task::JoinHandle;
+
+pub(in crate::engine) struct Dial {
+    task: JoinHandle<()>,
+    retry: i64,
+    public_after: i64,
+}
+
+impl Drop for Dial {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 impl Node {
-    fn link(&mut self, p: Peer, start: Start) {
+    pub(in crate::engine) fn set_symmetric(&mut self, network: &str, symmetric: bool) {
+        if self.symmetric.contains(network) == symmetric {
+            return;
+        }
+        self.symmetric.remove(network);
+        if symmetric {
+            self.symmetric.insert(network.to_owned());
+        }
+        self.dials.retain(|id, _| self.peers[id].network != network);
+    }
+
+    pub(in crate::engine) fn install_link(&mut self, peer: Peer, ready: Established, dialed: bool) {
+        let Some(current) = self.peers.get(&peer.device) else {
+            return;
+        };
+        if current.binding != peer.binding
+            || current.data_key != peer.data_key
+            || !current.transports.contains(&ready.protocol)
+        {
+            return;
+        }
+        // Both endpoints rank the same authenticated session first, independent
+        // of which handshake completed locally first.
+        let rank = |protocol, outbound| {
+            (
+                protocol == Transport::Udp,
+                outbound == (self.local.device < peer.device),
+            )
+        };
+        if let Some(link) = self.links.get(&peer.device)
+            && link.available(Time::sample())
+            && rank(link.protocol, link.dialed) >= rank(ready.protocol, dialed)
+        {
+            return;
+        }
+        if ready.protocol == Transport::Udp && (dialed || self.local.device > peer.device) {
+            self.dials.remove(&peer.device);
+        }
         self.serial += 1;
         let link = Link::start(
             self.local.clone(),
-            p.clone(),
-            start,
+            current.clone(),
+            ready,
+            dialed,
             self.serial,
             self.incoming.clone(),
         );
-        self.links.insert(p.device, link);
+        self.links.insert(peer.device, link);
     }
 
-    pub fn accept(&mut self, session: UdpSession) {
-        let Ok(addr) = session.peer_addr() else {
-            return;
-        };
-        let Some(peer) = self
-            .peers
-            .values()
-            .find(|p| {
-                p.udp_endpoint() == Some(addr)
-                    && p.device < self.local.device
-                    && p.transports.contains(&Transport::Udp)
-            })
-            .cloned()
-        else {
-            return;
-        };
-        if self
-            .links
-            .get(&peer.device)
-            .is_some_and(|link| !link.finished())
-        {
-            return;
+    pub(in crate::engine) fn dial_peers(
+        &mut self,
+        shared: &Shared,
+        at: Time,
+        relayed: &HashSet<&str>,
+    ) {
+        for peer in self.peers.values() {
+            let link = self.links.get(&peer.device);
+            let udp = peer.transports.contains(&Transport::Udp);
+            if peer.transports.is_empty()
+                || link.is_some_and(|l| !udp || l.protocol == Transport::Udp)
+            {
+                continue;
+            }
+            let prior = self.dials.get(&peer.device);
+            let fallback = link.is_some() || relayed.contains(peer.device.as_str());
+            if prior.is_some_and(|d| !d.task.is_finished() || fallback && at.tick < d.retry) {
+                continue;
+            }
+            let candidates = peer.direct_candidates();
+            if candidates.is_empty() {
+                continue;
+            }
+            let symmetric = peer.nat_symmetric && self.symmetric.contains(&peer.network);
+            let public_after = prior.map_or(0, |d| d.public_after);
+            let public = !symmetric || at.tick >= public_after;
+            let local = self.local.clone();
+            let node = Arc::downgrade(&shared.node);
+            let target = peer.clone();
+            let upgrade = link.is_some();
+            let task = tokio::spawn(async move {
+                if let Ok(ready) = local.dial(&target, &candidates, upgrade, public).await
+                    && let Some(node) = node.upgrade()
+                {
+                    node.lock().install_link(target, ready, true);
+                }
+            });
+            self.dials.insert(
+                peer.device.clone(),
+                Dial {
+                    task,
+                    retry: at.tick + rand::thread_rng().gen_range(15_000..=20_000),
+                    public_after: match symmetric && public {
+                        true => at.tick + 60_000,
+                        false => public_after,
+                    },
+                },
+            );
         }
-        self.link(peer, Start::Udp(Box::new(session)))
-    }
-
-    pub(in crate::engine) fn accept_stream(&mut self, peer: Peer, ready: Established) {
-        // Authorization may have changed while TLS or Noise was in progress.
-        if self.peers.get(&peer.device) != Some(&peer) {
-            return;
-        }
-        // If both dials succeeded, prefer the connection initiated by the lower ID.
-        if let Some(link) = self.links.get(&peer.device)
-            && link.available(Time::sample())
-            && !(link.dialed && self.local.device > peer.device)
-        {
-            return;
-        }
-        self.link(peer, Start::Stream(Box::new(ready)));
     }
 
     fn queue(&mut self, device: &str, hop: Hop, permit: &Arc<()>, until: i64) {
@@ -114,7 +178,12 @@ impl Node {
         Some(())
     }
 
-    pub fn tick(&mut self, nets: &Networks, at: Time) -> Result<()> {
+    pub(in crate::engine) fn tick(
+        &mut self,
+        nets: &Networks,
+        at: Time,
+        shared: &Shared,
+    ) -> Result<()> {
         self.reconcile(nets, at)?;
         if !self.connected {
             return Ok(());
@@ -123,41 +192,18 @@ impl Node {
             return Ok(());
         }
         self.last_attempt = at.tick;
-        self.reverse_after
-            .retain(|id, _| self.peers.contains_key(id) && !self.links.contains_key(id));
-        let missing = self
-            .peers
-            .values()
-            .filter(|p| !p.transports.is_empty() && !self.links.contains_key(&p.device))
-            .cloned()
-            .collect::<Vec<_>>();
-        for p in missing {
-            if p.transports.contains(&Transport::Udp) {
-                let socket = &self.local.socket;
-                let _ = socket
-                    .udp
-                    .try_send_to(b"MeshTern", socket.destination(p.udp_endpoint().unwrap()));
-            }
-            if self.local.device > p.device {
-                // Only the other endpoint may accept inbound TCP. Give the usual
-                // direction its UDP handshake window before dialing back.
-                if !p.transports.iter().any(|t| *t != Transport::Udp) {
-                    continue;
-                }
-                let delay = match p.transports.contains(&Transport::Udp) {
-                    true => 3500,
-                    false => 500,
-                };
-                let start = self
-                    .reverse_after
-                    .entry(p.device.clone())
-                    .or_insert(at.tick + delay);
-                if at.tick < *start {
-                    continue;
-                }
-            }
-            self.link(p, Start::Dial);
-        }
+        let relayed = live_views(nets)
+            .flat_map(|live| {
+                live.view
+                    .outgoing
+                    .iter()
+                    .map(|o| &o.grant)
+                    .chain(live.view.incoming.iter().map(|i| &i.grant))
+            })
+            .filter(|g| matches!(self.path(g, at), Some(Some(_))))
+            .map(|g| g.peer.device.as_str())
+            .collect();
+        self.dial_peers(shared, at, &relayed);
         let mut probes = Vec::new();
         let mut handshakes = Vec::new();
         for live in live_views(nets) {

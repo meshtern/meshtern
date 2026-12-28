@@ -396,7 +396,7 @@ pub(crate) fn track(
     change: impl FnOnce(&Connection) -> Result<()>,
 ) -> Result<Progress> {
     store.change(|db| {
-        let (op, ()) = track_in_transaction(db, a, online_relays, change)?;
+        let (op, ()) = track_in_transaction(db, a, online_relays, |db, _| change(db))?;
         status(db, a, &op)
     })
 }
@@ -405,11 +405,11 @@ pub(crate) fn track_in_transaction<T>(
     db: &Connection,
     a: &Actor,
     online_relays: Option<&BTreeSet<String>>,
-    change: impl FnOnce(&Connection) -> Result<T>,
+    change: impl FnOnce(&Connection, &Compiled) -> Result<T>,
 ) -> Result<(String, T)> {
     let at = now();
     let old = Policy::load(db, &a.tenant)?.compile_with_relays(at, online_relays)?;
-    let result = change(db)?;
+    let result = change(db, &old)?;
     let policy = Policy::load(db, &a.tenant)?;
     let current = policy.compile_with_relays(at, online_relays)?;
     let op = id();

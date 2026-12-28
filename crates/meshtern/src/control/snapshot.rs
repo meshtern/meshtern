@@ -99,8 +99,8 @@ impl Center {
             rev: catalog.rev,
             operations,
             issued: at,
-            view: view.clone(),
-            observed_endpoints: sub.observed_endpoints.clone(),
+            view: sub.candidates.apply(view.clone()),
+            observed_endpoints: sub.candidates.observed.clone(),
             purpose: PURPOSE.into(),
             issuer: digest(&self.ca.verify_key),
         }

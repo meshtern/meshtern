@@ -1,6 +1,7 @@
 use super::{
-    Access, Balance, Compiled, DnsMapping, Grant, Inbound, Kind, Limit, Outbound, Peer, Policy,
-    RelayPath, Resource, Restrictions, Rule, Target, Transit, Via, View, check_capability,
+    Access, Assistant, Balance, Compiled, DnsMapping, Grant, Inbound, Kind, Limit, Outbound, Peer,
+    Policy, RelayPath, Resource, Restrictions, Rule, Target, Transit, Transport, Via, View,
+    check_capability,
 };
 use crate::{
     auth::ExitControl,
@@ -23,7 +24,11 @@ impl Policy {
         at: i64,
         online_relays: Option<&BTreeSet<String>>,
     ) -> Result<Compiled> {
-        let mut out = Compiled::default();
+        let mut out = Compiled {
+            pools: self.reserved.clone(),
+            ..Default::default()
+        };
+        let mut views = BTreeMap::new();
         let mut relays = BTreeMap::<&str, BTreeMap<_, _>>::new();
         for (key, m) in &self.members {
             if let Some(expiry) = m.expires {
@@ -34,8 +39,20 @@ impl Policy {
             }
             let relay = m.tags.contains("relay");
             let online = online_relays.is_none_or(|ids| ids.contains(&key.0));
-            if relay {
-                out.relays.insert(key.0.clone(), online);
+            let p2p = m.tags.contains("p2p");
+            if relay || p2p {
+                out.satellites.insert(key.0.clone(), online);
+            }
+            let p2p_stun_enabled = p2p && m.peer.transports.contains(&Transport::Udp);
+            if p2p_stun_enabled && online {
+                out.assistants
+                    .entry(key.1.clone())
+                    .or_default()
+                    .push(Assistant {
+                        device: key.0.clone(),
+                        binding: m.peer.binding,
+                        endpoint: m.peer.udp_endpoint(),
+                    });
             }
             if relay && online {
                 let unknown = m.peer.endpoint.is_none() && m.peer.observed.is_none();
@@ -79,10 +96,12 @@ impl Policy {
                 restrictions.exit = restrictions.exit.max(ExitControl::Locked);
                 restrictions.allow_fallback = false;
             }
-            out.views.insert(
+            views.insert(
                 key.clone(),
                 View {
                     local: m.peer.clone(),
+                    p2p_assistants: Vec::new(),
+                    p2p_stun_enabled,
                     restrictions,
                     internal: BTreeSet::new(),
                     enforced: BTreeSet::new(),
@@ -92,6 +111,10 @@ impl Policy {
                 },
             );
         }
+        for view in views.values_mut() {
+            view.p2p_assistants = out.assistant_addresses(&view.local, |_, _, _| None);
+        }
+        out.views = views;
         for rule in self.rules.values() {
             if rule.disabled || rule.expires.is_some_and(|end| end <= at) {
                 continue;

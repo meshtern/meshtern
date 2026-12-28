@@ -3,7 +3,7 @@ use meshtern::{
     client::{self, Captcha, Login, Profile, Rejection, Remote},
     engine::{
         Action,
-        employee::{Choosing, Enrollment, Selection, Session, Sso},
+        employee::{Choosing, Enrollment, NetworkCache, Selection, Session, Sso},
         mobile::{PhysicalNetwork, Tunnel},
     },
     store::{directory, now, write_file},
@@ -49,6 +49,7 @@ pub struct Bridge {
     root: PathBuf,
     state: State,
     tunnel: Option<Tunnel>,
+    networks: NetworkCache,
 }
 
 fn login_error(error: anyhow::Error) -> anyhow::Error {
@@ -75,6 +76,7 @@ impl Bridge {
             root: root.to_owned(),
             state,
             tunnel: None,
+            networks: NetworkCache::default(),
         })
     }
 
@@ -269,11 +271,33 @@ impl Bridge {
             address,
         });
         write_file(&self.root.join("active.json"), serde_json::to_vec(&info)?)?;
+        self.networks.entries.clone_from(&user.directory.networks);
         if let State::Choose { remote, user, .. } =
             std::mem::replace(&mut self.state, State::Active(info))
         {
             user.logout(&remote).await;
         }
+        self.status_json().await
+    }
+
+    pub async fn switch_network(&mut self, network: &str) -> Result<Value> {
+        let State::Active(info) = &mut self.state else {
+            bail!("INVALID_STATE")
+        };
+        ensure!(
+            !self.tunnel.as_ref().is_some_and(Tunnel::sign_out_locked),
+            "MANAGED_EXIT"
+        );
+        info.address = info
+            .selection
+            .switch_network(&self.root, &info.remote, network, None)
+            .await?;
+        let applied = self
+            .tunnel
+            .as_ref()
+            .map(|tunnel| tunnel.network_switched(&info.selection.network.id));
+        write_file(&self.root.join("active.json"), serde_json::to_vec(info)?)?;
+        applied.transpose()?;
         self.status_json().await
     }
 
@@ -338,7 +362,13 @@ impl Bridge {
                 };
                 status["state"] = json!("active");
                 status["organization"] = json!(info.selection.organization);
-                status["network_name"] = json!(info.selection.network.name);
+                self.networks.update_status(
+                    &info.selection,
+                    &self.root,
+                    &info.remote,
+                    None,
+                    &mut status,
+                );
                 status["login"] = json!(info.selection.login);
                 status["address"] = status["networks"][0]["address"]
                     .as_str()
@@ -374,6 +404,7 @@ impl Bridge {
         if matches!(self.state, State::Active(_)) {
             self.stop_tunnel().await?;
             fs::remove_file(self.root.join("active.json"))?;
+            self.networks = NetworkCache::default();
         }
         if let State::Choose { remote, user, .. } =
             std::mem::replace(&mut self.state, State::SignedOut)
@@ -437,6 +468,7 @@ mod tests {
         assert!(bridge.finish_sso("code".into(), None).await.is_err());
         assert!(bridge.cancel_sso().await.is_err());
         assert!(bridge.enroll("net".into(), "Phone").await.is_err());
+        assert!(bridge.switch_network("net").await.is_err());
         assert!(
             bridge
                 .prepare_tunnel(PhysicalNetwork::default())
@@ -495,6 +527,7 @@ mod tests {
                 organization: "Tern".into(),
                 owner: "owner".into(),
                 login: "employee".into(),
+                profile_network: None,
                 network: Network {
                     id: "net".into(),
                     name: "Office".into(),
@@ -511,6 +544,8 @@ mod tests {
         let mut bridge = Bridge::open(home.path()).unwrap();
         let status = bridge.stop_tunnel().await.unwrap();
         assert_eq!(status["state"], "active");
+        assert_eq!(status["network_id"], "net");
+        assert_eq!(status["available_networks"], json!([]));
         assert_eq!(status["address"], "100.64.1.2");
         assert_eq!(status["connected"], false);
         assert!(!status.to_string().contains("private-ca"));

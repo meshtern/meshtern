@@ -212,10 +212,29 @@ fn eligible(
             return Err(DENIED);
         }
     }
-    let count:u32=db.query_row("SELECT count(*) FROM device WHERE tenant=? AND owner=? AND status IN ('active','disabled')",
-        params![i.tenant,k.owner],|r|r.get(0))?;
-    for (name, p) in actor.groups.iter().zip(group_policies(db, &actor)?) {
-        if p.approval == Approval::Deny || (!p.systems.is_empty() && !p.systems.contains(&i.os)) {
+    k.manual |= requires_approval(db, &actor, &i.os, None)?;
+    k.manual |= db.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE tenant=? AND owner=? AND name=? AND status='revoked')",
+        params![i.tenant,k.owner,i.name],|r|r.get::<_,bool>(0))?;
+    Ok(k)
+}
+
+pub(crate) fn requires_approval(
+    db: &Connection,
+    actor: &Actor,
+    os: &str,
+    existing_device: Option<&str>,
+) -> Result<bool> {
+    let count: u32 = db.query_row(
+        "SELECT count(*) FROM device WHERE tenant=? AND owner=? AND id IS NOT ?
+         AND status IN ('active','disabled')",
+        params![actor.tenant, actor.id, existing_device],
+        |r| r.get(0),
+    )?;
+    let mut manual = false;
+    for (name, p) in actor.groups.iter().zip(group_policies(db, actor)?) {
+        if p.approval == Approval::Deny
+            || (!p.systems.is_empty() && !p.systems.iter().any(|system| system == os))
+        {
             return Err(DENIED);
         }
         if p.max_devices.is_some_and(|max| count >= max) {
@@ -224,20 +243,18 @@ fn eligible(
         if let Some(limit) = p.group_limit {
             let total: u32 = db.query_row(
                 "SELECT count(*) FROM device d JOIN account a ON a.tenant=d.tenant AND a.id=d.owner
-                 WHERE d.tenant=? AND d.status IN ('active','disabled')
+                 WHERE d.tenant=? AND d.id IS NOT ? AND d.status IN ('active','disabled')
                  AND EXISTS(SELECT 1 FROM json_each(a.groups_json) WHERE value=?)",
-                params![i.tenant, name],
+                params![actor.tenant, existing_device, name],
                 |r| r.get(0),
             )?;
             if total >= limit {
                 return Err(conflict("GROUP_DEVICE_LIMIT"));
             }
         }
-        k.manual |= p.approval == Approval::Manual;
+        manual |= p.approval == Approval::Manual;
     }
-    k.manual |= db.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE tenant=? AND owner=? AND name=? AND status='revoked')",
-        params![i.tenant,k.owner,i.name],|r|r.get::<_,bool>(0))?;
-    Ok(k)
+    Ok(manual)
 }
 
 struct Issued {

@@ -5,6 +5,21 @@ service Control {
   rpc Sync(stream AgentFrame) returns (stream CenterFrame);
   rpc Rotate(Rotation) returns (Registration);
   rpc Announce(Endpoint) returns (Accepted);
+  rpc ListNetworks(Empty) returns (NetworkList);
+  rpc SwitchNetwork(SwitchNetworkRequest) returns (SwitchNetworkReply);
+}
+
+message Empty {}
+message NetworkEntry { string id = 1; string name = 2; }
+message NetworkList {
+  repeated NetworkEntry networks = 1;
+  string current_network_id = 2;
+}
+message SwitchNetworkRequest { string network_id = 1; }
+message SwitchNetworkReply {
+  string network_id = 1;
+  string network_name = 2;
+  string address = 3;
 }
 
 message Rotation { bytes proof_json = 1; }
@@ -84,6 +99,9 @@ message Probe {
   bytes nonce = 1;
   uint64 last_applied_seq = 2;
   PeerSample telemetry = 3;
+  repeated string local_endpoints = 4;
+  repeated string reflected_endpoints = 5;
+  bool nat_symmetric = 6;
 }
 
 message PeerSample {

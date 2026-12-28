@@ -17,6 +17,7 @@ export function describe(code: number) {
     case 403: return t("yourPolicyPreventsThisAction");
     case 409: return t("yourSessionChangedTryAgain");
     case 422: return t("enrollmentFailed");
+    case 428: return t("approvalRequired");
     case 429: return t("tooManyAttempts");
     case 502: return t("controlServerUnavailable");
     case 503: return t("serviceStopped");

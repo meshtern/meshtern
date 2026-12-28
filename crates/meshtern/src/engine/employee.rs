@@ -1,15 +1,21 @@
+use super::{
+    ExitPref,
+    routes::{self, Uplink},
+};
 use crate::{
     client::{Profile, Remote},
     store::{digest, directory, now, write_file},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     fs,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
+use tokio::task::JoinSet;
 
 #[derive(Deserialize)]
 pub struct Actor {
@@ -29,6 +35,54 @@ pub struct Session {
 pub struct Network {
     pub id: String,
     pub name: String,
+}
+
+#[derive(Default)]
+pub struct NetworkCache {
+    pub entries: Vec<Network>,
+    refresh: JoinSet<Result<Vec<Network>>>,
+    next: Option<Instant>,
+}
+
+impl NetworkCache {
+    pub fn update_status(
+        &mut self,
+        selection: &Selection,
+        root: &Path,
+        remote: &Remote,
+        uplink: Option<Uplink>,
+        status: &mut Value,
+    ) {
+        if let Some(Ok(Ok(entries))) = self.refresh.try_join_next() {
+            self.entries = entries;
+        }
+        // A signed view can arrive even when the switch reply was lost.
+        let network = match status["networks"].as_array().map(Vec::as_slice) {
+            Some([live]) => self.entries.iter().find(|entry| live["id"] == entry.id),
+            _ => None,
+        }
+        .unwrap_or(&selection.network);
+        status["network_id"] = json!(network.id);
+        status["network_name"] = json!(network.name);
+        status["available_networks"] = json!(self.entries);
+        if status["control_online"] != true
+            || !self.refresh.is_empty()
+            || self.next.is_some_and(|at| at > Instant::now())
+        {
+            return;
+        }
+        self.next = Some(Instant::now() + Duration::from_secs(30));
+        let home = selection.folder(root, remote);
+        self.refresh.spawn(async move {
+            let profile = Profile::load(&home)?;
+            let rpc = routes::channel(&profile, uplink).await?;
+            let (networks, _) = Profile::list_networks_with(rpc).await?;
+            Ok(networks
+                .into_iter()
+                .map(|(id, name)| Network { id, name })
+                .collect())
+        });
+    }
 }
 
 #[derive(Deserialize)]
@@ -97,10 +151,49 @@ pub struct Selection {
     pub owner: String,
     pub login: String,
     pub network: Network,
+    // The credential directory remains keyed by the original enrollment network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_network: Option<String>,
     pub auto_connect: bool,
 }
 
 impl Selection {
+    pub async fn switch_network(
+        &mut self,
+        root: &Path,
+        remote: &Remote,
+        network: &str,
+        uplink: Option<Uplink>,
+    ) -> Result<Ipv4Addr> {
+        let home = self.folder(root, remote);
+        let profile = Profile::load(&home)?;
+        let rpc = routes::channel(&profile, uplink).await?;
+        let (id, name, address) =
+            Profile::switch_network_with(rpc, network)
+                .await
+                .map_err(|error| match error.downcast_ref::<tonic::Status>() {
+                    Some(status) if status.code() == tonic::Code::ResourceExhausted => {
+                        anyhow::anyhow!("RATE_LIMITED")
+                    }
+                    Some(status) if status.code() == tonic::Code::PermissionDenied => {
+                        match status.message() {
+                            "APPROVAL_REQUIRED" => anyhow::anyhow!("APPROVAL_REQUIRED"),
+                            "MANAGED_EXIT" => anyhow::anyhow!("MANAGED_EXIT"),
+                            _ => anyhow::anyhow!("ACTION_DENIED"),
+                        }
+                    }
+                    _ => error,
+                })?;
+        write_file(
+            &home.join("exit.json"),
+            serde_json::to_vec(&ExitPref::default())?,
+        )?;
+        self.profile_network
+            .get_or_insert_with(|| self.network.id.clone());
+        self.network = Network { id, name };
+        Ok(address)
+    }
+
     pub fn folder(&self, root: &Path, remote: &Remote) -> PathBuf {
         let mut der = Vec::new();
         for cert in rustls_pemfile::certs(&mut remote.ca.trim().as_bytes()).flatten() {
@@ -111,8 +204,13 @@ impl Selection {
             false => digest(der),
         };
         let key = digest(
-            serde_json::to_vec(&(ca_fingerprint, &self.tenant, &self.owner, &self.network.id))
-                .expect("profile identifier"),
+            serde_json::to_vec(&(
+                ca_fingerprint,
+                &self.tenant,
+                &self.owner,
+                self.profile_network.as_ref().unwrap_or(&self.network.id),
+            ))
+            .expect("profile identifier"),
         );
         root.join("profiles").join(key)
     }
@@ -262,6 +360,7 @@ impl Choosing {
             login: actor.login.clone(),
             organization: self.directory.organization.clone(),
             network: network.clone(),
+            profile_network: None,
             auto_connect: true,
         };
         let home = selected.prepare(root, remote, Some(&self.directory))?;

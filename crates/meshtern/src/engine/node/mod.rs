@@ -42,7 +42,8 @@ pub struct Node {
     pub incoming: mpsc::Sender<Incoming>,
     pub peers: HashMap<String, Peer>,
     pub ambiguous: HashSet<std::net::SocketAddr>,
-    pub reverse_after: HashMap<String, i64>,
+    pub(super) dials: HashMap<String, links::Dial>,
+    pub(super) symmetric: HashSet<String>,
     pub links: HashMap<String, Link>,
     pub relay: HashMap<String, EndToEnd>,
     pub meters: HashMap<String, Meter>,
@@ -307,10 +308,15 @@ impl Node {
             self.relay.clear();
             self.peers.clear();
             self.ambiguous.clear();
-            self.reverse_after.clear();
+            self.dials.clear();
+            self.symmetric.clear();
             self.reports.clear();
             self.requests.clear();
-            self.local.socket.candidates.write().clear();
+            self.local
+                .socket
+                .admission
+                .enabled
+                .store(false, Ordering::Relaxed);
             self.flows = Flows::default();
             return self.tun.apply(desired);
         }
@@ -320,7 +326,7 @@ impl Node {
             let view = &live.view;
             let local = &view.local;
             for (p, limit) in view.neighbors() {
-                if p.endpoint.is_none() || !live.valid(limit, at) {
+                if !live.valid(limit, at) {
                     continue;
                 }
                 let peer = peers.entry(p.device.clone()).or_insert_with(|| p.clone());
@@ -382,46 +388,7 @@ impl Node {
                     .insert(g.destination, local.ip(g.destination.addr().is_ipv6()));
             }
         }
-        let mut endpoints = HashSet::new();
-        self.ambiguous.clear();
-        for addr in peers
-            .values()
-            .filter(|p| p.transports.contains(&Transport::Udp))
-            .filter_map(Peer::udp_endpoint)
-        {
-            if !endpoints.insert(addr) {
-                self.ambiguous.insert(addr);
-            }
-        }
-        if !self.ambiguous.is_empty() {
-            // A duplicate UDP tuple cannot identify a peer. TCP and WSS authenticate each stream.
-            for peer in peers.values_mut() {
-                if peer
-                    .udp_endpoint()
-                    .is_some_and(|addr| self.ambiguous.contains(&addr))
-                {
-                    peer.transports.remove(&Transport::Udp);
-                }
-            }
-        }
-        self.links.retain(|d, l| {
-            !l.finished()
-                && peers.get(d).is_some_and(|p| {
-                    p.binding == l.peer.binding
-                        && p.data_key == l.peer.data_key
-                        && p.endpoint == l.peer.endpoint
-                        && (p.udp_endpoint() == l.peer.udp_endpoint()
-                            || matches!(l.protocol.get(), Some(Transport::Tcp | Transport::Wss)))
-                        && p.transports == l.peer.transports
-                })
-        });
-        self.peers = peers;
-        *self.local.socket.candidates.write() = self
-            .peers
-            .values()
-            .filter(|p| p.transports.contains(&Transport::Udp))
-            .filter_map(Peer::udp_endpoint)
-            .collect();
+        self.update_peers(peers);
         self.requests.retain(|_, pending| {
             !pending.answer.is_closed() && permits.contains(&pending.generation)
         });
@@ -436,5 +403,53 @@ impl Node {
         }
         self.stats.retired += self.flows.prune(nets, at) as u64;
         self.tun.apply(desired)
+    }
+
+    pub(super) fn update_peers(&mut self, mut peers: HashMap<String, Peer>) {
+        let mut endpoints = HashSet::new();
+        self.ambiguous.clear();
+        for addr in peers
+            .values()
+            .filter(|p| p.transports.contains(&Transport::Udp))
+            .filter_map(|p| {
+                p.endpoint.filter(|addr| {
+                    !super::transport::is_lan_address(*addr)
+                        && p.observed.and_then(|o| o.udp()).is_none()
+                })
+            })
+        {
+            if !endpoints.insert(addr) {
+                self.ambiguous.insert(addr);
+            }
+        }
+        if !self.ambiguous.is_empty() {
+            // Preserve conflict isolation for duplicate fixed public listeners.
+            // Shared private or translated addresses are routed by the IK hint.
+            for peer in peers.values_mut() {
+                if peer
+                    .endpoint
+                    .is_some_and(|addr| self.ambiguous.contains(&addr))
+                {
+                    peer.transports.remove(&Transport::Udp);
+                }
+            }
+        }
+        self.links.retain(|id, link| {
+            !link.finished()
+                && peers.get(id).is_some_and(|p| {
+                    p.binding == link.peer.binding
+                        && p.data_key == link.peer.data_key
+                        && p.transports.contains(&link.protocol)
+                })
+        });
+        self.dials
+            .retain(|id, _| peers.contains_key(id) && peers.get(id) == self.peers.get(id));
+        self.peers = peers;
+        self.local.socket.admission.enabled.store(
+            self.peers
+                .values()
+                .any(|p| p.transports.contains(&Transport::Udp)),
+            Ordering::Relaxed,
+        );
     }
 }

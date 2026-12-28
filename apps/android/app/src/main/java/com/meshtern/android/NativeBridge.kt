@@ -41,6 +41,7 @@ object NativeBridge {
         call("finish_sso", JSONObject().put("code", code).put("mfa", mfa.ifBlank { null }))
     fun cancelSso() = call("cancel_sso")
     fun enroll(network: String) = call("enroll", JSONObject().put("name", Build.MODEL).put("network", network))
+    fun switchNetwork(networkId: String) = call("switch_network", JSONObject().put("network", networkId))
     fun prepareTunnel(network: JSONObject) = call("prepare_tunnel", network)
     fun reconnectNetwork(network: JSONObject) = call("reconnect_network", network)
     fun attach(tun: ParcelFileDescriptor) = decodeReply(startTunnel(tun.detachFd()))

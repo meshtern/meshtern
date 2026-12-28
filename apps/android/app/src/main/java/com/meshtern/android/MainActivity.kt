@@ -64,6 +64,7 @@ private fun message(code: String) = when (code) {
     "BROWSER_UNAVAILABLE" -> R.string.browser_unavailable
     "RATE_LIMITED" -> R.string.limited
     "MANAGED_EXIT", "ACTION_DENIED" -> R.string.not_authorized
+    "APPROVAL_REQUIRED" -> R.string.approval_required
     "VPN_PERMISSION" -> R.string.vpn_permission
     "VPN_CONFIG" -> R.string.vpn_config
     "ENGINE_STOPPED" -> R.string.engine_stopped

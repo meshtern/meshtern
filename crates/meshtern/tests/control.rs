@@ -10,7 +10,7 @@ use meshtern::{
     client::Profile,
     lease::{Network, Time},
     network,
-    policy::{Grade, Limit},
+    policy::{CandidateKind, Grade, Limit, ObservedEndpoint},
     store::{advance, id, now},
     wire::{
         AgentFrame, Applied, CenterFrame, Confirmation, PeerSample, Probe, Resume, Scope,
@@ -96,6 +96,406 @@ impl Stream {
         )
         .await
     }
+}
+
+async fn employee_fixture() -> Result<(Lab, Profile, String, String)> {
+    let lab = Lab::new("10.0.0.0/24")?;
+    let remote = lab.start().await?;
+    let (target, hidden) = lab.store.change(|db| {
+        let create = |name: &str, cidr: &str| {
+            network::create(
+                db,
+                &lab.admin,
+                serde_json::from_value(json!({"name":name,"pool":{"cidr":cidr}}))?,
+            )
+        };
+        Ok((
+            create("lab", "10.1.0.0/24")?,
+            create("private", "10.2.0.0/24")?,
+        ))
+    })?;
+    employee_policy(&lab, &target, json!({}))?;
+    let member = auth::add_user(
+        &lab.store,
+        &lab.admin,
+        serde_json::from_value(json!({
+            "role":"member","login":"member","password":id(),"groups":["staff"]
+        }))?,
+    )?;
+    let key = lab.store.change(|db| {
+        meshtern::enroll::issue_key(
+            db,
+            &member,
+            &serde_json::from_value(json!({"kind":"employee","owner":member.id,
+            "networks":[lab.network],"uses":1}))?,
+        )
+    })?;
+    let profile = lab.profile(&remote, &key, "employee")?;
+    Ok((lab, profile, target, hidden))
+}
+
+fn employee_policy(lab: &Lab, target: &str, mut rules: Value) -> Result<()> {
+    rules["networks"] = json!([lab.network, target]);
+    lab.store.change(|db| {
+        db.execute(
+            "INSERT INTO group_policy VALUES (?,'staff',?)
+            ON CONFLICT(tenant,name) DO UPDATE SET policy=excluded.policy",
+            params![lab.admin.tenant, rules.to_string()],
+        )?;
+        advance(db, &lab.admin.tenant)
+    })?;
+    Ok(())
+}
+
+async fn denied(profile: &Profile, network: &str, reason: &str) -> Result<()> {
+    let error = profile
+        .switch_network(network)
+        .await
+        .unwrap_err()
+        .downcast::<tonic::Status>()?;
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    assert_eq!(error.message(), reason);
+    assert_eq!(
+        profile.list_networks().await?.1,
+        profile.registration.memberships[0].network
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn employee_switch_enforces_directory_and_admission() -> Result<()> {
+    let (lab, profile, target, hidden) = employee_fixture().await?;
+    denied(&profile, &hidden, "DENIED").await?;
+    employee_policy(&lab, &target, json!({"approval":"deny"}))?;
+    denied(&profile, &target, "DENIED").await?;
+    employee_policy(&lab, &target, json!({"systems":["android"]}))?;
+    denied(&profile, &target, "DENIED").await
+}
+
+#[tokio::test]
+async fn employee_same_network_switch_is_authorized_and_read_only() -> Result<()> {
+    let (lab, profile, target, _) = employee_fixture().await?;
+    employee_policy(&lab, &target, json!({"approval":"manual"}))?;
+    denied(&profile, &target, "APPROVAL_REQUIRED").await?;
+    let counts = || {
+        lab.store.read(|db| {
+            Ok(db.query_row(
+                "SELECT (SELECT count(*) FROM operation), (SELECT count(*) FROM reservation)",
+                [],
+                |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)),
+            )?)
+        })
+    };
+    let before = counts()?;
+    let changed = lab.store.changed.subscribe();
+    assert_eq!(
+        profile.switch_network(&lab.network).await?.2,
+        profile.registration.memberships[0].address
+    );
+    assert_eq!(counts()?, before);
+    assert!(!changed.has_changed()?);
+    employee_policy(&lab, &target, json!({"force_exit":"corporate"}))?;
+    denied(&profile, &lab.network, "MANAGED_EXIT").await
+}
+
+#[tokio::test]
+async fn employee_directory_and_switch_budgets_are_independent_per_certificate() -> Result<()> {
+    let (lab, profile, target, _) = employee_fixture().await?;
+    for network in [&target, &lab.network, &target] {
+        profile.switch_network(network).await?;
+    }
+    let error = profile
+        .switch_network(&lab.network)
+        .await
+        .unwrap_err()
+        .downcast::<tonic::Status>()?;
+    assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(error.message(), "RATE_LIMITED");
+    for _ in 0..10 {
+        assert_eq!(profile.list_networks().await?.1, target);
+    }
+    let error = profile
+        .list_networks()
+        .await
+        .unwrap_err()
+        .downcast::<tonic::Status>()?;
+    assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(error.message(), "RATE_LIMITED");
+    let other = lab.profile(&profile.remote, &lab.key(1, "employee")?, "second")?;
+    assert_eq!(other.list_networks().await?.1, lab.network);
+    other.switch_network(&target).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn employee_directory_rejects_promoted_and_multi_network_devices() -> Result<()> {
+    let (lab, profile, target, _) = employee_fixture().await?;
+    let other = lab.profile(&profile.remote, &lab.key(1, "employee")?, "second")?;
+    lab.store.change(|db| {
+        db.execute(
+            "INSERT INTO satellite_meta(tenant,device,updated_at) VALUES(?,?,?)",
+            params![lab.admin.tenant, profile.registration.device, now()],
+        )?;
+        network::join(
+            db,
+            &lab.admin.tenant,
+            &target,
+            other.registration.device.as_ref().unwrap(),
+            None,
+        )?;
+        advance(db, &lab.admin.tenant)
+    })?;
+    for device in [profile, other] {
+        for error in [
+            device.list_networks().await.unwrap_err(),
+            device.switch_network(&target).await.unwrap_err(),
+        ] {
+            let status = error.downcast::<tonic::Status>()?;
+            assert_eq!(status.code(), tonic::Code::PermissionDenied);
+            assert_eq!(status.message(), "DENIED");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn employee_switch_reuses_identity_and_enforces_current_policy() -> Result<()> {
+    let (lab, profile, target, _) = employee_fixture().await?;
+    let tenant = &lab.admin.tenant;
+    let device = profile.registration.device.as_ref().unwrap();
+    let (available, current) = profile.list_networks().await?;
+    assert_eq!(current, lab.network);
+    assert_eq!(
+        available,
+        [
+            (target.clone(), "lab".into()),
+            (lab.network.clone(), "office".into())
+        ]
+    );
+    employee_policy(&lab, &target, json!({"force_exit":"corporate"}))?;
+    denied(&profile, &target, "MANAGED_EXIT").await?;
+    employee_policy(&lab, &target, json!({"max_devices":1,"group_limit":1}))?;
+    lab.store.change(|db| {
+        db.execute(
+            "UPDATE pool SET team='restricted' WHERE tenant=? AND network=?",
+            params![tenant, target],
+        )?;
+        advance(db, tenant)
+    })?;
+    denied(&profile, &target, "POOL_EXHAUSTED_OR_RESERVED").await?;
+    lab.store.change(|db| {
+        let original = network::memberships(db, tenant, device)?;
+        assert_eq!(original[0].id, profile.registration.memberships[0].id);
+        db.execute(
+            "UPDATE pool SET team='' WHERE tenant=? AND network=?",
+            params![tenant, target],
+        )?;
+        advance(db, tenant)
+    })?;
+
+    let mut stream = Stream::connect(&profile).await?;
+    stream.get(&BTreeMap::new()).await?;
+    let (network, name, address) = profile.switch_network(&target).await?;
+    assert_eq!(network, target);
+    assert_eq!(name, "lab");
+    assert_eq!(address.to_string(), "10.1.0.1");
+    assert_eq!(profile.list_networks().await?.1, target);
+    let frame = timeout(Duration::from_secs(3), stream.rx.message())
+        .await??
+        .unwrap();
+    let Some(Received::Welcome(welcome)) = frame.event else {
+        anyhow::bail!("Missing new membership")
+    };
+    assert_eq!(welcome.networks, std::slice::from_ref(&target));
+    stream.networks = welcome.networks;
+    let updates = stream.get(&BTreeMap::new()).await?;
+    let snapshot = meshtern::control::Snapshot::verify(
+        &updates[&target],
+        &Scope {
+            network_id: target.clone(),
+            ..stream.scope.clone()
+        },
+        &profile.registration.verify_key,
+    )?;
+    assert_eq!(&snapshot.view.local.device, device);
+    assert_eq!(snapshot.view.local.address, address);
+    lab.store.read(|db| {
+        let count: u32 = db.query_row(
+            "SELECT count(*) FROM device WHERE tenant=?",
+            [tenant],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 1);
+        let members = network::memberships(db, tenant, device)?;
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].network, target);
+        let audits: u32 = db.query_row(
+            "SELECT count(*) FROM audit WHERE tenant=? AND actor=?
+            AND action='device.network_switched' AND object=?",
+            params![tenant, device, target],
+            |r| r.get(0),
+        )?;
+        assert_eq!(audits, 1);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn online_p2p_satellite_and_peer_candidates_reach_signed_views() -> Result<()> {
+    let lab = Lab::new("10.0.0.0/24")?;
+    let remote = lab.start().await?;
+    let key = lab.key(3, "setup")?;
+    let source = lab.profile(&remote, &key, "client")?;
+    let target = lab.profile(&remote, &key, "server")?;
+    let satellite = lab.profile(&remote, &key, "satellite")?;
+    let network = &lab.network;
+    lab.store.change(|db| {
+        db.execute(
+            r#"UPDATE device SET tags='["p2p"]',endpoint='192.0.2.10:31000' WHERE tenant=? AND id=?"#,
+            params![lab.admin.tenant, satellite.registration.device],
+        )?;
+        advance(db, &lab.admin.tenant)
+    })?;
+    let batch: Batch = serde_json::from_value(json!({"changes":[
+        {"action":"put_resource","resource":{"id":"nas","name":"NAS","network":network,
+            "executors":[target.registration.device]}},
+        {"action":"put_rule","rule":{"id":"read","network":network,"resource":"nas",
+            "subjects":{"devices":[source.registration.device]},"services":[{"protocol":"tcp","port":443}]}}
+    ]}))?;
+    let preview = lab
+        .store
+        .read(|db| changes::preview(db, &lab.admin, &batch))?;
+    changes::submit(
+        &lab.store,
+        &lab.admin,
+        &id(),
+        Mutation::Policy(batch, preview.base_policy_rev),
+        now(),
+    )?;
+
+    let next =
+        async |stream: &mut Stream, profile: &Profile| -> Result<meshtern::control::Snapshot> {
+            let frame = timeout(Duration::from_secs(3), stream.rx.message())
+                .await??
+                .context("stream closed")?;
+            let Some(Received::Update(update)) = frame.event else {
+                anyhow::bail!("missing update")
+            };
+            meshtern::control::Snapshot::verify(
+                &update,
+                &frame.scope.unwrap(),
+                &profile.registration.verify_key,
+            )
+        };
+    let mut client = Stream::connect(&source).await?;
+    client
+        .event(network, Event::Resume(Resume::default()))
+        .await?;
+    let initial = next(&mut client, &source).await?;
+    assert!(initial.view.p2p_assistants.is_empty());
+    assert!(!initial.view.p2p_stun_enabled);
+    let mut server = Stream::connect(&satellite).await?;
+    server
+        .event(network, Event::Resume(Resume::default()))
+        .await?;
+    let own = next(&mut server, &satellite).await?;
+    assert!(own.view.p2p_stun_enabled);
+    assert!(own.view.p2p_assistants.is_empty());
+    let assisted = next(&mut client, &source).await?;
+    assert_eq!(
+        assisted.view.p2p_assistants,
+        ["192.0.2.10:31000".parse::<std::net::SocketAddr>()?]
+    );
+
+    let mut peer = Stream::connect(&target).await?;
+    let update = peer.get(&BTreeMap::new()).await?.remove(network).unwrap();
+    let mut report = Probe {
+        nonce: vec![1; 16],
+        last_applied_seq: update.view_seq,
+        local_endpoints: [
+            "bad",
+            "127.0.0.1:2",
+            "0.0.0.0:3",
+            "169.254.1.1:9",
+            "10.0.0.42:4",
+            "[fd77:4d54::1]:5",
+            "[fe80::1]:6",
+            "192.168.1.1:0",
+            "192.168.1.1:31000",
+        ]
+        .map(String::from)
+        .to_vec(),
+        reflected_endpoints: [
+            "10.1.0.1:1",
+            "192.168.5.2:2",
+            "100.64.0.1:3",
+            "[::ffff:127.0.0.1]:4",
+            "[::]:5",
+            "[fd00::1]:6",
+            "[fe80::1]:7",
+            "169.254.1.2:8",
+        ]
+        .map(String::from)
+        .to_vec(),
+        nat_symmetric: true,
+        ..Default::default()
+    };
+    let local = (1..=10)
+        .map(|i| format!("192.168.1.{i}:31000"))
+        .collect::<Vec<_>>();
+    let public = (1..=6)
+        .map(|i| format!("203.0.113.1:3100{i}"))
+        .collect::<Vec<_>>();
+    report.local_endpoints.extend(local.clone());
+    report.reflected_endpoints.extend(public.clone());
+    peer.event(network, Event::Probe(report.clone())).await?;
+    let updated = next(&mut client, &source).await?;
+    assert!(updated.seq > assisted.seq);
+    let mut reported = updated.view.outgoing[0].grant.peer.clone();
+    assert_eq!(
+        reported
+            .local_endpoints
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        local[..8]
+    );
+    assert_eq!(
+        reported
+            .reflected_endpoints
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        public[..4]
+    );
+    assert!(reported.nat_symmetric);
+    reported.endpoint = Some(reported.local_endpoints[0]);
+    reported.observed = Some(ObservedEndpoint {
+        source: "203.0.113.2".parse()?,
+        udp_port: Some(40000),
+    });
+    let candidates = reported.direct_candidates();
+    assert_eq!(candidates.len(), 13);
+    assert_eq!(candidates[0].1, CandidateKind::Lan);
+    assert_eq!(candidates[8].1, CandidateKind::Reflected);
+    assert_eq!(candidates[12].1, CandidateKind::Observed);
+    report.local_endpoints.clear();
+    report.reflected_endpoints.clear();
+    report.nat_symmetric = false;
+    server.event(network, Event::Probe(report.clone())).await?;
+    peer.event(network, Event::Probe(report)).await?;
+    let cleared = next(&mut client, &source).await?;
+    assert_eq!(cleared.view.outgoing, initial.view.outgoing);
+    drop(server);
+    assert!(
+        next(&mut client, &source)
+            .await?
+            .view
+            .p2p_assistants
+            .is_empty()
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -312,6 +712,7 @@ async fn telemetry_samples_only_visible_networks_and_current_control_sessions() 
                     nonce: vec![5; 16],
                     last_applied_seq: view.view_seq,
                     telemetry: sample,
+                    ..Default::default()
                 }),
             )
             .await?;
@@ -996,5 +1397,77 @@ async fn signatures_heartbeats_and_hard_deadlines_survive_replay() -> Result<()>
     tampered.operation_ids.push("unsigned".into());
     assert_eq!(net.install(&tampered, key, at), Outcome::ResyncRequired);
     ensure!(net.current.unwrap().suspended);
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "engine"))]
+#[tokio::test]
+async fn direct_status_upgrades_tcp_to_udp_without_disconnect() -> Result<()> {
+    use meshtern::engine::{Action, mobile::Tunnel};
+
+    let lab = Lab::new("100.72.1.0/24")?;
+    let mut remote = lab.start().await?;
+    remote.grpc = remote.grpc.replace("localhost", "127.0.0.1");
+    let key = lab.key(2, "setup")?;
+    let source = lab.profile(&remote, &key, "source")?;
+    let target = lab.profile(&remote, &key, "target")?;
+    let set_transports = |protocols: &str| {
+        lab.store.change(|db| {
+            db.execute(
+                "UPDATE device SET transports=? WHERE tenant=? AND id=?",
+                params![protocols, lab.admin.tenant, source.registration.device],
+            )?;
+            advance(db, &lab.admin.tenant)
+        })
+    };
+    set_transports(r#"["tcp"]"#)?;
+    let batch: Batch = serde_json::from_value(json!({"changes":[
+        {"action":"put_resource","resource":{"id":"files","name":"Files","network":lab.network,
+            "executors":[target.registration.device]}},
+        {"action":"put_rule","rule":{"id":"read","network":lab.network,"resource":"files",
+            "subjects":{"devices":[source.registration.device]},"services":[{"protocol":"tcp","port":443}]}}
+    ]}))?;
+    let preview = lab
+        .store
+        .read(|db| changes::preview(db, &lab.admin, &batch))?;
+    changes::submit(
+        &lab.store,
+        &lab.admin,
+        &id(),
+        Mutation::Policy(batch, preview.base_policy_rev),
+        now(),
+    )?;
+    let client_home = tempfile::tempdir()?;
+    let server_home = tempfile::tempdir()?;
+    source.save(client_home.path())?;
+    target.save(server_home.path())?;
+    let mut client = Tunnel::prepare(client_home.path(), Default::default()).await?;
+    let server = Tunnel::prepare(server_home.path(), Default::default()).await?;
+    timeout(Duration::from_secs(12), async {
+        let mut upgrading = false;
+        loop {
+            let status = client.execute(Action::Status).await?;
+            let service = &status["services"][0];
+            if upgrading {
+                assert_eq!(service["path"], "direct");
+                if service["transport"] == "udp" {
+                    assert!(matches!(
+                        service["direct_kind"].as_str(),
+                        Some("lan" | "public")
+                    ));
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+            if service["transport"] == "tcp" && !upgrading {
+                assert_eq!(service["path"], "direct");
+                set_transports(r#"["udp","tcp"]"#)?;
+                upgrading = true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    client.stop().await;
+    server.stop().await;
     Ok(())
 }
