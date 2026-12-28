@@ -11,6 +11,7 @@ services:
       MESHTERN_ADMIN_USER:
       MESHTERN_ADMIN_PASSWORD:
       MESHTERN_ORG_NAME:
+      # MESHTERN_REDIS_URL: redis://redis:6379/0
       MESHTERN_BIND: ${MESHTERN_BIND:-0.0.0.0}
       MESHTERN_PLAIN_HTTP: "${MESHTERN_PLAIN_HTTP:-false}"
       MESHTERN_HTTP_PORT: "${MESHTERN_HTTP_PORT:-3000}"
@@ -26,5 +27,19 @@ services:
     security_opt: [no-new-privileges:true]
     read_only: true
     restart: unless-stopped
+    networks: [default, cache]
+  redis:
+    image: redis:7-alpine
+    profiles: ["redis"]
+    user: redis
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    networks: [cache]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    restart: unless-stopped
+networks:
+  cache:
+    internal: true
 volumes:
   center:

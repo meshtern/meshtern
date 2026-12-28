@@ -9,7 +9,7 @@ use meshtern::engine;
 use meshtern::{
     api, auth,
     client::{Captcha, Login, Rejection},
-    control::{self, Center, parse_proxies},
+    control::{self, Center, Redis, parse_proxies},
     identity::Issuer,
     store::{Store, id, write_file},
 };
@@ -135,6 +135,9 @@ enum Command {
         /// Comma-separated proxy IPs or CIDRs trusted to forward client addresses.
         #[arg(long, env = "MESHTERN_TRUSTED_PROXIES", default_value = "", value_parser = parse_proxies)]
         trusted_proxies: Arc<[IpNet]>,
+        /// Optional redis:// or rediss:// cache endpoint.
+        #[arg(long, env = "MESHTERN_REDIS_URL", hide_env_values = true)]
+        redis_url: Option<String>,
         /// Serve the built admin console on the management listener.
         #[arg(long, env = "MESHTERN_WEB")]
         web: Option<PathBuf>,
@@ -261,6 +264,7 @@ async fn run(options: Options) -> Result<()> {
             plain_http,
             grpc,
             trusted_proxies,
+            redis_url,
             web,
         } => {
             let (protocol, port, default) = match plain_http {
@@ -270,7 +274,12 @@ async fn run(options: Options) -> Result<()> {
             let https = listen_address(https, &["MESHTERN_PORT", port], default)?;
             let grpc = listen_address(grpc, &["MESHTERN_CONTROL_PORT"], 28444)?;
             let _guard = lock(&home)?;
-            let mut c = Center::new(Store::open(&home)?, Issuer::load(&home)?);
+            let redis = redis_url
+                .as_deref()
+                .map(Redis::parse)
+                .transpose()?
+                .map(Arc::new);
+            let mut c = Center::new(Store::open(&home)?, Issuer::load(&home)?).with_redis(redis);
             c.trusted_proxies = trusted_proxies;
             if let (Ok(login), Ok(password)) = (
                 std::env::var("MESHTERN_ADMIN_USER"),

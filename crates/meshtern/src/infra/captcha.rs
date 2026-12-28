@@ -1,4 +1,5 @@
 use crate::{
+    control::Center,
     domain::settings::Settings,
     error::{Fault, Result},
     store::{id, now},
@@ -38,8 +39,45 @@ fn make_room<V>(entries: &mut HashMap<String, (V, i64)>, limit: usize, at: i64) 
     }
 }
 
+impl Center {
+    pub(crate) async fn issue_captcha(&self) -> Image {
+        let Some(redis) = &self.redis else {
+            return self.captcha.lock().issue();
+        };
+        let (image, answer) = Captcha::generate();
+        let key = format!("meshtern:captcha:{}", image.id);
+        if redis.set_ex(&key, &answer, TTL_SECS as u64).await.is_ok() {
+            return image;
+        }
+        // SET may have succeeded before a disconnect. Never issue the same
+        // challenge in two independent stores.
+        self.captcha.lock().issue()
+    }
+
+    pub(crate) async fn verify_captcha(
+        &self,
+        id: Option<&str>,
+        answer: Option<&str>,
+    ) -> Result<()> {
+        let id = id.ok_or(Fault(StatusCode::UNAUTHORIZED, "CAPTCHA_REQUIRED"))?;
+        {
+            let mut captcha = self.captcha.lock();
+            if self.redis.is_none() || captcha.answers.contains_key(id) {
+                return captcha.verify(id, answer);
+            }
+        }
+        if let Some(redis) = &self.redis
+            && let Ok(Some(expected)) = redis.get_del(&format!("meshtern:captcha:{id}")).await
+            && answer.map(str::trim) == Some(expected.as_str())
+        {
+            return Ok(());
+        }
+        Err(Fault(StatusCode::UNAUTHORIZED, "INVALID_CAPTCHA"))
+    }
+}
+
 impl Captcha {
-    pub fn issue(&mut self) -> Image {
+    fn generate() -> (Image, String) {
         let mut rng = rand::thread_rng();
         let left = rng.gen_range(10..=49);
         let right = rng.gen_range(1..=9);
@@ -53,18 +91,23 @@ impl Captcha {
 <text x="90" y="38" transform="rotate({angle} 90 28)" text-anchor="middle" font-family="monospace" font-size="26" font-weight="bold" fill="#142641">{left} + {right} = ?</text>
 </svg>"##
         );
-        let id = id();
+        (
+            Image {
+                id: id(),
+                svg,
+                expires_in: TTL_SECS,
+            },
+            (left + right).to_string(),
+        )
+    }
+
+    pub fn issue(&mut self) -> Image {
+        let (image, answer) = Self::generate();
         let at = now();
         make_room(&mut self.answers, MAX_CHALLENGES, at);
-        self.answers.insert(
-            id.clone(),
-            ((left + right).to_string(), at + TTL_SECS * 1000),
-        );
-        Image {
-            id,
-            svg,
-            expires_in: TTL_SECS,
-        }
+        self.answers
+            .insert(image.id.clone(), (answer, at + TTL_SECS * 1000));
+        image
     }
 
     pub fn required(&self, settings: &Settings, key: &str) -> bool {
@@ -75,8 +118,7 @@ impl Captcha {
                 })
     }
 
-    pub fn verify(&mut self, id: Option<&str>, answer: Option<&str>) -> Result<()> {
-        let id = id.ok_or(Fault(StatusCode::UNAUTHORIZED, "CAPTCHA_REQUIRED"))?;
+    fn verify(&mut self, id: &str, answer: Option<&str>) -> Result<()> {
         if self.answers.remove(id).is_some_and(|(expected, expiry)| {
             expiry > now() && answer.map(str::trim) == Some(expected.as_str())
         }) {
@@ -116,7 +158,7 @@ mod tests {
         let (answer, expiry) = captcha.answers.get_mut(&image.id).unwrap();
         *expiry = now();
         let correct = answer.clone();
-        assert!(captcha.verify(Some(&image.id), Some(&correct)).is_err());
+        assert!(captcha.verify(&image.id, Some(&correct)).is_err());
         assert!(captcha.answers.is_empty());
 
         let at = now();
