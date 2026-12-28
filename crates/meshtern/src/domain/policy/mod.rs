@@ -329,6 +329,7 @@ impl Policy {
 fn check_capability(m: &Member, kind: Kind) -> Result<()> {
     match kind {
         Kind::Device => Ok(()),
+        Kind::Subnet | Kind::Dns if m.os == "windows" && m.subnet_router => Ok(()),
         _ if m.os != "linux" => Err(invalid("UNSUPPORTED_EXECUTOR_PLATFORM")),
         Kind::Exit if m.tags.contains("exit") => Ok(()),
         Kind::Subnet | Kind::Dns if m.subnet_router || m.tags.contains("gateway") => Ok(()),

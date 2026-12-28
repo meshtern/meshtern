@@ -9,7 +9,7 @@ import tern from "../ui/tern.svg";
 
 export function SignIn(props: { model: Model }) {
   const model = props.model;
-  const editing = signal(false);
+  const editing = signal(!model.signedOut()?.configured);
   const advanced = signal(false);
   const server = signal("");
   const grpc = signal("");
@@ -33,7 +33,7 @@ export function SignIn(props: { model: Model }) {
 
   function incomplete() {
     if (model.mfa()) return !/^\d{6}$/.test(mfa().trim());
-    if (model.sso()) return !code().trim();
+    if (model.sso()) return !code().trim() || Boolean(mfa().trim() && !/^\d{6}$/.test(mfa().trim()));
     return !login().trim() || !password() || Boolean(model.captcha() && !answer().trim());
   }
 
@@ -49,7 +49,7 @@ export function SignIn(props: { model: Model }) {
     }
     const image = model.captcha();
     await model.send({
-      action: "sign_in", login: login().trim(), password: password(), code: token || undefined,
+      action: "sign_in", login: login().trim(), password: password(),
       captcha_id: image?.id, captcha_answer: image ? answer().trim() : undefined,
     });
     answer.set("");
@@ -63,11 +63,11 @@ export function SignIn(props: { model: Model }) {
           <View class="items-center pb-1 gap-1">
             <If when={!model.captcha()}><Image src={tern} class="size-12" /></If>
             <Text class="font-semibold text-foreground text-2xl">
-              {model.sso() ? t("completeSignIn") : t("signInToYourOrganization")}
+              {editing() ? t("serverSettings") : model.sso() ? t("completeSignIn") : t("signInToYourOrganization")}
             </Text>
           </View>
           <Text class="text-sm text-muted-foreground">{model.signedOut()?.server}</Text>
-          <If when={passwordStep()}>
+          <If when={passwordStep() && model.signedOut()?.configured}>
             <Action variant="quiet" label={editing() ? t("cancel") : t("serverSettings")} disabled={model.busy()}
               onPress={() => {
                 server.set(model.signedOut()?.server ?? "");
@@ -110,9 +110,11 @@ export function SignIn(props: { model: Model }) {
           <If when={model.sso()}>
             <Field label={t("oneTimeCodeFromYourBrowser")} masked value={code} onSubmit={submit} />
           </If>
-          <If when={!editing()}>
+          <If when={model.mfa() || model.sso()}>
             <Field label={model.mfa() ? t("authenticatorCode") : t("authenticatorCodeIfEnabled")}
               value={mfa} onSubmit={submit} />
+          </If>
+          <If when={!editing()}>
             <Action label={t("signIn")} variant="primary" disabled={incomplete()} busy={model.busy()} onPress={submit} />
           </If>
           <If when={!editing() && passwordStep()}>

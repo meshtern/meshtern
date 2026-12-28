@@ -43,7 +43,16 @@
     <string name="control_online">控制面在线</string>
     <string name="control_offline">控制面离线</string>
     <string name="resources">授权资源</string>
-    <string name="no_resources">尚未分配资源。</string>
+    <string name="copy_ip">复制 IP 或网段</string>
+    <string name="copy_domain">复制内网域名</string>
+    <string name="copy_diagnostics">复制诊断信息</string>
+    <string name="refresh_latency">刷新延迟</string>
+    <string name="control_unreachable">无法连接控制服务器，请检查网络和服务器地址。</string>
+    <plurals name="policy_denied">
+        <item quantity="other">策略已拦截 %1$d 个数据包。</item>
+    </plurals>
+    <string name="revoked">设备已撤销，请重新登录并申请入网。</string>
+    <string name="no_resources">暂无已授权资源，请联系管理员配置放行策略。</string>
     <string name="wait_control">正在等待控制面响应…</string>
     <string name="direct">直连</string>
     <string name="relay">中继</string>

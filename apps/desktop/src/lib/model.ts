@@ -131,7 +131,7 @@ export function createModel(request: (command: Command) => Promise<Reply>) {
         if (offline() || fault() === 503 || status()?.state !== reply.state) fault.set(0);
         update(reply);
       });
-      if (entering) await checkCaptcha(ticket);
+      if (entering && reply.configured) await checkCaptcha(ticket);
     } catch (e) {
       if (ticket !== serial) return;
       if (command.action === "configure_server" && e instanceof Rejection && e.status === 502) {

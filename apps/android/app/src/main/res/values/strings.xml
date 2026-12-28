@@ -43,7 +43,17 @@
     <string name="control_online">Control online</string>
     <string name="control_offline">Control offline</string>
     <string name="resources">Authorized resources</string>
-    <string name="no_resources">No resources assigned.</string>
+    <string name="copy_ip">Copy IP or subnet</string>
+    <string name="copy_domain">Copy internal domain</string>
+    <string name="copy_diagnostics">Copy diagnostics</string>
+    <string name="refresh_latency">Refresh latency</string>
+    <string name="control_unreachable">Cannot reach the control server. Check your network and server address.</string>
+    <plurals name="policy_denied">
+        <item quantity="one">Policy denied %1$d packet.</item>
+        <item quantity="other">Policy denied %1$d packets.</item>
+    </plurals>
+    <string name="revoked">Device revoked. Sign in again to request access.</string>
+    <string name="no_resources">No resources authorized. Ask your administrator to grant access.</string>
     <string name="wait_control">Waiting for the control plane…</string>
     <string name="direct">Direct</string>
     <string name="relay">Relay</string>

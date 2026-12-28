@@ -1,20 +1,17 @@
 use super::{Shared, node::live_views};
 use crate::{lease::Time, policy::Kind};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use ipnet::IpNet;
-use serde::Deserialize;
+
 use std::{
     collections::{HashMap, HashSet},
-    fs,
     net::IpAddr,
     time::Duration,
 };
-use tokio::{
-    process::Command,
-    time::{MissedTickBehavior, interval},
-};
+use tokio::time::{MissedTickBehavior, interval};
 
-#[derive(Deserialize)]
+#[cfg(target_os = "linux")]
+#[derive(serde::Deserialize)]
 struct Route {
     dst: String,
     dev: Option<String>,
@@ -28,6 +25,8 @@ struct Route {
 pub(super) struct Destinations {
     local: Vec<IpNet>,
     connected: Vec<IpNet>,
+    #[cfg(any(windows, test))]
+    physical: Vec<(IpNet, u32, u64)>,
 }
 
 impl Destinations {
@@ -60,12 +59,14 @@ impl Destinations {
     }
 }
 
-async fn routes(family: &str, tunnel: &str, destinations: &mut Destinations) -> Result<Vec<IpNet>> {
-    let result = Command::new("ip")
+#[cfg(target_os = "linux")]
+async fn routes(v6: bool, tunnel: &str, destinations: &mut Destinations) -> Result<Vec<IpNet>> {
+    let family = if v6 { "-6" } else { "-4" };
+    let result = tokio::process::Command::new("ip")
         .args(["-j", family, "route", "show", "table", "all"])
         .output()
         .await?;
-    ensure!(result.status.success(), "Cannot inspect forwarding routes");
+    anyhow::ensure!(result.status.success(), "Cannot inspect forwarding routes");
     let table: Vec<Route> = serde_json::from_slice(&result.stdout)?;
     let mut paths = Vec::new();
     for route in table {
@@ -105,6 +106,101 @@ async fn routes(family: &str, tunnel: &str, destinations: &mut Destinations) -> 
     Ok(paths)
 }
 
+#[cfg(any(windows, test))]
+impl Destinations {
+    fn windows_route(
+        &mut self,
+        prefix: IpNet,
+        index: u32,
+        tunnel: u32,
+        loopback: bool,
+        on_link: bool,
+        metric: u64,
+    ) {
+        if index == tunnel
+            || loopback
+            || prefix.prefix_len() == 0
+            || prefix.addr().is_loopback()
+            || prefix.addr().is_multicast()
+        {
+            return;
+        }
+        if on_link {
+            self.connected.push(prefix);
+        }
+        self.physical.push((prefix, index, metric));
+    }
+
+    pub(super) fn interface(&self, ip: IpAddr) -> Option<u32> {
+        if !self.allows(Kind::Subnet, ip) {
+            return None;
+        }
+        self.physical
+            .iter()
+            .filter(|(prefix, _, _)| prefix.contains(&ip))
+            .min_by_key(|(prefix, _, metric)| (std::cmp::Reverse(prefix.prefix_len()), *metric))
+            .map(|(_, index, _)| *index)
+    }
+}
+
+#[cfg(windows)]
+async fn routes(v6: bool, tunnel: &str, destinations: &mut Destinations) -> Result<Vec<IpNet>> {
+    use super::windows::{check, interface_index};
+    use windows_sys::Win32::{NetworkManagement::IpHelper::*, Networking::WinSock::*};
+
+    fn address(value: SOCKADDR_INET) -> IpAddr {
+        unsafe {
+            match value.si_family {
+                AF_INET => value.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes().into(),
+                _ => value.Ipv6.sin6_addr.u.Byte.into(),
+            }
+        }
+    }
+
+    let family = if v6 { AF_INET6 } else { AF_INET };
+    let tunnel = interface_index(tunnel)?;
+    let mut local = std::ptr::null_mut();
+    let mut table = std::ptr::null_mut();
+    unsafe {
+        check(GetUnicastIpAddressTable(family, &mut local))?;
+        for row in std::slice::from_raw_parts((*local).Table.as_ptr(), (*local).NumEntries as usize)
+        {
+            destinations.local.push(address(row.Address).into());
+        }
+        FreeMibTable(local.cast());
+
+        check(GetIpForwardTable2(family, &mut table))?;
+        for row in std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize)
+        {
+            let dst = row.DestinationPrefix;
+            let Ok(prefix) = IpNet::new(address(dst.Prefix), dst.PrefixLength) else {
+                continue;
+            };
+            let mut interface = MIB_IPINTERFACE_ROW {
+                Family: family,
+                InterfaceLuid: row.InterfaceLuid,
+                ..Default::default()
+            };
+            if row.ValidLifetime == 0
+                || GetIpInterfaceEntry(&mut interface) != 0
+                || !interface.Connected
+            {
+                continue;
+            }
+            destinations.windows_route(
+                prefix,
+                row.InterfaceIndex,
+                tunnel,
+                row.Loopback,
+                address(row.NextHop).is_unspecified(),
+                u64::from(row.Metric) + u64::from(interface.Metric),
+            );
+        }
+        FreeMibTable(table.cast());
+    }
+    Ok(destinations.physical.iter().map(|r| r.0).collect())
+}
+
 pub async fn monitor(shared: Shared, tunnel: String) -> Result<()> {
     let mut timer = interval(Duration::from_millis(600));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -131,15 +227,21 @@ pub async fn monitor(shared: Shared, tunnel: String) -> Result<()> {
             if !gateways.values().any(|(_, net)| net.addr().is_ipv6() == v6) {
                 continue;
             }
-            let (family, forwarding) = match v6 {
-                true => ("-6", "/proc/sys/net/ipv6/conf/all/forwarding"),
-                false => ("-4", "/proc/sys/net/ipv4/ip_forward"),
-            };
-            let Ok(paths) = routes(family, &tunnel, &mut destinations).await else {
+            let Ok(paths) = routes(v6, &tunnel, &mut destinations).await else {
                 continue;
             };
-            let can_route = fs::read_to_string(forwarding).is_ok_and(|s| s.trim() == "1");
+            #[cfg(target_os = "linux")]
+            let can_route = std::fs::read_to_string(match v6 {
+                true => "/proc/sys/net/ipv6/conf/all/forwarding",
+                false => "/proc/sys/net/ipv4/ip_forward",
+            })
+            .is_ok_and(|s| s.trim() == "1");
             for (generation, (kind, net)) in &gateways {
+                #[cfg(windows)]
+                if *kind == Kind::Exit {
+                    continue;
+                }
+                #[cfg(target_os = "linux")]
                 if *kind != Kind::Dns && !can_route {
                     continue;
                 }
@@ -154,5 +256,39 @@ pub async fn monitor(shared: Shared, tunnel: String) -> Result<()> {
         node.destinations = destinations;
         node.forwarding = ready;
         node.checked = at.tick;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_routes_require_non_tunnel_paths_and_exclude_local_targets() {
+        let mut destinations = Destinations::default();
+        destinations.local.push("10.1.0.2/32".parse().unwrap());
+        for (net, index, loopback, on_link, metric) in [
+            ("0.0.0.0/0", 4, false, false, 1),
+            ("10.1.0.0/16", 4, false, true, 5),
+            ("10.1.1.0/24", 7, false, false, 20),
+            ("10.1.1.0/24", 5, false, false, 10),
+            ("10.2.0.0/16", 8, false, true, 1),
+            ("127.0.0.0/8", 1, true, true, 1),
+            ("fd01::/64", 9, false, true, 1),
+        ] {
+            destinations.windows_route(net.parse().unwrap(), index, 8, loopback, on_link, metric);
+        }
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(destinations.interface(ip("10.1.1.9")), Some(5));
+        assert_eq!(destinations.interface(ip("fd01::3")), Some(9));
+        for dst in ["10.2.0.3", "127.0.0.1", "8.8.8.8"] {
+            assert_eq!(destinations.interface(ip(dst)), None);
+        }
+        assert!(destinations.allows(Kind::Subnet, ip("10.1.0.3")));
+        assert!(!destinations.allows(Kind::Exit, ip("10.1.0.3")));
+        for dst in ["10.1.0.2", "::ffff:10.1.0.2", "127.0.0.1", "::1", "ff02::1"] {
+            assert!(!destinations.allows(Kind::Subnet, ip(dst)));
+            assert_eq!(destinations.interface(ip(dst)), None);
+        }
     }
 }

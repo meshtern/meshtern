@@ -20,11 +20,11 @@ const active: Active = {
   state: "active", tenant: "a", organization: "星云科技", login: "林晨", owner: "lin", device: "desktop",
   connected: true, control_online: true, auto_connect: true, network_name: "研发网络",
   exit_control: "choose", selected_exit: null, exit_status: "local", managed_unavailable: false, sign_out_locked: false,
-  dns_available: true, error: null, services: resources,
+  dns_available: true, error: null, denied: 0, services: resources,
   networks: [{ id: "network", address: "100.78.4.12", online: true, revision: 2, sequence: 1, confirmation_age_ms: 1000 }],
 };
 
-const signedOut = { state: "signed_out", server: "https://vpn.example", grpc: "https://control.example" } as const;
+const signedOut = { configured: true, state: "signed_out", server: "https://vpn.example", grpc: "https://control.example" } as const;
 const endpoint = "POST http://127.0.0.1:49116/local/v1";
 const screen = { platform: "windows", width: 600, height: 660 } as const;
 
@@ -33,6 +33,25 @@ const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="56" vie
 <path d="M0 15 Q90 56 180 15 M0 42 Q90 0 180 42" fill="none" stroke="#95afcd" stroke-width="2"/>
 <text x="90" y="38" transform="rotate(3 90 28)" text-anchor="middle" font-family="monospace" font-size="26" font-weight="bold" fill="#142641">39 + 7 = ?</text>
 </svg>`;
+
+test("first run requests only a server before password or captcha", async () => {
+  const app = await open("./Client.tsx", {
+    ...screen, storage: { language: "en" },
+    network: { [endpoint](request) {
+      const command: Command = JSON.parse(request.body!);
+      if (command.action === "configure_server") return { body: signedOut };
+      expect(command.action).toBe("status");
+      return { body: { state: "signed_out", server: null, grpc: null, configured: false } };
+    } },
+  });
+  await app.waitFor("Save and connect");
+  expect(app.texts()).not.toContain("Password");
+  await app.type("id:HTTPS URL or MeshTern link", signedOut.server);
+  await app.press("Save and connect");
+  await app.waitFor("Password");
+  expect(app.texts()).not.toContain("6-digit authenticator code");
+  app.dispose();
+});
 
 test("server settings discover a new origin without carrying credentials across servers", async () => {
   const server = signedOut.server + ":8443";
@@ -108,7 +127,7 @@ test("always-on captcha refresh and two-step MFA lead to network selection", asy
   }
 });
 
-test("a captcha requested after sign-in retains the account and accepts a direct OTP", async () => {
+test("a captcha requested after sign-in retains the account without exposing the authenticator field", async () => {
   const app = await open("./Client.tsx", {
     ...screen, storage: { language: "en" },
     network: { [endpoint](request) {
@@ -119,7 +138,7 @@ test("a captcha requested after sign-in retains the account and accepts a direct
       expect(command.login).toBe("lin");
       expect(command.password).toBe("example");
       expect(command.captcha_answer).toBe("46");
-      expect(command.code).toBe("123456");
+      expect("code" in command).toBe(false);
       return { body: active };
     } },
   });
@@ -133,7 +152,7 @@ test("a captcha requested after sign-in retains the account and accepts a direct
   await app.press("label:Sign in");
   await app.waitFor("The captcha was incorrect or expired. Try the new image.");
   await app.type("id:Captcha answer", "46");
-  await app.type("id:Authenticator code (if enabled)", "123456");
+  expect(app.texts()).not.toContain("Authenticator code (if enabled)");
   await app.press("label:Sign in");
   await app.waitFor("Connected");
 });
@@ -175,10 +194,14 @@ test("employee login, connection, filtering and account isolation", async () => 
   await app.waitFor("已连接");
   await app.type("id:search", "nas");
   expect(app.texts()).not.toContain("代码仓库");
+  await app.press("label:复制 IP 或网段");
+  expect(app.clipboard()).toBe("100.78.4.30");
+  await app.press("label:复制内网域名");
+  expect(app.clipboard()).toBe("nas.bj.mesh");
   await app.press("北京 NAS");
   await app.press("运行诊断");
   await app.waitFor("路径可用，目标服务未响应");
-  await app.press("复制脱敏报告");
+  await app.press("复制诊断信息");
   expect(app.clipboard()).toContain("resource_unavailable");
   expect(app.clipboard()).not.toContain("secret");
   await app.press("label:返回");

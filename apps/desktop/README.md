@@ -20,7 +20,7 @@ nsh test --target windows tests/App.test.tsx
 nsh package --target windows
 ```
 
-The portable package is `.nsh/out/MeshTern.zip`. The package can use the prebuilt NSH runner. The optional Inno Setup installer requires Inno Setup 6. NSH tests exercise the native UI and headless rendering against controlled service responses. For the live service check, run from the repository root.
+The portable package is `.nsh/out/MeshTern.zip`. The package can use the prebuilt NSH runner. The [combined installer](../../deploy/windows/meshtern.iss) uses Inno Setup 6 and the release workflow’s staged Windows bundle. NSH tests exercise the native UI and headless rendering against controlled service responses. For the live service check, run from the repository root.
 
 ```powershell
 python tests/lab/windows.py target/x86_64-pc-windows-gnu/debug/meshtern.exe
@@ -30,22 +30,27 @@ The live check creates a temporary control center and foreground desktop service
 
 ## Install on a new machine
 
-Build the Windows agent with the engine enabled, obtain the correct architecture of the Wintun DLL and copy the public CA from the control center. Choose the Windows account that can control this deployment. From an elevated PowerShell window, run the following from the repository root with your own paths and origins.
+Run `MeshTern-<tag>-Windows-x64-Setup.exe`, approve elevation and choose **Launch MeshTern**. The installer places the app in `%ProgramFiles%\MeshTern\desktop` and the automatic service and official Wintun 0.14.1 DLL in `%ProgramFiles%\MeshTern\service`. The license is in `third-party\Wintun\LICENSE.txt`. Enter the HTTPS management URL on first launch. After password verification, enter a six-digit code if prompted.
+
+Upgrades stop and update the service in place. The installer grants the interactive Windows account read access to the IPC descriptor. Only SYSTEM and administrators have access to the private service home. Uninstall stops and deletes the service and preserves configuration and device identities in `%ProgramData%\MeshTern`.
+
+## Portable ZIP and unattended service installation
+
+Extract the full Windows ZIP. In an elevated PowerShell window in the extracted folder, choose the Windows account allowed to control the service. The first example leaves server setup to the GUI. The second supplies installation defaults for IT deployment.
 
 ```powershell
-.\deploy\install-service.ps1 -Agent .\service\meshtern.exe -Wintun .\wintun.dll -Ca .\ca.pem -Server https://vpn.example.org:3001 -Grpc https://vpn.example.org:28444 -Employee 'CONTOSO\employee'
+.\deploy\install-service.ps1 -Employee 'CONTOSO\employee'
+.\deploy\install-service.ps1 -Employee 'CONTOSO\employee' -Server https://vpn.example.org:3001 -Grpc https://vpn.example.org:28444 -Ca .\ca.pem
 ```
 
-The script refuses an existing deployment and supports `-WhatIf`. It creates an automatic Windows service, protects service data under `%ProgramData%\MeshTern\service`, and grants the employee read access to the local IPC descriptor. Keep the desktop ZIP in a **separate directory** from the service executable. The filenames differ only by case.
+Use `-Agent`, `-Wintun` or `-Desktop` for custom source paths. The script supports `-WhatIf` and reinstalls. It adjusts the NSH IPC read permission for relocated ProgramData. Keep the desktop separate from the service executable because their names differ only by case. Launch `desktop\MeshTern.exe` under the employee account. To unregister a ZIP installation, run `.\deploy\install-service.ps1 -Operation Uninstall` as administrator.
 
-If Windows stores ProgramData outside `C:\ProgramData`, extract the desktop package before installation. By default the installer uses the bundle's `desktop` directory. Pass `-Desktop D:\Apps\MeshTern` to select a different extracted desktop directory. The installer updates the packaged NSH file permission to read only the local `MeshTern\ipc` directory.
-
-Extract the entire ZIP. Run `MeshTern.exe` under the employee account, sign in with your account and password or single sign-on, then choose a network. An approval request can be checked again from the same window. For OIDC, paste the short-lived code from the browser into the app.
+On Home, refresh latency and copy a resource address or internal domain. Diagnostics copies only status codes and counters. A Windows device with subnet routing enabled can proxy authorized TCP, UDP and DNS traffic over a physical route without enabling system-wide forwarding. Exit nodes remain Linux-only.
 
 To inspect the same instance from the command line, run the following as the employee.
 
 ```powershell
-& "$env:ProgramFiles\MeshTern\meshtern.exe" --home "$env:ProgramData\MeshTern\ipc" status
+& "$env:ProgramFiles\MeshTern\service\meshtern.exe" --home "$env:ProgramData\MeshTern\ipc" status
 ```
 
 The CLI and desktop use the same local API. Exit restrictions are enforced by the service. Diagnostic copy uses an allowlist of status fields and counters.

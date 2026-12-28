@@ -3,7 +3,7 @@ pub mod desktop;
 mod dns;
 pub mod employee;
 mod flows;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod gateway;
 mod ipc;
 #[cfg(all(feature = "lab", debug_assertions))]
@@ -12,6 +12,8 @@ mod lab;
 pub mod mobile;
 mod node;
 mod packet;
+#[cfg(any(windows, test))]
+mod proxy;
 mod relay;
 mod routes;
 mod streams;
@@ -360,7 +362,11 @@ async fn start(
         }
         Err(error) => return Err(error),
     };
+    #[cfg(windows)]
+    let (proxy_replies, mut replies) = mpsc::channel::<proxy::Reply>(1024);
     let node = Arc::new(Mutex::new(Node {
+        #[cfg(windows)]
+        proxy_replies,
         session: 0,
         resolver,
         dns_available: vpn_service || dns.is_some(),
@@ -377,7 +383,7 @@ async fn start(
         permits: Default::default(),
         flows: Default::default(),
         forwarding: Default::default(),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         destinations: Default::default(),
         conflicts: Default::default(),
         reports: Default::default(),
@@ -399,9 +405,24 @@ async fn start(
     };
     let mut workers = JoinSet::new();
     workers.spawn(streams::serve(shared.clone(), local.clone()));
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     if !vpn_service {
         workers.spawn(gateway::monitor(shared.clone(), name.clone()));
+    }
+    #[cfg(windows)]
+    {
+        let router = shared.clone();
+        workers.spawn(async move {
+            while let Some((source, packet)) = replies.recv().await {
+                let nets = router.state.read();
+                let mut node = router.node.lock();
+                // The session owns the only sender. A reused tuple must never receive old replies.
+                if source.upgrade().is_some() {
+                    node.outbound(&nets, packet, Time::sample());
+                }
+            }
+            Ok(())
+        });
     }
     workers.spawn(dns::forwarder(shared.clone(), upstream));
     if let Some(dns) = dns {

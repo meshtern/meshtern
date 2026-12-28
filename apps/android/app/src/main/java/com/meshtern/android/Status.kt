@@ -24,6 +24,7 @@ data class Resource(
     val id: String,
     val name: String,
     val address: String,
+    val names: List<String>,
     val kind: String,
     val path: String,
     val latency: Long?,
@@ -51,6 +52,8 @@ data class Status(
     val running: Boolean,
     val connected: Boolean,
     val online: Boolean,
+    val lastError: String?,
+    val denied: Long,
     val locked: Boolean,
     val services: List<Resource>,
     val exitControl: String,
@@ -84,10 +87,13 @@ data class Status(
                 running = optBoolean("running"),
                 connected = optBoolean("connected"),
                 online = optBoolean("control_online"),
+                lastError = optString("error").takeUnless { isNull("error") },
+                denied = optLong("denied"),
                 locked = optBoolean("sign_out_locked"),
                 services = objects("services").map { service ->
                     Resource(
                         service.getString("id"), service.getString("name"), service.getString("address"),
+                        service.optJSONArray("names")?.strings().orEmpty(),
                         service.getString("kind"), service.getString("path"),
                         service.optLong("latency_ms").takeUnless { service.isNull("latency_ms") },
                         service.getBoolean("active"), service.getBoolean("mandatory")

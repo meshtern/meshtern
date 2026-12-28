@@ -226,7 +226,7 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
         }
     }
     let online = networks.iter().any(|v| v["online"] == true);
-    json!({"connected":node.connected,"control_online":online,"tenant":node.local.tenant,
+    json!({"connected":node.connected,"denied":node.stats.denied,"control_online":online,"tenant":node.local.tenant,
         "device":node.local.device,"networks":networks,"services":services.into_values().collect::<Vec<_>>(),
         "exit_control":control,"selected_exit":node.preferences.selected.as_ref().filter(|_|control==ExitControl::Choose),
         "exit_status":node.exit_status,"managed_unavailable":node.managed_down,

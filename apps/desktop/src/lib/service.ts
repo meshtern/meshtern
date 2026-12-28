@@ -34,6 +34,7 @@ export type Active = {
   dns_available: boolean;
   exit_status: "local" | "managed" | "selected" | "managed_unavailable" | "fallback" | "blocked";
   error: string | null;
+  denied: number;
   networks: {
     id: string;
     address: string;
@@ -54,14 +55,16 @@ export type Choosing = {
 
 export type SignedOut = {
   state: "signed_out";
-  server: string;
-  grpc: string;
+  configured: boolean;
+  server: string | null;
+  grpc: string | null;
   organization?: string;
   captcha_required?: boolean;
 };
 export type Status = SignedOut | Choosing | Active;
 export type Captcha = { state: "captcha"; id: string; svg: string; invalid: boolean };
 export type Diagnostic = {
+  error: string | null;
   control_online: boolean;
   connected: boolean;
   delivered: number;
@@ -77,7 +80,7 @@ export type Command =
   | { action: "status" | "connect" | "disconnect" | "sign_out" }
   | { action: "configure_server"; server: string; grpc?: string; ca?: string }
   | { action: "fetch_captcha"; if_required?: boolean }
-  | { action: "sign_in"; tenant?: string; login: string; password: string; code?: string;
+  | { action: "sign_in"; tenant?: string; login: string; password: string;
       captcha_id?: string; captcha_answer?: string }
   | { action: "login_mfa"; code: string }
   | { action: "start_sso"; tenant?: string }
@@ -133,12 +136,17 @@ export function serviceKey(item: Service) {
 }
 
 export function host(item: Service) {
-  return item.names[0] ?? item.address.replace(/\/(32|128)$/, "");
+  return item.names[0] ?? address(item);
+}
+
+export function address(item: Service) {
+  return item.address.replace(/\/(32|128)$/, "");
 }
 
 export function report(value: Diagnostic) {
   return JSON.stringify({
     status: value.status,
+    error: value.error,
     control_online: value.control_online,
     connected: value.connected,
     links: value.links,

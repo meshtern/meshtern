@@ -2,8 +2,8 @@ import { description } from "../i18n";
 import { computed, Scroll, signal, Storage, Text, View } from "nsh";
 import { Application } from "nsh/desktop";
 import { changeLanguage, changeTheme, t, theme } from "../lib/language";
-import { pathName } from "./Home";
-import { host, report, serviceKey, serviceLabels, type Active, type Diagnostic } from "../lib/service";
+import { pathName, Reasons } from "./Home";
+import { address, report, serviceKey, serviceLabels, type Active, type Diagnostic } from "../lib/service";
 import type { Model } from "../lib/model";
 import { Action, compact, Pair, Title, Toggle } from "../ui/Controls";
 
@@ -39,7 +39,10 @@ export function Details(props: Props) {
             <If when={item().transport}>{protocol =>
               <Pair label={t("localTunnel")} value={protocol().toUpperCase()} />
             }</If>
-            <Action label={t("copyDestination")} variant="quiet" icon="copy" onPress={() => model.copy(host(item()))} />
+            <Action label={t("copyIp")} variant="quiet" icon="copy" onPress={() => model.copy(address(item()))} />
+            <Each of={item().names} key={name => name}>
+              {name => <Action label={name()} variant="quiet" icon="copy" onPress={() => model.copy(name())} />}
+            </Each>
           </View>
         )}</If>
         <If when={!removed()}>
@@ -47,6 +50,10 @@ export function Details(props: Props) {
             onPress={() => model.send({ action: "diagnose", resource: target()?.id })} />
           <If when={model.diagnostic()}>{result => (
             <View>
+              <Reasons status={result()} />
+              <If when={result().control_online && !props.account.services.length}>
+                <Text class="text-sm text-muted-foreground">{t("noResourcesAssigned")}</Text>
+              </If>
               <Pair label={t("controlServer")}
                 value={result().control_online ? t("online") : t("offline")} />
               <Pair label={t("device")}
@@ -67,7 +74,7 @@ export function Details(props: Props) {
                 <Pair label={t("queueDrops")} value={result().queue_drops} />
               </If>
               <View class="pt-4">
-                <Action label={t("copyRedactedReport")} icon="copy" onPress={() => model.copy(report(result()))} />
+                <Action label={t("copyDiagnostics")} icon="copy" onPress={() => model.copy(report(result()))} />
               </View>
             </View>
           )}</If>

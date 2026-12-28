@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 pub struct Config {
     pub home: PathBuf,
     pub ipc: PathBuf,
-    pub remote: Remote,
+    pub remote: Option<Remote>,
     pub name: String,
     pub tun: String,
     pub listen: SocketAddr,
@@ -80,10 +80,15 @@ struct Desktop {
 }
 
 impl Desktop {
-    async fn captcha(&self, invalid: bool) -> ipc::LocalResult {
-        let image: Captcha = self
-            .config
+    fn remote(&self) -> Result<&Remote> {
+        self.config
             .remote
+            .as_ref()
+            .context("Configure server first")
+    }
+
+    async fn captcha(remote: &Remote, invalid: bool) -> ipc::LocalResult {
+        let image: Captcha = remote
             .get("captcha")
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
@@ -91,7 +96,7 @@ impl Desktop {
     }
 
     async fn authenticate(&mut self, session: Session) -> Result<()> {
-        self.choosing = Some(Choosing::authenticate(&self.config.remote, session).await?);
+        self.choosing = Some(Choosing::authenticate(self.remote()?, session).await?);
         self.sso = None;
         self.mfa = None;
         Ok(())
@@ -100,8 +105,8 @@ impl Desktop {
     async fn forget_session(&mut self) {
         self.sso = None;
         self.mfa = None;
-        if let Some(user) = self.choosing.take() {
-            user.logout(&self.config.remote).await;
+        if let (Some(user), Some(remote)) = (self.choosing.take(), &self.config.remote) {
+            user.logout(remote).await;
         }
     }
 
@@ -110,7 +115,7 @@ impl Desktop {
         let selected = match signed
             .join(
                 &self.config.home,
-                &self.config.remote,
+                self.remote()?,
                 &self.config.name,
                 self.config.advertise,
                 id,
@@ -129,7 +134,7 @@ impl Desktop {
 
     async fn start(&self, selected: &Selection, connected: bool) -> Result<Instance> {
         let config = &self.config;
-        let home = selected.prepare(&config.home, &config.remote, None)?;
+        let home = selected.prepare(&config.home, self.remote()?, None)?;
         super::start(
             &home,
             || super::routes::Interface::new(&config.tun),
@@ -197,11 +202,12 @@ impl Desktop {
     }
 
     fn signed_out(&self) -> Value {
-        json!({"state":"signed_out","server":self.config.remote.https,"grpc":self.config.remote.grpc})
+        let remote = self.config.remote.as_ref();
+        json!({"state":"signed_out","server":remote.map(|r| &r.https),
+            "grpc":remote.map(|r| &r.grpc),"configured":remote.is_some()})
     }
 
     async fn account(&mut self, action: Account) -> Result<Option<Value>, StatusCode> {
-        let remote = &self.config.remote;
         if self.choosing.is_some() && !matches!(action, Account::Join { .. } | Account::SignOut) {
             return Err(StatusCode::CONFLICT);
         }
@@ -210,6 +216,7 @@ impl Desktop {
         {
             return Err(StatusCode::CONFLICT);
         }
+        let remote = self.config.remote.as_ref().ok_or(StatusCode::CONFLICT);
         match action {
             Account::ConfigureServer { server, grpc, ca } => {
                 let (remote, bootstrap) = Remote::discover(&server, grpc.as_deref(), ca.as_deref())
@@ -225,7 +232,7 @@ impl Desktop {
                 )
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 self.forget_session().await;
-                self.config.remote = remote;
+                self.config.remote = Some(remote);
                 let mut status = self.signed_out();
                 status["organization"] = json!(bootstrap.organization);
                 status["captcha_required"] = json!(bootstrap.captcha_required);
@@ -233,7 +240,7 @@ impl Desktop {
             }
             Account::FetchCaptcha { if_required } => {
                 if if_required {
-                    let bootstrap: Bootstrap = remote
+                    let bootstrap: Bootstrap = remote?
                         .get("bootstrap/status")
                         .await
                         .map_err(|_| StatusCode::BAD_GATEWAY)?;
@@ -241,7 +248,7 @@ impl Desktop {
                         return Ok(None);
                     }
                 }
-                return self.captcha(false).await.map(Some);
+                return Self::captcha(remote?, false).await.map(Some);
             }
             Account::SignIn {
                 tenant,
@@ -257,7 +264,7 @@ impl Desktop {
                     "tenant":tenant,"login":login,"password":password,"code":code,
                     "captcha_id":captcha_id,"captcha_answer":captcha_answer
                 });
-                let session = match remote.post("login", credentials).await {
+                let session = match remote?.post("login", credentials).await {
                     Ok(Login::SignedIn(session)) => session,
                     Ok(Login::Challenge {
                         mfa_required: true,
@@ -269,8 +276,12 @@ impl Desktop {
                     Ok(Login::Challenge { .. }) => return Err(StatusCode::BAD_GATEWAY),
                     Err(error) => {
                         match error.downcast_ref::<Rejection>().map(|e| e.code.as_str()) {
-                            Some("CAPTCHA_REQUIRED") => return self.captcha(false).await.map(Some),
-                            Some("INVALID_CAPTCHA") => return self.captcha(true).await.map(Some),
+                            Some("CAPTCHA_REQUIRED") => {
+                                return Self::captcha(remote?, false).await.map(Some);
+                            }
+                            Some("INVALID_CAPTCHA") => {
+                                return Self::captcha(remote?, true).await.map(Some);
+                            }
                             Some("RATE_LIMITED") => return Err(StatusCode::TOO_MANY_REQUESTS),
                             Some("SSO_REQUIRED") => {
                                 return Ok(Some(json!({"state":"sso_required"})));
@@ -286,7 +297,7 @@ impl Desktop {
             }
             Account::LoginMfa { code } => {
                 let token = self.mfa.take().ok_or(StatusCode::CONFLICT)?;
-                let session = remote
+                let session = remote?
                     .post("login/mfa", json!({"mfa_token":token,"code":code}))
                     .await
                     .map_err(|_| StatusCode::UNAUTHORIZED)?;
@@ -296,7 +307,7 @@ impl Desktop {
             }
             Account::StartSso { tenant } => {
                 self.mfa = None;
-                let (sso, url) = Sso::start(remote, tenant)
+                let (sso, url) = Sso::start(remote?, tenant)
                     .await
                     .map_err(|_| StatusCode::BAD_GATEWAY)?;
                 self.sso = Some(sso);
@@ -305,7 +316,7 @@ impl Desktop {
             Account::FinishSso { code, mfa } => {
                 let sso = self.sso.take().ok_or(StatusCode::CONFLICT)?;
                 let session = sso
-                    .complete(remote, code, mfa)
+                    .complete(remote?, code, mfa)
                     .await
                     .map_err(|_| StatusCode::UNAUTHORIZED)?;
                 self.authenticate(session)
@@ -374,7 +385,7 @@ pub async fn serve(
     directory(&config.ipc)?;
     let remote = config.home.join("remote.json");
     if remote.try_exists()? {
-        config.remote = serde_json::from_slice(&fs::read(remote)?)?;
+        config.remote = Some(serde_json::from_slice(&fs::read(remote)?)?);
     }
     let active = config.home.join("active.json");
     let mut desktop = Desktop {
@@ -385,7 +396,7 @@ pub async fn serve(
         selected: None,
         agent: None,
     };
-    if active.is_file() {
+    if desktop.config.remote.is_some() && active.is_file() {
         let selected: Option<Selection> = serde_json::from_slice(&fs::read(active)?)?;
         if let Some(selection) = selected {
             match desktop.start(&selection, selection.auto_connect).await {

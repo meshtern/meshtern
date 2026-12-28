@@ -197,7 +197,9 @@ pub(super) async fn posture(
     let progress = changes::track(&c.store, &a, |db| {
         a.require("devices:write")?;
         let target = satellites::target(db, &a, &d)?;
-        if input.subnet_router.is_some() && (target.os != "linux" || target.status != "active") {
+        if input.subnet_router.is_some()
+            && (!matches!(target.os.as_str(), "linux" | "windows") || target.status != "active")
+        {
             return Err(invalid("ACTIVE_LINUX_DEVICE_REQUIRED"));
         }
         let caps = satellites::Capabilities::from_tags(input.tags.as_ref().unwrap_or(&target.tags));

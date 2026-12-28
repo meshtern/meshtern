@@ -31,23 +31,28 @@ impl Connection {
     }
 
     pub(super) fn load(self, home: &Path) -> Result<Remote> {
-        let remote = self.load_optional_ca(home)?;
+        let remote = self
+            .load_optional_ca(home)?
+            .context("Supply the deployment CA using --ca")?;
         ensure!(!remote.ca.is_empty(), "Supply the deployment CA using --ca");
         Ok(remote)
     }
 
-    pub(super) fn load_optional_ca(self, home: &Path) -> Result<Remote> {
+    pub(super) fn load_optional_ca(self, home: &Path) -> Result<Option<Remote>> {
         let https = self.server(false).to_owned();
         let ca = match fs::read_to_string(self.ca.unwrap_or_else(|| home.join("ca.pem"))) {
             Ok(pem) => pem,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(error) => return Err(error).context("Supply the deployment CA using --ca"),
         };
-        Ok(Remote {
+        if self.server.is_none() && ca.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Remote {
             ca,
             https,
             grpc: self.grpc,
-        })
+        }))
     }
 }
 

@@ -1,20 +1,39 @@
 #Requires -RunAsAdministrator
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [Parameter(Mandatory)][string]$Agent,
-    [Parameter(Mandatory)][string]$Wintun,
-    [Parameter(Mandatory)][string]$Ca,
-    [Parameter(Mandatory)][uri]$Server,
-    [Parameter(Mandatory)][uri]$Grpc,
-    [Parameter(Mandatory)][string]$Employee,
-    [string]$Desktop = (Join-Path $PSScriptRoot '..\desktop')
+    [string]$Agent = (Join-Path $PSScriptRoot '..\service\meshtern.exe'),
+    [string]$Wintun = (Join-Path $PSScriptRoot '..\service\wintun.dll'),
+    [string]$Ca,
+    [uri]$Server,
+    [uri]$Grpc,
+    [string]$Employee,
+    [string]$Desktop = (Join-Path $PSScriptRoot '..\desktop'),
+    [ValidateSet('Install', 'Stop', 'Uninstall')][string]$Operation = 'Install'
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $env:ProgramData 'MeshTern'
-$program = Join-Path $env:ProgramFiles 'MeshTern'
+$program = Join-Path $env:ProgramW6432 'MeshTern\service'
 $service = Join-Path $root 'service'
 $ipc = Join-Path $root 'ipc'
+$existing = Get-CimInstance Win32_Service -Filter "Name='MeshTern'"
+if ($Operation -ne 'Install') {
+    if (!$existing -or !$PSCmdlet.ShouldProcess('MeshTern', $Operation)) { return }
+    Stop-Service -Name MeshTern
+    if ($Operation -eq 'Uninstall') {
+        & "$env:SystemRoot\System32\sc.exe" delete MeshTern
+        if ($LASTEXITCODE -ne 0) { throw 'Could not remove the MeshTern service.' }
+    }
+    return
+}
+
+if (!$Employee) {
+    $session = (Get-Process -Id $PID).SessionId
+    $Employee = Get-Process -Name explorer -IncludeUserName |
+        Where-Object SessionId -eq $session | Select-Object -First 1 -ExpandProperty UserName
+    if (!$Employee) { throw 'Supply the Windows account with -Employee.' }
+}
+$employeeSid = ([System.Security.Principal.NTAccount]$Employee).Translate([System.Security.Principal.SecurityIdentifier])
 if ($root -ne 'C:\ProgramData\MeshTern') {
     $manifest = Join-Path $Desktop 'nsh\capabilities.json'
     $capabilities = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -24,26 +43,23 @@ if ($root -ne 'C:\ProgramData\MeshTern') {
     $capabilities.fs.read = @($ipc.Replace('\','/'))
 }
 foreach ($endpoint in @($Server, $Grpc)) {
+    if (!$endpoint) { continue }
     if ($endpoint.Scheme -ne 'https' -or $endpoint.PathAndQuery -ne '/' -or
         $endpoint.UserInfo -or $endpoint.Fragment) {
         throw 'Supply HTTPS origins including the control ports.'
     }
 }
-if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $program) -or
-    (Get-Service -Name MeshTern -ErrorAction SilentlyContinue)) {
-    throw 'This installer is for a new deployment. Existing state was left intact.'
-}
-$employeeSid = ([System.Security.Principal.NTAccount]$Employee).Translate([System.Security.Principal.SecurityIdentifier])
+
 $sourceAgent = Get-Item -LiteralPath $Agent
 $driver = Get-Item -LiteralPath $Wintun
-$certificate = Get-Item -LiteralPath $Ca
-if (-not $PSCmdlet.ShouldProcess($root, "Install the MeshTern service for $Employee")) { return }
+if ($Ca) { $certificate = Get-Item -LiteralPath $Ca }
+if (!$PSCmdlet.ShouldProcess($root, "Install the MeshTern service for $Employee")) { return }
+if ($existing) { Stop-Service -Name MeshTern }
 
-if ($root -ne 'C:\ProgramData\MeshTern') {
+if ($manifest) {
     [System.IO.File]::WriteAllText($manifest, ($capabilities | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
 }
 
-# Set the inheritable ACL when the directory is created, before any keys exist.
 $private = [System.Security.AccessControl.DirectorySecurity]::new()
 $private.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
 $access = [System.Security.AccessControl.DirectorySecurity]::new()
@@ -53,10 +69,18 @@ $parent.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;GX
 foreach ($entry in @(
     @{Path = $root; Security = $parent},
     @{Path = $service; Security = $private},
-    @{Path = $ipc; Security = $access},
-    @{Path = $program; Security = $access}
+    @{Path = $ipc; Security = $access}
 )) {
     $folder = [System.IO.DirectoryInfo]::new($entry.Path)
+    if ($folder.Exists) {
+        $owner = (Get-Acl -LiteralPath $folder.FullName).GetOwner([System.Security.Principal.SecurityIdentifier])
+        if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint -or
+            $owner.Value -notin @('S-1-5-18', 'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value)) {
+            throw "Untrusted directory: $folder"
+        }
+        Set-Acl -LiteralPath $folder.FullName -AclObject $entry.Security
+        continue
+    }
     if ($PSVersionTable.PSEdition -eq 'Core') {
         [System.IO.FileSystemAclExtensions]::Create($folder, $entry.Security)
         continue
@@ -64,10 +88,36 @@ foreach ($entry in @(
     $folder.Create($entry.Security)
 }
 
-Copy-Item -LiteralPath $sourceAgent.FullName -Destination "$program\meshtern.exe"
-Copy-Item -LiteralPath $driver.FullName -Destination "$program\wintun.dll"
-Copy-Item -LiteralPath $certificate.FullName -Destination "$service\ca.pem"
-$commandLine = '"{0}\meshtern.exe" --home "{1}" desktop --windows-service --ipc "{2}" --server "{3}" --grpc "{4}"' -f
-    $program, $service, $ipc, $Server.GetLeftPart('Authority'), $Grpc.GetLeftPart('Authority')
-New-Service -Name MeshTern -BinaryPathName $commandLine -DisplayName 'MeshTern' -StartupType Automatic
+[System.IO.Directory]::CreateDirectory($program) | Out-Null
+foreach ($item in @(
+    @{Source = $sourceAgent; Destination = "$program\meshtern.exe"},
+    @{Source = $driver; Destination = "$program\wintun.dll"},
+    @{Source = $certificate; Destination = "$service\ca.pem"}
+)) {
+    if ($item.Source -and $item.Source.FullName -ne $item.Destination) {
+        Copy-Item -LiteralPath $item.Source.FullName -Destination $item.Destination -Force
+    }
+}
+
+$commandLine = '"{0}\meshtern.exe" --home "{1}" desktop --windows-service --ipc "{2}"' -f $program, $service, $ipc
+foreach ($option in @('server','grpc')) {
+    $uri = Get-Variable -Name $option -ValueOnly
+    if ($uri) {
+        $commandLine += ' --{0} "{1}"' -f $option, $uri.GetLeftPart('Authority')
+        continue
+    }
+    if ($existing.PathName -match (' --' + $option + ' "https://[^"]+"')) {
+        $commandLine += $Matches[0]
+    }
+}
+if ($existing) {
+    $result = Invoke-CimMethod -InputObject $existing -MethodName Change -Arguments @{
+        PathName = $commandLine
+        StartMode = 'Automatic'
+    }
+    if ($result.ReturnValue -ne 0) { throw "Service update failed ($($result.ReturnValue))." }
+}
+if (!$existing) {
+    New-Service -Name MeshTern -BinaryPathName $commandLine -DisplayName 'MeshTern' -StartupType Automatic
+}
 Start-Service -Name MeshTern

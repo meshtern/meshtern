@@ -29,6 +29,21 @@ adb shell am start -n com.meshtern.android/.MainActivity
 
 Use `adb -s SERIAL` if several devices are connected. The debug APK is signed with the local Android debug key. The Gradle project uses Kotlin DSL and expects Gradle on the path.
 
+## Release signing
+
+Configure these four GitHub Actions secrets for signed Android releases.
+
+| Secret | Value |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | Single-line Base64 of the release keystore, e.g. the output of `base64 -w0 release.keystore` on Linux |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore password |
+| `ANDROID_KEY_ALIAS` | Release key alias |
+| `ANDROID_KEY_PASSWORD` | Password for that key |
+
+CI decodes the keystore into the runner's temporary directory, sets `ANDROID_KEYSTORE_PATH`, runs `:app:assembleRelease` and publishes `MeshTern-$TAG-Android.apk`. Without the Base64 secret it builds `:app:assembleDebug` and publishes `MeshTern-$TAG-Android-debug.apk`. A configured but invalid signing key fails the build. Both variants must pass signature, ZIP and ELF alignment checks.
+
+For a local signed build, export `ANDROID_KEYSTORE_PATH` as the absolute keystore path and set the three password and alias variables above. Run `gradle :app:assembleRelease` in this directory. Keep the same signing key across upgrades. A debug APK signed with a different key must be uninstalled before installing the release.
+
 ## Connect
 
 1. Enter the center's HTTPS origin (for example `https://vpn.example.org`) or scan the **Connect client** QR on the console’s Devices page. A scan starts discovery automatically. An initialized center returns its public CA only over TLS or a trusted HTTPS proxy. Discovery uses the advertised gRPC origin or port 28444 on the same host. For a self-signed HTTPS server, import the public CA (PEM, up to 16 KiB) under **Advanced options**. You can also override the gRPC origin there.

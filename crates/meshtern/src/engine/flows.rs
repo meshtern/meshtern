@@ -70,6 +70,8 @@ impl Path {
 }
 
 pub struct Session {
+    #[cfg(windows)]
+    pub(super) proxy: Option<super::proxy::Proxy>,
     pub original: Flow,
     pub socket_source: std::net::IpAddr,
     pub path: Path,
@@ -84,6 +86,8 @@ impl Session {
     pub fn new(original: Flow, path: Path, id: u64, tick: i64) -> Self {
         Self {
             original,
+            #[cfg(windows)]
+            proxy: None,
             socket_source: original.src,
             path,
             id,

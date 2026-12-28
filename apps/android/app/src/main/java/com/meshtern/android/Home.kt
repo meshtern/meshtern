@@ -1,5 +1,10 @@
 package com.meshtern.android
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -9,6 +14,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -81,10 +87,32 @@ private fun ExitPicker(status: Status, model: MeshViewModel) {
 }
 
 @Composable
+private fun Copy(label: Int, value: String) {
+    val context = LocalContext.current
+    val title = stringResource(label)
+    TextButton(onClick = {
+        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(title, value))
+    }) { Text(title) }
+}
+
+@Composable
+private fun Reasons(online: Boolean, error: String?, denied: Long) {
+    val reason = when {
+        error == "device_revoked" -> R.string.revoked
+        error == "network_installation_failed" -> R.string.vpn_config
+        !online || error == "control_unavailable" -> R.string.control_unreachable
+        else -> null
+    }
+    reason?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
+    if (denied > 0) Text(pluralStringResource(R.plurals.policy_denied, denied.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), denied))
+}
+
+@Composable
 private fun Target(resource: Resource) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.weight(1f)) {
             Text(resource.name, fontWeight = FontWeight.Medium)
+            resource.names.firstOrNull()?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             Text(resource.address, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -101,15 +129,25 @@ private fun Target(resource: Resource) {
             }
         }
     }
+    Row {
+        Copy(R.string.copy_ip, resource.address.removeSuffix("/32").removeSuffix("/128"))
+        resource.names.firstOrNull()?.let { Copy(R.string.copy_domain, it) }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun Diagnostics(data: JSONObject, onDismiss: () -> Unit) {
+private fun Diagnostics(data: JSONObject, empty: Boolean, onDismiss: () -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.surface) {
-        Column(Modifier.padding(horizontal = 24.dp).padding(bottom = 32.dp),
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(stringResource(R.string.diagnostics), style = MaterialTheme.typography.titleLarge)
+            Reasons(data.getBoolean("control_online"), data.optString("error").takeUnless { data.isNull("error") }, data.getLong("denied"))
+            if (empty && data.getBoolean("control_online")) Text(stringResource(R.string.no_resources))
+            Copy(R.string.copy_diagnostics, JSONObject(data, arrayOf(
+                "error", "control_online", "connected", "links", "session_count", "delivered", "denied",
+                "retired", "queue_drops", "dns_available", "transports"
+            )).toString(2))
             Detail(R.string.links, data.getString("links"))
             Detail(R.string.sessions, data.getString("session_count"))
             Detail(R.string.delivered, data.getString("delivered"))
@@ -136,6 +174,8 @@ fun Home(status: Status, model: MeshViewModel, toggle: () -> Unit) {
         }
         Text(stringResource(connection), style = MaterialTheme.typography.titleLarge)
         Detail(R.string.virtual_ip, status.address)
+        if (status.address.isNotBlank()) Copy(R.string.copy_ip, status.address)
+        if (status.running) Reasons(status.online, status.lastError, status.denied)
         Row(
             Modifier.background(colors.surfaceVariant, corners).padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -153,7 +193,10 @@ fun Home(status: Status, model: MeshViewModel, toggle: () -> Unit) {
     }
     if (status.running) {
         Panel {
-            Text(stringResource(R.string.resources), fontWeight = FontWeight.SemiBold)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.resources), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                TextButton(onClick = model::refresh, enabled = !model.busy) { Text(stringResource(R.string.refresh_latency)) }
+            }
             if (status.services.isEmpty()) {
                 Text(stringResource(if (status.online) R.string.no_resources else R.string.wait_control),
                     color = colors.onSurfaceVariant)
@@ -167,5 +210,5 @@ fun Home(status: Status, model: MeshViewModel, toggle: () -> Unit) {
             Text(stringResource(R.string.diagnostics))
         }
     }
-    model.diagnostics?.let { Diagnostics(it) { model.diagnostics = null } }
+    model.diagnostics?.let { Diagnostics(it, status.services.isEmpty()) { model.diagnostics = null } }
 }

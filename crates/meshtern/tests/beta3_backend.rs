@@ -438,7 +438,7 @@ async fn desktop_restart_syncs_the_selected_profile_before_opening_the_tunnel() 
     let config = desktop::Config {
         home: home.path().to_owned(),
         ipc: home.path().join("ipc"),
-        remote: previous,
+        remote: Some(previous),
         name: "Workstation".into(),
         // Stop at interface creation, even when the test has TUN privileges.
         tun: "invalid/name".into(),
@@ -482,7 +482,7 @@ async fn desktop_sign_in_refreshes_captcha_and_keeps_mfa_token_inside_service() 
     let config = desktop::Config {
         home: home.path().to_owned(),
         ipc: home.path().join("ipc"),
-        remote: api.remote.clone(),
+        remote: None,
         name: "Workstation".into(),
         tun: "MeshTern".into(),
         listen: "127.0.0.1:0".parse()?,
@@ -515,7 +515,19 @@ async fn desktop_sign_in_refreshes_captcha_and_keeps_mfa_token_inside_service() 
         "grpc":api.remote.grpc,"ca":api.remote.ca}),
         )
     };
+    assert_eq!(
+        response(command(json!({"action":"status"}))).await?,
+        json!({"state":"signed_out","server":null,"grpc":null,"configured":false})
+    );
+    assert_eq!(
+        command(json!({"action":"fetch_captcha"}))
+            .send()
+            .await?
+            .status(),
+        409
+    );
     let configured = response(configure()).await?;
+    assert_eq!(configured["configured"], true);
     assert_eq!(configured["organization"], "Acme");
     assert_eq!(configured["captcha_required"], false);
     let saved = home.path().join("remote.json");
@@ -549,7 +561,7 @@ async fn desktop_sign_in_refreshes_captcha_and_keeps_mfa_token_inside_service() 
     assert_eq!(response(command(sign_in)).await?, json!({"state":"mfa"}));
     assert_eq!(
         response(command(json!({"action":"status"}))).await?,
-        json!({"state":"signed_out","server":api.remote.https,"grpc":api.remote.grpc})
+        json!({"state":"signed_out","configured":true,"server":api.remote.https,"grpc":api.remote.grpc})
     );
     let mfa = json!({"action":"login_mfa","code":totp::code(&secret)?});
     let choose = response(command(mfa)).await?;

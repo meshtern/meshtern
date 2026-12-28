@@ -51,7 +51,7 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
       <dt>{t("approvedBy")}</dt>
       <dd>{device.approver === "auto" ? t("automatic") : account(device.approver)}</dd>
     </dl>
-    {device.os === "linux" && <label className="feature border-t">
+    {(device.os === "linux" || device.os === "windows") && <label className="feature border-t">
       <span className="grow">
         <strong>{t("subnetRouter")}</strong>
         <small className="mt-1">{t("subnetRouterHint")}</small>

@@ -57,12 +57,12 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           ## MeshTern $TAG
 
-          普通 Linux 设备可共享子网。新版控制台支持独立成员组、实时链路趋势、两步 TOTP 登录、离线验证码和在线备份。新增 OpenWrt 轻量代理、LuCI 管理界面和 Android 调试版。
+          普通 Linux 和 Windows 设备可共享子网。Windows 与 Android 客户端支持配置服务器、两步登录、刷新延迟和复制诊断信息。
 
-          Linux devices can now route subnets. The console adds member groups, live connection charts, two-step TOTP, offline CAPTCHA and online backups. This release adds the lightweight OpenWrt agent, LuCI integration and an Android debug APK.
+          Linux and Windows devices can route subnets. The Windows and Android clients support server setup, two-step sign-in, latency refresh and diagnostic reports.
 
           - [安装与升级 / Setup and migration](https://github.com/$GH_REPO/blob/$TAG/docs/deployment.md) · [OpenWrt](https://github.com/$GH_REPO/blob/$TAG/apps/openwrt/README.md) · [Android](https://github.com/$GH_REPO/blob/$TAG/apps/android/README.md)
-          - 升级前请备份数据。Windows 隧道需另备 Wintun。 / Back up your data before upgrading. Windows tunnels require Wintun separately.
+          - 升级前请备份数据。Windows 安装程序和 ZIP 已包含 Wintun。 / Back up your data before upgrading. The Windows installer and ZIP include Wintun.
           - Docker (amd64, arm64): \`$IMAGE\`
           - SHA-256: \`sha256sum -c SHA256SUMS.txt\` · [许可和源码 / Licenses and source](https://github.com/$GH_REPO/blob/$TAG/NOTICE)
           EOF
@@ -153,7 +153,7 @@ jobs:
           Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
           $env:NSH_RUNTIME = Join-Path $env:RUNNER_TEMP 'nsh/runtime'
           & "$env:RUNNER_TEMP/nsh/bin/nsh.exe" package --target windows
-      - name: Assemble and check the portable Windows ZIP
+      - name: Verify Wintun and build the Windows installer and ZIP
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -168,9 +168,25 @@ jobs:
           New-Item -ItemType Directory bundle/third-party/NSH
           Copy-Item "$env:RUNNER_TEMP/nsh/LICENSE-APACHE" bundle/third-party/NSH/
           Get-Item bundle/desktop/MeshTern.exe, bundle/desktop/nsh/bundle.nshc, bundle/deploy/install-service.ps1
+          $archive = Join-Path $env:RUNNER_TEMP wintun.zip
+          Invoke-WebRequest 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51') {
+            throw 'Wintun archive checksum mismatch'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+          New-Item -ItemType Directory bundle/third-party/Wintun
+          Copy-Item "$env:RUNNER_TEMP/wintun/bin/amd64/wintun.dll" bundle/service/
+          Copy-Item "$env:RUNNER_TEMP/wintun/LICENSE.txt" bundle/third-party/Wintun/
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          if (!$iscc) { $iscc = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe' }
+          if (!(Test-Path -LiteralPath $iscc)) { choco install innosetup --yes --no-progress }
+          if (!(Test-Path -LiteralPath $iscc)) { throw 'Inno Setup compiler not found' }
+          & $iscc "/DTag=$env:TAG" deploy/windows/meshtern.iss
+          $setup = "MeshTern-$env:TAG-Windows-x64-Setup.exe"
+          Get-Item $setup
           $zip = "MeshTern-$env:TAG-Windows-x64.zip"
           [IO.Compression.ZipFile]::CreateFromDirectory("$pwd/bundle", "$pwd/$zip")
-          gh release upload $env:TAG $zip --clobber
+          gh release upload $env:TAG $zip $setup --clobber
 
   openwrt:
     needs: prepare
@@ -210,6 +226,8 @@ jobs:
 
   android:
     needs: prepare
+    outputs:
+      asset: ${{ steps.apk.outputs.asset }}
     runs-on: ubuntu-latest
     steps:
       - *checkout
@@ -226,22 +244,52 @@ jobs:
           unzip -q gradle-8.13-bin.zip
           echo "$RUNNER_TEMP/gradle-8.13/bin" >> "$GITHUB_PATH"
       - run: bash apps/android/scripts/build-jni.sh arm64-v8a x86_64
-      - run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+      - name: Build the signed release or debug APK
+        id: apk
         working-directory: apps/android
-      - name: Check 16 KiB APK and ELF alignment for both ABIs
         shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          apk=apps/android/app/build/outputs/apk/debug/app-debug.apk
+          variant=debug
+          asset="MeshTern-$TAG-Android-debug.apk"
+          task=:app:assembleDebug
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
+            : "${ANDROID_KEYSTORE_PASSWORD:?}" "${ANDROID_KEY_ALIAS:?}" "${ANDROID_KEY_PASSWORD:?}"
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+            trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
+            umask 077
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+            unset ANDROID_KEYSTORE_BASE64
+            variant=release
+            asset="MeshTern-$TAG-Android.apk"
+            task=:app:assembleRelease
+          fi
+          gradle --no-daemon :app:testDebugUnitTest :app:lintDebug "$task"
+          echo "variant=$variant" >> "$GITHUB_OUTPUT"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+      - name: Verify signature and 16 KiB APK and ELF alignment for both ABIs
+        shell: bash
+        env:
+          VARIANT: ${{ steps.apk.outputs.variant }}
+          ASSET: ${{ steps.apk.outputs.asset }}
+        run: |
+          apk="apps/android/app/build/outputs/apk/$VARIANT/app-$VARIANT.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
           for abi in arm64-v8a x86_64; do
             unzip -p "$apk" "lib/$abi/libmeshtern_android.so" > "$RUNNER_TEMP/$abi.so"
             readelf -lW "$RUNNER_TEMP/$abi.so" | awk '$1 == "LOAD" { count++; if ($NF != "0x4000") exit 1 } END { if (!count) exit 1 }'
           done
-          cp "$apk" "MeshTern-$TAG-Android-debug.apk"
-      - name: Upload debug APK
+          cp "$apk" "$ASSET"
+      - name: Upload Android APK
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" "MeshTern-$TAG-Android-debug.apk" --clobber
+          ASSET: ${{ steps.apk.outputs.asset }}
+        run: gh release upload "$TAG" "$ASSET" --clobber
 
   finalize:
     needs: [prepare, linux-amd64, linux-arm64, windows-x64, openwrt, android]
@@ -254,10 +302,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
           SOURCE: ${{ needs.prepare.outputs.source }}
+          ANDROID_ASSET: ${{ needs.android.outputs.asset }}
           LC_ALL: C
         run: |
           gh release view "$TAG" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/assets"
-          for temp in "${SOURCE%.gz}" meshtern-win-service.tar.gz; do
+          test -n "$ANDROID_ASSET"
+          for temp in "${SOURCE%.gz}" meshtern-win-service.tar.gz "MeshTern-$TAG-Android-debug.apk" "MeshTern-$TAG-Android.apk"; do
+            if [[ "$temp" == "$ANDROID_ASSET" ]]; then continue; fi
             if grep -Fxq "$temp" "$RUNNER_TEMP/assets"; then
               gh release delete-asset "$TAG" "$temp" --yes
             fi
@@ -266,10 +317,11 @@ jobs:
           cd out
           assets=(
             "$SOURCE"
-            "MeshTern-$TAG-Android-debug.apk"
+            "$ANDROID_ASSET"
             "MeshTern-$TAG-Linux-amd64.tar.gz"
             "MeshTern-$TAG-Linux-arm64.tar.gz"
             "MeshTern-$TAG-Windows-x64.zip"
+            "MeshTern-$TAG-Windows-x64-Setup.exe"
             "luci-app-meshtern_${VERSION}-1_all.ipk"
             "meshtern-agent_${VERSION}-1_aarch64_generic.ipk"
             "meshtern-agent_${VERSION}-1_x86_64.ipk"
