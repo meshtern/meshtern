@@ -4,7 +4,7 @@ mod packets;
 use super::{
     ExitPref,
     flows::Flows,
-    relay::{EndToEnd, Meter},
+    relay::{BandwidthLimiter, EndToEnd, Meter},
     routes::{Desired, Interface},
     transport::{Incoming, Link, Local},
 };
@@ -28,6 +28,41 @@ pub struct Counters {
     pub rejected_hops: u64,
     pub retired: u64,
     pub queue_drops: u64,
+    pub(super) rx: BandwidthLimiter,
+    pub(super) tx: BandwidthLimiter,
+    traffic: HashMap<String, Traffic>,
+}
+
+#[derive(Default)]
+struct Traffic {
+    relay_rx_bytes: u64,
+    relay_tx_bytes: u64,
+    qos_throttled: u64,
+}
+
+impl Counters {
+    pub(super) fn qos_throttled(&self) -> u64 {
+        self.traffic.values().map(|t| t.qos_throttled).sum()
+    }
+
+    fn receive(&mut self, network: &str, size: u64, relayed: bool, tick: i64) -> Option<()> {
+        if relayed {
+            self.traffic.get_mut(network).unwrap().relay_rx_bytes += size;
+        }
+        if !self.rx.admit(size, tick) {
+            self.traffic.get_mut(network).unwrap().qos_throttled += 1;
+            return None;
+        }
+        Some(())
+    }
+
+    fn transmit(&mut self, network: &str, size: u64, tick: i64) -> Option<()> {
+        if !self.tx.admit(size, tick) {
+            self.traffic.get_mut(network).unwrap().qos_throttled += 1;
+            return None;
+        }
+        Some(())
+    }
 }
 
 pub struct Node {
@@ -108,12 +143,16 @@ impl Node {
             queued += link.tx.max_capacity() - link.tx.capacity();
             capacity += link.tx.max_capacity();
         }
+        let traffic = &self.stats.traffic[&live.view.local.network];
         PeerSample {
             p2p_peers: direct.len() as u32,
             relay_peers: relayed.len() as u32,
             active_peers: active.len() as u32,
             latency_ms: latency.checked_div(active.len() as i64).map(|v| v as u32),
             load_pct: (100 * queued / capacity) as u32,
+            relay_rx_bytes: traffic.relay_rx_bytes,
+            relay_tx_bytes: traffic.relay_tx_bytes,
+            qos_throttled: traffic.qos_throttled,
         }
     }
 
@@ -181,6 +220,19 @@ impl Node {
 
     pub fn reconcile(&mut self, nets: &Networks, at: Time) -> Result<()> {
         self.session = nets.session;
+        // Memberships share a device limit. During rollout use the newest signed revision.
+        let bandwidth = installed_views(nets)
+            .max_by_key(|live| live.rev)
+            .map(|live| live.view.bandwidth)
+            .unwrap_or_default();
+        self.stats.rx.configure(bandwidth.rx_bps, at.tick);
+        self.stats.tx.configure(bandwidth.tx_bps, at.tick);
+        self.stats
+            .traffic
+            .retain(|network, _| nets.by_id.contains_key(network));
+        for network in nets.by_id.keys() {
+            self.stats.traffic.entry(network.clone()).or_default();
+        }
         let mut desired = Desired::default();
         let mut subnets = installed_views(nets)
             .flat_map(|l| &l.view.outgoing)
@@ -451,5 +503,32 @@ impl Node {
                 .any(|p| p.transports.contains(&Transport::Udp)),
             Ordering::Relaxed,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Counters;
+
+    #[test]
+    fn device_buckets_are_shared_but_samples_are_network_scoped() {
+        let mut stats = Counters::default();
+        for network in ["office", "lab"] {
+            stats.traffic.entry(network.into()).or_default();
+        }
+        stats.rx.configure(Some(1024), 0);
+        stats.tx.configure(Some(2048), 0);
+        assert!(stats.receive("office", 16384, true, 0).is_some());
+        assert!(stats.receive("lab", 1280, false, 0).is_none());
+        assert!(stats.transmit("lab", 16384, 0).is_some());
+        assert!(stats.transmit("office", 1280, 0).is_none());
+        assert_eq!(stats.traffic["office"].relay_rx_bytes, 16384);
+        assert_eq!(stats.traffic["lab"].relay_rx_bytes, 0);
+        assert_eq!(stats.traffic["lab"].qos_throttled, 1);
+        assert_eq!(stats.qos_throttled(), 2);
+        assert!(stats.transmit("office", 2048, 1000).is_some());
+        stats.rx.configure(None, 1000);
+        assert!(stats.receive("lab", 1280, false, 1000).is_some());
+        assert_eq!(stats.qos_throttled(), 2);
     }
 }

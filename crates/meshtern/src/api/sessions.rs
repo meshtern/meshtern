@@ -1,20 +1,20 @@
 use super::{Reply, session_token};
 use crate::{
     auth::{self, LoginResponse},
-    control::Center,
+    control::{Center, Redis},
     error::{INVALID_SETUP_TOKEN, RATE_LIMITED, Result, UNAUTHENTICATED, UNAVAILABLE},
-    infra::captcha::Image,
     oidc,
-    store::{digest, now},
+    store::{AUDIT_IP, digest, now},
 };
 use axum::{
     Extension, Json,
-    extract::{ConnectInfo, Request, State},
+    extract::{ConnectInfo, Path, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::net::{IpAddr, SocketAddr};
 use subtle::ConstantTimeEq;
@@ -32,12 +32,32 @@ fn client_ip(peer: IpAddr, headers: &HeaderMap, proxies: &[ipnet::IpNet]) -> IpA
             .ok()
             .map(|ip| ip.to_canonical())
     };
+    let name = match headers.contains_key("x-forwarded-for") {
+        true => "x-forwarded-for",
+        false => "forwarded",
+    };
     let chain = headers
-        .get_all("x-forwarded-for")
+        .get_all(name)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
-        .filter_map(parse);
+        .filter_map(|entry| {
+            if name == "x-forwarded-for" {
+                return parse(entry);
+            }
+            let value = entry.split(';').find_map(|pair| {
+                let (key, value) = pair.trim().split_once('=')?;
+                key.trim()
+                    .eq_ignore_ascii_case("for")
+                    .then(|| value.trim().trim_matches('"'))
+            })?;
+            parse(value.trim_matches(['[', ']'])).or_else(|| {
+                value
+                    .parse::<SocketAddr>()
+                    .ok()
+                    .map(|addr| addr.ip().to_canonical())
+            })
+        });
     let mut leftmost = None;
     for ip in chain.rev() {
         if !trusted(&ip) {
@@ -64,7 +84,10 @@ impl Tls {
         )
     }
 
-    fn signed_in(self, session: auth::Session) -> Response {
+    async fn signed_in(self, c: &Center, session: auth::Session) -> Response {
+        if c.redis.is_some() {
+            let _ = session_summary(c, &session.token, false).await;
+        }
         let seconds = (session.expires - now() + 999) / 1000;
         let cookie = self.cookie(&session.token, seconds);
         ([(header::SET_COOKIE, cookie)], Json(session)).into_response()
@@ -74,16 +97,21 @@ impl Tls {
 pub(super) async fn source(
     State(c): State<Center>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(params): Path<std::collections::BTreeMap<String, String>>,
     tls: Option<Extension<Tls>>,
     mut request: Request,
     next: Next,
 ) -> Result<Response> {
     let (ip, secure) = {
         let runtime = c.runtime()?;
-        let proxies = match runtime.len() {
-            1 => &runtime.first_key_value().unwrap().1.trusted_proxies,
-            _ => &c.trusted_proxies,
-        };
+        let proxies = match params.get("t") {
+            Some(tenant) => runtime.get(tenant).map(|s| &s.trusted_proxies),
+            None if runtime.len() == 1 => {
+                Some(&runtime.first_key_value().unwrap().1.trusted_proxies)
+            }
+            None => None,
+        }
+        .unwrap_or(&c.trusted_proxies);
         let forwarded = request
             .headers()
             .get("x-forwarded-proto")
@@ -98,7 +126,7 @@ pub(super) async fn source(
     };
     request.extensions_mut().insert(ip);
     request.extensions_mut().insert(Tls(secure));
-    Ok(next.run(request).await)
+    Ok(AUDIT_IP.scope(ip, next.run(request)).await)
 }
 
 pub(super) async fn limit_public(
@@ -107,13 +135,19 @@ pub(super) async fn limit_public(
     request: Request,
     next: Next,
 ) -> Result<Response> {
-    c.limits.source.take(ip)?;
-    c.limits.public.take(())?;
+    c.limits
+        .source
+        .take_shared(ip, c.redis.as_deref(), "source", ip)
+        .await?;
+    c.limits
+        .public
+        .take_shared((), c.redis.as_deref(), "public", "all")
+        .await?;
     Ok(next.run(request).await)
 }
 
 pub(super) async fn captcha(State(c): State<Center>) -> impl axum::response::IntoResponse {
-    let image: Image = c.captcha.lock().issue();
+    let image = c.issue_captcha().await;
     ([(header::CACHE_CONTROL, "no-store")], Json(image))
 }
 
@@ -184,11 +218,11 @@ pub(super) async fn bootstrap_init(
         password: input.password,
     };
     let store = c.store.clone();
-    let session = tokio::task::spawn_blocking(move || auth::setup(&store, tenant, input.totp))
+    let session = super::spawn_blocking(move || auth::setup(&store, tenant, input.totp))
         .await
         .map_err(|_| UNAVAILABLE)??;
     c.settings.write().take();
-    Ok((StatusCode::CREATED, tls.signed_in(session)))
+    Ok((StatusCode::CREATED, tls.signed_in(&c, session).await))
 }
 
 fn failure_keys(tenant: &str, ip: IpAddr, login: &str) -> Result<[String; 2]> {
@@ -206,13 +240,24 @@ pub(super) async fn login(
 ) -> Result<Response> {
     let tenant = auth::resolve_tenant(&c.store, input.tenant.take())?;
     let settings = c.runtime()?.get(&tenant).cloned().ok_or(UNAUTHENTICATED)?;
-    c.limits.take_login(&tenant, settings.login_rate_per_min)?;
+    let source_ip = ip.to_string();
+    if let Err(err) = c
+        .limits
+        .take_login(&tenant, settings.login_rate_per_min, c.redis.as_deref())
+        .await
+    {
+        auth::record_login_lockout(&c.store, &tenant, &source_ip)?;
+        return Err(err);
+    }
     let keys = failure_keys(&tenant, ip, &input.login)?;
-    if settings.captcha_mode != "off" {
-        let mut captcha = c.captcha.lock();
-        if input.captcha_id.is_some() || keys.iter().any(|key| captcha.required(&settings, key)) {
-            captcha.verify(input.captcha_id.as_deref(), input.captcha_answer.as_deref())?;
-        }
+    if settings.captcha_mode != "off"
+        && (input.captcha_id.is_some()
+            || keys
+                .iter()
+                .any(|key| c.captcha.lock().required(&settings, key)))
+    {
+        c.verify_captcha(input.captcha_id.as_deref(), input.captcha_answer.as_deref())
+            .await?;
     }
     let permit = c
         .limits
@@ -220,9 +265,10 @@ pub(super) async fn login(
         .clone()
         .try_acquire_owned()
         .map_err(|_| RATE_LIMITED)?;
-    let result = tokio::task::spawn_blocking(move || {
+    let store = c.store.clone();
+    let result = super::spawn_blocking(move || {
         let _permit = permit;
-        auth::login(&c.store, &tenant, input)
+        auth::login_from(&store, &tenant, input, &source_ip)
     })
     .await
     .map_err(|_| UNAVAILABLE)?;
@@ -233,9 +279,15 @@ pub(super) async fn login(
             _ => {}
         }
     }
-    Ok(match result? {
-        LoginResponse::SignedIn(session) => tls.signed_in(*session),
-        challenge => Json(challenge).into_response(),
+    let response = result?;
+    Ok(match response {
+        LoginResponse::SignedIn(session) => tls.signed_in(&c, *session).await,
+        LoginResponse::Challenge { ref mfa_token, .. } => {
+            if let Some(redis) = &c.redis {
+                cache_mfa(&c, redis, mfa_token).await;
+            }
+            Json(response).into_response()
+        }
     })
 }
 
@@ -251,33 +303,132 @@ pub(super) async fn login_mfa(
     Extension(tls): Extension<Tls>,
     Json(input): Json<Mfa>,
 ) -> Result<Response> {
-    c.limits.mfa.take(ip)?;
-    let (tenant, owner, login) = auth::consume_mfa(&c.store, &input.mfa_token)?;
-    let result = auth::finish_mfa(&c.store, &tenant, &owner, &input.code);
+    c.limits
+        .mfa
+        .take_shared(ip, c.redis.as_deref(), "mfa", ip)
+        .await?;
+    let (tenant, owner, login) = consume_mfa(&c, &input.mfa_token).await?;
+    let result = auth::finish_mfa_from(&c.store, &tenant, &owner, &input.code, &ip.to_string());
     if c.tenant_settings(&tenant)?.captcha_mode == "on_failure" {
         c.captcha
             .lock()
             .record(failure_keys(&tenant, ip, &login)?, result.is_ok());
     }
-    Ok(tls.signed_in(result?))
+    Ok(tls.signed_in(&c, result?).await)
+}
+
+async fn cache_mfa(c: &Center, redis: &Redis, token: &str) {
+    let id = digest(token);
+    let row = c.store.read(|db| {
+        Ok(db.query_row(
+            "SELECT json_array(m.tenant,m.account,a.login),m.expires FROM mfa_challenge m
+             JOIN account a ON a.tenant=m.tenant AND a.id=m.account WHERE m.id=?",
+            [&id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )?)
+    });
+    if let Ok((value, expires)) = row {
+        let _ = redis
+            .set_ex(&format!("meshtern:mfa:{id}"), &value, ttl(expires))
+            .await;
+    }
+}
+
+async fn consume_mfa(c: &Center, token: &str) -> Result<(String, String, String)> {
+    let Some(redis) = &c.redis else {
+        return auth::consume_mfa(&c.store, token);
+    };
+    let id = digest(token);
+    // SQLite commits consumption even if Redis lost a GETDEL reply or
+    // another center consumed the same token while disconnected.
+    if let Ok(Some(value)) = redis.get_del(&format!("meshtern:mfa:{id}")).await
+        && let Ok((tenant, owner, login)) = serde_json::from_str::<(String, String, String)>(&value)
+        && c.store.write(|db| {
+            Ok(db.execute(
+                "DELETE FROM mfa_challenge WHERE id=? AND tenant=? AND account=? AND expires>?
+                 AND EXISTS(SELECT 1 FROM account a WHERE a.tenant=mfa_challenge.tenant
+                    AND a.id=mfa_challenge.account AND a.login=?)",
+                params![id, tenant, owner, now(), login],
+            )? == 1)
+        })?
+    {
+        return Ok((tenant, owner, login));
+    }
+    auth::consume_mfa(&c.store, token)
+}
+
+fn ttl(expires: i64) -> u64 {
+    ((expires - now()).max(0) as u64).div_ceil(1000)
+}
+
+#[derive(Serialize, Deserialize)]
+struct SessionSummary {
+    tenant: String,
+    organization: String,
+    expires: i64,
+}
+
+async fn session_summary(c: &Center, token: &str, read_cache: bool) -> Result<SessionSummary> {
+    let load = |db: &rusqlite::Connection| {
+        let (actor, organization, expires) = auth::authenticated_session(db, token, None)?;
+        Ok(SessionSummary {
+            tenant: actor.tenant,
+            organization,
+            expires,
+        })
+    };
+    let Some(redis) = &c.redis else {
+        return c.store.read(load);
+    };
+    let hash = digest(token);
+    let key = format!("meshtern:session:{hash}");
+    let cached = match read_cache {
+        true => redis
+            .get(&key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<(String, SessionSummary)>(&s).ok()),
+        false => None,
+    };
+    // A policy, role or settings change rotates the authority fence. Logout
+    // and expiry do not, so a hit must still match a live SQLite session.
+    let (summary, version) = c.store.read(|db| {
+        let fence: String = db.prepare_cached("SELECT fence FROM authority WHERE singleton=1")?
+            .query_row([], |r| r.get(0))?;
+        let version = digest(format!("{hash}:{fence}"));
+        let at = now();
+        if let Some((cached_version, summary)) = cached
+            && version == cached_version
+            && db.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM session s JOIN account a ON a.tenant=s.tenant AND a.id=s.account
+                 JOIN tenant t ON t.id=s.tenant WHERE s.digest=? AND s.tenant=? AND t.name=?
+                 AND s.expires=? AND s.expires>?5 AND t.status='active' AND a.active=1
+                 AND (a.expires IS NULL OR a.expires>?5))"
+            )?.query_row(
+                params![hash, summary.tenant, summary.organization, summary.expires, at],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok((summary, None));
+        }
+        Ok((load(db)?, Some(version)))
+    })?;
+    if let Some(version) = version {
+        let value = json!([version, summary]).to_string();
+        let _ = redis.set_ex(&key, &value, ttl(summary.expires)).await;
+    }
+    Ok(summary)
 }
 
 pub(super) async fn current(State(c): State<Center>, h: HeaderMap) -> Result<Response> {
-    let token = session_token(&h)?;
-    let (actor, organization, expires) = c
-        .store
-        .read(|db| auth::authenticated_session(db, token, None))
+    let summary = session_summary(&c, session_token(&h)?, true)
+        .await
         .map_err(|err| match err.0 {
             StatusCode::NOT_FOUND => UNAUTHENTICATED,
             _ => err,
         })?;
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "tenant": actor.tenant, "organization": organization, "expires": expires
-        })),
-    )
-        .into_response())
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(summary)).into_response())
 }
 
 pub(super) async fn logout(
@@ -285,13 +436,14 @@ pub(super) async fn logout(
     Extension(tls): Extension<Tls>,
     h: HeaderMap,
 ) -> Result<Response> {
+    let hash = digest(session_token(&h)?);
     c.store.write(|db| {
-        db.execute(
-            "DELETE FROM session WHERE digest=?",
-            [digest(session_token(&h)?)],
-        )?;
+        db.execute("DELETE FROM session WHERE digest=?", [&hash])?;
         Ok(())
     })?;
+    if let Some(redis) = &c.redis {
+        let _ = redis.del(&format!("meshtern:session:{hash}")).await;
+    }
     Ok((
         StatusCode::NO_CONTENT,
         [(header::SET_COOKIE, tls.cookie("", 0))],
@@ -314,8 +466,19 @@ pub(super) async fn begin_oidc(State(c): State<Center>, Json(input): Json<Tenant
 pub(super) async fn finish_oidc(
     State(c): State<Center>,
     Extension(tls): Extension<Tls>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(input): Json<oidc::Authorization>,
 ) -> Result<Response> {
-    let session = oidc::complete(&c.store, input, |tenant| c.online(tenant, now())).await?;
-    Ok(tls.signed_in(session))
+    let settings = c
+        .tenant_settings(&input.tenant)
+        .map_err(|_| UNAUTHENTICATED)?;
+    let ip = client_ip(peer.ip(), &headers, &settings.trusted_proxies);
+    let session = AUDIT_IP
+        .scope(
+            ip,
+            oidc::complete(&c.store, input, |tenant| c.online(tenant, now())),
+        )
+        .await?;
+    Ok(tls.signed_in(&c, session).await)
 }

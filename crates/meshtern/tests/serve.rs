@@ -52,6 +52,7 @@ async fn default_listeners_match_the_local_api_client() -> Result<()> {
     let home = dir.path();
     for (env, expected) in [
         (&[][..], "HTTPS 127.0.0.1:3001"),
+        (&[("MESHTERN_REDIS_URL", "")][..], "HTTPS 127.0.0.1:3001"),
         (
             &[("MESHTERN_PLAIN_HTTP", "true")][..],
             "HTTP 127.0.0.1:3000",

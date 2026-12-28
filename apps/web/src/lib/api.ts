@@ -59,15 +59,19 @@ export interface Settings {
 
 export type TimeRange = "24h" | "7d" | "30d";
 
-interface FleetReading {
+interface RelayReading {
   ts_ms: number;
+  relay_rx_bps?: number;
+  relay_tx_bps?: number;
+}
+
+interface FleetReading extends RelayReading {
   p2p_peers: number;
   relay_peers: number;
   p2p_ratio: number;
 }
 
-interface SatelliteReading {
-  ts_ms: number;
+interface SatelliteReading extends RelayReading {
   online: boolean;
   latency_ms: number | null;
   load_pct: number | null;
@@ -79,7 +83,15 @@ export interface Telemetry {
   satellites: Record<string, SatelliteReading[]>;
 }
 
-export interface Device {
+export interface Bandwidth {
+  rx_bps: number | null;
+  tx_bps: number | null;
+}
+
+export interface Device extends Bandwidth {
+  relay_rx_bytes: number | null;
+  relay_tx_bytes: number | null;
+  qos_throttled: number | null;
   satellite: boolean;
   subnet_router: boolean;
   id: string;
@@ -121,7 +133,7 @@ export interface Account {
 
 export interface Group {
   name: string;
-  policy: {
+  policy: Partial<Bandwidth> & {
     approval: "auto" | "manual" | "deny";
     max_devices: number | null;
     group_limit: number | null;

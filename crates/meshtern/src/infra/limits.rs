@@ -1,5 +1,8 @@
 #[cfg(feature = "center")]
-use crate::error::{RATE_LIMITED, Result};
+use crate::{
+    control::Redis,
+    error::{RATE_LIMITED, Result},
+};
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
@@ -41,7 +44,17 @@ impl Default for Limits {
 
 #[cfg(feature = "center")]
 impl Limits {
-    pub fn take_login(&self, tenant: &str, per_minute: u32) -> Result<()> {
+    pub async fn take_login(
+        &self,
+        tenant: &str,
+        per_minute: u32,
+        redis: Option<&Redis>,
+    ) -> Result<()> {
+        self.take_local_login(tenant, per_minute)?;
+        distributed(redis, "login", tenant, per_minute, 60).await
+    }
+
+    fn take_local_login(&self, tenant: &str, per_minute: u32) -> Result<()> {
         let mut logins = self.login.lock();
         let attempts = logins.entry(tenant.to_owned()).or_default();
         let now = Instant::now();
@@ -57,6 +70,25 @@ impl Limits {
         attempts.push_back(now);
         Ok(())
     }
+}
+
+#[cfg(feature = "center")]
+async fn distributed(
+    redis: Option<&Redis>,
+    scope: &str,
+    key: impl std::fmt::Display,
+    limit: u32,
+    seconds: u64,
+) -> Result<()> {
+    if let Some(redis) = redis
+        && let Ok(count) = redis
+            .increment(&format!("meshtern:rl:{scope}:{key}"), seconds)
+            .await
+        && count > u64::from(limit)
+    {
+        return Err(RATE_LIMITED);
+    }
+    Ok(())
 }
 
 pub(crate) struct RateLimit<K> {
@@ -80,6 +112,26 @@ impl<K: Eq + Hash> RateLimit<K> {
                 sweep: Instant::now(),
             }),
         }
+    }
+
+    #[cfg(feature = "center")]
+    pub async fn take_shared(
+        &self,
+        key: K,
+        redis: Option<&Redis>,
+        scope: &str,
+        name: impl std::fmt::Display,
+    ) -> Result<()> {
+        self.take(key)?;
+        let window = self.interval * self.burst;
+        distributed(
+            redis,
+            scope,
+            name,
+            self.burst,
+            window.as_millis().div_ceil(1000) as u64,
+        )
+        .await
     }
 
     #[cfg(feature = "center")]

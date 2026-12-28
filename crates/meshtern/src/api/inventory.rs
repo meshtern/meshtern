@@ -105,11 +105,13 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor, settings: &Settings
             policy["force_exit"] = Value::Null;
         }
     }
+    let mut inventory = satellites::inventory(db, c, a)?;
+    let telemetry = inventory.attach_telemetry(c, t);
     let satellites::Inventory {
         devices,
         satellites,
-        targets,
-    } = satellites::inventory(db, c, a)?;
+        ..
+    } = inventory;
     let mut accounts=rows(db,t,"SELECT json_object('id',a.id,'login',login,'role',role,'groups',json(groups_json),'active',active,
             'role_id',coalesce(b.role_id,a.role),'resource_scopes',json(coalesce(b.resource_scopes,json_object('networks',json_array(),'groups',json_array(),'satellites',json_array()))),
             'scope',json(scope_json),'expires',expires,'mfa',totp IS NOT NULL,'oidc',issuer IS NOT NULL) FROM account a
@@ -192,7 +194,7 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor, settings: &Settings
     });
     response["satellites"] = json!(satellites);
     if a.can("devices:read") || a.can("satellites:read") {
-        response["telemetry"] = c.telemetry_snapshot(t, &targets);
+        response["telemetry"] = telemetry;
     }
     response["permission_catalog"] = json!(rbac::catalog());
     if a.can("members:read") || a.can("members:admin") {

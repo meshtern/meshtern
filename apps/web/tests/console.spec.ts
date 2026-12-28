@@ -86,6 +86,7 @@ test("dashboard, quick search, satellite capabilities and scoped deployment", as
   await page.mouse.click(8, 80);
   await expect(dialog).toHaveCount(0);
   await row.click();
+  await dialog.getByLabel("上行限速 (Mbps)").fill("12.5");
   await dialog.getByRole("tab", { name: "能力与协议" }).click();
   await expect(dialog).toContainText("标记此卫星参与 P2P 直连与 UDP 端点发现");
   const relay = dialog.getByRole("switch", { name: "中转 Relay" });
@@ -96,6 +97,7 @@ test("dashboard, quick search, satellite capabilities and scoped deployment", as
   await dialog.getByRole("button", { name: "保存更改" }).click();
   await expect(row).not.toContainText("中转");
   await expect(row).not.toContainText("UDP");
+  expect((await center.inventory()).satellites.find(node => node.id === satellite.id)?.tx_bps).toBe(1562500);
   await row.click();
   await dialog.getByRole("tab", { name: "部署与运维" }).click();
   await dialog.getByRole("button", { name: "降级为设备" }).click();

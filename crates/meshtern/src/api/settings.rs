@@ -47,7 +47,7 @@ pub(super) async fn ca(State(c): State<Center>, Tenant(a): Tenant) -> Download {
 
 pub(super) async fn backup(State(c): State<Center>, Tenant(a): Tenant) -> Download {
     a.require_global("settings:admin")?;
-    let bytes = tokio::task::spawn_blocking(move || {
+    let bytes = super::spawn_blocking(move || {
         let mut builder = tempfile::Builder::new();
         builder.prefix("meshtern-");
         #[cfg(unix)]

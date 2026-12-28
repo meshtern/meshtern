@@ -3,7 +3,7 @@ import {
   type FormEvent, type ReactNode,
 } from "react";
 import { ArrowDown, ArrowUp, LoaderCircle, Moon, Search, Sun, Trash2 } from "lucide-react";
-import { protocols, type Change, type Device, type Inventory, type Request, type Progress } from "@/lib/api";
+import { protocols, type Bandwidth, type Change, type Device, type Inventory, type Request, type Progress } from "@/lib/api";
 
 import { useText, errorText } from "@/i18n";
 import { Dialog as Modal } from "@/components/ui/dialog";
@@ -195,6 +195,37 @@ export function changedProtocols(form: FormData, initial: Device["transports"]) 
 
 export function number(form: FormData, key: string) {
   return value(form, key) ? Number(form.get(key)) : null;
+}
+
+// The engine meters bytes per second. One decimal Mbps is 125,000 bytes per second.
+const bytesPerMbps = 125_000;
+
+export function useBandwidth(initial: Partial<Bandwidth>, readOnly: boolean, group = false) {
+  const t = useText();
+  const [draft, setDraft] = useState<Partial<Record<keyof Bandwidth, string>>>({});
+  function field(key: keyof Bandwidth, label: string) {
+    const rate = initial[key];
+    return <Label>{label}
+      <Input type="number" inputMode="decimal" className="tabular-nums" name={key} readOnly={readOnly}
+        min={1024 / bytesPerMbps} max={10_000_000_000 / bytesPerMbps} step={1 / bytesPerMbps}
+        placeholder={group ? t("unlimited") : t("inheritGroupLimit")}
+        value={draft[key] ?? (rate == null ? "" : rate / bytesPerMbps)}
+        onChange={event => setDraft({ ...draft, [key]: event.target.value })} />
+    </Label>;
+  }
+  function limit(key: keyof Bandwidth) {
+    const value = draft[key];
+    if (value === undefined) return group ? initial[key] : undefined;
+    return value === "" ? null : Math.round(Number(value) * bytesPerMbps);
+  }
+  return {
+    fields: <div className="split">
+      {field("rx_bps", t("rxLimit"))}
+      {field("tx_bps", t("txLimit"))}
+    </div>,
+    limits: { rx_bps: limit("rx_bps"), tx_bps: limit("tx_bps") },
+    edited: Object.keys(draft).length > 0,
+  };
 }
 
 export function time(form: FormData, key: string) {

@@ -110,6 +110,9 @@ message PeerSample {
   uint32 active_peers = 3;
   optional uint32 latency_ms = 4;
   uint32 load_pct = 5;
+  uint64 relay_rx_bytes = 6;
+  uint64 relay_tx_bytes = 7;
+  uint64 qos_throttled = 8;
 }
 
 message Confirmation {

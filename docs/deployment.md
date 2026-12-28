@@ -39,6 +39,8 @@ For **Compose**, export `MESHTERN_LISTEN` with the server's bind address before 
 
 The [Compose file](../deploy/compose.yaml) reserves both management ports. Only the selected protocol listens. Set `MESHTERN_HOST_HTTP_PORT` (3000), `MESHTERN_HOST_HTTPS_PORT` (3001) and `MESHTERN_HOST_CONTROL_PORT` (28444 TCP and UDP) to change host ports on `MESHTERN_LISTEN` (default `127.0.0.1`). Use the three protocol-specific port variables above for container ports. The center runs as UID 65532 with a read-only root filesystem and all capabilities dropped. Its named volume holds `/var/lib/meshtern`.
 
+Redis is optional. To use the bundled cache, uncomment `MESHTERN_REDIS_URL: redis://redis:6379/0` in the center environment and run `docker compose -f deploy/compose.yaml --profile redis up -d`. The profile alone starts Redis without connecting the center. For an external cache, set `MESHTERN_REDIS_URL` to a `redis://` or `rediss://` URL. SQLite remains the source of truth for sessions and one-time MFA challenges.
+
 For a **standalone center**, use a private home. This example binds both services to all IPv4 interfaces. Adjust the addresses for your server and allow the ports above from your clients.
 
 ```sh
@@ -254,7 +256,7 @@ Start the center with its original listener settings. Review the restored config
 
 ## Release reference
 
-Run `./meshtern --version` on Linux or `.\service\meshtern.exe --version` on Windows. Keep `desktop\MeshTern.exe` with its `nsh` directory and `service\meshtern.exe` with `service\wintun.dll`. The Windows ZIP includes `deploy\install-service.ps1`. Both platforms include `LICENSE`, `NOTICE` and `third-party/`. The [release](https://github.com/meshtern/meshtern/releases/tag/v0.0.1-alpha.5) includes matching EasyTier source as `MeshTern-EasyTier-5676650b1997.tar.gz`. See [NOTICE](../NOTICE) for rebuild instructions.
+Run `./meshtern --version` on Linux or `.\service\meshtern.exe --version` on Windows. Keep `desktop\MeshTern.exe` with its `nsh` directory and `service\meshtern.exe` with `service\wintun.dll`. The Windows ZIP includes `deploy\install-service.ps1`. Both platforms include `LICENSE`, `NOTICE` and `third-party/`. The [release](https://github.com/meshtern/meshtern/releases/tag/v0.0.1-alpha.6) includes matching EasyTier source as `MeshTern-EasyTier-5676650b1997.tar.gz`. See [NOTICE](../NOTICE) for rebuild instructions.
 
 The center, agent, console and desktop app share a version. Releases progress through four maturity stages: early preview builds use `-alpha.N`, public beta builds use `-beta.N`, feature-frozen release candidates use `-rc.N` (each starting at 1), and production releases drop the prerelease suffix (`vX.Y.Z`). During 0.x, compatible fixes increment the patch number. New capabilities or breaking changes increment the minor number. Release notes document migrations. Published tags and binaries are immutable.
 

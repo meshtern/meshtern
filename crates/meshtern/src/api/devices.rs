@@ -6,7 +6,7 @@ use crate::{
     error::{DENIED, Result, invalid},
     identity::Proof,
     network::{self, NetworkInput, PoolInput},
-    policy::{Transport, ensure_router_unused},
+    policy::{BandwidthLimit, Transport, ensure_router_unused},
     satellites,
     store::{advance, audit, changed, digest, now},
 };
@@ -185,6 +185,10 @@ pub(super) async fn migrate(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Posture {
+    #[serde(default, deserialize_with = "satellites::rate")]
+    rx_bps: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "satellites::rate")]
+    tx_bps: Option<Option<u64>>,
     compliant: Option<bool>,
     tags: Option<Vec<String>>,
     transports: Option<BTreeSet<Transport>>,
@@ -197,18 +201,25 @@ pub(super) async fn posture(
     Path((t, d)): Path<(String, String)>,
     Json(input): Json<Posture>,
 ) -> Reply {
-    let online = c.online(&t, now());
-    let progress = changes::track(&c.store, &a, Some(&online), |db| {
+    let progress = satellites::track_device(&c, &a, &d, |db| {
         a.require("devices:write")?;
         let target = satellites::target(db, &a, &d)?;
+        let bandwidth = BandwidthLimit {
+            rx_bps: input.rx_bps.unwrap_or(target.bandwidth.rx_bps),
+            tx_bps: input.tx_bps.unwrap_or(target.bandwidth.tx_bps),
+        }
+        .validate()?;
         if input.subnet_router.is_some()
             && (!matches!(target.os.as_str(), "linux" | "windows") || target.status != "active")
         {
             return Err(invalid("ACTIVE_LINUX_DEVICE_REQUIRED"));
         }
         let caps = satellites::Capabilities::from_tags(input.tags.as_ref().unwrap_or(&target.tags));
-        let edits_posture =
-            input.tags.is_some() || input.transports.is_some() || input.compliant.is_some();
+        let edits_posture = input.tags.is_some()
+            || input.transports.is_some()
+            || input.compliant.is_some()
+            || input.rx_bps.is_some()
+            || input.tx_bps.is_some();
         if !edits_posture && input.subnet_router.is_none() {
             return Err(invalid("EMPTY_POSTURE"));
         }
@@ -230,7 +241,7 @@ pub(super) async fn posture(
         }
         changed(db.execute(
             "UPDATE device SET compliant=coalesce(?,compliant),tags=coalesce(?,tags),
-             transports=coalesce(?,transports),subnet_router=coalesce(?,subnet_router)
+             transports=coalesce(?,transports),subnet_router=coalesce(?,subnet_router),rx_bps=?,tx_bps=?
              WHERE tenant=? AND id=? AND status='active'",
             params![
                     input.compliant,
@@ -241,13 +252,15 @@ pub(super) async fn posture(
                         .map(serde_json::to_string)
                         .transpose()?,
                     input.subnet_router,
+                    bandwidth.rx_bps,
+                    bandwidth.tx_bps,
                     t,
                     d
                 ],
         )?)?;
         audit(db, &t, &a.id, "device.posture", &d)?;
         advance(db, &t)?;
-        Ok(())
+        Ok(bandwidth != target.bandwidth)
     })?;
     Ok(Json(json!(c.progress(&t, progress))))
 }

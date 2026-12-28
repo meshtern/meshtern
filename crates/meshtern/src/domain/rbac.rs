@@ -2,8 +2,8 @@ use crate::{
     api::{Created, Reply, Tenant},
     auth::{Actor, Role, label},
     control::Center,
-    error::{DENIED, MISSING, Result, conflict, invalid},
-    store::{advance, audit, id, json_column, now},
+    error::{DENIED, Result, conflict, invalid},
+    store::{advance, audit_event, audit_source_ip, id, json_column, now},
 };
 use axum::{
     Json,
@@ -382,8 +382,18 @@ fn save(
         (_, Some(_)) => "role.cloned",
         _ => "role.created",
     };
-    audit(db, t, &a.id, action, &role_id)?;
-    definition(db, t, &role_id)
+    let role = definition(db, t, &role_id)?;
+    audit_event(
+        db,
+        t,
+        &a.id,
+        action,
+        &role_id,
+        "ok",
+        &audit_source_ip(),
+        &json!({"before":old, "after":role}),
+    )?;
+    Ok(role)
 }
 
 pub(crate) async fn create(
@@ -444,7 +454,16 @@ pub(crate) async fn delete_role(
             "DELETE FROM rbac_role WHERE tenant=? AND id=?",
             params![t, key],
         )?;
-        audit(db, &t, &a.id, "role.deleted", &key)
+        audit_event(
+            db,
+            &t,
+            &a.id,
+            "role.deleted",
+            &key,
+            "ok",
+            &audit_source_ip(),
+            &json!({"before":role,"after":null}),
+        )
     })?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -515,7 +534,16 @@ pub(crate) async fn create_profile(
                 at
             ],
         )?;
-        audit(db, &a.tenant, &a.id, "token_profile.created", &key)
+        audit_event(
+            db,
+            &a.tenant,
+            &a.id,
+            "token_profile.created",
+            &key,
+            "ok",
+            &audit_source_ip(),
+            &json!({"before":null,"after":input}),
+        )
     })?;
     let mut result = json!(input);
     result["id"] = json!(key);
@@ -531,14 +559,30 @@ pub(crate) async fn delete_profile(
 ) -> Result<StatusCode> {
     manage_profiles(&a)?;
     c.store.change(|db| {
-        if db.execute(
-            "DELETE FROM api_token_profile WHERE tenant=? AND id=?",
+        let before = db.query_row(
+            "DELETE FROM api_token_profile WHERE tenant=? AND id=?
+             RETURNING name,description,permissions,resource_scopes,max_ttl_secs",
             params![t, key],
-        )? == 0
-        {
-            return Err(MISSING);
-        }
-        audit(db, &t, &a.id, "token_profile.deleted", &key)
+            |row| {
+                Ok(ProfileInput {
+                    name: row.get(0)?,
+                    description: row.get(1)?,
+                    permissions: json_column(row, 2)?,
+                    resource_scopes: json_column(row, 3)?,
+                    max_ttl_secs: row.get(4)?,
+                })
+            },
+        )?;
+        audit_event(
+            db,
+            &t,
+            &a.id,
+            "token_profile.deleted",
+            &key,
+            "ok",
+            &audit_source_ip(),
+            &json!({"before":before,"after":null}),
+        )
     })?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -567,13 +611,16 @@ pub(crate) fn edit_account(
     a: &Actor,
     u: &str,
     input: AccountUpdate,
+    source_ip: &str,
 ) -> Result<()> {
     let t = &a.tenant;
     a.require_global("members:admin")?;
-    let (current,mut scope,mut scopes,expires,active)=db.query_row(
-        "SELECT coalesce(b.role_id,a.role),a.scope_json,coalesce(b.resource_scopes,'{}'),a.expires,a.active
+    let (current,mut scope,mut scopes,expires,active,groups)=db.query_row(
+        "SELECT coalesce(b.role_id,a.role),a.scope_json,coalesce(b.resource_scopes,'{}'),a.expires,a.active,a.groups_json
          FROM account a LEFT JOIN account_rbac b ON b.tenant=a.tenant AND b.account=a.id WHERE a.tenant=? AND a.id=?",
-        params![t,u],|r| Ok((r.get::<_,String>(0)?,json_column::<Vec<String>>(r,1)?,json_column::<ResourceScopes>(r,2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,bool>(4)?)))?;
+        params![t,u],|r| Ok((r.get::<_,String>(0)?,json_column::<Vec<String>>(r,1)?,json_column::<ResourceScopes>(r,2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,bool>(4)?,json_column::<Vec<String>>(r,5)?)))?;
+    let before = json!({"role_id":current, "scope":scope, "resource_scopes":scopes, "expires":expires,
+        "active":active,"groups":groups});
     let key = input
         .role_id
         .as_deref()
@@ -639,7 +686,17 @@ pub(crate) fn edit_account(
     if !active {
         db.execute("UPDATE device SET session=session+1,status='disabled' WHERE tenant=? AND owner=? AND status='active'",params![t,u])?;
     }
-    audit(db, t, &a.id, "account.updated", u)?;
+    audit_event(
+        db,
+        t,
+        &a.id,
+        "account.updated",
+        u,
+        "ok",
+        source_ip,
+        &json!({"before":before,"after":{"role_id":key,"scope":scope,"resource_scopes":scopes,
+            "expires":expires,"active":active,"groups":input.groups.unwrap_or(groups)}}),
+    )?;
     advance(db, t)?;
     Ok(())
 }

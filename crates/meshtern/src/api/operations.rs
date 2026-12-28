@@ -6,7 +6,7 @@ use crate::{
     error::{DENIED, MISSING, invalid},
     policy::{Policy, Protocol},
     satellites,
-    store::now,
+    store::{audit_source_ip, now},
 };
 use axum::{
     Json,
@@ -71,6 +71,7 @@ pub(super) fn submit_change(c: &Center, a: &Actor, h: &HeaderMap, action: Mutati
         action,
         at,
         Some(&c.online(&a.tenant, at)),
+        &audit_source_ip(),
     )?;
     Ok((
         StatusCode::ACCEPTED,

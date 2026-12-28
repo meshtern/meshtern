@@ -9,7 +9,7 @@ import { statusText, type Text } from "@/i18n";
 import { Badge } from "@/components/ui/badge";
 import { Select } from "@/components/ui/select";
 import { Table } from "@/components/ui/table";
-import { ActionForm, Checks, Empty, list, Modal, number, useBoard, useText, value } from "@/components/shared/ui";
+import { ActionForm, Checks, Empty, list, Modal, number, useBandwidth, useBoard, useText, value } from "@/components/shared/ui";
 
 export function approvalOptions(t: Text) {
   return [
@@ -24,12 +24,14 @@ function GroupEditor({ group, close }: { group?: Group; close: () => void }) {
   const t = useText();
   const p = group?.policy;
   const admin = can("members:write", true);
+  const bandwidth = useBandwidth(p ?? {}, !admin, true);
   const [force, setForce] = useState(p?.force_exit ?? "");
   async function save(form: FormData) {
     const name = value(form, "name");
     const result = await request<Progress>(`/groups/${encodeURIComponent(name)}`, { method: "PUT", body: {
       approval: value(form, "approval"), networks: form.getAll("networks"),
       max_devices: number(form, "max"), group_limit: number(form, "limit"),
+      ...bandwidth.limits,
       require_sso: form.has("sso"), require_mfa: form.has("mfa"), systems: list(form, "systems"),
       exit: value(form, "exit"), force_exit: force || null, allow_fallback: form.has("fallback"),
     } });
@@ -61,6 +63,7 @@ function GroupEditor({ group, close }: { group?: Group; close: () => void }) {
           <Label>{t("devicesPerGroup")}
             <Input type="number" min={0} name="limit" placeholder={t("unlimited")} defaultValue={p?.group_limit ?? ""} /></Label>
         </div>
+        {bandwidth.fields}
         <Label>{t("allowedOperatingSystems")}
           <Input name="systems" placeholder="windows, linux" defaultValue={p?.systems.join(", ")} /></Label>
         <div className="row">

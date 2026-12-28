@@ -6,7 +6,7 @@
 
 | 判定 | 典型场景 | 执行方式 |
 |---|---|---|
-| **优先 2–4 路 Worktree 并行** | 横向解耦的功能模块（如 Redis 缓存 ∥ QoS 限速 ∥ 遥测批量 ∥ 审计）；同一契约落定后的多端实现（Web ∥ Desktop ∥ Android）；主干合入后的独立收尾（补单测 ∥ 补文档 ∥ 构建打包）；大版本分域双路零上下文盲审 | Wave 0 定契约 → Wave 1 并发 `delegate_task(..., isolation: "worktree", mode: "async")` → Wave 2 总控合流 |
+| **优先 2–3 路 Worktree 并行** | 横向解耦的功能模块（如 Redis 缓存 ∥ QoS 限速 ∥ 遥测批量）；同一契约落定后的多端实现（Web ∥ Desktop ∥ Android）；主干合入后的独立收尾（补单测 ∥ 补文档 ∥ 构建打包）；大版本分域双路零上下文盲审 | Wave 0 定契约 → Wave 1 并发 `delegate_task(..., isolation: "worktree", mode: "async")` → Wave 2 总控合流 |
 | **保持单路串行** | 强前后依赖链（如先改底层 Proto 协议，再改引擎状态机）；多个任务修改同一核心文件的相邻函数；单文件小修或紧急热修 | 总控直接处理或派发单个 Codex Worker 顺序推进 |
 
 ## 三波次编排流程
@@ -19,13 +19,13 @@
 2. **文件所有权白名单**：为每个 Worker 明确列出允许修改的目录与文件清单，确保不同 Worker 的文件集合**两两不相交**。
 3. **翻译键前缀分区**：多模块涉及 UI 文案时，提前约定各自独立的 i18n 键前缀或分文件，避免共享词典行尾冲突。
 
-### Wave 1 · 多路 Worktree 隔离并行（2–4 个 Codex Worker）
+### Wave 1 · 多路 Worktree 隔离并行（2–3 个 Codex Worker）
 
 - 通过 T3 Code `delegate_task` 一次性异步派出（`mode: "async"`、`isolation: "worktree"`），使用默认档位（`serviceTier: "default"`，除非用户明确要求加速模式）。
 - 每个 Worker 的中性任务书必须写明：**目标行为、允许修改的文件白名单、禁止触碰的热点文件、以及本模块必跑的局部验证命令**。
 - 每个 Worker 在独立 Git worktree 分支中编码并运行本模块单测/Lint，完成即自动唤醒总控，禁止轮询。
 - **防空缓存重编风暴（Rust / 重编译栈）**：每个新 `worktree` 默认带有空 `target/`。禁止并发进程共享同一个 `CARGO_TARGET_DIR`（会引发 Cargo 文件锁争用），应通过 `tools/cargo.sh` 自动启用 **`sccache`** 共享编译产物缓存，并在拆单时优先采用**跨工具链分路并行**（如 Rust 后端 ∥ Web ∥ Desktop ∥ Android）。
-- **并发上限**：单波次默认 **2–4 个**编码 Worker（防止本地 Rust/Gradle 构建抢占 CPU 与内存）。
+- **并发上限**：单波次安排 **2–3 个**编码 Worker，最多同时使用 **3 个 worktree**（防止本地 Rust/Gradle 构建抢占 CPU 与内存）。
 
 ### Wave 2 · 总控合流与全量 L1/L2 门禁（总控串行）
 

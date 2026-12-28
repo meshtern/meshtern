@@ -5,6 +5,7 @@ pub(crate) mod telemetry;
 
 pub use crate::client::configure_tls;
 pub use crate::domain::settings::parse_proxies;
+pub use crate::infra::redis::Redis;
 pub use crate::lease::Snapshot;
 
 use crate::{
@@ -52,6 +53,8 @@ pub async fn listen(
         tokio::select! {
             result = server => result,
             _ = center.sample_telemetry() => unreachable!(),
+            _ = center.maintain_audit() => unreachable!(),
+            _ = center.mirror_presence(), if center.redis.is_some() => unreachable!(),
         }
     };
     tokio::pin!(server);
@@ -118,6 +121,7 @@ pub struct Center {
     pub public_url: Option<reqwest::Url>,
     pub(crate) settings: Arc<RwLock<Option<crate::domain::settings::Runtime>>>,
     pub(crate) limits: Arc<Limits>,
+    pub(crate) redis: Option<Arc<Redis>>,
     pub(crate) captcha: Arc<Mutex<Captcha>>,
     sessions: Arc<Mutex<Sessions>>,
     policies: Arc<Mutex<BTreeMap<String, Arc<Catalog>>>>,
@@ -204,12 +208,94 @@ impl Center {
             public_url: None,
             settings: Default::default(),
             limits: Default::default(),
+            redis: None,
             captcha: Default::default(),
             sessions: Default::default(),
             policies: Default::default(),
             probes: Default::default(),
             history: Default::default(),
             discovery: Default::default(),
+        }
+    }
+
+    pub fn with_redis(mut self, redis: Option<Arc<Redis>>) -> Self {
+        self.redis = redis;
+        self
+    }
+
+    async fn maintain_audit(&self) {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if let Err(error) = self.prune_expired_audit() {
+                eprintln!("Audit retention failed: {error}");
+            }
+        }
+    }
+
+    async fn mirror_presence(&self) {
+        let Some(redis) = &self.redis else { return };
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let at = now();
+            let mut devices = Vec::new();
+            let mut reports = BTreeMap::new();
+            {
+                let sessions = self.sessions.lock();
+                let probes = self.probes.lock();
+                for (tenant, active) in sessions.iter() {
+                    let mut online = 0;
+                    for (device, session) in active {
+                        if session.online(at) {
+                            online += 1;
+                            devices.push((
+                                format!("meshtern:online:{tenant}:{device}"),
+                                session.last_seen,
+                            ));
+                        }
+                    }
+                    reports.insert(tenant.clone(), (online, 0_u64, 0_u64));
+                }
+                for ((tenant, device, _), obs) in probes.iter() {
+                    if let Some(sample) = obs.telemetry
+                        && obs.probe.is_some_and(|last| last > at - 3000)
+                        && sessions
+                            .get(tenant)
+                            .and_then(|items| items.get(device))
+                            .is_some_and(|s| s.epoch == obs.session && s.online(at))
+                        && let Some((_, p2p, relay)) = reports.get_mut(tenant)
+                    {
+                        *p2p += u64::from(sample.p2p_peers);
+                        *relay += u64::from(sample.relay_peers);
+                    }
+                }
+            }
+            for (tenant, (online, p2p, relay)) in reports {
+                let summary = serde_json::json!({
+                    "ts_ms": at, "online_devices": online, "p2p_peers": p2p, "relay_peers": relay
+                });
+                let _ = redis
+                    .set_ex(
+                        &format!("meshtern:telemetry:{tenant}"),
+                        &summary.to_string(),
+                        5,
+                    )
+                    .await;
+            }
+            for (key, seen) in devices {
+                let remaining = seen + 3000 - now();
+                if remaining > 0
+                    && redis
+                        .set_ex(&key, &seen.to_string(), (remaining as u64).div_ceil(1000))
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+            }
         }
     }
 

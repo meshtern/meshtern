@@ -89,6 +89,9 @@ impl Node {
         end: i64,
         at: Time,
     ) -> Option<()> {
+        let size = packet.bytes.len() as u64;
+        let network = &session.path.network;
+        self.stats.transmit(network, size, at.tick)?;
         #[cfg(all(feature = "lab", debug_assertions))]
         self.local.observer.outbound.inspect(&packet.bytes);
         let business = Business {
@@ -105,7 +108,11 @@ impl Node {
             &session.permit,
             end,
             at,
-        )
+        )?;
+        if session.path.route.is_some() {
+            self.stats.traffic.get_mut(network).unwrap().relay_tx_bytes += size;
+        }
+        Some(())
     }
 
     pub fn outbound(&mut self, nets: &Networks, mut packet: Packet, at: Time) -> Option<()> {
@@ -247,6 +254,12 @@ impl Node {
             {
                 return None;
             }
+            self.stats.receive(
+                &s.path.network,
+                packet.bytes.len() as u64,
+                route.is_some(),
+                at.tick,
+            )?;
             s.restore_destination(&mut packet)?;
             s.used = at.tick;
         }
@@ -313,10 +326,16 @@ impl Node {
                     && s.path.generation == body.generation
                     && s.path.route.as_deref() == route
             });
+            if !same && !Session::starts(&packet) {
+                return None;
+            }
+            self.stats.receive(
+                &live.view.local.network,
+                packet.bytes.len() as u64,
+                route.is_some(),
+                at.tick,
+            )?;
             if !same {
-                if !Session::starts(&packet) {
-                    return None;
-                }
                 let path = Path {
                     network: live.view.local.network.clone(),
                     generation: body.generation,
@@ -395,19 +414,35 @@ impl Node {
                     false => (&transit.previous, &transit.next),
                     true => (&transit.next, &transit.previous),
                 };
-                if sender.device != msg.peer
-                    || !self
-                        .meters
-                        .entry(hop.route.clone())
-                        .or_default()
-                        .admit(transit, &hop, at.tick)
-                {
+                if sender.device != msg.peer {
                     self.stats.rejected_hops += 1;
                     return None;
                 }
+                let network = &live.view.local.network;
+                let size = hop.encoded_len() as u64;
+                let meter = self.meters.entry(hop.route.clone()).or_default();
+                if size > transit.quota_bytes.saturating_sub(meter.bytes) {
+                    self.stats.rejected_hops += 1;
+                    return None;
+                }
+                if kind == Frame::Sealed {
+                    self.stats.receive(network, size, true, at.tick)?;
+                }
+                if !meter.admit(transit.bytes_per_second, size, at.tick) {
+                    self.stats.traffic.get_mut(network).unwrap().qos_throttled += 1;
+                    self.stats.rejected_hops += 1;
+                    return None;
+                }
+                if kind == Frame::Sealed {
+                    self.stats.transmit(network, size, at.tick)?;
+                }
+                meter.bytes += size;
                 #[cfg(all(feature = "lab", debug_assertions))]
                 self.local.observer.transit.inspect(&hop.payload);
-                self.send_hop(&next.device, hop, end);
+                self.send_hop(&next.device, hop, end)?;
+                if kind == Frame::Sealed {
+                    self.stats.traffic.get_mut(network).unwrap().relay_tx_bytes += size;
+                }
                 self.stats.relayed += 1;
                 return Some(());
             }
@@ -457,7 +492,7 @@ impl Node {
                                 at.tick,
                             )
                             .ok()?;
-                        self.send_hop(&msg.peer, response, end)
+                        self.send_hop(&msg.peer, response, end);
                     }
                 }
                 _ => return None,

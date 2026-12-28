@@ -6,6 +6,8 @@ pub mod error;
 pub mod identity;
 #[cfg(any(feature = "center", feature = "engine"))]
 pub(crate) mod limits;
+#[cfg(feature = "center")]
+pub mod redis;
 pub mod store;
 
 #[cfg(any(feature = "center", feature = "engine"))]

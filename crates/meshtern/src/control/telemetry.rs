@@ -45,6 +45,7 @@ pub(crate) struct Target {
 }
 
 struct Reading {
+    session: u64,
     satellite: bool,
     online: Vec<(String, Option<PeerSample>)>,
 }
@@ -79,8 +80,23 @@ impl History {
 }
 
 #[derive(Default, Serialize)]
+struct Throughput {
+    relay_rx_bps: f64,
+    relay_tx_bps: f64,
+}
+
+#[derive(Default)]
+pub(crate) struct Counters {
+    pub relay_rx_bytes: u64,
+    pub relay_tx_bytes: u64,
+    pub qos_throttled: u64,
+}
+
+#[derive(Default, Serialize)]
 struct Fleet {
     ts_ms: i64,
+    #[serde(flatten)]
+    throughput: Option<Throughput>,
     online_satellites: usize,
     online_devices: usize,
     p2p_peers: u64,
@@ -92,6 +108,8 @@ struct Fleet {
 #[derive(Default, Serialize)]
 struct Satellite {
     ts_ms: i64,
+    #[serde(flatten)]
+    throughput: Option<Throughput>,
     online: bool,
     latency_ms: Option<f64>,
     active_peers: u64,
@@ -105,11 +123,12 @@ struct Snapshot<'a> {
 }
 
 impl Sample {
-    fn snapshot<'a>(&self, targets: &'a [Target]) -> Snapshot<'a> {
+    fn snapshot<'a>(&self, targets: &'a [Target], previous: Option<&Sample>) -> Snapshot<'a> {
         let mut fleet = Fleet {
             ts_ms: self.ts_ms,
             ..Default::default()
         };
+        let has_satellites = targets.iter().any(|target| target.satellite);
         let mut satellites = BTreeMap::new();
         let mut sum = 0;
         let mut count = 0;
@@ -124,6 +143,11 @@ impl Sample {
                 ts_ms: self.ts_ms,
                 ..Default::default()
             };
+            let baseline = previous.and_then(|sample| {
+                let prior = sample.devices.get(&target.id)?;
+                (prior.session == reading.session && prior.satellite == reading.satellite)
+                    .then_some((prior, (self.ts_ms - sample.ts_ms) as f64 / 1000.0))
+            });
             let mut latency = 0;
             let mut reports = 0;
             for (network, report) in &reading.online {
@@ -132,6 +156,16 @@ impl Sample {
                 }
                 device.online = true;
                 let Some(metrics) = report else { continue };
+                // Difference each network separately so a reset cannot mask another link's traffic.
+                if let Some((prior, seconds)) = baseline
+                    && let Some((_, Some(last))) = prior.online.iter().find(|(id, _)| id == network)
+                {
+                    let rate = device.throughput.get_or_insert_default();
+                    rate.relay_rx_bps +=
+                        metrics.relay_rx_bytes.saturating_sub(last.relay_rx_bytes) as f64 / seconds;
+                    rate.relay_tx_bps +=
+                        metrics.relay_tx_bytes.saturating_sub(last.relay_tx_bytes) as f64 / seconds;
+                }
                 fleet.p2p_peers += u64::from(metrics.p2p_peers);
                 fleet.relay_peers += u64::from(metrics.relay_peers);
                 device.active_peers += u64::from(metrics.active_peers);
@@ -140,6 +174,13 @@ impl Sample {
                     latency += u64::from(ms);
                     reports += 1_u64;
                 }
+            }
+            if (target.satellite || !has_satellites)
+                && let Some(rate) = &device.throughput
+            {
+                let total = fleet.throughput.get_or_insert_default();
+                total.relay_rx_bps += rate.relay_rx_bps;
+                total.relay_tx_bps += rate.relay_tx_bps;
             }
             sum += latency;
             count += reports;
@@ -178,6 +219,7 @@ impl Center {
                 devices.insert(
                     target.id.clone(),
                     Reading {
+                        session: target.session,
                         satellite: target.satellite,
                         online,
                     },
@@ -187,7 +229,7 @@ impl Center {
         Sample { ts_ms, devices }
     }
 
-    fn record_telemetry(&self) -> Result<()> {
+    pub fn record_telemetry(&self) -> Result<()> {
         let by_tenant = self.store.read(|db| {
             let mut query = db.prepare_cached(
                 "SELECT d.tenant,d.id,d.session,d.tags,s.device IS NOT NULL,coalesce(m.networks,'[]')
@@ -229,8 +271,27 @@ impl Center {
         }
     }
 
-    pub(crate) fn telemetry_snapshot(&self, tenant: &str, targets: &[Target]) -> Value {
-        json!(self.capture(tenant, targets).snapshot(targets))
+    pub(crate) fn telemetry_snapshot(
+        &self,
+        tenant: &str,
+        targets: &[Target],
+    ) -> (Value, BTreeMap<String, Counters>) {
+        let live = self.capture(tenant, targets);
+        let snapshot = json!(live.snapshot(targets, None));
+        let mut counters = BTreeMap::new();
+        for (id, reading) in live.devices {
+            let mut latest = None::<Counters>;
+            for report in reading.online.into_iter().filter_map(|(_, report)| report) {
+                let item = latest.get_or_insert_default();
+                item.relay_rx_bytes = item.relay_rx_bytes.saturating_add(report.relay_rx_bytes);
+                item.relay_tx_bytes = item.relay_tx_bytes.saturating_add(report.relay_tx_bytes);
+                item.qos_throttled = item.qos_throttled.saturating_add(report.qos_throttled);
+            }
+            if let Some(item) = latest {
+                counters.insert(id, item);
+            }
+        }
+        (snapshot, counters)
     }
 
     pub(crate) fn telemetry_series(&self, tenant: &str, targets: &[Target], range: Range) -> Value {
@@ -243,13 +304,15 @@ impl Center {
             .unwrap_or_default();
         let mut fleet = Vec::new();
         let mut satellites = BTreeMap::<_, Vec<Satellite>>::new();
+        let mut previous = None;
         for sample in samples
             .iter()
             .map(Arc::as_ref)
             .filter(|s| s.ts_ms > live.ts_ms - range.duration_ms() && s.ts_ms < live.ts_ms)
             .chain([&live])
         {
-            let point = sample.snapshot(targets);
+            let point = sample.snapshot(targets, previous);
+            previous = Some(sample);
             fleet.push(point.fleet);
             for (id, reading) in point.satellites {
                 satellites.entry(id).or_default().push(reading);

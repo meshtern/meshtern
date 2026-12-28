@@ -1,0 +1,661 @@
+mod common;
+#[path = "common/oidc.rs"]
+mod oidc;
+#[path = "common/rpc.rs"]
+mod rpc;
+#[path = "common/totp.rs"]
+mod totp;
+
+use anyhow::Result;
+use common::Lab;
+use meshtern::{
+    auth::{self, Actor, LoginResponse},
+    client::Remote,
+    store::{audit_event, id, now},
+};
+use reqwest::{Client, Method, RequestBuilder, Url};
+use rusqlite::params;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, process::Stdio, time::Duration};
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+struct Console {
+    http: Client,
+    base: String,
+    token: String,
+    remote: Remote,
+}
+
+impl Console {
+    async fn start(lab: &Lab) -> Result<Self> {
+        let remote = lab.start().await?;
+        let admin = lab
+            .store
+            .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?;
+        Ok(Self {
+            http: remote.http()?,
+            base: format!("{}/api/v1/tenants/{}", remote.https, lab.admin.tenant),
+            token: admin.token,
+            remote,
+        })
+    }
+
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.http
+            .request(method, format!("{}/{path}", self.base))
+            .bearer_auth(&self.token)
+    }
+
+    async fn get(&self, path: &str) -> Result<Value> {
+        Ok(self
+            .request(Method::GET, path)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
+    async fn post(&self, path: &str, data: Value) -> Result<Value> {
+        Ok(self
+            .request(Method::POST, path)
+            .json(&data)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+}
+
+#[tokio::test]
+async fn trusted_proxy_attributes_management_and_oidc_events_to_the_client() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    meshtern::control::configure_tls();
+    let home = lab._dir.path();
+    let issuer = oidc::serve(home).await?;
+    let token = lab
+        .store
+        .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?
+        .token;
+    let device = lab
+        .register(
+            &lab.key(1, "setup")?,
+            &meshtern::identity::Keys::generate()?,
+            "edge",
+        )?
+        .device
+        .unwrap();
+    lab.store.write(|db| {
+        db.execute(
+            "INSERT INTO audit(tenant,actor,action,object,at_ms) VALUES(?,'system','old','old',?)",
+            params![lab.admin.tenant, now() - 8 * 86_400_000],
+        )?;
+        Ok(())
+    })?;
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_meshtern"))
+        .arg("--home")
+        .arg(home)
+        .args(["serve", "--https", "127.0.0.1:0", "--grpc", "127.0.0.1:0"])
+        .env("MESHTERN_TRUSTED_PROXIES", "127.0.0.1/32")
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut line = String::new();
+    BufReader::new(server.stderr.take().unwrap())
+        .read_line(&mut line)
+        .await?;
+    assert!(line.starts_with("MeshTern HTTPS "), "{line}");
+    let remote = Remote {
+        https: format!("https://{}", line.split_whitespace().nth(2).unwrap()),
+        grpc: format!("https://{}", line.split_whitespace().last().unwrap()),
+        ca: std::fs::read_to_string(home.join("ca.pem"))?,
+    };
+    let api = Console {
+        http: remote.http()?,
+        base: format!("{}/api/v1/tenants/{}", remote.https, lab.admin.tenant),
+        token,
+        remote,
+    };
+    let client = "198.51.100.42";
+    let request = |method, path: &str| api.request(method, path).header("x-forwarded-for", client);
+    for (method, path, data) in [
+        (Method::PUT, "groups/eng", json!({})),
+        (
+            Method::POST,
+            "roles",
+            json!({"name":"Read","permissions":["audit:read"]}),
+        ),
+        (Method::PUT, "settings", json!({"audit_retention_days":7})),
+        (
+            Method::POST,
+            "devices/batch",
+            json!({"action":"disable","ids":[device]}),
+        ),
+        (
+            Method::PUT,
+            "provider",
+            json!({
+                "issuer":issuer,"authorization_endpoint":format!("{issuer}/authorize"),
+                "redirect_uri":format!("{}/",api.remote.https),"token_endpoint":format!("{issuer}/token"),
+                "client_id":"lab","jwks_uri":format!("{issuer}/keys"),"ca":api.remote.ca,
+                "group_mapping":{"enterprise":"eng"}
+            }),
+        ),
+        (
+            Method::POST,
+            "accounts",
+            json!({"login":"sso","role":"member","issuer":issuer,"subject":"linked"}),
+        ),
+    ] {
+        request(method, path)
+            .json(&data)
+            .send()
+            .await?
+            .error_for_status()?;
+    }
+    request(Method::POST, &format!("devices/{device}/revoke"))
+        .header("idempotency-key", id())
+        .send()
+        .await?
+        .error_for_status()?;
+    request(Method::POST, "settings/backup")
+        .send()
+        .await?
+        .error_for_status()?;
+    request(Method::GET, "audit/export")
+        .send()
+        .await?
+        .error_for_status()?;
+    let start: Value = api.remote.post("oidc/start", json!({})).await?;
+    let url = Url::parse(start["url"].as_str().unwrap())?;
+    let q = url.query_pairs().into_owned().collect::<BTreeMap<_, _>>();
+    let code = format!("{}|linked|{}|valid", q["code_challenge"], q["nonce"]);
+    api.http
+        .post(format!("{}/api/v1/oidc/complete", api.remote.https))
+        .header("x-forwarded-for", client)
+        .json(&json!({"tenant":lab.admin.tenant, "state":q["state"], "code":code}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let events = api.get("audit").await?;
+    for action in [
+        "group.updated",
+        "role.created",
+        "settings.updated",
+        "audit.pruned",
+        "devices.batch",
+        "device.status",
+        "policy.changed",
+        "oidc.updated",
+        "account.created",
+        "audit.exported",
+        "settings.backup_exported",
+        "oidc.groups_changed",
+        "login",
+    ] {
+        let event = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["action"] == action)
+            .unwrap_or_else(|| panic!("missing {action}"));
+        assert_eq!(event["source_ip"], client, "{action}");
+    }
+    api.request(Method::PUT, "groups/eng")
+        .header("forwarded", r#"for="[2001:db8::42]:1234";proto=https"#)
+        .json(&json!({}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        api.get("audit?action=group.updated").await?[0]["source_ip"],
+        "2001:db8::42"
+    );
+    request(Method::PUT, "settings")
+        .json(&json!({"trusted_proxies":"192.0.2.0/24"}))
+        .send()
+        .await?
+        .error_for_status()?;
+    request(Method::PUT, "groups/eng")
+        .json(&json!({}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        api.get("audit?action=group.updated").await?[0]["source_ip"],
+        "127.0.0.1"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn maintenance_prunes_only_active_tenants_using_their_retention_periods() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    Lab::organization(
+        lab.store.clone(),
+        lab._dir.clone(),
+        "Other",
+        "100.65.0.0/24",
+    )?;
+    Lab::organization(
+        lab.store.clone(),
+        lab._dir.clone(),
+        "Suspended",
+        "100.66.0.0/24",
+    )?;
+    lab.store.write(|db| {
+        db.execute(
+            "UPDATE tenant SET status='suspended' WHERE name='Suspended'",
+            [],
+        )?;
+        db.execute(
+            "UPDATE settings SET audit_retention_days=7 WHERE tenant IN
+            (SELECT id FROM tenant WHERE name!='Other')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO audit(tenant,actor,action,object,at_ms)
+            SELECT id,'system','test',name,? FROM tenant",
+            [now() - 8 * 86_400_000],
+        )?;
+        Ok(())
+    })?;
+    let api = Console::start(&lab).await?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let rows = api.get("audit?action=audit.pruned").await?;
+            if rows[0]["actor"] == "system" {
+                assert_eq!(rows[0]["detail"]["deleted"], 1);
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    lab.store.read(|db| {
+        let mut query =
+            db.prepare("SELECT object FROM audit WHERE action='test' ORDER BY object")?;
+        let kept = query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(kept, ["Other", "Suspended"]);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sign_in_and_mfa_record_outcomes_without_credentials() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let tenant = &lab.admin.tenant;
+    let secret = rand::random::<[u8; 20]>();
+    let seed = data_encoding::BASE32_NOPAD.encode(&secret);
+    let password = id();
+    let user: Actor = serde_json::from_value(
+        api.post(
+            "accounts",
+            json!({
+                "login":"alice","role":"member","password":password,"totp":seed,
+            }),
+        )
+        .await?,
+    )?;
+    let source = "192.0.2.2";
+    let login = |password: &str| {
+        auth::login_from(
+            &lab.store,
+            tenant,
+            serde_json::from_value(json!({"login":"alice","password":password})).unwrap(),
+            source,
+        )
+    };
+    assert!(login("wrong-password").is_err());
+    let mfa_token = match login(&password)? {
+        LoginResponse::Challenge { mfa_token, .. } => mfa_token,
+        LoginResponse::SignedIn(_) => anyhow::bail!("expected an MFA challenge"),
+    };
+    assert!(auth::finish_mfa_from(&lab.store, tenant, &user.id, "bad-code", source).is_err());
+    let code = totp::code(&secret)?;
+    let session = auth::finish_mfa_from(&lab.store, tenant, &user.id, &code, source)?;
+    auth::record_login_lockout(&lab.store, tenant, source)?;
+    let events = api.get("audit?source_ip=192.0.2.2").await?;
+    let outcomes: Vec<_> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| json!([row["action"], row["result"]]))
+        .collect();
+    assert_eq!(
+        json!(outcomes),
+        json!([
+            ["login.lockout", "denied"],
+            ["login", "ok"],
+            ["mfa", "ok"],
+            ["mfa", "failed"],
+            ["mfa.challenge", "ok"],
+            ["login", "failed"]
+        ])
+    );
+    assert_eq!(events[1]["actor_login"], "alice");
+    assert_eq!(events[1]["detail"]["mfa"], true);
+    let client_secret = id();
+    api.request(Method::PUT, "provider").json(&json!({
+        "issuer":"https://example.org","authorization_endpoint":"https://example.org/auth",
+        "token_endpoint":"https://example.org/token","jwks_uri":"https://example.org/keys",
+        "client_id":"console","client_secret":client_secret,"redirect_uri":"https://example.org/done"
+    })).send().await?.error_for_status()?;
+    let audit = api.get("audit").await?;
+    assert_eq!(audit[0]["detail"]["after"]["client_id"], "console");
+    let details = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["detail"].to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for value in [
+        &password,
+        &seed,
+        &mfa_token,
+        &session.token,
+        &client_secret,
+        &api.token,
+        &json!(code).to_string(),
+        "wrong-password",
+        "bad-code",
+    ] {
+        assert!(!details.contains(value));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn role_and_policy_snapshots_match_committed_state_and_skip_replays() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let role = api
+        .post("roles", json!({"name":"Read","permissions":["audit:read"]}))
+        .await?;
+    api.request(
+        Method::PUT,
+        &format!("roles/{}", role["id"].as_str().unwrap()),
+    )
+    .header("x-forwarded-for", "198.51.100.42")
+    .header("forwarded", "for=198.51.100.42")
+    .json(&json!({"permissions":["devices:read"],"resource_scopes":{"networks":[lab.network]}}))
+    .send()
+    .await?
+    .error_for_status()?;
+    let changed = api.get("audit?action=role.updated").await?;
+    assert_eq!(changed[0]["source_ip"], "127.0.0.1");
+    let diff = &changed[0]["detail"];
+    assert_eq!(diff["before"]["permissions"], json!(["audit:read"]));
+    assert_eq!(diff["after"]["permissions"], json!(["devices:read"]));
+    assert_eq!(
+        diff["after"]["resource_scopes"]["networks"],
+        json!([lab.network])
+    );
+
+    let server = lab
+        .profile(&api.remote, &lab.key(1, "setup")?, "server")?
+        .registration
+        .device
+        .unwrap();
+    for (port, name) in [(443, "Files"), (8443, "Archive")] {
+        let batch = json!({"changes":[
+            {"action":"put_resource","resource":{"id":"files","name":name,"network":lab.network,"executors":[server]}},
+            {"action":"put_rule","rule":{"id":"read","network":lab.network,"resource":"files",
+                "subjects":{},"services":[{"protocol":"tcp","port":port}]}}
+        ]});
+        let preview = api.post("policy/preview", batch.clone()).await?;
+        for _ in 0..2 {
+            api.request(Method::POST, "policy/changes")
+                .json(&batch)
+                .header("if-match", preview["base_policy_rev"].to_string())
+                .header("idempotency-key", name)
+                .send()
+                .await?
+                .error_for_status()?;
+        }
+    }
+    let events = api.get("audit?action=policy.changed").await?;
+    assert_eq!(events.as_array().unwrap().len(), 2);
+    let detail = &events[0]["detail"];
+    assert_eq!(detail["before"]["resources"]["files"]["name"], "Files");
+    assert_eq!(detail["after"]["resources"]["files"]["name"], "Archive");
+    assert_eq!(
+        detail["before"]["rules"]["read"]["services"][0]["port"],
+        443
+    );
+    assert_eq!(
+        detail["after"]["rules"]["read"]["services"][0]["port"],
+        8443
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn filters_cursors_and_export_are_tenant_scoped_and_permission_checked() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let other = Lab::organization(
+        lab.store.clone(),
+        lab._dir.clone(),
+        "Other",
+        "100.65.0.0/24",
+    )?;
+    let api = Console::start(&lab).await?;
+    for role in ["member", "auditor"] {
+        let actor: Actor = serde_json::from_value(
+            api.post(
+                "accounts",
+                json!({
+                    "login":role,"role":role,"password":id()
+                }),
+            )
+            .await?,
+        )?;
+        let token = lab
+            .store
+            .write(|db| auth::issue_session(db, actor, "local", None))?
+            .token;
+        for path in [
+            "audit",
+            "audit/export?format=csv",
+            "audit/export?format=json",
+        ] {
+            let response = api
+                .http
+                .get(format!("{}/{path}", api.base))
+                .bearer_auth(&token)
+                .send()
+                .await?;
+            let expected = match role {
+                "member" => 403,
+                _ => 200,
+            };
+            assert_eq!(response.status(), expected);
+        }
+    }
+    lab.store.write(|db| {
+        db.execute(
+            "INSERT INTO audit(tenant,actor,action,object,at_ms,result,source_ip) VALUES
+              (?1,?2,'login','Target', 9,'failed','192.0.2.1'),
+              (?1,?2,'login','Target',10,'failed','192.0.2.1'),
+              (?1,?2,'login','Target',11,'failed','192.0.2.1'),
+              (?1,?2,'login','Target',12,'failed','192.0.2.1'),
+              (?1,?2,'mfa',  'Target',10,'failed','192.0.2.1'),
+              (?1,?2,'login','Target',10,'ok',    '192.0.2.1'),
+              (?1,?2,'login','Target',10,'failed','192.0.2.2'),
+              (?1,?2,'login','Other', 10,'failed','192.0.2.1'),
+              (?1,?3,'login','Target',10,'failed','192.0.2.1'),
+              (?4,?3,'login','Target',10,'failed','192.0.2.1')",
+            params![
+                lab.admin.tenant,
+                lab.admin.id,
+                other.admin.id,
+                other.admin.tenant
+            ],
+        )?;
+        Ok(())
+    })?;
+    let filters =
+        "from_ms=10&to_ms=11&actor=owner&action=login&result=failed&source_ip=192.0.2.1&q=tarGET";
+    let first = api.get(&format!("audit?{filters}&limit=1")).await?;
+    assert_eq!(first.as_array().unwrap().len(), 1);
+    assert_eq!(first[0]["at_ms"], 11);
+    for cursor in ["before_id", "before"] {
+        let next = api
+            .get(&format!("audit?{filters}&{cursor}={}", first[0]["id"]))
+            .await?;
+        assert_eq!(next.as_array().unwrap().len(), 1);
+        assert_eq!(next[0]["at_ms"], 10);
+    }
+    let entries = api
+        .get(&format!("audit/export?format=json&{filters}"))
+        .await?;
+    assert_eq!(entries.as_array().unwrap().len(), 2);
+    assert_eq!(entries[0], first[0]);
+    let export = api.get("audit?action=audit.exported").await?;
+    assert_eq!(export[0]["detail"]["format"], "json");
+    assert_eq!(export[0]["detail"]["row_count"], 2);
+    assert_eq!(export[0]["detail"]["filters"]["q"], "tarGET");
+    let other_actor = api.get(&format!("audit?actor={}", other.admin.id)).await?;
+    assert_eq!(other_actor.as_array().unwrap().len(), 1);
+    assert_eq!(other_actor[0]["actor_login"], Value::Null);
+    Ok(())
+}
+
+#[tokio::test]
+async fn csv_quotes_fields_and_neutralizes_formulas_without_changing_json() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let values = ["=cmd", "+1", "-1", "@SUM", "\ttab", "\rreturn"];
+    lab.store.write(|db| {
+        for object in values {
+            audit_event(
+                db,
+                &lab.admin.tenant,
+                "=actor",
+                "csv",
+                object,
+                "ok",
+                "127.0.0.1",
+                &json!({"n":1}),
+            )?;
+        }
+        audit_event(
+            db,
+            &lab.admin.tenant,
+            "audit",
+            "csv",
+            "quoted,\"item\"\r\nnext",
+            "ok",
+            "",
+            &json!({}),
+        )
+    })?;
+    let response = api
+        .request(Method::GET, "audit/export?format=csv&action=csv")
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/csv; charset=utf-8"
+    );
+    let csv = response.text().await?;
+    assert!(
+        csv.starts_with("id,actor,actor_login,action,object,at_ms,result,source_ip,detail\r\n")
+    );
+    assert!(csv.contains("\"quoted,\"\"item\"\"\r\nnext\""));
+    assert!(csv.contains("\"'=actor\""));
+    assert!(csv.ends_with("\"{\"\"n\"\":1}\"\r\n"));
+    for value in values {
+        assert!(csv.contains(&format!("\"'{value}\"")));
+    }
+    let rows = api.get("audit/export?format=json&action=csv").await?;
+    assert_eq!(rows[6]["object"], "=cmd");
+    let exports = api.get("audit?action=audit.exported").await?;
+    assert_eq!(exports[1]["detail"]["format"], "csv");
+    assert_eq!(exports[1]["detail"]["row_count"], 7);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retention_validates_bounds_and_prunes_only_expired_tenant_entries() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    assert_eq!(api.get("settings").await?["audit_retention_days"], 90);
+    let update = |days| {
+        api.request(Method::PUT, "settings")
+            .json(&json!({"audit_retention_days":days}))
+    };
+    for days in [6, 3651] {
+        assert_eq!(update(days).send().await?.status(), 400);
+    }
+    lab.store.write(|db| {
+        let old = now() - 8 * 86_400_000;
+        db.execute(
+            "INSERT INTO audit(tenant,actor,action,object,at_ms)
+            VALUES(?1,'system','test','old',?2),('other','system','test','old',?2),
+                  (?1,'system','test','recent',?3)",
+            params![lab.admin.tenant, old, now()],
+        )?;
+        Ok(())
+    })?;
+    for days in [3650, 7, 7] {
+        let settings: Value = update(days)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(settings["audit_retention_days"], days);
+    }
+    assert_eq!(api.get("settings").await?["audit_retention_days"], 7);
+    let events = api.get("audit?action=test").await?;
+    assert_eq!(events.as_array().unwrap().len(), 1);
+    assert_eq!(events[0]["object"], "recent");
+    let pruned = api.get("audit?action=audit.pruned").await?;
+    assert_eq!(pruned.as_array().unwrap().len(), 1);
+    assert_eq!(pruned[0]["detail"]["deleted"], 1);
+    assert_eq!(pruned[0]["detail"]["retention_days"], 7);
+    lab.store.read(|db| {
+        db.query_row(
+            "SELECT 1 FROM audit WHERE tenant='other' AND object='old'",
+            [],
+            |_| Ok(()),
+        )?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn normal_pages_and_exports_have_separate_caps() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let latest = now();
+    lab.store.write(|db| {
+        db.execute(
+            "WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM series WHERE n<10001)
+             INSERT INTO audit(tenant,actor,action,object,at_ms)
+             SELECT ?1,'system','sample','batch',?2+n FROM series",
+            params![lab.admin.tenant, latest - 10001],
+        )?;
+        Ok(())
+    })?;
+    for (path, count) in [
+        ("audit?action=sample", 50),
+        ("audit?action=sample&limit=999", 200),
+        ("audit/export?format=json&action=sample&limit=20000", 10_000),
+    ] {
+        let rows = api.get(path).await?;
+        assert_eq!(rows.as_array().unwrap().len(), count);
+        assert_eq!(rows[0]["at_ms"], latest);
+    }
+    Ok(())
+}

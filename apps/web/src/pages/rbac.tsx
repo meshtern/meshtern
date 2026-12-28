@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
-import { ListTable } from "@/components/shared/list-table";
+import { BatchActions, ListTable } from "@/components/shared/list-table";
 import { Table } from "@/components/ui/table";
 import { Tabs } from "@/components/ui/tabs";
 
@@ -226,6 +226,12 @@ function Members({ roles }: { roles: Role[] }) {
   const active = (user: Account) => !!user.active && (!user.expires || user.expires > Date.now());
   return <>
     <ListTable items={data.accounts} empty={t("noMatchingMembers")} searchLabel={t("findAccountsGroupsOrRoles")}
+      batch={admin && can("members:write") && {
+        label: user => user.login,
+        selectable: user => user.id !== data.actor.id && assignable.some(role => role.id === user.role_id),
+        toolbar: (rows, clear) => <BatchActions entity="accounts" clear={clear}
+          rows={rows.map(user => ({ id: user.id, name: user.login }))} actions={["enable", "disable", "set_groups"]} />,
+      }}
       search={user => [user.login, ...user.groups, names.get(user.role_id)].join(" ")}
       headers={[t("account"), t("role"), t("groups"), t("submitLogin"), t("expiration"), t("status"), t("actions")]}
       action={admin && <Button className="ml-auto" onClick={() => edit("new")}><Plus />{t("addMember")}</Button>}
@@ -238,7 +244,8 @@ function Members({ roles }: { roles: Role[] }) {
           { id: "active", name: t("accountActive") }, { id: "inactive", name: t("accountInactive") },
         ], matches: (user, status) => active(user) === (status === "active") },
       ]}>
-      {user => <tr key={user.id}>
+      {(user, checkbox, checked) => <tr key={user.id} className={checked ? "bg-brand-soft" : ""}>
+        {checkbox}
         <td translate="no"><strong className="inline-flex items-center gap-2"><UserRound className="text-muted-foreground" />{user.login}</strong></td>
         <td>{names.get(user.role_id)}</td><td>{user.groups.join(" · ") || "—"}</td>
         <td>{user.oidc ? "OIDC" : t("local")}{user.mfa ? " · MFA" : ""}</td>

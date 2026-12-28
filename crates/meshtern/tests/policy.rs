@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/rpc.rs"]
+mod rpc;
 use anyhow::Result;
 use common::Lab;
 use meshtern::{
@@ -7,11 +9,13 @@ use meshtern::{
     enroll::{self, KeyInput},
     identity::Keys,
     network,
-    policy::{Policy, Rule},
+    policy::{BandwidthLimit, Policy, Rule},
     store::{id, now},
 };
 use rusqlite::params;
 use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::time::timeout;
 
 fn member(lab: &Lab, login: &str, groups: &[&str]) -> Result<(Actor, String)> {
     let actor = auth::add_user(
@@ -40,6 +44,203 @@ fn member(lab: &Lab, login: &str, groups: &[&str]) -> Result<(Actor, String)> {
         .device
         .unwrap();
     Ok((actor, device))
+}
+
+#[test]
+fn bandwidth_inherits_each_direction_unless_the_device_overrides_it() -> Result<()> {
+    let lab = Lab::new("10.0.0.0/24")?;
+    let tenant = &lab.admin.tenant;
+    lab.store.change(|db| {
+        for (name, policy) in [
+            ("staff", json!({"rx_bps":4096,"tx_bps":8192})),
+            ("team", json!({"rx_bps":8192,"tx_bps":2048})),
+            ("other", json!({})),
+        ] {
+            db.execute(
+                "INSERT INTO group_policy VALUES(?,?,?)",
+                params![tenant, name, policy.to_string()],
+            )?;
+        }
+        Ok(())
+    })?;
+    let (_, device) = member(&lab, "member", &["team", "staff", "other"])?;
+    let bandwidth = || {
+        lab.store.read(|db| {
+            Ok(Policy::load(db, tenant)?.compile(now())?.views
+                [&(device.clone(), lab.network.clone())]
+                .bandwidth)
+        })
+    };
+    assert_eq!(
+        bandwidth()?,
+        BandwidthLimit {
+            rx_bps: Some(4096),
+            tx_bps: Some(2048)
+        }
+    );
+    lab.store.change(|db| {
+        db.execute(
+            "UPDATE device SET rx_bps=16384 WHERE tenant=? AND id=?",
+            params![tenant, device],
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(
+        bandwidth()?,
+        BandwidthLimit {
+            rx_bps: Some(16384),
+            tx_bps: Some(2048)
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_bandwidth_change_tracks_only_affected_members() -> Result<()> {
+    let lab = Lab::new("10.0.0.0/24")?;
+    let remote = lab.start().await?;
+    let session = lab
+        .store
+        .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?;
+    let http = remote.http()?;
+    let path = format!(
+        "{}/api/v1/tenants/{}/groups/team",
+        remote.https, lab.admin.tenant
+    );
+    let update = |body: Value| http.put(&path).bearer_auth(&session.token).json(&body);
+    update(json!({})).send().await?.error_for_status()?;
+    let (_, first) = member(&lab, "first", &["team"])?;
+    let (_, second) = member(&lab, "second", &["team"])?;
+    member(&lab, "other", &[])?;
+    let progress: Value = update(json!({"rx_bps":4096}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let targets = progress["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    for device in [first, second] {
+        assert!(targets.iter().any(|target| {
+            target["device_id"] == device && target["network_id"] == lab.network
+        }));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bandwidth_edits_reach_the_same_signed_stream_and_track_delivery() -> Result<()> {
+    use meshtern::{
+        control::Snapshot,
+        wire::{AgentFrame, Scope, agent_frame::Event, center_frame::Event as Received},
+    };
+    let lab = Lab::new("10.0.0.0/24")?;
+    let remote = lab.start().await?;
+    let profile = lab.profile(&remote, &lab.key(1, "setup")?, "edge")?;
+    let device = profile.registration.device.as_ref().unwrap();
+    let token = lab
+        .store
+        .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?
+        .token;
+    let base = format!("{}/api/v1/tenants/{}", remote.https, lab.admin.tenant);
+    let http = remote.http()?;
+    let put = |path: &str, body: Value| {
+        http.put(format!("{base}/{path}"))
+            .bearer_auth(&token)
+            .json(&body)
+    };
+    let posture = format!("devices/{device}/posture");
+    let satellite = format!("satellites/{device}");
+    let mut client = profile.channel().await?;
+    let (tx, input) = tokio::sync::mpsc::channel(8);
+    let mut stream = client
+        .sync(tokio_stream::wrappers::ReceiverStream::new(input))
+        .await?
+        .into_inner();
+    let welcome = timeout(Duration::from_secs(4), stream.message())
+        .await??
+        .unwrap();
+    let scope = Scope {
+        network_id: lab.network.clone(),
+        ..welcome.scope.unwrap()
+    };
+    tx.send(AgentFrame {
+        scope: Some(scope.clone()),
+        event: Some(Event::Resume(Default::default())),
+    })
+    .await?;
+    let mut next = async || -> Result<Snapshot> {
+        let frame = timeout(Duration::from_secs(4), stream.message())
+            .await??
+            .unwrap();
+        let Some(Received::Update(update)) = frame.event else {
+            anyhow::bail!("expected a signed policy update")
+        };
+        Snapshot::verify(&update, &scope, &profile.registration.verify_key)
+    };
+    let initial = next().await?;
+    assert!(initial.view.bandwidth.is_empty());
+    for rate in [0, 500, 10_000_000_001u64] {
+        let response = put(&posture, json!({"rx_bps":rate})).send().await?;
+        assert_eq!(response.status(), 400);
+    }
+    assert_eq!(
+        put("groups/team", json!({"tx_bps":500}))
+            .send()
+            .await?
+            .status(),
+        400
+    );
+    let progress: Value = put(&posture, json!({"rx_bps":1024,"tx_bps":10_000_000_000u64}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let limited = next().await?;
+    assert_eq!(limited.rev, initial.rev + 1);
+    assert_eq!(limited.view.bandwidth.rx_bps, Some(1024));
+    assert_eq!(limited.view.bandwidth.tx_bps, Some(10_000_000_000));
+    assert_eq!(progress["targets"][0]["device_id"], *device);
+    assert_eq!(progress["operation_id"], limited.operations[0]);
+    put(&posture, json!({"tags":["relay"],"rx_bps":null}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let cleared = next().await?;
+    assert_eq!(cleared.view.bandwidth.rx_bps, None);
+    assert_eq!(cleared.view.bandwidth.tx_bps, Some(10_000_000_000));
+    assert_eq!(
+        put(&satellite, json!({"tx_bps":0})).send().await?.status(),
+        400
+    );
+    let edit: Value = put(&satellite, json!({"tx_bps":null,"rx_bps":4096}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let updated = next().await?;
+    assert_eq!(updated.rev, cleared.rev + 1);
+    assert!(
+        updated
+            .operations
+            .iter()
+            .any(|id| edit["operation_id"] == *id)
+    );
+    assert_eq!(updated.view.bandwidth.rx_bps, Some(4096));
+    assert_eq!(updated.view.bandwidth.tx_bps, None);
+    let list: Value = http
+        .get(format!("{base}/satellites"))
+        .bearer_auth(&token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(list["satellites"][0]["rx_bps"], 4096);
+    assert_eq!(list["satellites"][0]["tx_bps"], Value::Null);
+    Ok(())
 }
 
 #[test]
@@ -311,6 +512,24 @@ fn rules_without_via_prefer_an_addressable_relay_and_keep_direct_access() -> Res
     assert_eq!(transit[0].limit, outgoing.limit);
     assert_eq!(transit[0].bytes_per_second, 100 * 1024 * 1024);
     assert_eq!(transit[0].quota_bytes, 10 * 1024 * 1024 * 1024);
+
+    for (rx, tx, expected) in [
+        (None, Some(8192), 8192),
+        (Some(4096), Some(8192), 4096),
+        (Some(10_000_000_000u64), None, 100 * 1024 * 1024),
+    ] {
+        lab.store.change(|db| {
+            db.execute(
+                "UPDATE device SET rx_bps=?,tx_bps=? WHERE tenant=? AND id=?",
+                params![rx, tx, lab.admin.tenant, second],
+            )?;
+            Ok(())
+        })?;
+        let capped = compile()?;
+        let route = &capped.views[&view(&second)].transit[0];
+        assert_eq!(route.bytes_per_second, expected);
+        assert_eq!(route.route, path.route);
+    }
 
     lab.store.change(|db| {
         db.execute("UPDATE device SET endpoint=NULL WHERE id=?", [&second])?;

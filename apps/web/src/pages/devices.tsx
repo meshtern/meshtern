@@ -2,7 +2,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
-import { ListTable } from "@/components/shared/list-table";
+import { BatchActions, ListTable } from "@/components/shared/list-table";
 import { Badge } from "@/components/ui/badge";
 import { Sheet } from "@/components/ui/sheet";
 import { Online } from "./satellites";
@@ -10,7 +10,7 @@ import { statusText } from "@/i18n";
 import { useState } from "react";
 import { Check, Download, Laptop, Network as NetworkIcon, Plus, QrCode, X } from "lucide-react";
 import { enrollmentUrls, protocols, type Device, type Network, type Progress } from "@/lib/api";
-import { Action, ActionForm, ActionSwitch, dateTime, Modal, useBoard, useText, value } from "@/components/shared/ui";
+import { Action, ActionForm, ActionSwitch, dateTime, Modal, useBandwidth, useBoard, useText, value } from "@/components/shared/ui";
 import { DeviceActions } from "@/components/shared/device-actions";
 import { CopyValue } from "@/components/shared/auth";
 import { Qr } from "@/components/shared/qr";
@@ -36,8 +36,10 @@ function ConnectClient({ close }: { close: () => void }) {
 }
 
 function DevicePanel({ device, close }: { device: Device; close: () => void }) {
-  const { data, request, can, refresh } = useBoard();
+  const { data, request, can, refresh, track } = useBoard();
   const t = useText();
+  const writable = can("devices:write") && device.status === "active";
+  const bandwidth = useBandwidth(device, !writable);
   const [result, setResult] = useState<{ allowed: boolean; sources: Record<string, number | null> }>();
   const account = (id: string | null) => data.accounts.find(user => user.id === id)?.login ?? id ?? "—";
   return <Sheet title={device.name} close={close}>
@@ -50,14 +52,20 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
       <dt>{t("lastSeen")}</dt><dd>{dateTime(device.last_seen)}</dd>
       <dt>{t("approvedBy")}</dt>
       <dd>{device.approver === "auto" ? t("automatic") : account(device.approver)}</dd>
+      {!!device.qos_throttled && <><dt>{t("qosThrottled")}</dt><dd className="tabular-nums">{device.qos_throttled}</dd></>}
     </dl>
+    {writable ? <ActionForm label={t("saveLimits")} disabled={!bandwidth.edited} run={async () => {
+      const result = await request<Progress>(`/devices/${device.id}/posture`, { method: "PUT", body: bandwidth.limits });
+      close();
+      track(result);
+    }}>{bandwidth.fields}</ActionForm> : bandwidth.fields}
     {(device.os === "linux" || device.os === "windows") && <label className="feature border-t">
       <span className="grow">
         <strong>{t("subnetRouter")}</strong>
         <small className="mt-1">{t("subnetRouterHint")}</small>
       </span>
       <ActionSwitch label={t("subnetRouter")} checked={device.subnet_router}
-        disabled={!can("devices:write") || device.status !== "active"}
+        disabled={!writable}
         run={async subnet_router => {
           await request(`/devices/${device.id}/posture`, { method: "PUT", body: { subnet_router } });
           await refresh();
@@ -122,10 +130,12 @@ export function Pending({ compact = false }: { compact?: boolean }) {
 }
 
 export function Devices() {
-  const { data, canEnroll, enroll } = useBoard();
+  const { data, can, canEnroll, enroll } = useBoard();
   const [connecting, setConnecting] = useState(false);
   const t = useText();
   const [selected, select] = useState("");
+  const manage = can("devices:admin");
+  const membership = can("networks:write") && data.networks.length > 0;
   const devices = data.devices.filter(device => !device.satellite);
   const current = devices.find(device => device.id === selected);
   const owners = new Map(data.accounts.map(account => [account.id, account.login]));
@@ -140,6 +150,18 @@ export function Devices() {
     {connecting && <ConnectClient close={() => setConnecting(false)} />}
     {data.pending.length > 0 && <><h2>{t("pendingRequests")}</h2><Pending /></>}
     <ListTable items={devices} empty={t("emptyDeviceSearch")} searchLabel={t("findADeviceMemberOrAddress")}
+      batch={can("devices:write") && (manage || membership) && {
+        label: device => device.name,
+        selectable: device => device.status !== "revoked",
+        toolbar: (rows, clear) => {
+          const networks = membership ? data.networks : [];
+          const member = (device: Device, network: Network) => device.memberships.some(m => m.network === network.id);
+          const join = networks.filter(net => rows.every(device => device.status === "active" && !member(device, net)));
+          const leave = networks.filter(net => rows.every(device => member(device, net)));
+          return <BatchActions entity="devices" rows={rows} clear={clear} join={join} leave={leave}
+            actions={manage ? ["enable", "disable", "revoke"] : []} />;
+        },
+      }}
       search={device => [device.name, device.os, device.id, owners.get(device.owner), ...device.tags,
         ...device.memberships.map(member => member.address)].join(" ")}
       headers={[t("device"), t("account"), t("virtualAddress"), t("protocol"), t("status"), t("actions")]}
@@ -156,7 +178,8 @@ export function Devices() {
         { label: t("protocol"), all: t("allProtocols"), options: protocols.map(id => ({ id, name: id.toUpperCase() })),
           matches: (device, protocol) => device.transports.some(item => item === protocol) },
       ]}>
-      {device => <tr key={device.id} aria-selected={selected === device.id} onClick={() => select(device.id)}>
+      {(device, checkbox, checked) => <tr key={device.id} aria-selected={checked || selected === device.id} onClick={() => select(device.id)}>
+        {checkbox}
         <td><div className="flex items-center gap-2">
           <Laptop className="text-muted-foreground" />
           <div className="min-w-0" translate="no"><strong>{device.name}</strong><small className="mt-0.5">{device.os} · {device.version}</small></div>
@@ -244,6 +267,11 @@ export function Networks() {
         <Plus />{t("newNetwork")}</Button>}
     </div>
     <ListTable items={data.networks} searchLabel={t("findNetworks")} empty={t("noNetworks")}
+      batch={can("networks:admin", true) && {
+        label: net => net.name,
+        selectable: net => !counts.has(net.id) && !data.resources.some(resource => resource.network === net.id),
+        toolbar: (rows, clear) => <BatchActions entity="networks" rows={rows} clear={clear} actions={["delete"]} />,
+      }}
       search={net => [net.name, net.id, ...net.pools.flatMap(pool => [pool.cidr, pool.group])].join(" ")}
       headers={[t("networkName"), t("addressPools"), t("devices"), t("actions")]}
       filters={[
@@ -253,7 +281,8 @@ export function Networks() {
           { id: "occupied", name: t("withDevices") }, { id: "empty", name: t("withoutDevices") },
         ], matches: (net, filter) => counts.has(net.id) === (filter === "occupied") },
       ]}>
-      {net => <tr key={net.id} aria-selected={selected === net.id} onClick={() => select(net.id)}>
+      {(net, checkbox, checked) => <tr key={net.id} aria-selected={checked || selected === net.id} onClick={() => select(net.id)}>
+        {checkbox}
         <td><strong className="inline-flex items-center gap-2"><NetworkIcon className="text-muted-foreground" />{net.name}</strong></td>
         <td>{net.pools.map(pool => <div key={pool.cidr}><code>{pool.cidr}</code> {pool.group}</div>)}</td>
         <td>{counts.get(net.id) ?? 0}</td>
