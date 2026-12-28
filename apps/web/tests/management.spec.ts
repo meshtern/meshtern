@@ -62,6 +62,32 @@ test("access check shows each matching rule and its expiry", async ({ center, pa
   await expect(modal.getByRole("status")).toContainText("代码托管 · 无到期时间");
 });
 
+test("bandwidth edits preserve untouched directions and clear device overrides", async ({ center, page }) => {
+  await center.seed();
+  const laptop = async () => (await center.inventory()).devices.find(item => item.name === "笔记本")!;
+  await center.scoped("PUT", `/devices/${(await laptop()).id}/posture`, { rx_bps: 1024, tx_bps: 125000 });
+  await center.signIn(page);
+  const nav = page.getByRole("navigation");
+  const dialog = page.getByRole("dialog");
+  const rx = dialog.getByLabel("下行限速 (Mbps)");
+  const tx = dialog.getByLabel("上行限速 (Mbps)");
+  await nav.getByText("成员组", { exact: true }).click();
+  await page.getByRole("row").filter({ hasText: "研发组" }).getByText("编辑").click();
+  await rx.fill("2.5");
+  await dialog.getByRole("button", { name: "保存更改" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect((await center.inventory()).groups.find(group => group.name === "研发组")?.policy.rx_bps).toBe(312500);
+
+  await nav.getByText("设备", { exact: true }).click();
+  await page.getByRole("row").filter({ hasText: "笔记本" }).getByText("详情").click();
+  await expect(rx).toHaveValue("0.008192");
+  await expect(tx).toHaveValue("1");
+  await rx.clear();
+  await dialog.getByRole("button", { name: "保存限速" }).click();
+  await expect(page.getByRole("dialog", { name: "下发结果" })).toContainText("笔记本");
+  expect(await laptop()).toMatchObject({ rx_bps: null, tx_bps: 125000 });
+});
+
 test("T49 device protocol changes expose UDP and TCP while metadata edits preserve hidden transports", async ({ center, page }) => {
   await center.seed();
   const laptop = async () => (await center.inventory()).devices.find(d => d.name === "笔记本")!;

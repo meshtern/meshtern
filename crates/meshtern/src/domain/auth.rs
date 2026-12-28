@@ -801,10 +801,6 @@ pub(crate) fn consume_mfa(store: &Store, token: &str) -> Result<(String, String,
     })
 }
 
-pub(crate) fn finish_mfa(store: &Store, tenant: &str, owner: &str, code: &str) -> Result<Session> {
-    finish_mfa_from(store, tenant, owner, code, "")
-}
-
 pub fn finish_mfa_from(
     store: &Store,
     tenant: &str,

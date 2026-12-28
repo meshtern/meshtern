@@ -83,9 +83,12 @@ export interface Telemetry {
   satellites: Record<string, SatelliteReading[]>;
 }
 
-export interface Device {
+export interface Bandwidth {
   rx_bps: number | null;
   tx_bps: number | null;
+}
+
+export interface Device extends Bandwidth {
   relay_rx_bytes: number | null;
   relay_tx_bytes: number | null;
   qos_throttled: number | null;
@@ -130,7 +133,7 @@ export interface Account {
 
 export interface Group {
   name: string;
-  policy: {
+  policy: Partial<Bandwidth> & {
     approval: "auto" | "manual" | "deny";
     max_devices: number | null;
     group_limit: number | null;

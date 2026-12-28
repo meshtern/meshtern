@@ -15,7 +15,6 @@ use axum::{
 };
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 
 #[derive(serde::Deserialize)]
 pub(super) struct Window {
@@ -106,31 +105,13 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor, settings: &Settings
             policy["force_exit"] = Value::Null;
         }
     }
+    let mut inventory = satellites::inventory(db, c, a)?;
+    let telemetry = inventory.attach_telemetry(c, t);
     let satellites::Inventory {
-        mut devices,
-        mut satellites,
-        targets,
-    } = satellites::inventory(db, c, a)?;
-    let (telemetry, counters) = c.telemetry_snapshot(t, &targets);
-    let limits = db
-        .prepare_cached("SELECT id,rx_bps,tx_bps FROM device WHERE tenant=? AND status!='deleted'")?
-        .query_map([t], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                (row.get::<_, Option<u64>>(1)?, row.get::<_, Option<u64>>(2)?),
-            ))
-        })?
-        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-    for item in devices.iter_mut().chain(&mut satellites) {
-        let id = item["id"].as_str().unwrap();
-        let (rx, tx) = limits[id];
-        let latest = counters.get(id);
-        item["rx_bps"] = json!(rx);
-        item["tx_bps"] = json!(tx);
-        item["relay_rx_bytes"] = json!(latest.map(|v| v.relay_rx_bytes));
-        item["relay_tx_bytes"] = json!(latest.map(|v| v.relay_tx_bytes));
-        item["qos_throttled"] = json!(latest.map(|v| v.qos_throttled));
-    }
+        devices,
+        satellites,
+        ..
+    } = inventory;
     let mut accounts=rows(db,t,"SELECT json_object('id',a.id,'login',login,'role',role,'groups',json(groups_json),'active',active,
             'role_id',coalesce(b.role_id,a.role),'resource_scopes',json(coalesce(b.resource_scopes,json_object('networks',json_array(),'groups',json_array(),'satellites',json_array()))),
             'scope',json(scope_json),'expires',expires,'mfa',totp IS NOT NULL,'oidc',issuer IS NOT NULL) FROM account a

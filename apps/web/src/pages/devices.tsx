@@ -10,7 +10,7 @@ import { statusText } from "@/i18n";
 import { useState } from "react";
 import { Check, Download, Laptop, Network as NetworkIcon, Plus, QrCode, X } from "lucide-react";
 import { enrollmentUrls, protocols, type Device, type Network, type Progress } from "@/lib/api";
-import { Action, ActionForm, ActionSwitch, dateTime, Modal, useBoard, useText, value } from "@/components/shared/ui";
+import { Action, ActionForm, ActionSwitch, dateTime, Modal, useBandwidth, useBoard, useText, value } from "@/components/shared/ui";
 import { DeviceActions } from "@/components/shared/device-actions";
 import { CopyValue } from "@/components/shared/auth";
 import { Qr } from "@/components/shared/qr";
@@ -36,8 +36,10 @@ function ConnectClient({ close }: { close: () => void }) {
 }
 
 function DevicePanel({ device, close }: { device: Device; close: () => void }) {
-  const { data, request, can, refresh } = useBoard();
+  const { data, request, can, refresh, track } = useBoard();
   const t = useText();
+  const writable = can("devices:write") && device.status === "active";
+  const bandwidth = useBandwidth(device, !writable);
   const [result, setResult] = useState<{ allowed: boolean; sources: Record<string, number | null> }>();
   const account = (id: string | null) => data.accounts.find(user => user.id === id)?.login ?? id ?? "—";
   return <Sheet title={device.name} close={close}>
@@ -50,14 +52,20 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
       <dt>{t("lastSeen")}</dt><dd>{dateTime(device.last_seen)}</dd>
       <dt>{t("approvedBy")}</dt>
       <dd>{device.approver === "auto" ? t("automatic") : account(device.approver)}</dd>
+      {!!device.qos_throttled && <><dt>{t("qosThrottled")}</dt><dd className="tabular-nums">{device.qos_throttled}</dd></>}
     </dl>
+    {writable ? <ActionForm label={t("saveLimits")} disabled={!bandwidth.edited} run={async () => {
+      const result = await request<Progress>(`/devices/${device.id}/posture`, { method: "PUT", body: bandwidth.limits });
+      close();
+      track(result);
+    }}>{bandwidth.fields}</ActionForm> : bandwidth.fields}
     {(device.os === "linux" || device.os === "windows") && <label className="feature border-t">
       <span className="grow">
         <strong>{t("subnetRouter")}</strong>
         <small className="mt-1">{t("subnetRouterHint")}</small>
       </span>
       <ActionSwitch label={t("subnetRouter")} checked={device.subnet_router}
-        disabled={!can("devices:write") || device.status !== "active"}
+        disabled={!writable}
         run={async subnet_router => {
           await request(`/devices/${device.id}/posture`, { method: "PUT", body: { subnet_router } });
           await refresh();

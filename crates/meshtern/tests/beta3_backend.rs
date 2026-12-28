@@ -185,17 +185,22 @@ async fn password_then_totp_consumes_even_failed_challenges_and_honors_admin_mfa
             "totp":data_encoding::BASE32_NOPAD.encode(&secret)
         }))?,
     )?;
-    response(api.update(json!({"captcha_mode":"off","session_ttl_hours":2}))).await?;
+    response(api.update(json!({
+        "captcha_mode":"off","session_ttl_hours":2,"login_rate_per_min":5,
+        "trusted_proxies":"127.0.0.1/32"
+    })))
+    .await?;
+    let login = |body: &Value| api.login(body).header("x-forwarded-for", "192.0.2.7");
     for name in ["alice", "unknown"] {
         error(
-            api.login(&json!({"login":name,"password":"incorrect"})),
+            login(&json!({"login":name,"password":"incorrect"})),
             401,
             "SESSION_EXPIRED",
         )
         .await?;
     }
     let credentials = json!({"login":"alice","password":password});
-    let challenge = response(api.login(&credentials)).await?;
+    let challenge = response(login(&credentials)).await?;
     assert_eq!(challenge["mfa_required"], true);
     assert_eq!(challenge["organization"], "Acme");
     assert!(challenge.get("token").is_none());
@@ -203,6 +208,7 @@ async fn password_then_totp_consumes_even_failed_challenges_and_honors_admin_mfa
     let finish = |token: &str, code: &str| {
         api.http
             .post(format!("{}/login/mfa", api.root))
+            .header("x-forwarded-for", "192.0.2.7")
             .json(&json!({"mfa_token":token,"code":code}))
     };
     lab.store.read(|db| {
@@ -225,7 +231,7 @@ async fn password_then_totp_consumes_even_failed_challenges_and_honors_admin_mfa
         );
         Ok(())
     })?;
-    let expired = response(api.login(&credentials)).await?;
+    let expired = response(login(&credentials)).await?;
     lab.store.write(|db| {
         db.execute("UPDATE mfa_challenge SET expires=0", [])?;
         Ok(())
@@ -236,8 +242,10 @@ async fn password_then_totp_consumes_even_failed_challenges_and_honors_admin_mfa
         "SESSION_EXPIRED",
     )
     .await?;
-    let challenge =
-        response(api.login(&json!({"login":"alice","password":password,"code":""}))).await?;
+    let challenge = response(login(
+        &json!({"login":"alice","password":password,"code":""}),
+    ))
+    .await?;
     let next = challenge["mfa_token"].as_str().unwrap();
     lab.store.read(|db| {
         assert_eq!(
@@ -254,6 +262,28 @@ async fn password_then_totp_consumes_even_failed_challenges_and_honors_admin_mfa
     assert_eq!(session.actor.id, account.id);
     assert!((at + 7_200_000..=now() + 7_200_000).contains(&session.expires));
     error(finish(next, &code), 401, "SESSION_EXPIRED").await?;
+    error(login(&credentials), 429, "RATE_LIMITED").await?;
+    let audit = response(api.get("audit?source_ip=192.0.2.7")).await?;
+    let events: Vec<_> = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| json!([row["action"], row["result"]]))
+        .collect();
+    assert_eq!(
+        json!(events),
+        json!([
+            ["login.lockout", "denied"],
+            ["login", "ok"],
+            ["mfa", "ok"],
+            ["mfa.challenge", "ok"],
+            ["mfa.challenge", "ok"],
+            ["mfa", "failed"],
+            ["mfa.challenge", "ok"],
+            ["login", "failed"],
+            ["login", "failed"]
+        ])
+    );
     response(api.update(json!({"require_admin_mfa":true}))).await?;
     error(api.get("me"), 401, "SESSION_EXPIRED").await?;
     let me = response(
@@ -946,7 +976,7 @@ async fn tenant_members_can_download_the_ca_and_only_admins_can_export_a_consist
 }
 
 #[test]
-fn upgrading_v6_preserves_settings_and_adds_v7_defaults_once() -> Result<()> {
+fn upgrading_v6_preserves_settings_and_adds_v8_defaults_once() -> Result<()> {
     let lab = Lab::new("100.64.0.0/24")?;
     lab.store.write(|db| {
         db.execute_batch(
@@ -954,6 +984,12 @@ fn upgrading_v6_preserves_settings_and_adds_v7_defaults_once() -> Result<()> {
              ALTER TABLE settings DROP COLUMN default_timezone;
              ALTER TABLE settings DROP COLUMN max_enrollment_key_ttl_secs;
              ALTER TABLE settings DROP COLUMN login_rate_per_min;
+             ALTER TABLE settings DROP COLUMN audit_retention_days;
+             ALTER TABLE device DROP COLUMN rx_bps;
+             ALTER TABLE device DROP COLUMN tx_bps;
+             ALTER TABLE audit DROP COLUMN result;
+             ALTER TABLE audit DROP COLUMN source_ip;
+             ALTER TABLE audit DROP COLUMN detail_json;
              PRAGMA user_version=6;",
         )?;
         Ok(())
@@ -961,13 +997,18 @@ fn upgrading_v6_preserves_settings_and_adds_v7_defaults_once() -> Result<()> {
     drop(lab.store);
     for _ in 0..2 {
         Store::open(lab._dir.path())?.read(|db| {
-            assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?, 7);
-            let settings: (String, u32, String, u32, u32) = db.query_row(
-                "SELECT captcha_mode,session_ttl_hours,default_timezone,max_enrollment_key_ttl_secs,login_rate_per_min
+            assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?, 8);
+            assert!(db.column_exists(None, "device", "rx_bps")?);
+            assert!(db.column_exists(None, "device", "tx_bps")?);
+            for column in ["result", "source_ip", "detail_json"] {
+                assert!(db.column_exists(None, "audit", column)?);
+            }
+            let settings: (String, u32, String, u32, u32, u32) = db.query_row(
+                "SELECT captcha_mode,session_ttl_hours,default_timezone,max_enrollment_key_ttl_secs,login_rate_per_min,audit_retention_days
                  FROM settings WHERE tenant=?", [&lab.admin.tenant],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )?;
-            assert_eq!(settings, ("always".into(), 2, "UTC".into(), 604800, 20));
+            assert_eq!(settings, ("always".into(), 2, "UTC".into(), 604800, 20, 90));
             Ok(())
         })?;
     }
@@ -1004,7 +1045,7 @@ fn upgrading_v5_preserves_device_transport_choice_membership_and_login() -> Resu
         store.read(|db| {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
-                7
+                8
             );
             assert!(db.table_exists(None, "mfa_challenge")?);
             let actor = auth::authenticate(db, &session.token, &lab.admin.tenant)?;

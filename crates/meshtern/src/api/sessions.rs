@@ -215,9 +215,15 @@ pub(super) async fn login(
 ) -> Result<Response> {
     let tenant = auth::resolve_tenant(&c.store, input.tenant.take())?;
     let settings = c.runtime()?.get(&tenant).cloned().ok_or(UNAUTHENTICATED)?;
-    c.limits
+    let source_ip = ip.to_string();
+    if let Err(err) = c
+        .limits
         .take_login(&tenant, settings.login_rate_per_min, c.redis.as_deref())
-        .await?;
+        .await
+    {
+        auth::record_login_lockout(&c.store, &tenant, &source_ip)?;
+        return Err(err);
+    }
     let keys = failure_keys(&tenant, ip, &input.login)?;
     if settings.captcha_mode != "off"
         && (input.captcha_id.is_some()
@@ -237,7 +243,7 @@ pub(super) async fn login(
     let store = c.store.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        auth::login(&store, &tenant, input)
+        auth::login_from(&store, &tenant, input, &source_ip)
     })
     .await
     .map_err(|_| UNAVAILABLE)?;
@@ -277,7 +283,7 @@ pub(super) async fn login_mfa(
         .take_shared(ip, c.redis.as_deref(), "mfa", ip)
         .await?;
     let (tenant, owner, login) = consume_mfa(&c, &input.mfa_token).await?;
-    let result = auth::finish_mfa(&c.store, &tenant, &owner, &input.code);
+    let result = auth::finish_mfa_from(&c.store, &tenant, &owner, &input.code, &ip.to_string());
     if c.tenant_settings(&tenant)?.captcha_mode == "on_failure" {
         c.captcha
             .lock()

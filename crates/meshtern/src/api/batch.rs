@@ -207,8 +207,15 @@ pub(super) async fn accounts(
         if batch.action == "disable" && batch.ids.contains(&a.id) {
             return Err(DENIED);
         }
+        let source_ip = peer.ip().to_canonical().to_string();
         for id in &batch.ids {
-            rbac::edit_account(db, &a, id, serde_json::from_value(update.clone())?)?;
+            rbac::edit_account(
+                db,
+                &a,
+                id,
+                serde_json::from_value(update.clone())?,
+                &source_ip,
+            )?;
         }
         Ok(())
     })

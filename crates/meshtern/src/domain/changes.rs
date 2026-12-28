@@ -78,6 +78,7 @@ fn affected(before: &Compiled, after: &Compiled) -> BTreeSet<Target> {
             |key| match (before.views.get(*key), after.views.get(*key)) {
                 (Some(old), Some(current)) => {
                     old.incoming != current.incoming
+                        || old.bandwidth != current.bandwidth
                         || old.transit != current.transit
                         || old.local.transports != current.local.transports
                 }

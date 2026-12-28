@@ -22,6 +22,7 @@ const errors: Record<string, MessageKey> = {
   CAPTCHA_REQUIRED: "errorCaptchaRequired",
   INVALID_CAPTCHA: "errorInvalidCaptcha",
   INVALID_SETTINGS: "errorInvalidSettings",
+  INVALID_BANDWIDTH: "errorInvalidBandwidth",
   INVALID_TRUSTED_PROXIES: "errorInvalidProxies",
   ADMIN_MFA_NOT_CONFIGURED: "errorAdminMfaNotConfigured",
   ADMIN_MFA_REQUIRED: "errorAdminMfaRequired",

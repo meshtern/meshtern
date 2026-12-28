@@ -96,6 +96,39 @@ fn bandwidth_inherits_each_direction_unless_the_device_overrides_it() -> Result<
 }
 
 #[tokio::test]
+async fn group_bandwidth_change_tracks_only_affected_members() -> Result<()> {
+    let lab = Lab::new("10.0.0.0/24")?;
+    let remote = lab.start().await?;
+    let session = lab
+        .store
+        .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?;
+    let http = remote.http()?;
+    let path = format!(
+        "{}/api/v1/tenants/{}/groups/team",
+        remote.https, lab.admin.tenant
+    );
+    let update = |body: Value| http.put(&path).bearer_auth(&session.token).json(&body);
+    update(json!({})).send().await?.error_for_status()?;
+    let (_, first) = member(&lab, "first", &["team"])?;
+    let (_, second) = member(&lab, "second", &["team"])?;
+    member(&lab, "other", &[])?;
+    let progress: Value = update(json!({"rx_bps":4096}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let targets = progress["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    for device in [first, second] {
+        assert!(targets.iter().any(|target| {
+            target["device_id"] == device && target["network_id"] == lab.network
+        }));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn bandwidth_edits_reach_the_same_signed_stream_and_track_delivery() -> Result<()> {
     use meshtern::{
         control::Snapshot,

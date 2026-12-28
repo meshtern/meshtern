@@ -19,7 +19,7 @@ import { ListTable } from "@/components/shared/list-table";
 import { TelemetryChart } from "@/components/shared/charts";
 import { Tabs } from "@/components/ui/tabs";
 import { statusText } from "@/i18n";
-import { ActionForm, dateTime, Empty, Modal, useBoard, useText, value } from "@/components/shared/ui";
+import { ActionForm, dateTime, Empty, Modal, useBandwidth, useBoard, useText, value } from "@/components/shared/ui";
 
 const capabilities = ["relay", "p2p", "gateway", "exit"] as const;
 const defaults = { relay: true, p2p: true, gateway: false, exit: false };
@@ -118,6 +118,7 @@ function Details({ node, close }: { node: Satellite; close: () => void }) {
   const [options, setOptions] = useState({ capabilities: node.capabilities, transports: node.transports });
   const [panel, open] = useState("");
   const writable = can("satellites:write");
+  const bandwidth = useBandwidth(node, !writable);
   const path = `/satellites/${node.id}`;
   const overview = <div className="fields">
     <TelemetryChart className="grid gap-5" satelliteId={node.id} />
@@ -126,7 +127,9 @@ function Details({ node, close }: { node: Satellite; close: () => void }) {
       <dt>{t("virtualAddress")}</dt><dd>{node.memberships.map(m => m.address).join(", ")}</dd>
       <dt>{t("client")}</dt><dd>{node.os} · {node.version}</dd>
       <dt>{t("lastSeen")}</dt><dd>{dateTime(node.last_seen)}</dd>
+      {!!node.qos_throttled && <><dt>{t("qosThrottled")}</dt><dd className="tabular-nums">{node.qos_throttled}</dd></>}
     </dl>
+    {bandwidth.fields}
     <Label>{t("region")}<Input name="region" readOnly={!writable} value={region} onChange={e => setRegion(e.target.value)} /></Label>
     <Label>{t("note")}<Textarea name="note" spellCheck readOnly={!writable} value={note} onChange={e => setNote(e.target.value)} /></Label>
   </div>;
@@ -144,7 +147,7 @@ function Details({ node, close }: { node: Satellite; close: () => void }) {
   </div>;
   const edit = (content: ReactNode) => <ActionForm label={writable ? t("saveChanges") : t("readOnly")}
     disabled={!writable} cancel={close} run={async () => {
-      await request(path, { method: "PUT", body: { region, note, compliant, ...options } });
+      await request(path, { method: "PUT", body: { region, note, compliant, ...options, ...bandwidth.limits } });
       await refresh();
       close();
     }}>{content}</ActionForm>;

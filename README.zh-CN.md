@@ -3,7 +3,7 @@
   <h1>MeshTern</h1>
   <p>可自托管的零信任组网 VPN，由目标端按服务和端口执行访问策略。</p>
   <p>
-    <a href="https://github.com/meshtern/meshtern/releases"><img src="https://img.shields.io/badge/release-v0.0.1--alpha.5-18181b" alt="Release v0.0.1-alpha.5" /></a>
+    <a href="https://github.com/meshtern/meshtern/releases"><img src="https://img.shields.io/badge/release-v0.0.1--alpha.6-18181b" alt="Release v0.0.1-alpha.6" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0_%2F_LGPL--3.0-526471" alt="License AGPL-3.0 / LGPL-3.0" /></a>
     <a href="#从源码启动本地控制中心"><img src="https://img.shields.io/badge/built_with-Rust_%2B_TypeScript-2672a5" alt="Built with Rust + TypeScript" /></a>
     <a href="#容器部署"><img src="https://img.shields.io/badge/Docker-amd64_%2F_arm64-167891" alt="Docker amd64 / arm64" /></a>
@@ -21,7 +21,7 @@
   </p>
 </div>
 
-**`v0.0.1-alpha.5` 新功能**　卫星内置 STUN，设备无需外部 STUN 服务即可探测局域网和公网候选地址。UDP 直连可用后，连接可从 TCP、WSS 或卫星中转平滑切换到 UDP 直连。Windows 和 Android 可查看当前路径和传输协议，也可直接切换网络，无需退出登录。
+**`v0.0.1-alpha.6` 新功能**　可选 Redis 缓存会话、验证码和限流计数。控制台支持按设备、成员组和卫星设置上下行带宽，查看中转吞吐趋势，并批量管理设备、网络、资源和成员。审计日志支持查看变更前后差异、按条件筛选并导出 CSV 或 JSON。
 
 ## 产品截图
 
@@ -89,13 +89,13 @@ flowchart TB
 
 <a name="verification"></a>
 
-`v0.0.1-alpha.5` 是社区版 Alpha 预发布版本。[P1–P4 验证报告](docs/p1-p4-validation.md)记录了开发阶段的测试结果和[待验证项目](docs/p1-p4-validation.md#remaining-qualification)。
+`v0.0.1-alpha.6` 是社区版 Alpha 预发布版本。[P1–P4 验证报告](docs/p1-p4-validation.md)记录了开发阶段的测试结果和[待验证项目](docs/p1-p4-validation.md#remaining-qualification)。
 
 | 平台 | 支持的组件 | 验证情况 |
 | --- | --- | --- |
 | Linux amd64 | 控制中心、CLI、节点和卫星 | 在 WSL2 中完成生命周期和网络命名空间测试 |
 | Linux arm64 | 控制中心、CLI、节点和卫星 | 在 QEMU 下完成生命周期测试，尚未验证物理机 |
-| [OpenWrt 23.05 / 24.10](apps/openwrt/README.md) | procd 管理 `meshtern-agent`，可选装 LuCI 设置页和状态页 | `v0.0.1-alpha.5` 发布流程构建 `x86_64` 和 `aarch64`（`aarch64_generic`）的 `.ipk` 包及架构无关的 LuCI 插件包 |
+| [OpenWrt 23.05 / 24.10](apps/openwrt/README.md) | procd 管理 `meshtern-agent`，可选装 LuCI 设置页和状态页 | `v0.0.1-alpha.6` 发布流程构建 `x86_64` 和 `aarch64`（`aarch64_generic`）的 `.ipk` 包及架构无关的 LuCI 插件包 |
 | [Android 8.0+](apps/android/README.md) | Kotlin 与 Jetpack Compose 客户端，前台 `VpnService` 通过 JNI 将 TUN 文件描述符交给 Rust 引擎 | 已核验调试版 APK 包含 `arm64-v8a` 和 `x86_64` 两套 JNI 库 |
 | Windows x64 | 控制中心、CLI、NSH 应用和后台服务 | 已测试界面和未启用隧道的前台服务。Wintun 通信、WFP 策略执行和 SCM 服务安装仍待物理机验证 |
 | Docker | 内嵌 Web 控制台 v3 的控制中心 | 本地构建的 amd64 和 QEMU 模拟的 arm64 镜像均通过 HTTPS、反代 HTTP 和首次设置检查 |
@@ -108,7 +108,7 @@ flowchart TB
 
 ### 下载发行包
 
-在 [GitHub Releases](https://github.com/meshtern/meshtern/releases) 中选择 `v0.0.1-alpha.5`，下载 Linux amd64、Linux arm64 或 Windows x64 发行包和同一版本的 `SHA256SUMS.txt`。发行包尚未发布时，可[从源码构建](#从源码启动本地控制中心)。
+在 [GitHub Releases](https://github.com/meshtern/meshtern/releases) 中选择 `v0.0.1-alpha.6`，下载 Linux amd64、Linux arm64 或 Windows x64 发行包和同一版本的 `SHA256SUMS.txt`。发行包尚未发布时，可[从源码构建](#从源码启动本地控制中心)。
 
 Linux 发行包包含内嵌控制台的静态 musl 可执行文件、基于 Alpine 3.21 的 Dockerfile 和 Compose 配置。[Windows 安装程序和 ZIP](apps/desktop/README.md#install-on-a-new-machine) 均包含桌面端、后台服务和 Wintun。两个平台均随附许可声明，文档和构建工具请从源码包获取。
 
@@ -117,7 +117,7 @@ Linux 发行包包含内嵌控制台的静态 musl 可执行文件、基于 Alpi
 ```sh
 arch=amd64
 sha256sum -c --ignore-missing SHA256SUMS.txt &&
-  tar -xzf "MeshTern-v0.0.1-alpha.5-Linux-$arch.tar.gz"
+  tar -xzf "MeshTern-v0.0.1-alpha.6-Linux-$arch.tar.gz"
 ```
 
 直接运行以下命令启动本地控制中心，也可以跳至[容器部署](#容器部署)。每个数据目录或数据卷**只需初始化一次**。如需[接入远程设备](docs/deployment.md#remote-access)，请在初始化前配置监听地址，并将服务器域名加入 `--hosts`。
@@ -136,7 +136,7 @@ export MESHTERN_HOME="$HOME/.meshtern/center"
 
 <a name="build-locally"></a>
 
-[Compose 配置](deploy/compose.yaml)默认使用 [`ghcr.io/meshtern/meshtern:0.0.1-alpha.5`](https://github.com/orgs/meshtern/packages/container/package/meshtern)，支持 `linux/amd64` 和 `linux/arm64`。拉取该私有镜像前，请使用具备 `read:packages` 权限的账号[登录 GHCR](https://docs.github.com/zh/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)。
+[Compose 配置](deploy/compose.yaml)默认使用 [`ghcr.io/meshtern/meshtern:0.0.1-alpha.6`](https://github.com/orgs/meshtern/packages/container/package/meshtern)，支持 `linux/amd64` 和 `linux/arm64`。拉取该私有镜像前，请使用具备 `read:packages` 权限的账号[登录 GHCR](https://docs.github.com/zh/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)。
 
 在仓库根目录或解压后的 Linux 发行包目录执行以下命令。Compose 默认仅监听回环地址。如需远程访问，请在初始化前设置 `MESHTERN_LISTEN` 并调整 `--hosts`。
 

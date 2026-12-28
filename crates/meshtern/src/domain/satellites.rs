@@ -60,6 +60,19 @@ pub(crate) struct Inventory {
     pub targets: Vec<Target>,
 }
 
+impl Inventory {
+    pub(crate) fn attach_telemetry(&mut self, c: &Center, tenant: &str) -> Value {
+        let (telemetry, counters) = c.telemetry_snapshot(tenant, &self.targets);
+        for item in self.devices.iter_mut().chain(&mut self.satellites) {
+            let latest = counters.get(item["id"].as_str().unwrap());
+            item["relay_rx_bytes"] = json!(latest.map(|v| v.relay_rx_bytes));
+            item["relay_tx_bytes"] = json!(latest.map(|v| v.relay_tx_bytes));
+            item["qos_throttled"] = json!(latest.map(|v| v.qos_throttled));
+        }
+        telemetry
+    }
+}
+
 fn visible(a: &Actor, id: &str, satellite: bool, groups: &[String]) -> bool {
     (!satellite || a.resource_scopes.satellites.is_empty() || a.can_satellite(id))
         && (a.resource_scopes.groups.is_empty() || groups.iter().any(|g| a.can_group(g)))
@@ -164,7 +177,9 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
 pub(crate) async fn list(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
     a.require("satellites:read")?;
     c.store.read(|db|{
-        let satellites=inventory(db,&c,&a)?.satellites;
+        let mut result = inventory(db, &c, &a)?;
+        result.attach_telemetry(&c, &a.tenant);
+        let satellites = result.satellites;
         let mut summary=json!({"total":satellites.len(),"online":satellites.iter().filter(|s|s["online"]==true).count()});
         for field in ["relay","p2p","gateway","exit"] {
             summary[field]=json!(satellites.iter().filter(|s|s["capabilities"][field]==true).count());
@@ -263,8 +278,7 @@ pub(crate) fn track_device(
                     .map(|(_, network)| network.clone())
                     .collect())
             })?;
-        // Executor tracking only compares grants, transit and transports. A bandwidth
-        // change also needs a receipt from each source-only membership.
+        // An explicit override can change without changing the effective group rate.
         for network in networks {
             db.execute(
                 "INSERT INTO delivery(tenant,operation,device,network) VALUES(?,?,?,?)

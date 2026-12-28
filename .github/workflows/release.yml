@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag (e.g. v0.0.1-alpha.5)
+        description: Existing release tag (e.g. v0.0.1-alpha.6)
         required: true
         type: string
 
@@ -57,9 +57,9 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           ## MeshTern $TAG
 
-          卫星内置 STUN，设备可探测局域网和公网地址。UDP 直连可用后，连接可从 TCP、WSS 或卫星中转切换到 UDP 直连。Windows 和 Android 可查看当前路径和传输协议，切换网络无需退出登录。
+          可选 Redis 缓存会话、验证码和限流计数。控制台支持按设备、成员组和卫星设置上下行带宽，查看中转吞吐趋势，并批量管理设备、网络、资源和成员。审计日志支持查看变更前后差异、按条件筛选并导出 CSV 或 JSON。
 
-          Built-in STUN on satellites helps peers discover LAN and public endpoints. Connections can upgrade from TCP, WSS or a relay to direct UDP. Windows and Android show the active path and transport and let you switch networks without signing out.
+          An optional Redis layer caches sessions, challenges and rate counters. Set upload and download limits for devices, groups and satellites, track relay throughput, and manage multiple devices, networks, resources or members at once. Filter audit events, compare changes and export CSV or JSON.
 
           - [安装与升级 / Setup and migration](https://github.com/$GH_REPO/blob/$TAG/docs/deployment.md) · [OpenWrt](https://github.com/$GH_REPO/blob/$TAG/apps/openwrt/README.md) · [Android](https://github.com/$GH_REPO/blob/$TAG/apps/android/README.md)
           - 升级前请备份数据。 / Back up your data before upgrading.
