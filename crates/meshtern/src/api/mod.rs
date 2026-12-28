@@ -1,4 +1,5 @@
 mod admin;
+mod batch;
 mod devices;
 mod inventory;
 mod operations;
@@ -234,6 +235,10 @@ pub fn router(c: Center) -> Router {
         .route("/enrollments/{e}/approve", post(devices::approve))
         .route("/enrollments/{e}", delete(devices::reject))
         .route("/provider", put(admin::provider))
+        .route("/accounts/batch", post(batch::accounts))
+        .route("/devices/batch", post(batch::devices))
+        .route("/networks/batch", post(batch::networks))
+        .route("/resources/batch", post(batch::resources))
         .route("/accounts", post(admin::user))
         .route("/accounts/{u}", put(admin::update_user))
         .route("/groups/{g}", put(admin::group))

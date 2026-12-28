@@ -1,6 +1,20 @@
 import type { MessageKey } from "./zh-CN";
 
 export const en: Record<MessageKey, string> = {
+  "batch.selectPage": "Select all available rows on this page",
+  "batch.select": "Select {name}",
+  "batch.selected": "{count} selected",
+  "batch.join": "Join network",
+  "batch.groups": "Replace groups",
+  "batch.clear": "Clear selection",
+  "batch.confirm": "{action} · {count} selected",
+  "batch.replaceGroups": "These groups replace all current memberships. Leave all unchecked to remove every group.",
+  "batch.permanent": "Deletion is permanent.",
+  "batch.networkInUse": "Remove members, resources, group assignments and active enrollment keys from these networks first.",
+  "batch.noActions": "No shared action is available for this selection.",
+  "throughput.title": "Relay throughput",
+  "throughput.rx": "Received",
+  "throughput.tx": "Sent",
   connectClient: "Connect client",
   scanClient: "Scan to open MeshTern on Android",
   copyServerUrl: "Copy server URL",

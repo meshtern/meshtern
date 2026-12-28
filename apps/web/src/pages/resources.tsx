@@ -6,7 +6,7 @@ import { Select } from "@/components/ui/select";
 import { useState } from "react";
 import { Globe2, Laptop, Plus, Router, Server, Trash2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { ListTable } from "@/components/shared/list-table";
+import { BatchActions, ListTable } from "@/components/shared/list-table";
 import type { Resource } from "@/lib/api";
 import {
   Action, ActionForm, Checks, list, Modal, OrderedDevices, useBoard, useText, value, type Text,
@@ -126,6 +126,10 @@ export function Resources() {
         <Plus />{data.networks.length ? t("newResource") : t("createANetwork")}</Button>}
     </div>
     <ListTable items={data.resources} empty={t("noMatchingResources")} searchLabel={t("findAResourceAddressOrName")}
+      batch={can("resources:write") && can("resources:admin") && can("resources:deploy") && {
+        label: item => item.name,
+        toolbar: (rows, clear) => <BatchActions entity="resources" rows={rows} clear={clear} actions={["delete"]} />,
+      }}
       search={item => [item.name, ...item.names, item.mapped, item.backend, ...item.executors.map(id => devices.get(id))].join(" ")}
       headers={[t("resourceName"), t("type"), t("mappedPrefix"), t("network"), t("executors"), t("actions")]}
       filters={[
@@ -134,9 +138,10 @@ export function Resources() {
         { label: t("network"), all: t("allNetworks"), options: data.networks,
           matches: (item, network) => item.network === network },
       ]}>
-      {item => {
+      {(item, checkbox, checked) => {
         const Icon = { device: Laptop, subnet: Router, exit: Globe2, dns: Server }[item.kind];
-        return <tr key={item.id}>
+        return <tr key={item.id} className={checked ? "bg-brand-soft" : ""}>
+          {checkbox}
           <td><div className="flex items-center gap-2">
             <Icon className="text-muted-foreground" />
             <div><strong>{item.name}</strong><small>{item.names.join(", ")}</small></div>

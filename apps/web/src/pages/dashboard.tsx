@@ -78,7 +78,7 @@ export function Dashboard() {
         <strong className="text-3xl">{rateFormat.format(data.telemetry.fleet.p2p_ratio)}</strong>
       </Card>}
     </div>
-    {data.telemetry && <Card className="mb-4"><TelemetryChart /></Card>}
+    {data.telemetry && <Card className="mb-4"><TelemetryChart className="grid gap-6 xl:grid-cols-2" /></Card>}
     {!s.networks_total && can("networks:read") && can("networks:write", true) &&
       <div className="notice">{t("firstNetworkHint")}
         <Button className="push" onClick={() => show("networks")}>{t("createANetwork")}<ArrowUpRight /></Button>

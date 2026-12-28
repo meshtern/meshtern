@@ -120,7 +120,7 @@ function Details({ node, close }: { node: Satellite; close: () => void }) {
   const writable = can("satellites:write");
   const path = `/satellites/${node.id}`;
   const overview = <div className="fields">
-    <TelemetryChart satelliteId={node.id} />
+    <TelemetryChart className="grid gap-5" satelliteId={node.id} />
     <dl className="properties">
       <dt>{t("publicEndpoint")}</dt><dd>{node.endpoint || "—"}</dd>
       <dt>{t("virtualAddress")}</dt><dd>{node.memberships.map(m => m.address).join(", ")}</dd>
