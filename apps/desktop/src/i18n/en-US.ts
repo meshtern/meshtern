@@ -1,6 +1,14 @@
 import type { MessageKey } from "./zh-CN";
 
 export const en: Record<MessageKey, string> = {
+  serverSettings: "Server settings",
+  serverUrl: "HTTPS URL or MeshTern link",
+  advancedOptions: "Advanced options",
+  hideAdvanced: "Hide advanced options",
+  controlOverride: "Control gRPC URL (optional)",
+  caOverride: "Paste CA certificate (PEM, self-signed only)",
+  saveServer: "Save and connect",
+  checkServerSettings: "Check the HTTPS address, gRPC URL and CA certificate.",
   accessDenied: "Access denied",
   account: "Account",
   activeLinks: "Active links",

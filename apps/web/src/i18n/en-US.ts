@@ -1,6 +1,11 @@
 import type { MessageKey } from "./zh-CN";
 
 export const en: Record<MessageKey, string> = {
+  connectClient: "Connect client",
+  scanClient: "Scan to open MeshTern on Android",
+  copyServerUrl: "Copy server URL",
+  copyClientLink: "Copy connection link",
+  selfSignedCa: "Self-signed server? Import ca.pem in Advanced options.",
   accessGraph: "Access graph",
   account: "Account",
   accountActive: "Active",

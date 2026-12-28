@@ -52,7 +52,14 @@ export type Choosing = {
   networks: { id: string; name: string }[];
 };
 
-export type Status = { state: "signed_out" } | Choosing | Active;
+export type SignedOut = {
+  state: "signed_out";
+  server: string;
+  grpc: string;
+  organization?: string;
+  captcha_required?: boolean;
+};
+export type Status = SignedOut | Choosing | Active;
 export type Captcha = { state: "captcha"; id: string; svg: string; invalid: boolean };
 export type Diagnostic = {
   control_online: boolean;
@@ -68,6 +75,7 @@ export type Diagnostic = {
 
 export type Command =
   | { action: "status" | "connect" | "disconnect" | "sign_out" }
+  | { action: "configure_server"; server: string; grpc?: string; ca?: string }
   | { action: "fetch_captcha"; if_required?: boolean }
   | { action: "sign_in"; tenant?: string; login: string; password: string; code?: string;
       captcha_id?: string; captcha_answer?: string }

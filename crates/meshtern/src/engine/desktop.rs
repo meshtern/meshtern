@@ -34,6 +34,11 @@ enum Request {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Account {
+    ConfigureServer {
+        server: String,
+        grpc: Option<String>,
+        ca: Option<String>,
+    },
     FetchCaptcha {
         #[serde(default)]
         if_required: bool,
@@ -163,7 +168,7 @@ impl Desktop {
             if !matches!(action, Action::Status) {
                 return Err(StatusCode::UNAUTHORIZED);
             }
-            return Ok(json!({"state":"signed_out"}));
+            return Ok(self.signed_out());
         };
         if self.agent.is_none() && matches!(action, Action::Connect) {
             self.agent = Some(self.start(selected, true).await.map_err(|error| {
@@ -191,6 +196,10 @@ impl Desktop {
         Ok(response)
     }
 
+    fn signed_out(&self) -> Value {
+        json!({"state":"signed_out","server":self.config.remote.https,"grpc":self.config.remote.grpc})
+    }
+
     async fn account(&mut self, action: Account) -> Result<Option<Value>, StatusCode> {
         let remote = &self.config.remote;
         if self.choosing.is_some() && !matches!(action, Account::Join { .. } | Account::SignOut) {
@@ -202,6 +211,26 @@ impl Desktop {
             return Err(StatusCode::CONFLICT);
         }
         match action {
+            Account::ConfigureServer { server, grpc, ca } => {
+                let (remote, bootstrap) = Remote::discover(&server, grpc.as_deref(), ca.as_deref())
+                    .await
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                if !bootstrap.initialized || bootstrap.suspended || bootstrap.organization.is_none()
+                {
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+                write_file(
+                    &self.config.home.join("remote.json"),
+                    serde_json::to_vec(&remote).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                )
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                self.forget_session().await;
+                self.config.remote = remote;
+                let mut status = self.signed_out();
+                status["organization"] = json!(bootstrap.organization);
+                status["captcha_required"] = json!(bootstrap.captcha_required);
+                return Ok(Some(status));
+            }
             Account::FetchCaptcha { if_required } => {
                 if if_required {
                     let bootstrap: Bootstrap = remote
@@ -337,11 +366,16 @@ async fn invoke(service: Arc<Mutex<Desktop>>, request: Request) -> ipc::LocalRes
 }
 
 pub async fn serve(
-    config: Config,
+    mut config: Config,
     ready: impl FnOnce() -> Result<()>,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
+    directory(&config.home)?;
     directory(&config.ipc)?;
+    let remote = config.home.join("remote.json");
+    if remote.try_exists()? {
+        config.remote = serde_json::from_slice(&fs::read(remote)?)?;
+    }
     let active = config.home.join("active.json");
     let mut desktop = Desktop {
         config,

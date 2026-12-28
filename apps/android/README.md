@@ -31,7 +31,7 @@ Use `adb -s SERIAL` if several devices are connected. The debug APK is signed wi
 
 ## Connect
 
-1. Enter the center's HTTPS and gRPC origins, for example `https://vpn.example.org:3001` and `https://vpn.example.org:28444`. Import the organization's public CA certificate in PEM format, up to 16 KiB. Both names must be reachable by the device and covered by the server certificate.
+1. Enter the center's HTTPS origin (for example `https://vpn.example.org`) or scan the **Connect client** QR on the console’s Devices page. A scan starts discovery automatically. An initialized center returns its public CA only over TLS or a trusted HTTPS proxy. Discovery uses the advertised gRPC origin or port 28444 on the same host. For a self-signed HTTPS server, import the public CA (PEM, up to 16 KiB) under **Advanced options**. You can also override the gRPC origin there.
 2. Choose **Continue** and confirm the organization. For password sign-in, solve the locally rendered image challenge if shown and enter your six-digit authenticator code if prompted. For single sign-on, tap **Sign in with SSO**, finish in the browser and paste the one-time authorization code into MeshTern. Include your authenticator code if enabled. **Cancel** returns to the same organization.
 3. Choose an assigned network. For a manual approval, wait for the administrator and tap **Check approval** for the same network.
 4. Choose **Connect**, allow notifications and approve the Android VPN prompt. Check the virtual IP and control status. Open an authorized service by address or MeshTern name. The home screen shows the path and latency, and **Diagnostics** shows live link, session and packet counters.

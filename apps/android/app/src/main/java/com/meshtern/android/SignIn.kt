@@ -67,20 +67,28 @@ fun SignIn(status: Status, model: MeshViewModel, error: String?) {
                 uri?.let(model::importCa)
             }
             Field(R.string.server_url, model.server, KeyboardType.Uri) { model.server = it }
-            Field(R.string.grpc_url, model.grpc, KeyboardType.Uri) { model.grpc = it }
-            OutlinedButton(
-                onClick = { picker.launch(arrayOf("*/*")) },
-                enabled = ready,
-                shape = corners,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
-            ) {
-                Text(stringResource(if (model.ca.isBlank()) R.string.import_ca else R.string.replace_ca))
+            var advanced by remember { mutableStateOf(false) }
+            TextButton(onClick = { advanced = !advanced }, enabled = ready) {
+                Text(stringResource(if (advanced) R.string.hide_advanced else R.string.advanced))
             }
-            PrimaryButton(stringResource(R.string.continue_label),
-                ready && model.ca.isNotEmpty() && model.server.isNotBlank() && model.grpc.isNotBlank(),
-                model::bootstrap)
+            if (advanced) {
+                Field(R.string.grpc_url, model.grpc, KeyboardType.Uri) { model.grpc = it }
+                OutlinedButton(
+                    onClick = { picker.launch(arrayOf("*/*")) },
+                    enabled = ready,
+                    shape = corners,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                ) {
+                    Text(stringResource(if (model.ca.isBlank()) R.string.import_ca else R.string.replace_ca))
+                }
+                if (model.ca.isNotBlank()) {
+                    TextButton(onClick = model::clearCa, enabled = ready) { Text(stringResource(R.string.clear_ca)) }
+                }
+            }
+            PrimaryButton(stringResource(R.string.continue_label), ready && model.server.isNotBlank(), model::bootstrap)
         }
         "password" -> {
+            Text(status.server, color = MaterialTheme.colorScheme.onSurfaceVariant)
             var password by remember { mutableStateOf("") }
             var answer by remember(model.captcha) { mutableStateOf("") }
             Field(R.string.login, model.username, KeyboardType.Text) { model.username = it }

@@ -53,9 +53,12 @@ async fn sso_member_can_cancel_then_sign_in_with_mfa_and_enroll_after_a_ttl_cut(
     };
     let home = tempfile::tempdir()?;
     let mut bridge = Bridge::open(home.path())?;
+    let mut link = Url::parse("meshtern://connect")?;
+    link.query_pairs_mut().append_pair("server", &remote.https);
     let status = bridge
-        .bootstrap_status(&remote.https, &remote.grpc, remote.ca.clone())
+        .bootstrap_status(link.as_str(), "", remote.ca.clone())
         .await?;
+    assert_eq!(status["server"], remote.https);
     assert_eq!(status["oidc_enabled"], false);
     assert!(bridge.start_sso().await.is_err());
     put(

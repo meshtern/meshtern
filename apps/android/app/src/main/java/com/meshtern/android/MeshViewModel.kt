@@ -17,6 +17,29 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
+import java.net.URI
+import java.net.URISyntaxException
+import java.net.URLDecoder
+
+internal data class ConnectionLink(val server: String, val grpc: String)
+
+internal fun parseConnectionLink(value: String): ConnectionLink? {
+    val uri = try {
+        URI(value)
+    } catch (_: URISyntaxException) {
+        return null
+    }
+    if (uri.scheme != "meshtern" || uri.rawAuthority != "connect" || uri.rawPath != "" || uri.fragment != null) return null
+    val params = mutableMapOf<String, String>()
+    for (item in uri.rawQuery?.split('&') ?: return null) {
+        val key = item.substringBefore('=')
+        if (key !in setOf("server", "grpc") || key in params) return null
+        params[key] = URLDecoder.decode(item.substringAfter('=', ""), "UTF-8")
+    }
+    val server = params["server"] ?: return null
+    if (!server.startsWith("https://")) return null
+    return ConnectionLink(server, params["grpc"].orEmpty())
+}
 
 internal class SsoForm {
     var authorizationUrl by mutableStateOf<String?>(null)
@@ -104,7 +127,25 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
         ca = pem
     }
 
-    fun bootstrap() = request(updateChallenge = true) { NativeBridge.bootstrapStatus(server.trim(), grpc.trim(), ca) }
+    fun connect(value: String) {
+        val link = parseConnectionLink(value)
+        if (link == null) {
+            NativeBridge.error.value = "INVALID_URL"
+            return
+        }
+        server = link.server
+        grpc = link.grpc
+        ca = ""
+        bootstrap()
+    }
+
+    fun clearCa() { ca = "" }
+
+    fun bootstrap() {
+        val address = server.trim()
+        val control = grpc.trim()
+        request(updateChallenge = true) { NativeBridge.bootstrapStatus(address, control, ca) }
+    }
 
     fun loadCaptcha() = request { fetchImage() }
 

@@ -9,6 +9,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use parking_lot::RwLock;
+use reqwest::Url;
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs,
@@ -65,6 +67,12 @@ pub struct Bootstrap {
     pub captcha_required: bool,
     #[serde(default)]
     pub oidc_enabled: bool,
+    #[serde(default)]
+    pub public_url: Option<String>,
+    #[serde(default)]
+    pub public_grpc: Option<String>,
+    #[serde(default)]
+    pub ca_pem: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -95,15 +103,112 @@ impl std::fmt::Display for Rejection {
     }
 }
 
+fn origin(input: &str) -> Result<Url> {
+    let authority = input.strip_prefix("https://").context("INVALID_URL")?;
+    let url = Url::parse(input).context("INVALID_URL")?;
+    ensure!(
+        !authority.trim_end_matches('/').contains(['/', '@', '\\'])
+            && url.host().is_some()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "INVALID_URL"
+    );
+    Ok(url)
+}
+
+fn connection(input: &str) -> Result<(Url, Option<String>)> {
+    if !input.starts_with("meshtern://") {
+        return Ok((origin(input)?, None));
+    }
+    let link = Url::parse(input).context("INVALID_URL")?;
+    ensure!(
+        input.starts_with("meshtern://connect?") && link.fragment().is_none(),
+        "INVALID_URL"
+    );
+    let mut server = None;
+    let mut grpc = None;
+    for (key, value) in link.query_pairs() {
+        match key.as_ref() {
+            "server" if server.is_none() => server = Some(origin(&value)?),
+            "grpc" if grpc.is_none() => grpc = Some(value.into_owned()),
+            _ => anyhow::bail!("INVALID_URL"),
+        }
+    }
+    Ok((server.context("INVALID_URL")?, grpc))
+}
+
+fn root_certificate(pem: &str) -> Result<reqwest::Certificate> {
+    let pem = pem.trim();
+    ensure!(
+        pem.starts_with("-----BEGIN CERTIFICATE-----")
+            && pem.ends_with("-----END CERTIFICATE-----")
+            && !pem[1..].contains("-----BEGIN "),
+        "INVALID_CA"
+    );
+    let der = CertificateDer::from_pem_slice(pem.as_bytes()).context("INVALID_CA")?;
+    webpki::anchor_from_trusted_cert(&der).context("INVALID_CA")?;
+    reqwest::Certificate::from_pem(pem.as_bytes()).context("INVALID_CA")
+}
+
 impl Remote {
-    pub fn http(&self) -> Result<reqwest::Client> {
-        Ok(reqwest::Client::builder()
+    fn client(ca: Option<reqwest::Certificate>) -> Result<reqwest::Client> {
+        let builder = reqwest::Client::builder()
             .https_only(true)
-            .add_root_certificate(reqwest::Certificate::from_pem(self.ca.as_bytes())?)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(15))
-            .build()?)
+            .timeout(Duration::from_secs(15));
+        let builder = match ca {
+            Some(root) => builder.add_root_certificate(root),
+            None => builder,
+        };
+        Ok(builder.build()?)
+    }
+
+    pub fn http(&self) -> Result<reqwest::Client> {
+        Self::client(Some(reqwest::Certificate::from_pem(self.ca.as_bytes())?))
+    }
+
+    pub async fn discover(
+        server: &str,
+        grpc_override: Option<&str>,
+        ca_override: Option<&str>,
+    ) -> Result<(Self, Bootstrap)> {
+        let (server, linked_grpc) = connection(server.trim())?;
+        let https = server.origin().ascii_serialization();
+        let grpc = grpc_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(linked_grpc.as_deref().filter(|s| !s.is_empty()))
+            .map(origin)
+            .transpose()?;
+        let ca = ca_override.filter(|pem| !pem.trim().is_empty());
+        let response = Self::client(ca.map(root_certificate).transpose()?)?
+            .get(format!("{https}/api/v1/bootstrap/status"))
+            .send()
+            .await?;
+        let bootstrap: Bootstrap = Self::response(response).await?;
+        let grpc = match (grpc, bootstrap.public_grpc.as_deref()) {
+            (Some(url), _) => url.origin().ascii_serialization(),
+            (None, Some(endpoint)) => origin(endpoint)?.origin().ascii_serialization(),
+            (None, None) => format!("https://{}:28444", server.host_str().unwrap()),
+        };
+        let ca = match ca {
+            Some(pem) => pem,
+            None => {
+                let pem = bootstrap.ca_pem.as_deref().context("CA_REQUIRED")?;
+                root_certificate(pem)?;
+                pem
+            }
+        };
+        Ok((
+            Self {
+                https,
+                grpc,
+                ca: ca.to_owned(),
+            },
+            bootstrap,
+        ))
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {

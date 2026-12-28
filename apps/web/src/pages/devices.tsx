@@ -8,11 +8,32 @@ import { Sheet } from "@/components/ui/sheet";
 import { Online } from "./satellites";
 import { statusText } from "@/i18n";
 import { useState } from "react";
-import { Check, Laptop, Network as NetworkIcon, Plus, X } from "lucide-react";
+import { Check, Download, Laptop, Network as NetworkIcon, Plus, QrCode, X } from "lucide-react";
 import { protocols, type Device, type Network, type Progress } from "@/lib/api";
 import { Action, ActionForm, ActionSwitch, dateTime, Modal, useBoard, useText, value } from "@/components/shared/ui";
 import { DeviceActions } from "@/components/shared/device-actions";
 import { CopyValue } from "@/components/shared/auth";
+import { Qr } from "@/components/shared/qr";
+
+function ConnectClient({ close }: { close: () => void }) {
+  const { data, request } = useBoard();
+  const t = useText();
+  const server = data.endpoints.public_url || window.location.origin;
+  const link = `meshtern://connect?server=${encodeURIComponent(server)}`;
+  return <Modal title={t("connectClient")} close={close}>
+    <Qr value={link} label={t("scanClient")} />
+    <div className="grid min-w-0 gap-3">
+      <CopyValue text={server} label={t("copyServerUrl")} />
+      <CopyValue text={link} label={t("copyClientLink")} />
+    </div>
+    {data.actor.role !== "support" && <div className="row border-t pt-4">
+      <small className="grow">{t("selfSignedCa")}</small>
+      <Action run={() => request("/settings/ca.pem", { download: "ca.pem" })}>
+        <Download />{t("downloadCa")}
+      </Action>
+    </div>}
+  </Modal>;
+}
 
 function DevicePanel({ device, close }: { device: Device; close: () => void }) {
   const { data, request, can, refresh } = useBoard();
@@ -102,6 +123,7 @@ export function Pending({ compact = false }: { compact?: boolean }) {
 
 export function Devices() {
   const { data, canEnroll, enroll } = useBoard();
+  const [connecting, setConnecting] = useState(false);
   const t = useText();
   const [selected, select] = useState("");
   const devices = data.devices.filter(device => !device.satellite);
@@ -110,8 +132,12 @@ export function Devices() {
   return <>
     <div className="page-title">
       <h1>{t("devices")}</h1><Badge>{devices.length}</Badge>
-      {canEnroll && <Button className="ml-auto" onClick={enroll}><Plus />{t("enrollDevices")}</Button>}
+      <Button variant="outline" className="ml-auto" onClick={() => setConnecting(true)}>
+        <QrCode />{t("connectClient")}
+      </Button>
+      {canEnroll && <Button onClick={enroll}><Plus />{t("enrollDevices")}</Button>}
     </div>
+    {connecting && <ConnectClient close={() => setConnecting(false)} />}
     {data.pending.length > 0 && <><h2>{t("pendingRequests")}</h2><Pending /></>}
     <ListTable items={devices} empty={t("emptyDeviceSearch")} searchLabel={t("findADeviceMemberOrAddress")}
       search={device => [device.name, device.os, device.id, owners.get(device.owner), ...device.tags,

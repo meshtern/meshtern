@@ -193,7 +193,7 @@ export function SignIn({ enter, language, message }: {
   </main>;
 }
 
-export function CopyValue({ text }: { text: string }) {
+export function CopyValue({ text, label }: { text: string; label?: string }) {
   const t = useText();
   const [copied, setCopied] = useState(false);
   return <div className="copy"><code translate="no">{text}</code>
@@ -205,7 +205,7 @@ export function CopyValue({ text }: { text: string }) {
         throw new Failure(0, "COPY_FAILED");
       }
     }}>
-      <Copy />{copied ? t("copied") : t("copy")}
+      <Copy />{copied ? t("copied") : label ?? t("copy")}
     </Action>
   </div>;
 }

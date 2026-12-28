@@ -1,4 +1,12 @@
 export const zh = {
+  serverSettings: "服务器设置",
+  serverUrl: "HTTPS 地址或 MeshTern 链接",
+  advancedOptions: "高级选项",
+  hideAdvanced: "收起高级选项",
+  controlOverride: "控制面 gRPC 地址（可选）",
+  caOverride: "粘贴 CA 证书（PEM，仅自签名服务器）",
+  saveServer: "保存并连接",
+  checkServerSettings: "请检查 HTTPS 地址、gRPC 地址和 CA 证书。",
   accessDenied: "未获授权",
   account: "账号",
   activeLinks: "活动链路",

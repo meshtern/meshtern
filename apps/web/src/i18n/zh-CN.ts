@@ -1,4 +1,9 @@
 export const zh = {
+  connectClient: "客户端扫码接入",
+  scanClient: "使用 Android 相机扫码打开 MeshTern",
+  copyServerUrl: "复制服务器地址",
+  copyClientLink: "复制连接链接",
+  selfSignedCa: "使用自签名证书时，请在高级选项中导入 ca.pem。",
   accessGraph: "访问关系图",
   account: "账号",
   accountActive: "正常",

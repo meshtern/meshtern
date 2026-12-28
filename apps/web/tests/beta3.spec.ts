@@ -4,6 +4,30 @@ import { join } from "node:path";
 import type { Settings, Telemetry } from "@/lib/api";
 import { chooseOption, expect, test } from "./center";
 
+test("device onboarding copies an offline connection link and downloads only the public CA", async ({ center, page }) => {
+  await center.seed();
+  const server = "https://vpn.example.org:8443";
+  await center.scoped("PUT", "/settings", { public_url: server, public_grpc: "https://control.example.org" });
+  await center.signIn(page);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.getByRole("navigation").getByText("设备", { exact: true }).click();
+  await page.getByRole("button", { name: "客户端扫码接入" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("img", { name: /扫码/ })).toBeVisible();
+  for (const [name, expected] of [["复制服务器地址", server],
+    ["复制连接链接", `meshtern://connect?server=${encodeURIComponent(server)}`]]) {
+    await dialog.getByRole("button", { name }).click();
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(expected);
+  }
+  const download = page.waitForEvent("download");
+  await dialog.getByRole("button", { name: /下载/ }).click();
+  const file = await download;
+  expect(file.suggestedFilename()).toBe("ca.pem");
+  expect(readFileSync(await file.path(), "utf8")).toBe(readFileSync(join(center.home, "ca.pem"), "utf8"));
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+});
+
 test("password sign-in hands off to a separate six-digit TOTP challenge and supports going back", async ({ center, page }) => {
   await center.seed();
   await center.scoped("POST", "/accounts", {

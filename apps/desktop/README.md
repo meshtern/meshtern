@@ -2,6 +2,8 @@
 
 The NSH window and tray control a long-running MeshTern service. The service owns the identity, verified control connection and tunnel. Closing the window hides it. Signing out clears the displayed account and disconnects the service. An enforced exit or an existing guard whose policy is still unknown blocks sign-out until the service can verify that the administrator released the restriction.
 
+To change the management server, sign out and open **Server settings**. Enter the HTTPS origin or paste a `meshtern://connect` link from the console’s Devices page. Use **Advanced options** for a gRPC override or a self-signed server’s public CA in PEM format. **Save and connect** checks the organization and stores the discovered configuration in `remote.json` in the private service home. Subsequent service starts use this configuration before the installation defaults.
+
 After device revocation, sign in again and choose the network to request a new device identity. The organization's admission rules apply again. If network protection blocks sign-out, the client directs the employee to the administrator for re-registration. Resource details show the protocol for the local hop, including the first hop of a relayed connection. Diagnostics distinguish incompatible tunnel settings, duplicate endpoints and local subnet conflicts.
 
 If a tunnel worker stops, use **Reconnect** to restart it with the selected profile. The service keeps the active account and existing exit protection until it can check policy again.

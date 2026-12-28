@@ -9,12 +9,27 @@ import tern from "../ui/tern.svg";
 
 export function SignIn(props: { model: Model }) {
   const model = props.model;
+  const editing = signal(false);
+  const advanced = signal(false);
+  const server = signal("");
+  const grpc = signal("");
+  const ca = signal("");
   const login = signal("");
   const password = signal("");
   const mfa = signal("");
   const code = signal("");
   const answer = signal("");
   const passwordStep = () => !model.sso() && !model.mfa();
+
+  async function saveServer() {
+    if (!await model.configureServer(server(), grpc(), ca())) return;
+    login.set("");
+    password.set("");
+    mfa.set("");
+    code.set("");
+    answer.set("");
+    editing.set(false);
+  }
 
   function incomplete() {
     if (model.mfa()) return !/^\d{6}$/.test(mfa().trim());
@@ -51,7 +66,29 @@ export function SignIn(props: { model: Model }) {
               {model.sso() ? t("completeSignIn") : t("signInToYourOrganization")}
             </Text>
           </View>
+          <Text class="text-sm text-muted-foreground">{model.signedOut()?.server}</Text>
           <If when={passwordStep()}>
+            <Action variant="quiet" label={editing() ? t("cancel") : t("serverSettings")} disabled={model.busy()}
+              onPress={() => {
+                server.set(model.signedOut()?.server ?? "");
+                grpc.set("");
+                ca.set("");
+                advanced.set(false);
+                editing.set(!editing());
+              }} />
+          </If>
+          <If when={editing()}>
+            <Field label={t("serverUrl")} value={server} onSubmit={saveServer} />
+            <Action variant="quiet" label={advanced() ? t("hideAdvanced") : t("advancedOptions")}
+              onPress={() => advanced.set(!advanced())} />
+            <If when={advanced()}>
+              <Field label={t("controlOverride")} value={grpc} />
+              <Field label={t("caOverride")} multiline value={ca} />
+            </If>
+            <Action label={t("saveServer")} variant="primary" disabled={!server().trim()}
+              busy={model.busy()} onPress={saveServer} />
+          </If>
+          <If when={!editing() && passwordStep()}>
             <Field label={t("account")} value={login} />
             <Field label={t("password")} masked value={password} onSubmit={submit} />
             <If when={model.captcha()}>{image => (
@@ -73,10 +110,12 @@ export function SignIn(props: { model: Model }) {
           <If when={model.sso()}>
             <Field label={t("oneTimeCodeFromYourBrowser")} masked value={code} onSubmit={submit} />
           </If>
-          <Field label={model.mfa() ? t("authenticatorCode") : t("authenticatorCodeIfEnabled")}
-            value={mfa} onSubmit={submit} />
-          <Action label={t("signIn")} variant="primary" disabled={incomplete()} busy={model.busy()} onPress={submit} />
-          <If when={passwordStep()}>
+          <If when={!editing()}>
+            <Field label={model.mfa() ? t("authenticatorCode") : t("authenticatorCodeIfEnabled")}
+              value={mfa} onSubmit={submit} />
+            <Action label={t("signIn")} variant="primary" disabled={incomplete()} busy={model.busy()} onPress={submit} />
+          </If>
+          <If when={!editing() && passwordStep()}>
             <Action label={t("useSingleSignOn")} disabled={model.busy()}
               onPress={() => {
                 password.set("");

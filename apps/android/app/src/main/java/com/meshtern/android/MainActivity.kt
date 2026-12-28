@@ -55,6 +55,7 @@ val corners = RoundedCornerShape(8.dp)
 private fun message(code: String) = when (code) {
     "INVALID_URL" -> R.string.invalid_url
     "INVALID_CA" -> R.string.invalid_ca
+    "CA_REQUIRED" -> R.string.ca_required
     "ORG_UNAVAILABLE" -> R.string.org_unavailable
     "SIGN_IN_FAILED" -> R.string.login_failed
     "CAPTCHA_REQUIRED" -> R.string.captcha_required
@@ -72,8 +73,16 @@ private fun message(code: String) = when (code) {
 class MainActivity : ComponentActivity() {
     private val vpnIntent by lazy { Intent(this, MeshTernVpnService::class.java) }
 
+    private var pendingLink by mutableStateOf<String?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == Intent.ACTION_VIEW) pendingLink = intent.dataString
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null && intent.action == Intent.ACTION_VIEW) pendingLink = intent.dataString
         enableEdgeToEdge()
         setContent {
             MaterialTheme(colorScheme = if (isSystemInDarkTheme()) dark else light) {
@@ -94,6 +103,12 @@ class MainActivity : ComponentActivity() {
     private fun MeshTern(model: MeshViewModel = viewModel()) {
         val status by NativeBridge.status.collectAsStateWithLifecycle()
         val error by NativeBridge.error.collectAsStateWithLifecycle()
+        LaunchedEffect(pendingLink, model.busy, status?.state) {
+            val link = pendingLink ?: return@LaunchedEffect
+            if (model.busy || status == null) return@LaunchedEffect
+            pendingLink = null
+            if (status?.state == "signed_out") model.connect(link)
+        }
         LaunchedEffect(model.sso.authorizationUrl) {
             val url = model.sso.takeUrl() ?: return@LaunchedEffect
             try {

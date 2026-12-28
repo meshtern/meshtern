@@ -119,6 +119,7 @@ pub(super) async fn captcha(State(c): State<Center>) -> impl axum::response::Int
 
 pub(super) async fn bootstrap_status(
     State(c): State<Center>,
+    Extension(tls): Extension<Tls>,
     Extension(ip): Extension<IpAddr>,
 ) -> Reply {
     let (org, initialized) = c.store.read(|db| {
@@ -141,8 +142,12 @@ pub(super) async fn bootstrap_status(
         });
     let oidc_enabled = org.as_ref().is_some_and(|org| !org.suspended && org.oidc)
         && settings.as_ref().is_some_and(|s| s.oidc_enabled);
+    let endpoints = settings.as_ref().map(|s| s.endpoints()).unwrap_or_default();
     Ok(Json(json!({
         "initialized": initialized,
+        "public_url": endpoints["public_url"],
+        "public_grpc": endpoints["public_grpc"],
+        "ca_pem": (initialized && tls.0).then_some(&c.ca.ca_pem),
         "suspended": org.as_ref().is_some_and(|org| org.suspended),
         "organization": org.as_ref().map(|org| &org.name),
         "tenant": org.as_ref().map(|org| &org.tenant),

@@ -39,6 +39,7 @@ private fun JSONObject.objects(key: String): List<JSONObject> {
 
 data class Status(
     val state: String,
+    val server: String,
     val organization: String,
     val captchaRequired: Boolean,
     val oidcEnabled: Boolean,
@@ -68,6 +69,7 @@ data class Status(
             val state = getString("state")
             Status(
                 state = state,
+                server = optString("server"),
                 organization = optString("organization"),
                 captchaRequired = optBoolean("captcha_required"),
                 oidcEnabled = optBoolean("oidc_enabled"),

@@ -31,9 +31,18 @@ impl Connection {
     }
 
     pub(super) fn load(self, home: &Path) -> Result<Remote> {
+        let remote = self.load_optional_ca(home)?;
+        ensure!(!remote.ca.is_empty(), "Supply the deployment CA using --ca");
+        Ok(remote)
+    }
+
+    pub(super) fn load_optional_ca(self, home: &Path) -> Result<Remote> {
         let https = self.server(false).to_owned();
-        let ca = fs::read_to_string(self.ca.unwrap_or_else(|| home.join("ca.pem")))
-            .context("Supply the deployment CA using --ca")?;
+        let ca = match fs::read_to_string(self.ca.unwrap_or_else(|| home.join("ca.pem"))) {
+            Ok(pem) => pem,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error).context("Supply the deployment CA using --ca"),
+        };
         Ok(Remote {
             ca,
             https,

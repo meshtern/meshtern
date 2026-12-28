@@ -48,7 +48,13 @@ def scenario(exe):
         nas = center.enroll(2)
         nas.start()
         user = Employee(center)
-        check(user.local() == {"state": "signed_out"}, "profile reused")
+        signed_out = {"state": "signed_out", "server": f"https://{center.addr}:3001",
+                      "grpc": f"https://{center.addr}:28444"}
+        check(user.local() == signed_out, "profile reused")
+        configured = user.local("configure_server", server=signed_out["server"],
+                                ca=(center.home / "ca.pem").read_text())
+        check(configured == {**signed_out, "organization": "Workshop", "captcha_required": False},
+              "server discovery")
         with user.net.enter():
             with closing(http.client.HTTPConnection("127.0.0.1", user.service["port"])) as conn:
                 request(conn, "POST", "/local/v1", {"action": "status"}, None, (401,))
@@ -107,7 +113,7 @@ def scenario(exe):
         check(not any(k in json.dumps(good) for k in ["token", "private", "login", "certificate", nas.id]),
               "sensitive field exported")
         emit("employee", case="T35", results=[absent["status"],good["status"],"not_authorized"], result="ok")
-        check(user.local("sign_out") == {"state":"signed_out"}, "logout")
+        check(user.local("sign_out") == signed_out, "logout")
         center.api("PUT", "groups/zhou", {"networks": [center.net], "approval": "manual"})
         second = sign_in("zhou", manual=True)
         check(second["services"] == [] and second["device"] != initial["device"], "old service list")
