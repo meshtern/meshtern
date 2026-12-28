@@ -355,14 +355,21 @@ struct Instance {
 
 #[cfg(any(feature = "center", unix))]
 impl Instance {
+    fn network_switched(&self, network: &str) -> Result<()> {
+        let mut nets = self.shared.state.write();
+        nets.by_id.retain(|id, _| id == network);
+        if nets.by_id.is_empty() {
+            self.shared.reconnect.notify_one();
+        }
+        self.shared.node.lock().reconcile(&nets, Time::sample())
+    }
+
     fn sign_out_locked(&self) -> bool {
         let nets = self.shared.state.read();
-        let managed = nets.by_id.values().any(|n| {
-            n.current.as_ref().is_some_and(|v| {
-                let policy = &v.view.restrictions;
-                policy.conflict || policy.force_exit.is_some() || !v.view.enforced.is_empty()
-            })
-        });
+        let managed = nets
+            .by_id
+            .values()
+            .any(|n| n.current.as_ref().is_some_and(|v| v.view.sign_out_locked()));
         let unknown = nets.by_id.is_empty() || nets.by_id.values().any(|n| n.current.is_none());
         managed || (unknown && !self.shared.node.lock().tun.applied.protected.is_empty())
     }

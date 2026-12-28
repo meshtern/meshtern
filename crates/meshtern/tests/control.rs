@@ -99,6 +99,153 @@ impl Stream {
 }
 
 #[tokio::test]
+async fn employee_switch_reuses_identity_and_enforces_current_policy() -> Result<()> {
+    let lab = Lab::new("10.0.0.0/24")?;
+    let remote = lab.start().await?;
+    let tenant = &lab.admin.tenant;
+    let (target, hidden) = lab.store.change(|db| {
+        let create = |name: &str, cidr: &str| {
+            network::create(
+                db,
+                &lab.admin,
+                serde_json::from_value(json!({"name":name,"pool":{"cidr":cidr}}))?,
+            )
+        };
+        Ok((
+            create("lab", "10.1.0.0/24")?,
+            create("private", "10.2.0.0/24")?,
+        ))
+    })?;
+    let policy = |mut rules: Value| {
+        rules["networks"] = json!([lab.network, target]);
+        lab.store.change(|db| {
+            db.execute(
+                "INSERT INTO group_policy VALUES (?,'staff',?)
+                ON CONFLICT(tenant,name) DO UPDATE SET policy=excluded.policy",
+                params![tenant, rules.to_string()],
+            )?;
+            advance(db, tenant)
+        })
+    };
+    policy(json!({}))?;
+    let member = auth::add_user(
+        &lab.store,
+        &lab.admin,
+        serde_json::from_value(json!({
+            "role":"member","login":"member","password":id(),"groups":["staff"]
+        }))?,
+    )?;
+    let key = lab.store.change(|db| {
+        meshtern::enroll::issue_key(
+            db,
+            &member,
+            &serde_json::from_value(json!({"kind":"employee","owner":member.id,
+            "networks":[lab.network],"uses":1}))?,
+        )
+    })?;
+    let profile = lab.profile(&remote, &key, "employee")?;
+    let device = profile.registration.device.as_ref().unwrap();
+    let (available, current) = profile.list_networks().await?;
+    assert_eq!(current, lab.network);
+    assert_eq!(
+        available,
+        [
+            (target.clone(), "lab".into()),
+            (lab.network.clone(), "office".into())
+        ]
+    );
+    let denied = async |network: &str, reason: &str| -> Result<()> {
+        let error = profile
+            .switch_network(network)
+            .await
+            .unwrap_err()
+            .downcast::<tonic::Status>()?;
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        assert_eq!(error.message(), reason);
+        assert_eq!(profile.list_networks().await?.1, lab.network);
+        Ok(())
+    };
+    denied(&hidden, "DENIED").await?;
+    policy(json!({"approval":"deny"}))?;
+    denied(&target, "DENIED").await?;
+    policy(json!({"systems":["android"]}))?;
+    denied(&target, "DENIED").await?;
+    policy(json!({"approval":"manual"}))?;
+    denied(&target, "APPROVAL_REQUIRED").await?;
+    assert_eq!(
+        profile.switch_network(&lab.network).await?.2,
+        profile.registration.memberships[0].address
+    );
+    policy(json!({"force_exit":"corporate"}))?;
+    denied(&target, "MANAGED_EXIT").await?;
+    policy(json!({"max_devices":1,"group_limit":1}))?;
+    lab.store.change(|db| {
+        db.execute(
+            "UPDATE pool SET team='restricted' WHERE tenant=? AND network=?",
+            params![tenant, target],
+        )?;
+        advance(db, tenant)
+    })?;
+    denied(&target, "POOL_EXHAUSTED_OR_RESERVED").await?;
+    lab.store.change(|db| {
+        let original = network::memberships(db, tenant, device)?;
+        assert_eq!(original[0].id, profile.registration.memberships[0].id);
+        db.execute(
+            "UPDATE pool SET team='' WHERE tenant=? AND network=?",
+            params![tenant, target],
+        )?;
+        advance(db, tenant)
+    })?;
+
+    let mut stream = Stream::connect(&profile).await?;
+    stream.get(&BTreeMap::new()).await?;
+    let (network, name, address) = profile.switch_network(&target).await?;
+    assert_eq!(network, target);
+    assert_eq!(name, "lab");
+    assert_eq!(address.to_string(), "10.1.0.1");
+    assert_eq!(profile.list_networks().await?.1, target);
+    let frame = timeout(Duration::from_secs(3), stream.rx.message())
+        .await??
+        .unwrap();
+    let Some(Received::Welcome(welcome)) = frame.event else {
+        anyhow::bail!("Missing new membership")
+    };
+    assert_eq!(welcome.networks, std::slice::from_ref(&target));
+    stream.networks = welcome.networks;
+    let updates = stream.get(&BTreeMap::new()).await?;
+    let snapshot = meshtern::control::Snapshot::verify(
+        &updates[&target],
+        &Scope {
+            network_id: target.clone(),
+            ..stream.scope.clone()
+        },
+        &profile.registration.verify_key,
+    )?;
+    assert_eq!(&snapshot.view.local.device, device);
+    assert_eq!(snapshot.view.local.address, address);
+    lab.store.read(|db| {
+        let count: u32 = db.query_row(
+            "SELECT count(*) FROM device WHERE tenant=?",
+            [tenant],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 1);
+        let members = network::memberships(db, tenant, device)?;
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].network, target);
+        let audits: u32 = db.query_row(
+            "SELECT count(*) FROM audit WHERE tenant=? AND actor=?
+            AND action='device.network_switched' AND object=?",
+            params![tenant, device, target],
+            |r| r.get(0),
+        )?;
+        assert_eq!(audits, 1);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn online_p2p_satellite_and_peer_candidates_reach_signed_views() -> Result<()> {
     let lab = Lab::new("10.0.0.0/24")?;
     let remote = lab.start().await?;

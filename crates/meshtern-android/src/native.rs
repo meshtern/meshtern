@@ -57,6 +57,9 @@ enum Command {
         network: String,
         name: String,
     },
+    SwitchNetwork {
+        network: String,
+    },
     PrepareTunnel(PhysicalNetwork),
     #[serde(skip)]
     StartTunnel(OwnedFd),
@@ -94,6 +97,7 @@ async fn dispatch(command: Command) -> Result<Value> {
         Command::FinishSso { code, mfa } => bridge.finish_sso(code, mfa).await,
         Command::CancelSso => bridge.cancel_sso().await,
         Command::Enroll { network, name } => bridge.enroll(network, &name).await,
+        Command::SwitchNetwork { network } => bridge.switch_network(&network).await,
         Command::PrepareTunnel(network) => bridge.prepare_tunnel(network).await,
         Command::StartTunnel(fd) => {
             // Only the dedicated JNI method constructs this variant.
@@ -123,7 +127,7 @@ fn invoke(command: Result<Command>) -> String {
                 "INVALID_URL" | "INVALID_CA" | "CA_REQUIRED" | "ORG_UNAVAILABLE"
                 | "INVALID_STATE" | "SIGN_IN_FAILED" | "CAPTCHA_REQUIRED" | "SSO_REQUIRED"
                 | "RATE_LIMITED" | "MANAGED_EXIT" | "ENGINE_STOPPED" | "MFA_REQUIRED"
-                | "NO_MEMBERSHIP" | "ACTION_DENIED" => &detail,
+                | "NO_MEMBERSHIP" | "ACTION_DENIED" | "APPROVAL_REQUIRED" => &detail,
                 _ => "REQUEST_FAILED",
             };
             json!({"error_code":code}).to_string()

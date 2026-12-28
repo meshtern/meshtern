@@ -8,12 +8,14 @@ pub use crate::domain::settings::parse_proxies;
 pub use crate::lease::Snapshot;
 
 use crate::{
-    changes::{DeliveryState, Progress},
+    auth::{self, Actor, Role},
+    changes::{self, DeliveryState, Progress},
     enroll,
     error::{DENIED, Fault, RATE_LIMITED, Result, UNAVAILABLE},
     identity::Issuer,
     infra::captcha::Captcha,
     limits::Limits,
+    network,
     policy::{Compiled, Policy, View},
     store::{Store, advance, audit, digest, now},
     wire::{self, AgentFrame, CenterFrame, Scope, control_server::Control},
@@ -180,6 +182,27 @@ fn inactive_certificate(db: &Connection, fingerprint: &str) -> Fault {
         Ok(_) => Fault(DENIED.0, "DEVICE_REVOKED"),
         Err(_) => UNAVAILABLE,
     }
+}
+
+fn employee_device(db: &Connection, cert: &str) -> Result<(Actor, String)> {
+    // Deployment and invitation credentials may be scoped more narrowly than their owner.
+    let (tenant, owner, device): (String, String, String) = db
+        .query_row(
+            "SELECT d.tenant,d.owner,d.id FROM device d JOIN tenant t ON t.id=d.tenant
+         JOIN enrollment e ON e.tenant=d.tenant AND e.device=d.id
+         JOIN enrollment_key k ON k.tenant=e.tenant AND k.digest=e.credential
+         WHERE d.fingerprint=? AND d.status='active' AND t.status='active'
+         AND e.status='active' AND k.kind='employee' AND k.owner=d.owner",
+            [cert],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or(DENIED)?;
+    let actor = auth::account(db, &tenant, &owner)?;
+    if actor.role == Role::Auditor {
+        return Err(DENIED);
+    }
+    Ok((actor, device))
 }
 
 fn status(err: Fault) -> Status {
@@ -394,6 +417,57 @@ impl Center {
 #[tonic::async_trait]
 impl Control for Center {
     type SyncStream = ReceiverStream<std::result::Result<CenterFrame, Status>>;
+
+    async fn list_networks(
+        &self,
+        request: Request<wire::Empty>,
+    ) -> std::result::Result<Response<wire::NetworkList>, Status> {
+        let cert = certificate(&request)?;
+        self.store
+            .read(|db| {
+                let (actor, device) = employee_device(db, &cert)?;
+                let members = network::memberships(db, &actor.tenant, &device)?;
+                let current_network_id = match members.as_slice() {
+                    [member] => member.network.clone(),
+                    _ => String::new(),
+                };
+                let networks = network::directory(db, &actor)?
+                    .into_iter()
+                    .map(|entry| wire::NetworkEntry {
+                        id: entry.id,
+                        name: entry.name,
+                    })
+                    .collect();
+                Ok(Response::new(wire::NetworkList {
+                    networks,
+                    current_network_id,
+                }))
+            })
+            .map_err(status)
+    }
+
+    async fn switch_network(
+        &self,
+        request: Request<wire::SwitchNetworkRequest>,
+    ) -> std::result::Result<Response<wire::SwitchNetworkReply>, Status> {
+        let cert = certificate(&request)?;
+        let network_id = request.into_inner().network_id;
+        self.store
+            .change(|db| {
+                let (actor, device) = employee_device(db, &cert)?;
+                let online = self.online(&actor.tenant, now());
+                let (_, (network_name, address)) =
+                    changes::track_in_transaction(db, &actor, Some(&online), |db, current| {
+                        network::switch(db, &actor, &device, &network_id, current)
+                    })?;
+                Ok(Response::new(wire::SwitchNetworkReply {
+                    network_id,
+                    network_name,
+                    address: address.to_string(),
+                }))
+            })
+            .map_err(status)
+    }
 
     async fn sync(
         &self,

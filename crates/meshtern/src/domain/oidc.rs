@@ -243,7 +243,7 @@ pub async fn complete(
                 actor.groups.retain(|g| !managed.contains(g));
                 actor.groups.extend(mapped.into_iter().cloned());
                 let online = online_relays(t);
-                let (operation, ()) = track_in_transaction(db, &actor, Some(&online), |db| {
+                let (operation, ()) = track_in_transaction(db, &actor, Some(&online), |db, _| {
                     db.execute(
                         "UPDATE account SET groups_json=? WHERE tenant=? AND id=?",
                         params![serde_json::to_string(&actor.groups)?, t, owner],

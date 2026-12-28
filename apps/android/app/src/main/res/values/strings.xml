@@ -56,6 +56,10 @@
     <string name="no_resources">No resources authorized. Ask your administrator to grant access.</string>
     <string name="wait_control">Waiting for the control plane…</string>
     <string name="direct">Direct</string>
+    <string name="lan_direct">LAN direct</string>
+    <string name="public_direct">Public direct</string>
+    <string name="switch_network">Switch network</string>
+    <string name="approval_required">Ask your administrator to approve access to this network.</string>
     <string name="relay">Relay</string>
     <string name="unavailable">Unavailable</string>
     <string name="latency">%1$d ms</string>

@@ -1,6 +1,6 @@
 use super::{
     Action, Instance,
-    employee::{Choosing, Enrollment, Selection, Session, Sso},
+    employee::{Choosing, Enrollment, NetworkCache, Selection, Session, Sso},
     ipc,
 };
 use crate::{
@@ -64,6 +64,9 @@ enum Account {
     Join {
         network: String,
     },
+    SwitchNetwork {
+        network: String,
+    },
     AutoConnect {
         enabled: bool,
     },
@@ -76,6 +79,7 @@ struct Desktop {
     mfa: Option<String>,
     choosing: Option<Choosing>,
     selected: Option<Selection>,
+    networks: NetworkCache,
     agent: Option<Instance>,
 }
 
@@ -133,6 +137,7 @@ impl Desktop {
             Enrollment::Active(selected) => selected,
         };
         self.agent = Some(self.start(&selected, true).await?);
+        self.networks.entries.clone_from(&signed.directory.networks);
         self.selected = Some(selected);
         self.save()?;
         self.forget_session().await;
@@ -201,7 +206,14 @@ impl Desktop {
             response["organization"] = json!(selected.organization);
             response["login"] = json!(selected.login);
             response["owner"] = json!(selected.owner);
-            response["network_name"] = json!(selected.network.name);
+            self.networks.update_status(
+                selected,
+                &self.config.home,
+                self.config
+                    .configured_remote()
+                    .ok_or(StatusCode::PRECONDITION_FAILED)?,
+                &mut response,
+            );
             response["auto_connect"] = json!(selected.auto_connect);
             response["sign_out_locked"] = json!(agent.sign_out_locked());
         }
@@ -220,7 +232,10 @@ impl Desktop {
             return Err(StatusCode::CONFLICT);
         }
         if self.selected.is_some()
-            && !matches!(action, Account::SignOut | Account::AutoConnect { .. })
+            && !matches!(
+                action,
+                Account::SignOut | Account::AutoConnect { .. } | Account::SwitchNetwork { .. }
+            )
         {
             return Err(StatusCode::CONFLICT);
         }
@@ -343,6 +358,24 @@ impl Desktop {
                     return Ok(Some(json!({"state":"pending","request":request})));
                 }
             }
+            Account::SwitchNetwork { network } => {
+                let selected = self.selected.as_mut().ok_or(StatusCode::UNAUTHORIZED)?;
+                let agent = self.agent.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                if agent.sign_out_locked() {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                selected
+                    .switch_network(&self.config.home, remote?, &network)
+                    .await
+                    .map_err(|error| match error.to_string().as_str() {
+                        "APPROVAL_REQUIRED" => StatusCode::PRECONDITION_REQUIRED,
+                        "ACTION_DENIED" | "MANAGED_EXIT" => StatusCode::FORBIDDEN,
+                        _ => StatusCode::BAD_GATEWAY,
+                    })?;
+                let applied = agent.network_switched(&selected.network.id);
+                self.save().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                applied.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            }
             Account::AutoConnect { enabled } => {
                 let selected = self.selected.as_mut().ok_or(StatusCode::UNAUTHORIZED)?;
                 selected.auto_connect = enabled;
@@ -364,6 +397,7 @@ impl Desktop {
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 }
                 self.selected = None;
+                self.networks = NetworkCache::default();
                 let cleared = self.save();
                 self.agent = None;
                 self.forget_session().await;
@@ -405,6 +439,7 @@ pub async fn serve(
         sso: None,
         mfa: None,
         selected: None,
+        networks: NetworkCache::default(),
         agent: None,
     };
     if desktop.config.configured_remote().is_some() && active.is_file() {

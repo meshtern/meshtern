@@ -9,6 +9,7 @@ export type Service = {
   address: string;
   services: { protocol: string; port: number; last: number | null }[];
   path: "direct" | "relay" | "unavailable";
+  direct_kind?: "lan" | "public" | null;
   transport: "udp" | "tcp" | "wss" | null;
   latency_ms: number | null;
   reachable: boolean;
@@ -24,6 +25,8 @@ export type Active = {
   owner: string;
   device: string;
   network_name: string;
+  network_id: string;
+  available_networks: Choosing["networks"];
   connected: boolean;
   auto_connect: boolean;
   sign_out_locked: boolean;
@@ -86,6 +89,7 @@ export type Command =
   | { action: "start_sso"; tenant?: string }
   | { action: "finish_sso"; code: string; mfa?: string }
   | { action: "join"; network: string }
+  | { action: "switch_network"; network: string }
   | { action: "auto_connect"; enabled: boolean }
   | { action: "exit"; resource: string | null }
   | { action: "diagnose"; resource?: string };

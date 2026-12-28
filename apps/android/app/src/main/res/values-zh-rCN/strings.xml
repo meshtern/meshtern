@@ -55,9 +55,13 @@
     <string name="no_resources">暂无已授权资源，请联系管理员配置放行策略。</string>
     <string name="wait_control">正在等待控制面响应…</string>
     <string name="direct">直连</string>
-    <string name="relay">中继</string>
+    <string name="lan_direct">局域网直连</string>
+    <string name="public_direct">公网直连</string>
+    <string name="relay">卫星中转</string>
+    <string name="switch_network">切换网络</string>
+    <string name="approval_required">请联系管理员审批加入此网络。</string>
     <string name="unavailable">不可用</string>
-    <string name="latency">%1$d 毫秒</string>
+    <string name="latency">%1$d ms</string>
     <string name="exit_label">出口节点</string>
     <string name="local_exit">本地网络</string>
     <string name="managed">由组织管理</string>

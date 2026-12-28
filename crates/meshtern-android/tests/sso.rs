@@ -157,6 +157,75 @@ async fn sso_member_can_cancel_then_sign_in_with_mfa_and_enroll_after_a_ttl_cut(
 }
 
 #[tokio::test]
+async fn network_switch_updates_live_vpn_and_restores_original_identity() -> Result<()> {
+    let lab = Lab::new("10.1.0.0/24")?;
+    let remote = lab.start().await?;
+    let target = lab.store.change(|db| {
+        let target = meshtern::network::create(
+            db,
+            &lab.admin,
+            serde_json::from_value(json!({"name":"Second","pool":{"cidr":"10.2.0.0/24"}}))?,
+        )?;
+        db.execute(
+            "INSERT INTO group_policy VALUES (?,'staff',?)",
+            [
+                &lab.admin.tenant,
+                &json!({"networks":[lab.network,target],"max_devices":1}).to_string(),
+            ],
+        )?;
+        Ok(target)
+    })?;
+    let password = id();
+    auth::add_user(
+        &lab.store,
+        &lab.admin,
+        serde_json::from_value(json!({
+            "role":"member","login":"member","password":password,"groups":["staff"]
+        }))?,
+    )?;
+    let home = tempfile::tempdir()?;
+    let mut bridge = Bridge::open(home.path())?;
+    bridge
+        .bootstrap_status(&remote.https, &remote.grpc, remote.ca)
+        .await?;
+    bridge.login("member".into(), password, None).await?;
+    let active = bridge.enroll(lab.network.clone(), "Phone").await?;
+    assert_eq!(active["available_networks"].as_array().unwrap().len(), 2);
+    let online = async |bridge: &mut Bridge, address: &str| -> Result<Value> {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                let status = bridge.status_json().await?;
+                if status["control_online"] == true
+                    && status["vpn"]["addresses"][0] == address
+                    && status["available_networks"].as_array().unwrap().len() == 2
+                {
+                    return Ok(status);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await?
+    };
+    bridge.prepare_tunnel(Default::default()).await?;
+    let initial = online(&mut bridge, "10.1.0.1").await?;
+    let status = bridge.switch_network(&target).await?;
+    assert_eq!(status["network_id"], target);
+    assert_eq!(status["address"], "10.2.0.1");
+    let switched = online(&mut bridge, "10.2.0.1").await?;
+    assert_eq!(switched["device"], initial["device"]);
+    bridge.stop_tunnel().await?;
+    let mut restored = Bridge::open(home.path())?;
+    let active = restored.status_json().await?;
+    assert_eq!(active["network_name"], "Second");
+    assert_eq!(active["address"], "10.2.0.1");
+    restored.prepare_tunnel(Default::default()).await?;
+    let resumed = online(&mut restored, "10.2.0.1").await?;
+    assert_eq!(resumed["device"], initial["device"]);
+    restored.stop_tunnel().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejoining_with_one_device_slot_reuses_identity_across_endpoint_and_pem_changes()
 -> Result<()> {
     let lab = Lab::new("10.1.0.0/24")?;
@@ -246,6 +315,7 @@ async fn rejoining_migrates_the_legacy_device_and_its_preferences() -> Result<()
         owner: lab.admin.id,
         login: lab.admin.login,
         network: user.directory.networks[0].clone(),
+        profile_network: None,
         auto_connect: true,
     };
     let legacy_key = digest(serde_json::to_vec(&(

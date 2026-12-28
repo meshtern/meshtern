@@ -287,6 +287,12 @@ pub struct View {
 }
 
 impl View {
+    pub fn sign_out_locked(&self) -> bool {
+        self.restrictions.conflict
+            || self.restrictions.force_exit.is_some()
+            || !self.enforced.is_empty()
+    }
+
     pub fn neighbors(&self) -> impl Iterator<Item = (&Peer, &Limit)> {
         let grants = self
             .incoming

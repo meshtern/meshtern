@@ -184,13 +184,13 @@ pub(crate) struct Device {
     compliant: bool,
 }
 
-pub(crate) fn target(db: &Connection, a: &Actor, id: &str) -> Result<Device> {
-    let (device, groups) = db.query_row(
+pub(crate) fn device(db: &Connection, tenant: &str, id: &str) -> Result<(Device, Vec<String>)> {
+    Ok(db.query_row(
         "SELECT d.tags,d.os,d.status,d.transports,d.compliant,s.region,s.note,u.groups_json,d.subnet_router
         FROM device d JOIN account u ON u.tenant=d.tenant AND u.id=d.owner
         LEFT JOIN satellite_meta s ON s.tenant=d.tenant AND s.device=d.id
         WHERE d.tenant=? AND d.id=? AND d.status!='deleted'",
-        params![a.tenant, id],
+        params![tenant, id],
         |r| {
             let tags: Vec<String> = json_column(r, 0)?;
             let region: Option<String> = r.get(5)?;
@@ -211,7 +211,11 @@ pub(crate) fn target(db: &Connection, a: &Actor, id: &str) -> Result<Device> {
                 json_column::<Vec<String>>(r, 7)?,
             ))
         },
-    )?;
+    )?)
+}
+
+pub(crate) fn target(db: &Connection, a: &Actor, id: &str) -> Result<Device> {
+    let (device, groups) = device(db, &a.tenant, id)?;
     if device.satellite && !a.can_satellite(id)
         || a.group_scoped() && (groups.is_empty() || groups.iter().any(|g| !a.can_group(g)))
     {

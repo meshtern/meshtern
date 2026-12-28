@@ -35,8 +35,8 @@ export function Details(props: Props) {
               <Pair label="DNS" value={item().names.join(", ")} />
             </If>
             <Pair label={t("allowedServices")} value={serviceLabels(item())} />
-            <Pair label={t("path")} value={pathName(item())} />
-            <If when={item().transport}>{protocol =>
+            <Pair label={t("path")} value={props.account.connected ? pathName(item()) : t("notConnected")} />
+            <If when={props.account.connected ? item().transport : null}>{protocol =>
               <Pair label={t("localTunnel")} value={protocol().toUpperCase()} />
             }</If>
             <Action label={t("copyIp")} variant="quiet" icon="copy" onPress={() => model.copy(address(item()))} />

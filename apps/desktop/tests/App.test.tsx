@@ -13,12 +13,14 @@ const resources: Service[] = items.map(([name, dns, port, latency], i) => ({
   address: "100.78.4." + (30 + i) + "/32",
   services: [{ protocol: "tcp", port, last: null }],
   path: i === 2 ? "relay" : "direct", transport: i === 2 ? "wss" : "udp", latency_ms: latency,
+  direct_kind: i === 0 ? "lan" : i === 1 ? "public" : null,
   reachable: true, active: true, mandatory: false,
 }));
 
 const active: Active = {
   state: "active", tenant: "a", organization: "星云科技", login: "林晨", owner: "lin", device: "desktop",
   connected: true, control_online: true, auto_connect: true, network_name: "研发网络",
+  network_id: "network", available_networks: [{ id: "network", name: "研发网络" }],
   exit_control: "choose", selected_exit: null, exit_status: "local", managed_unavailable: false, sign_out_locked: false,
   dns_available: true, error: null, denied: 0, services: resources,
   networks: [{ id: "network", address: "100.78.4.12", online: true, revision: 2, sequence: 1, confirmation_age_ms: 1000 }],
@@ -256,6 +258,49 @@ test("employee login, connection, filtering and account isolation", async () => 
   await app.waitFor("登录组织");
   expect(app.texts()).not.toContain("北京 NAS");
   expect(app.texts()).not.toContain("林晨");
+});
+
+test("switching networks keeps the account and clears the previous resource search", async () => {
+  const available_networks = [...active.available_networks, { id: "office", name: "办公网络" }];
+  let state = { ...active, available_networks };
+  const app = await open("./Client.tsx", {
+    ...screen, network: { [endpoint](request) {
+      const command: Command = JSON.parse(request.body!);
+      if (command.action === "switch_network") {
+        expect(command.network).toBe("office");
+        state = { ...state, network_id: command.network, network_name: "办公网络",
+          networks: [{ ...active.networks[0], id: "office", address: "10.2.0.1" }] };
+      }
+      return { body: state };
+    } },
+  });
+  await app.waitFor("局域网直连");
+  for (const text of ["公网直连", "卫星中转", "直连", "UDP", "WSS"]) expect(app.texts()).toContain(text);
+  await app.type("id:search", "nas");
+  await app.press("label:切换网络");
+  await app.press("办公网络");
+  await app.waitFor("10.2.0.1");
+  expect(app.texts()).toContain("代码仓库");
+  expect(app.texts()).toContain(active.login);
+  await app.press("北京 NAS");
+  await app.waitFor("局域网直连");
+  expect(app.texts()).toContain("UDP");
+  app.dispose();
+});
+
+test("network selection is hidden for managed devices and disabled offline", async () => {
+  for (const locked of [true, false]) {
+    const app = await open("./Client.tsx", {
+      ...screen, storage: { language: "en" },
+      network: { [endpoint]: { body: { ...active, sign_out_locked: locked, control_online: locked,
+        available_networks: [...active.available_networks, { id: "office", name: "Office" }] } } },
+    });
+    await app.waitFor("LAN direct");
+    expect(app.count("label:Switch network")).toBe(locked ? 0 : 1);
+    if (!locked) expect(app.enabled("label:Switch network")).toBe(false);
+    expect(app.texts()).not.toContain("Office");
+    app.dispose();
+  }
 });
 
 test("locked exits cannot be changed and hidden controls are absent", async () => {

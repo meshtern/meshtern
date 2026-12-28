@@ -47,23 +47,7 @@ pub(super) async fn telemetry(
 pub(super) async fn me(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
     let settings = c.tenant_settings(&a.tenant)?;
     c.store.read(|db| {
-        let mut allowed = auth::group_policies(db, &a)?
-            .into_iter()
-            .flat_map(|g| g.networks)
-            .collect::<Vec<_>>();
-        allowed.sort();
-        allowed.dedup();
-        let networks = rows(
-            db,
-            &a.tenant,
-            "SELECT json_object('id',id,'name',name) FROM network WHERE tenant=? ORDER BY name",
-        )?
-        .into_iter()
-        .filter(|v| {
-            a.can_network(v["id"].as_str().unwrap())
-                && (a.role == Role::Admin || allowed.iter().any(|n| n == &v["id"]))
-        })
-        .collect::<Vec<_>>();
+        let networks = network::directory(db, &a)?;
         let organization: String =
             db.query_row("SELECT name FROM tenant WHERE id=?", [&a.tenant], |r| {
                 r.get(0)

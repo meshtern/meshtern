@@ -356,6 +356,32 @@ impl Profile {
             .max_decoding_message_size(16 * 1024 * 1024))
     }
 
+    pub async fn list_networks(&self) -> Result<(Vec<(String, String)>, String)> {
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.channel().await?.list_networks(wire::Empty {}),
+        )
+        .await??
+        .into_inner();
+        Ok((
+            reply.networks.into_iter().map(|n| (n.id, n.name)).collect(),
+            reply.current_network_id,
+        ))
+    }
+
+    pub async fn switch_network(&self, network_id: &str) -> Result<(String, String, Ipv4Addr)> {
+        let request = wire::SwitchNetworkRequest {
+            network_id: network_id.into(),
+        };
+        let reply = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.channel().await?.switch_network(request),
+        )
+        .await??
+        .into_inner();
+        Ok((reply.network_id, reply.network_name, reply.address.parse()?))
+    }
+
     pub async fn rotate(&self, home: &Path) -> Result<Registration> {
         let keys = Keys::generate()?;
         let intent = Intent {

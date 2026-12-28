@@ -417,6 +417,7 @@ async fn desktop_restart_syncs_the_selected_profile_before_opening_the_tunnel() 
         owner: lab.admin.id.clone(),
         login: lab.admin.login.clone(),
         organization: "Acme".into(),
+        profile_network: None,
         network: Network {
             id: lab.network.clone(),
             name: "office".into(),

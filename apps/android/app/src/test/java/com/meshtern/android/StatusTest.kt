@@ -67,6 +67,30 @@ class StatusTest {
         assertEquals("10.42.0.3", active.address)
     }
 
+    @Test fun distinguishesNetworkChoicesFromRoutesAndPreservesTransportDetails() {
+        val status = Status.from(decodeReply("""{
+            "state":"active","network_id":"a","network_name":"Lab",
+            "available_networks":[{"id":"a","name":"Lab"},{"id":"b","name":"Office"}],
+            "services":[
+                {"id":"1","kind":"device","name":"NAS","address":"10.0.0.1","active":true,"mandatory":false,
+                 "path":"direct","direct_kind":"lan","transport":"udp","latency_ms":0},
+                {"id":"2","kind":"device","name":"Git","address":"10.0.0.2","active":true,"mandatory":false,
+                 "path":"direct","direct_kind":"public","transport":"tcp","latency_ms":15},
+                {"id":"3","kind":"device","name":"App","address":"10.0.0.3","active":true,"mandatory":false,
+                 "path":"relay","direct_kind":null,"transport":"wss","latency_ms":24}
+            ]
+        }"""))
+        assertTrue(status.networks.isEmpty())
+        assertTrue(status.canSwitchNetwork)
+        assertFalse(status.copy(locked = true).canSwitchNetwork)
+        assertFalse(status.copy(availableNetworks = status.availableNetworks.take(1)).canSwitchNetwork)
+        assertEquals("a", status.networkId)
+        assertEquals(NetworkChoice("b", "Office"), status.availableNetworks.last())
+        assertEquals(listOf("lan", "public", null), status.services.map { it.directKind })
+        assertEquals(listOf("udp", "tcp", "wss"), status.services.map { it.transport })
+        assertEquals(listOf(0L, 15L, 24L), status.services.map { it.latency })
+    }
+
     @Test fun preservesProtectedRoutesAndDeduplicatesExitChoices() {
         val status = Status.from(decodeReply("""{
             "state":"active","sign_out_locked":true,"running":true,"connected":true,

@@ -1,13 +1,86 @@
 pub use crate::client::Membership;
 use crate::{
-    auth::{Actor, account, label},
-    error::{DENIED, MISSING, Result, conflict, invalid},
+    auth::{Actor, Role, account, group_policies, label},
+    enroll,
+    error::{DENIED, Fault, MISSING, Result, conflict, invalid},
+    policy::{Compiled, ensure_router_unused},
+    satellites,
     store::{advance, audit, id, now},
 };
 use ipnet::Ipv4Net;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, net::Ipv4Addr};
+
+#[derive(Serialize)]
+pub(crate) struct Entry {
+    pub id: String,
+    pub name: String,
+}
+
+pub(crate) fn directory(db: &Connection, actor: &Actor) -> Result<Vec<Entry>> {
+    let allowed = group_policies(db, actor)?
+        .into_iter()
+        .flat_map(|group| group.networks)
+        .collect::<BTreeSet<_>>();
+    let mut query =
+        db.prepare_cached("SELECT id,name FROM network WHERE tenant=? ORDER BY name")?;
+    let mut networks = query
+        .query_map([&actor.tenant], |row| {
+            Ok(Entry {
+                id: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    networks.retain(|entry| {
+        actor.can_network(&entry.id) && (actor.role == Role::Admin || allowed.contains(&entry.id))
+    });
+    Ok(networks)
+}
+
+pub(crate) fn switch(
+    db: &Connection,
+    actor: &Actor,
+    device: &str,
+    target: &str,
+    current: &Compiled,
+) -> Result<(String, Ipv4Addr)> {
+    if current
+        .views
+        .values()
+        .any(|view| view.local.device == device && view.sign_out_locked())
+    {
+        return Err(Fault(DENIED.0, "MANAGED_EXIT"));
+    }
+    let tenant = &actor.tenant;
+    let entry = directory(db, actor)?
+        .into_iter()
+        .find(|entry| entry.id == target)
+        .ok_or(DENIED)?;
+    let (info, _) = satellites::device(db, tenant, device)?;
+    let members = memberships(db, tenant, device)?;
+    if info.satellite || members.len() > 1 {
+        return Err(DENIED);
+    }
+    let manual = enroll::requires_approval(db, actor, &info.os, Some(device))?;
+    if let Some(member) = members.first()
+        && member.network == target
+    {
+        return Ok((entry.name, member.address));
+    }
+    if manual {
+        return Err(Fault(DENIED.0, "APPROVAL_REQUIRED"));
+    }
+    if let Some(previous) = members.first() {
+        ensure_router_unused(db, tenant, device, Some(&previous.network))?;
+        leave(db, tenant, &previous.network, device)?;
+    }
+    let member = join(db, tenant, target, device, None)?;
+    advance(db, tenant)?;
+    audit(db, tenant, device, "device.network_switched", target)?;
+    Ok((entry.name, member.address))
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

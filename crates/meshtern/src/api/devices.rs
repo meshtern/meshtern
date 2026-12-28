@@ -125,7 +125,7 @@ pub(super) async fn join(
     c.store.change(|db| {
         satellites::target(db, &a, &d)?;
         let online = c.online(&t, now());
-        let (op, member) = changes::track_in_transaction(db, &a, Some(&online), |db| {
+        let (op, member) = changes::track_in_transaction(db, &a, Some(&online), |db, _| {
             let member = network::join(db, &t, &n, &d, body.address)?;
             advance(db, &t)?;
             audit(db, &t, &a.id, "member.joined", &member.id)?;
@@ -175,7 +175,7 @@ pub(super) async fn migrate(
 ) -> MembershipReply {
     c.store.change(|db| {
         let online = c.online(&a.tenant, now());
-        let (op, member) = changes::track_in_transaction(db, &a, Some(&online), |db| {
+        let (op, member) = changes::track_in_transaction(db, &a, Some(&online), |db, _| {
             network::migrate(db, &a, &n, body.address, &body.previous, &body.replacement)
         })?;
         Ok(([("x-operation-id", op)], Json(member)))
