@@ -2,7 +2,7 @@ import { Button } from "@/components/ui/button";
 import { receiptReason, statusText } from "@/i18n";
 import { useEffect, useState } from "react";
 import { CircleCheck, Clock3, RefreshCcw } from "lucide-react";
-import { type Change, type Preview, type Progress, serviceText } from "@/lib/api";
+import { type Change, type Preview, type Progress, type Request, serviceText } from "@/lib/api";
 import { Action, ActionForm, Alert, dateTime, Empty, errorText, Modal, Query, useBoard, useText } from "./ui";
 
 export interface Review {
@@ -11,6 +11,13 @@ export interface Review {
   inspect: boolean;
   result: Preview;
   key: string;
+}
+
+export function submitReview(request: Request, review: Review) {
+  const revision = review.result.base_policy_rev;
+  return request<Progress>("/policy/changes", {
+    key: review.key, revision, body: { base_policy_rev: revision, changes: review.changes },
+  });
 }
 
 export function ReviewDialog({ review, close }: { review: Review; close: () => void }) {
@@ -33,11 +40,7 @@ export function ReviewDialog({ review, close }: { review: Review; close: () => v
     gained: t("granted"), lost: t("removed"), retained: t("retained"),
   };
   async function submit() {
-    const operation = await request<Progress>("/policy/changes", {
-      key: review.key, revision: result.base_policy_rev,
-      body: { base_policy_rev: result.base_policy_rev, changes },
-    });
-    track(operation);
+    track(await submitReview(request, review));
   }
   return <Modal title={review.title} close={close} wide>
     <p>{changes.map(change => {
@@ -69,7 +72,7 @@ export function ReviewDialog({ review, close }: { review: Review; close: () => v
       result.conflicts.map(id => devices.get(id) ?? id).join(", ")} />}
     {outdated && <Alert message={t("previewOutdated")} />}
     <div className="form-foot">
-      <Action run={() => preview(changes, review.title, inspect)}><RefreshCcw />{t("refreshPreview")}</Action>
+      <Action run={() => preview(changes, review.title, inspect ? "inspect" : undefined)}><RefreshCcw />{t("refreshPreview")}</Action>
       {inspect ? <Button variant="outline" onClick={close}>{t("close")}</Button>
         : <ActionForm run={submit} disabled={outdated}
           danger={changes.some(item => item.action.startsWith("remove_"))}

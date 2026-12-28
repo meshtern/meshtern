@@ -695,20 +695,28 @@ pub(crate) fn finish_mfa(store: &Store, tenant: &str, owner: &str, code: &str) -
 }
 
 pub fn authenticate(db: &Connection, token: &str, tenant: &str) -> Result<Actor> {
-    let (t, owner, method, mfa): (String, String, String, bool) = db
+    Ok(authenticated_session(db, token, Some(tenant))?.0)
+}
+
+pub(crate) fn authenticated_session(
+    db: &Connection,
+    token: &str,
+    tenant: Option<&str>,
+) -> Result<(Actor, String, i64)> {
+    let (t, owner, method, mfa, organization, expires): (String, String, String, bool, String, i64) = db
         .query_row(
-            "SELECT s.tenant,s.account,s.method,s.mfa FROM session s JOIN tenant t ON t.id=s.tenant
+            "SELECT s.tenant,s.account,s.method,s.mfa,t.name,s.expires FROM session s JOIN tenant t ON t.id=s.tenant
              JOIN settings config ON config.tenant=s.tenant
              JOIN account a ON a.tenant=s.tenant AND a.id=s.account
              WHERE s.digest=? AND s.expires>? AND t.status='active'
              AND (s.method!='oidc' OR config.oidc_enabled)
              AND (a.role!='admin' OR NOT config.require_admin_mfa OR s.mfa)",
             params![digest(token), now()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?
         .ok_or(UNAUTHENTICATED)?;
-    if t != tenant {
+    if tenant.is_some_and(|expected| t != expected) {
         return Err(MISSING);
     }
     let actor = account(db, &t, &owner)?;
@@ -719,5 +727,5 @@ pub fn authenticate(db: &Connection, token: &str, tenant: &str) -> Result<Actor>
     {
         return Err(UNAUTHENTICATED);
     }
-    Ok(actor)
+    Ok((actor, organization, expires))
 }

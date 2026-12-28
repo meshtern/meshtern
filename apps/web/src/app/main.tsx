@@ -6,13 +6,13 @@ import {
   Network, PanelLeft, RefreshCw, Satellite, ScrollText, Search, Settings, ShieldCheck,
   UsersRound, UserRoundCog,
 } from "lucide-react";
-import { client, Failure, type Delivery, type Inventory, type Progress, type Request, type Session } from "@/lib/api";
+import { client, Failure, type Delivery, type Inventory, type Progress, type Request } from "@/lib/api";
 import { Action, Alert, applyTheme, Brand, dateTime, Empty, errorText, Language, Modal, ThemeButton, useText, Workspace, type Page } from "@/components/shared/ui";
 import { translator } from "@/i18n";
 import { cn } from "@/components/ui/cn";
 import { Command } from "@/components/ui/command";
 import { SignIn } from "@/components/shared/auth";
-import { ReviewDialog, Operation, type Review } from "@/components/shared/changes";
+import { ReviewDialog, Operation, submitReview, type Review } from "@/components/shared/changes";
 import { Policies } from "@/pages/policies";
 import { RuleEditor } from "@/components/shared/rule-editor";
 import { Resources } from "@/pages/resources";
@@ -47,7 +47,7 @@ const groups = [
 ] as const;
 
 function Console({ data, request, refresh, language, signOut }: {
-  data: Inventory; request: Request; refresh: () => Promise<void>; language: () => void; signOut: () => void;
+  data: Inventory; request: Request; refresh: () => Promise<void>; language: () => void; signOut: () => Promise<void>;
 }) {
   const [page, setPage] = useState<Page>("dashboard");
   const [collapsed, collapse] = useState(() => window.innerWidth < 960);
@@ -112,12 +112,18 @@ function Console({ data, request, refresh, language, signOut }: {
   return <Workspace.Provider value={{
     data, request, refresh, show, track, can, delegated, canDeploy, canEnroll,
     deploy: () => open("deploy"), enroll: () => open("enroll"), newPolicy: () => open("policy"),
-    preview: async (changes, title, inspect = false) => {
+    preview: async (changes, title, mode) => {
       const result = await request<Review["result"]>("/policy/preview", { body: { changes } });
-      if (result.base_policy_rev !== data.policy_rev) await refresh();
+      const outdated = result.base_policy_rev !== data.policy_rev;
+      if (outdated) await refresh();
       const publish = delegated || changes.every(change =>
         can(change.action.endsWith("rule") ? "policies:deploy" : "resources:deploy"));
-      setReview({ result, changes, title, inspect: inspect || !publish, key: crypto.randomUUID() });
+      const review = { result, changes, title, inspect: mode === "inspect" || !publish, key: crypto.randomUUID() };
+      if (mode === "apply" && publish && !outdated && !result.lost.length) {
+        track(await submitReview(request, review));
+        return;
+      }
+      setReview(review);
     },
   }}>
     <a className="skip" href="#main">{t("skipToContent")}</a>
@@ -163,7 +169,7 @@ function Console({ data, request, refresh, language, signOut }: {
         <main id="main" tabIndex={-1}>
           {actor.role === "support" && <div className="notice">
             {t("delegatedSupport")} · {data.organization}
-            <Button variant="link" size="sm" onClick={signOut}>{t("endSession")}</Button>
+            <Action variant="link" size="sm" run={signOut}>{t("endSession")}</Action>
           </div>}
           <Content />
         </main>
@@ -177,7 +183,7 @@ function Console({ data, request, refresh, language, signOut }: {
           <RefreshCw />{t("refreshData")}
         </Action>
         <Button variant="ghost" onClick={() => open("help")}><CircleHelp />{t("help")}</Button>
-        <Button variant="ghost" onClick={signOut}><LogOut />{t("signOut")}</Button>
+        <Action variant="ghost" run={signOut}><LogOut />{t("signOut")}</Action>
       </div>
     </Modal>}
     {panel === "help" && <Modal title={t("help")} close={close}>
@@ -208,26 +214,40 @@ applyTheme(localStorage.theme ?? "light");
 function App() {
   const [zh, setChinese] = useState(() => (localStorage.getItem("language") ?? navigator.languages[0]).startsWith("zh"));
   const t = useMemo(() => translator(zh), [zh]);
-  const [auth, setAuth] = useState<Session>();
+  const [checking, setChecking] = useState(location.pathname !== "/oidc/callback");
   const [view, setView] = useState<Inventory>();
   const [message, setMessage] = useState("");
-  const request = useMemo(() => client(auth), [auth]);
+  const tenant = view?.actor.tenant;
+  const request = useMemo(() => client(tenant ? { actor: { tenant } } : undefined), [tenant]);
   const inFlight = useRef<AbortController | null>(null);
   useEffect(() => { document.documentElement.lang = zh ? "zh-CN" : "en-US"; }, [zh]);
   function language() {
     localStorage.setItem("language", zh ? "en" : "zh");
     setChinese(!zh);
   }
-  async function enter(session: Session) {
-    const next = await client(session)<Inventory>("/inventory");
+  const enter = useCallback(async (tenant: string, signal?: AbortSignal) => {
+    const next = await client({ actor: { tenant } })<Inventory>("/inventory", { signal });
+    if (signal?.aborted) return;
     inFlight.current?.abort();
     if (!localStorage.getItem("language")) setChinese(next.settings.default_language === "zh-CN");
-    setAuth(session);
     setView(next);
     setMessage("");
-  }
+  }, []);
+  useEffect(() => {
+    if (!checking) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    client()<{ tenant: string; organization: string; expires: number }>("/session", { signal })
+      .then(session => enter(session.tenant, signal))
+      .catch(failure => {
+        if (signal.aborted || failure instanceof Failure && failure.status === 401) return;
+        setMessage(errorText(t, failure));
+      })
+      .finally(() => { if (!signal.aborted) setChecking(false); });
+    return () => controller.abort();
+  }, [checking, enter, t]);
   const refresh = useCallback(async () => {
-    if (!auth) return;
+    if (!tenant) return;
     inFlight.current?.abort();
     const controller = new AbortController();
     inFlight.current = controller;
@@ -241,14 +261,13 @@ function App() {
     } catch (failure) {
       if (signal.aborted) return;
       if (failure instanceof Failure && [401, 403, 404].includes(failure.status)) {
-        setAuth(undefined);
         setView(undefined);
       }
       setMessage(errorText(t, failure));
     }
-  }, [auth, request, t]);
+  }, [tenant, request, t]);
   useEffect(() => {
-    if (!auth) return;
+    if (!tenant) return;
     const timer = setInterval(refresh, 15000);
     window.addEventListener("focus", refresh);
     return () => {
@@ -256,20 +275,17 @@ function App() {
       window.removeEventListener("focus", refresh);
       inFlight.current?.abort();
     };
-  }, [auth, refresh]);
-  function signOut() {
+  }, [tenant, refresh]);
+  async function signOut() {
     inFlight.current?.abort();
-    if (auth) {
-      void client({ token: auth.token })("/logout", { method: "POST" })
-        .catch(failure => setMessage(errorText(t, failure)));
-    }
+    await client()("/logout", { method: "POST" });
     document.title = "MeshTern";
     setView(undefined);
-    setAuth(undefined);
     setMessage("");
   }
   return <Language.Provider value={t}>
-    {!view && <SignIn enter={enter} language={language} message={message} />}
+    {checking && <main className="grid min-h-dvh place-items-center" role="status">{t("connecting")}</main>}
+    {!checking && !view && <SignIn enter={enter} language={language} message={message} />}
     {view && <Alert message={message} />}
     {view && <Console data={view} request={request}
       language={language} refresh={refresh} signOut={signOut} />}

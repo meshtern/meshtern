@@ -287,10 +287,12 @@ export interface Audit {
   object: string;
 }
 
+type DeviceResource = Pick<Resource, "id" | "name" | "network" | "executors"> & { kind: "device" };
+
 export type Change =
   | { action: "put_rule"; rule: Rule }
   | { action: "remove_rule"; rule_id: string }
-  | { action: "put_resource"; resource: Resource }
+  | { action: "put_resource"; resource: Resource | DeviceResource }
   | { action: "remove_resource"; resource_id: string };
 
 interface Access {
@@ -325,7 +327,7 @@ export interface Progress {
 }
 
 export interface Session {
-  token: string;
+  token?: string;
   actor: Actor;
   organization: string;
   expires: number;
@@ -346,11 +348,11 @@ interface Options {
   download?: string;
 }
 
-export function client(auth?: { token: string; actor?: Actor }) {
+export function client(auth?: { token?: string; actor?: Pick<Actor, "tenant"> }) {
   const prefix = auth?.actor ? `/tenants/${encodeURIComponent(auth.actor.tenant)}` : "";
   return async function request<T = void>(path: string, options: Options = {}): Promise<T> {
     const headers = new Headers({ Accept: options.download ? "*/*" : "application/json" });
-    if (auth) headers.set("Authorization", `Bearer ${auth.token}`);
+    if (auth?.token) headers.set("Authorization", `Bearer ${auth.token}`);
     if (options.body !== undefined) headers.set("Content-Type", "application/json");
     if (options.key) headers.set("Idempotency-Key", options.key);
     if (options.revision !== undefined) headers.set("If-Match", `"${options.revision}"`);
@@ -358,7 +360,7 @@ export function client(auth?: { token: string; actor?: Actor }) {
       method: options.method ?? (options.body !== undefined ? "POST" : "GET"),
       body: JSON.stringify(options.body),
       headers,
-      credentials: "omit",
+      credentials: "same-origin",
       redirect: "error",
       cache: "no-store",
       signal: options.signal,

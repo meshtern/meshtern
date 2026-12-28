@@ -41,7 +41,7 @@ class Center {
   }
 
   async seed() {
-    const { actor, token } = await this.send<Session>("POST", "/bootstrap/init", {
+    const { actor, token } = await this.send<Required<Session>>("POST", "/bootstrap/init", {
       setup_token: this.operator, organization: "星云科技", login: "林晨", password: this.password,
     });
     this.tenant = actor.tenant;

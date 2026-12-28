@@ -33,7 +33,7 @@ interface Board {
   newPolicy: () => void;
   refresh: () => Promise<void>;
   show: (page: Page) => void;
-  preview: (changes: Change[], title: string, inspect?: boolean) => Promise<void>;
+  preview: (changes: Change[], title: string, mode?: "inspect" | "apply") => Promise<void>;
   track: (result: Progress) => void;
 }
 

@@ -1,18 +1,18 @@
-use super::{Created, Reply, bearer};
+use super::{Reply, session_token};
 use crate::{
     auth::{self, LoginResponse},
     control::Center,
     error::{INVALID_SETUP_TOKEN, RATE_LIMITED, Result, UNAUTHENTICATED, UNAVAILABLE},
     infra::captcha::Image,
     oidc,
-    store::digest,
+    store::{digest, now},
 };
 use axum::{
     Extension, Json,
     extract::{ConnectInfo, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -50,23 +50,65 @@ fn client_ip(peer: IpAddr, headers: &HeaderMap, proxies: &[ipnet::IpNet]) -> IpA
         .unwrap_or(peer)
 }
 
-pub(super) async fn limit_public(
+#[derive(Clone, Copy)]
+pub(super) struct Tls(pub bool);
+
+impl Tls {
+    fn cookie(self, token: &str, seconds: i64) -> String {
+        let secure = match self.0 {
+            true => "; Secure",
+            false => "",
+        };
+        format!(
+            "meshtern_session={token}; Path=/api/v1; HttpOnly; SameSite=Strict; Max-Age={seconds}{secure}"
+        )
+    }
+
+    fn signed_in(self, session: auth::Session) -> Response {
+        let seconds = (session.expires - now() + 999) / 1000;
+        let cookie = self.cookie(&session.token, seconds);
+        ([(header::SET_COOKIE, cookie)], Json(session)).into_response()
+    }
+}
+
+pub(super) async fn source(
     State(c): State<Center>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    tls: Option<Extension<Tls>>,
     mut request: Request,
     next: Next,
 ) -> Result<Response> {
-    let ip = {
+    let (ip, secure) = {
         let runtime = c.runtime()?;
         let proxies = match runtime.len() {
             1 => &runtime.first_key_value().unwrap().1.trusted_proxies,
             _ => &c.trusted_proxies,
         };
-        client_ip(peer.ip(), request.headers(), proxies)
+        let forwarded = request
+            .headers()
+            .get("x-forwarded-proto")
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"https"))
+            && proxies
+                .iter()
+                .any(|net| net.contains(&peer.ip().to_canonical()));
+        (
+            client_ip(peer.ip(), request.headers(), proxies),
+            matches!(tls, Some(Extension(Tls(true)))) || forwarded,
+        )
     };
+    request.extensions_mut().insert(ip);
+    request.extensions_mut().insert(Tls(secure));
+    Ok(next.run(request).await)
+}
+
+pub(super) async fn limit_public(
+    State(c): State<Center>,
+    Extension(ip): Extension<IpAddr>,
+    request: Request,
+    next: Next,
+) -> Result<Response> {
     c.limits.source.take(ip)?;
     c.limits.public.take(())?;
-    request.extensions_mut().insert(ip);
     Ok(next.run(request).await)
 }
 
@@ -122,7 +164,11 @@ pub(super) struct Setup {
     totp: Option<String>,
 }
 
-pub(super) async fn bootstrap_init(State(c): State<Center>, Json(input): Json<Setup>) -> Created {
+pub(super) async fn bootstrap_init(
+    State(c): State<Center>,
+    Extension(tls): Extension<Tls>,
+    Json(input): Json<Setup>,
+) -> Result<(StatusCode, Response)> {
     let hash = digest(input.setup_token.trim());
     if !bool::from(c.ca.operator_hash.as_bytes().ct_eq(hash.as_bytes())) {
         return Err(INVALID_SETUP_TOKEN);
@@ -137,7 +183,7 @@ pub(super) async fn bootstrap_init(State(c): State<Center>, Json(input): Json<Se
         .await
         .map_err(|_| UNAVAILABLE)??;
     c.settings.write().take();
-    Ok((StatusCode::CREATED, Json(json!(session))))
+    Ok((StatusCode::CREATED, tls.signed_in(session)))
 }
 
 fn failure_keys(tenant: &str, ip: IpAddr, login: &str) -> Result<[String; 2]> {
@@ -150,8 +196,9 @@ fn failure_keys(tenant: &str, ip: IpAddr, login: &str) -> Result<[String; 2]> {
 pub(super) async fn login(
     State(c): State<Center>,
     Extension(ip): Extension<IpAddr>,
+    Extension(tls): Extension<Tls>,
     Json(mut input): Json<auth::Login>,
-) -> Reply {
+) -> Result<Response> {
     let tenant = auth::resolve_tenant(&c.store, input.tenant.take())?;
     let settings = c.runtime()?.get(&tenant).cloned().ok_or(UNAUTHENTICATED)?;
     c.limits.take_login(&tenant, settings.login_rate_per_min)?;
@@ -181,7 +228,10 @@ pub(super) async fn login(
             _ => {}
         }
     }
-    Ok(Json(json!(result?)))
+    Ok(match result? {
+        LoginResponse::SignedIn(session) => tls.signed_in(*session),
+        challenge => Json(challenge).into_response(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -193,8 +243,9 @@ pub(super) struct Mfa {
 pub(super) async fn login_mfa(
     State(c): State<Center>,
     Extension(ip): Extension<IpAddr>,
+    Extension(tls): Extension<Tls>,
     Json(input): Json<Mfa>,
-) -> Reply {
+) -> Result<Response> {
     c.limits.mfa.take(ip)?;
     let (tenant, owner, login) = auth::consume_mfa(&c.store, &input.mfa_token)?;
     let result = auth::finish_mfa(&c.store, &tenant, &owner, &input.code);
@@ -203,14 +254,44 @@ pub(super) async fn login_mfa(
             .lock()
             .record(failure_keys(&tenant, ip, &login)?, result.is_ok());
     }
-    Ok(Json(json!(result?)))
+    Ok(tls.signed_in(result?))
 }
 
-pub(super) async fn logout(State(c): State<Center>, h: HeaderMap) -> Result<StatusCode> {
+pub(super) async fn current(State(c): State<Center>, h: HeaderMap) -> Result<Response> {
+    let token = session_token(&h)?;
+    let (actor, organization, expires) = c
+        .store
+        .read(|db| auth::authenticated_session(db, token, None))
+        .map_err(|err| match err.0 {
+            StatusCode::NOT_FOUND => UNAUTHENTICATED,
+            _ => err,
+        })?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "tenant": actor.tenant, "organization": organization, "expires": expires
+        })),
+    )
+        .into_response())
+}
+
+pub(super) async fn logout(
+    State(c): State<Center>,
+    Extension(tls): Extension<Tls>,
+    h: HeaderMap,
+) -> Result<Response> {
     c.store.write(|db| {
-        db.execute("DELETE FROM session WHERE digest=?", [digest(bearer(&h)?)])?;
-        Ok(StatusCode::NO_CONTENT)
-    })
+        db.execute(
+            "DELETE FROM session WHERE digest=?",
+            [digest(session_token(&h)?)],
+        )?;
+        Ok(())
+    })?;
+    Ok((
+        StatusCode::NO_CONTENT,
+        [(header::SET_COOKIE, tls.cookie("", 0))],
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]
@@ -227,7 +308,8 @@ pub(super) async fn begin_oidc(State(c): State<Center>, Json(input): Json<Tenant
 
 pub(super) async fn finish_oidc(
     State(c): State<Center>,
+    Extension(tls): Extension<Tls>,
     Json(input): Json<oidc::Authorization>,
-) -> Reply {
-    Ok(Json(json!(oidc::complete(&c.store, input).await?)))
+) -> Result<Response> {
+    Ok(tls.signed_in(oidc::complete(&c.store, input).await?))
 }

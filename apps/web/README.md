@@ -1,6 +1,6 @@
 # MeshTern Web Console
 
-The Community console is a bilingual React application served by the MeshTern HTTPS listener. It uses same-origin API calls. Session credentials remain in memory. Preferences store the selected language locally. The OIDC callback uses session storage for the organization and state while the browser visits the identity provider.
+The Community console is a bilingual React application served by the MeshTern HTTPS listener. Same-origin API calls use the `HttpOnly`, `SameSite=Strict` session cookie. Refreshing the page restores an active session. Signing out revokes the session and clears the cookie. The browser stores language, theme and onboarding preferences locally. The OIDC callback uses session storage for the organization and state while the browser visits the identity provider.
 
 ## Build
 
@@ -22,7 +22,7 @@ For a smaller control-only binary, add `--no-default-features` to the build. For
 
 1. Create a network and an address pool. In **Groups**, choose the permitted networks, approval mode, device limits and sign-in requirements.
 2. Assign members to that group. Eligible accounts can enroll automatically. Use **Admission** to issue enrollment keys and approve pending requests.
-3. Publish a destination in **Resources**. In **Access policies**, select the source group, service, schedule and any restricted path. Review the changes before submitting.
+3. In **Access policies**, choose an existing resource or an active device on the selected network. The console reuses the device's resource or creates one with the policy. Choose the source group and a service preset or custom ports. **Save and apply** checks the impact and applies an enabled rule immediately if it removes no access. Review and confirm changes that remove access, disable a rule or delete it.
 4. Check delivery progress by device. A submitted change can still be awaiting an executor. If another change invalidated a preview, refresh it and review the new result.
 5. Open **Settings → Certificates and operations** to download the public CA or an online backup and manage temporary support access. The server checks the operator’s grant on each delegated API request.
 
