@@ -27,6 +27,9 @@ if ($Operation -ne 'Install') {
     if ($Operation -eq 'Uninstall') {
         & "$env:SystemRoot\System32\sc.exe" delete MeshTern
         if ($LASTEXITCODE -ne 0) { throw 'Could not remove the MeshTern service.' }
+        foreach ($proto in @('UDP', 'TCP')) {
+            & "$env:SystemRoot\System32\netsh.exe" advfirewall firewall delete rule name="MeshTern Service ($proto)" | Out-Null
+        }
     }
     return
 }
@@ -130,5 +133,12 @@ if (!$existing) {
 }
 if ($Server -and !$Ca -and (Test-Path -LiteralPath "$service\ca.pem")) {
     Remove-Item -LiteralPath "$service\ca.pem" -Force
+}
+$exePath = "$program\meshtern.exe"
+foreach ($proto in @('UDP', 'TCP')) {
+    $ruleName = "MeshTern Service ($proto)"
+    & "$env:SystemRoot\System32\netsh.exe" advfirewall firewall delete rule name="$ruleName" | Out-Null
+    & "$env:SystemRoot\System32\netsh.exe" advfirewall firewall add rule name="$ruleName" dir=in action=allow program="$exePath" protocol=$proto enable=yes profile=any | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not configure Windows Firewall rule: $ruleName." }
 }
 Start-Service -Name MeshTern
