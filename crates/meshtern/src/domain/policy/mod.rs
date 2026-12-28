@@ -4,9 +4,9 @@ mod view;
 
 pub use rules::{Resource, Rule, Schedule, Selector, Via};
 pub use view::{
-    Balance, CandidateKind, DnsMapping, ExitControl, Grade, Grant, Inbound, Kind, Limit,
-    MAX_LOCAL_ENDPOINTS, MAX_REFLECTED_ENDPOINTS, ObservedEndpoint, Outbound, Peer, Protocol,
-    RelayPath, Restrictions, Service, Transit, Transport, View, candidate_ip,
+    Balance, BandwidthLimit, CandidateKind, DnsMapping, ExitControl, Grade, Grant, Inbound, Kind,
+    Limit, MAX_LOCAL_ENDPOINTS, MAX_REFLECTED_ENDPOINTS, ObservedEndpoint, Outbound, Peer,
+    Protocol, RelayPath, Restrictions, Service, Transit, Transport, View, candidate_ip,
 };
 
 use crate::{

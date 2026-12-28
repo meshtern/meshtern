@@ -58,6 +58,8 @@ pub struct Group {
     pub exit: ExitControl,
     pub force_exit: Option<String>,
     pub allow_fallback: bool,
+    pub rx_bps: Option<u64>,
+    pub tx_bps: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

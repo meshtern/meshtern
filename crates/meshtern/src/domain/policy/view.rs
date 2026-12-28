@@ -271,6 +271,20 @@ pub struct Transit {
     pub quota_bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BandwidthLimit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_bps: Option<u64>,
+}
+
+impl BandwidthLimit {
+    pub fn is_empty(&self) -> bool {
+        self.rx_bps.is_none() && self.tx_bps.is_none()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct View {
     pub local: Peer,
@@ -278,6 +292,8 @@ pub struct View {
     pub p2p_assistants: Vec<SocketAddr>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub p2p_stun_enabled: bool,
+    #[serde(default, skip_serializing_if = "BandwidthLimit::is_empty")]
+    pub bandwidth: BandwidthLimit,
     pub restrictions: Restrictions,
     pub enforced: BTreeSet<IpNet>,
     pub internal: BTreeSet<IpNet>,

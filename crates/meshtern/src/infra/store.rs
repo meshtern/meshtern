@@ -185,6 +185,39 @@ impl Store {
                  PRAGMA user_version=7;",
             )?;
         }
+        if version < 8 {
+            if !tx.column_exists(None, "device", "rx_bps")? {
+                tx.execute_batch("ALTER TABLE device ADD COLUMN rx_bps INTEGER;")?;
+            }
+            if !tx.column_exists(None, "device", "tx_bps")? {
+                tx.execute_batch("ALTER TABLE device ADD COLUMN tx_bps INTEGER;")?;
+            }
+            if !tx.column_exists(None, "audit", "result")? {
+                tx.execute_batch(
+                    "ALTER TABLE audit ADD COLUMN result TEXT NOT NULL DEFAULT 'ok';",
+                )?;
+            }
+            if !tx.column_exists(None, "audit", "source_ip")? {
+                tx.execute_batch(
+                    "ALTER TABLE audit ADD COLUMN source_ip TEXT NOT NULL DEFAULT '';",
+                )?;
+            }
+            if !tx.column_exists(None, "audit", "detail_json")? {
+                tx.execute_batch(
+                    "ALTER TABLE audit ADD COLUMN detail_json TEXT NOT NULL DEFAULT '{}';",
+                )?;
+            }
+            if !tx.column_exists(None, "settings", "audit_retention_days")? {
+                tx.execute_batch(
+                    "ALTER TABLE settings ADD COLUMN audit_retention_days INTEGER NOT NULL DEFAULT 90;",
+                )?;
+            }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS audit_time ON audit(tenant,at_ms);
+                 CREATE INDEX IF NOT EXISTS audit_action ON audit(tenant,action,at_ms);
+                 PRAGMA user_version=8;",
+            )?;
+        }
         tx.commit()?;
         Ok(Self {
             inner: Arc::new(Mutex::new(Inner { db, fence })),
@@ -379,6 +412,26 @@ pub fn audit(db: &Connection, tenant: &str, actor: &str, action: &str, object: &
     db.execute(
         "INSERT INTO audit(tenant,actor,action,object,at_ms) VALUES(?,?,?,?,?)",
         params![tenant, actor, action, object, now()],
+    )?;
+    Ok(())
+}
+
+#[cfg(feature = "center")]
+#[allow(clippy::too_many_arguments)]
+pub fn audit_event(
+    db: &Connection,
+    tenant: &str,
+    actor: &str,
+    action: &str,
+    object: &str,
+    result: &str,
+    source_ip: &str,
+    detail: &serde_json::Value,
+) -> Result<()> {
+    let encoded = serde_json::to_string(detail)?;
+    db.execute(
+        "INSERT INTO audit(tenant,actor,action,object,at_ms,result,source_ip,detail_json) VALUES(?,?,?,?,?,?,?,?)",
+        params![tenant, actor, action, object, now(), result, source_ip, encoded],
     )?;
     Ok(())
 }

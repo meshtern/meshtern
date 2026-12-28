@@ -118,6 +118,8 @@ CREATE TABLE IF NOT EXISTS device (
     tags TEXT NOT NULL DEFAULT '[]',
     transports TEXT NOT NULL DEFAULT '["udp","tcp"]',
     subnet_router INTEGER NOT NULL DEFAULT 0,
+    rx_bps INTEGER,
+    tx_bps INTEGER,
     data_key TEXT NOT NULL,
     csr TEXT NOT NULL,
     cert TEXT NOT NULL,
@@ -210,10 +212,15 @@ CREATE TABLE IF NOT EXISTS audit (
     actor TEXT NOT NULL,
     action TEXT NOT NULL,
     object TEXT NOT NULL,
-    at_ms INTEGER NOT NULL
+    at_ms INTEGER NOT NULL,
+    result TEXT NOT NULL DEFAULT 'ok',
+    source_ip TEXT NOT NULL DEFAULT '',
+    detail_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS audit_object ON audit(tenant,action,object,actor);
 CREATE INDEX IF NOT EXISTS audit_feed ON audit(tenant,id);
+CREATE INDEX IF NOT EXISTS audit_time ON audit(tenant,at_ms);
+CREATE INDEX IF NOT EXISTS audit_action ON audit(tenant,action,at_ms);
 CREATE TABLE IF NOT EXISTS rbac_role (
     tenant TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '', builtin INTEGER NOT NULL DEFAULT 0,
@@ -259,10 +266,11 @@ CREATE TABLE IF NOT EXISTS settings (
     default_timezone TEXT NOT NULL DEFAULT 'UTC',
     max_enrollment_key_ttl_secs INTEGER NOT NULL DEFAULT 604800,
     login_rate_per_min INTEGER NOT NULL DEFAULT 20,
+    audit_retention_days INTEGER NOT NULL DEFAULT 90,
     oidc_enabled INTEGER NOT NULL DEFAULT 1,
     updated_at INTEGER NOT NULL
 );
 CREATE TRIGGER IF NOT EXISTS tenant_settings AFTER INSERT ON tenant BEGIN
     INSERT INTO settings(tenant,updated_at) VALUES(NEW.id,0);
 END;
-PRAGMA user_version = 7;
+PRAGMA user_version = 8;

@@ -114,6 +114,9 @@ impl Node {
             active_peers: active.len() as u32,
             latency_ms: latency.checked_div(active.len() as i64).map(|v| v as u32),
             load_pct: (100 * queued / capacity) as u32,
+            relay_rx_bytes: 0,
+            relay_tx_bytes: 0,
+            qos_throttled: 0,
         }
     }
 

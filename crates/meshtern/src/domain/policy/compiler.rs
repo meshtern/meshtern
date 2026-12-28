@@ -102,6 +102,7 @@ impl Policy {
                     local: m.peer.clone(),
                     p2p_assistants: Vec::new(),
                     p2p_stun_enabled,
+                    bandwidth: Default::default(),
                     restrictions,
                     internal: BTreeSet::new(),
                     enforced: BTreeSet::new(),
