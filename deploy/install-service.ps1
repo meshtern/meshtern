@@ -1,17 +1,21 @@
 #Requires -RunAsAdministrator
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [string]$Agent = (Join-Path $PSScriptRoot '..\service\meshtern.exe'),
-    [string]$Wintun = (Join-Path $PSScriptRoot '..\service\wintun.dll'),
+    [string]$Agent,
+    [string]$Wintun,
     [string]$Ca,
     [uri]$Server,
     [uri]$Grpc,
     [string]$Employee,
-    [string]$Desktop = (Join-Path $PSScriptRoot '..\desktop'),
+    [string]$Desktop,
     [ValidateSet('Install', 'Stop', 'Uninstall')][string]$Operation = 'Install'
 )
 
 $ErrorActionPreference = 'Stop'
+$scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (!$Agent) { $Agent = Join-Path $scriptDir '..\service\meshtern.exe' }
+if (!$Wintun) { $Wintun = Join-Path $scriptDir '..\service\wintun.dll' }
+if (!$Desktop) { $Desktop = Join-Path $scriptDir '..\desktop' }
 $root = Join-Path $env:ProgramData 'MeshTern'
 $program = Join-Path $env:ProgramW6432 'MeshTern\service'
 $service = Join-Path $root 'service'
@@ -29,8 +33,11 @@ if ($Operation -ne 'Install') {
 
 if (!$Employee) {
     $session = (Get-Process -Id $PID).SessionId
-    $Employee = Get-Process -Name explorer -IncludeUserName |
-        Where-Object SessionId -eq $session | Select-Object -First 1 -ExpandProperty UserName
+    $explorers = @(Get-Process -Name explorer -IncludeUserName -ErrorAction SilentlyContinue)
+    $Employee = ($explorers | Where-Object SessionId -eq $session | Select-Object -First 1 -ExpandProperty UserName)
+    if (!$Employee) {
+        $Employee = ($explorers | Select-Object -First 1 -ExpandProperty UserName)
+    }
     if (!$Employee) { throw 'Supply the Windows account with -Employee.' }
 }
 $employeeSid = ([System.Security.Principal.NTAccount]$Employee).Translate([System.Security.Principal.SecurityIdentifier])
@@ -107,7 +114,7 @@ foreach ($option in @('server','grpc')) {
         continue
     }
     if ($option -eq 'grpc' -and $Server) { continue }
-    if ($existing.PathName -match (' --' + $option + ' "https://[^"]+"')) {
+    if ($existing -and $existing.PathName -match (' --' + $option + ' "https://[^"]+"')) {
         $commandLine += $Matches[0]
     }
 }
