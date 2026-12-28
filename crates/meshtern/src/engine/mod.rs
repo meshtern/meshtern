@@ -225,7 +225,7 @@ async fn control(
                 }
             };
 
-            let mut rpc = routes::channel(&profile, uplink).await?;
+            let mut rpc = routes::channel(&profile, Some(uplink)).await?;
             refresh = false;
             if host.url.domain().is_some() && host.verified != Some(grpc) {
                 let data = serde_json::to_vec(&(&host.authority, grpc))?;
@@ -355,13 +355,25 @@ struct Instance {
 
 #[cfg(any(feature = "center", unix))]
 impl Instance {
+    #[cfg(feature = "center")]
+    fn uplink(&self) -> Option<routes::Uplink> {
+        let node = self.shared.node.lock();
+        node.local.streams.uplink().filter(|_| node.connected)
+    }
+
     fn network_switched(&self, network: &str) -> Result<()> {
         let mut nets = self.shared.state.write();
         nets.by_id.retain(|id, _| id == network);
         if nets.by_id.is_empty() {
             self.shared.reconnect.notify_one();
         }
-        self.shared.node.lock().reconcile(&nets, Time::sample())
+        let mut node = self.shared.node.lock();
+        node.preferences = ExitPref::default();
+        // Reconciliation normally preserves guards while awaiting a signed view.
+        if nets.by_id.values().all(|network| network.current.is_none()) {
+            node.tun.apply(Default::default())?;
+        }
+        node.reconcile(&nets, Time::sample())
     }
 
     fn sign_out_locked(&self) -> bool {

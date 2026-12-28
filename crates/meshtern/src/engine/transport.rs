@@ -50,10 +50,11 @@ impl Default for Admission {
 }
 
 impl Admission {
-    fn allow_syn(&self, ip: IpAddr, now: Instant) -> bool {
-        self.enabled.load(Ordering::Relaxed)
-            && self.source.allow(ip, now)
+    fn allow_syn(&self, ip: IpAddr, length: usize, now: Instant) -> bool {
+        length >= 16
+            && self.enabled.load(Ordering::Relaxed)
             && self.global.allow((), now)
+            && self.source.allow(ip, now)
     }
 }
 
@@ -98,7 +99,7 @@ impl VirtualUdpSocket for Socket {
             // SYNs allocate new mux sessions, so charge them before dispatch.
             if packet.get(std::mem::offset_of!(UDPTunnelHeader, msg_type))
                 == Some(&(UdpPacketType::Syn as u8))
-                && !self.admission.allow_syn(addr.ip(), Instant::now())
+                && !self.admission.allow_syn(addr.ip(), count, Instant::now())
             {
                 continue;
             }
@@ -196,9 +197,38 @@ pub(super) fn udp_hint(public: &str) -> (u32, u32) {
 
 pub(super) fn is_lan_address(addr: SocketAddr) -> bool {
     match addr.ip().to_canonical() {
-        IpAddr::V4(ip) => ip.is_private(),
-        IpAddr::V6(ip) => ip.is_unique_local(),
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            ip.is_private()
+                || ip.is_link_local()
+                || ip.is_loopback()
+                || a == 100 && (64..128).contains(&b)
+        }
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local() || ip.is_loopback(),
     }
+}
+
+fn direct_kind(addr: SocketAddr) -> &'static str {
+    match is_lan_address(addr) {
+        true => "lan",
+        false => "public",
+    }
+}
+
+fn dial_candidates(
+    candidates: &[(SocketAddr, CandidateKind)],
+    protocol: Transport,
+    public: bool,
+) -> impl Iterator<Item = SocketAddr> {
+    candidates.iter().filter_map(move |&(addr, kind)| {
+        let allowed = match protocol {
+            Transport::Udp => public || kind == CandidateKind::Lan || is_lan_address(addr),
+            Transport::Tcp | Transport::Wss => {
+                matches!(kind, CandidateKind::Endpoint | CandidateKind::Lan)
+            }
+        };
+        allowed.then_some(addr)
+    })
 }
 
 pub struct Link {
@@ -232,11 +262,7 @@ impl Link {
         let last = Arc::new(AtomicI64::new(Time::sample().tick));
         let latency = Arc::new(AtomicI64::new(0));
         let protocol = ready.protocol;
-        let direct_kind =
-            match peer.local_endpoints.contains(&ready.addr) || is_lan_address(ready.addr) {
-                true => "lan",
-                false => "public",
-            };
+        let direct_kind = direct_kind(ready.addr);
         let worker = Worker {
             local,
             peer: peer.clone(),
@@ -461,13 +487,9 @@ impl Local {
         upgrade: bool,
         public: bool,
     ) -> Result<Established> {
-        let udp_candidate =
-            |addr, kind| public || kind == CandidateKind::Lan || is_lan_address(addr);
         if peer.transports.contains(&Transport::Udp) {
-            for &(addr, kind) in candidates {
-                if udp_candidate(addr, kind) {
-                    let _ = self.socket.send_to(b"MeshTern", addr).await;
-                }
+            for addr in dial_candidates(candidates, Transport::Udp, public) {
+                let _ = self.socket.send_to(b"MeshTern", addr).await;
             }
         }
         // Both peers punch before the lower ID gets a head start. Either
@@ -480,10 +502,7 @@ impl Local {
                 continue;
             }
             let mut attempts = FuturesUnordered::new();
-            for (index, &(addr, kind)) in candidates.iter().enumerate() {
-                if protocol == Transport::Udp && !udp_candidate(addr, kind) {
-                    continue;
-                }
+            for (index, addr) in dial_candidates(candidates, protocol, public).enumerate() {
                 attempts.push(async move {
                     // Stagger starts in candidate order within a single transport budget.
                     if index > 0 {
@@ -637,17 +656,63 @@ fn udp_admission_requires_authorization_and_limits_both_budgets() {
     let admission = Admission::default();
     let now = Instant::now();
     let ip = IpAddr::from([192, 0, 2, 1]);
-    assert!(!admission.allow_syn(ip, now));
+    assert!(!admission.allow_syn(ip, 16, now));
     admission.enabled.store(true, Ordering::Relaxed);
+    for length in 0..16 {
+        assert!(!admission.allow_syn(ip, length, now));
+    }
     for _ in 0..16 {
-        assert!(admission.allow_syn(ip, now));
+        assert!(admission.allow_syn(ip, 16, now));
     }
-    assert!(!admission.allow_syn(ip, now));
-    for host in 2..50 {
-        assert!(admission.allow_syn(IpAddr::from([192, 0, 2, host]), now));
+    assert!(!admission.allow_syn(ip, 16, now));
+    for host in 2..49 {
+        assert!(admission.allow_syn(IpAddr::from([192, 0, 2, host]), 16, now));
     }
-    assert!(!admission.allow_syn(IpAddr::from([192, 0, 2, 50]), now));
-    assert!(admission.allow_syn(ip, now + Duration::from_millis(200)));
+    assert!(!admission.allow_syn(IpAddr::from([192, 0, 2, 49]), 16, now));
+    assert!(admission.allow_syn(ip, 16, now + Duration::from_millis(200)));
+}
+
+#[test]
+fn spoofed_syn_sources_cannot_fill_the_table_after_global_exhaustion() {
+    let admission = Admission::default();
+    admission.enabled.store(true, Ordering::Relaxed);
+    let now = Instant::now();
+    for host in 1..=9000 {
+        admission.allow_syn(std::net::Ipv4Addr::from(host).into(), 16, now);
+    }
+    assert!(admission.allow_syn(
+        IpAddr::from([192, 0, 2, 1]),
+        16,
+        now + Duration::from_millis(50)
+    ));
+}
+
+#[test]
+fn streams_use_only_listeners_and_locality_follows_the_connected_address() {
+    let candidates = [
+        ("203.0.113.1:1".parse().unwrap(), CandidateKind::Lan),
+        ("192.168.0.2:2".parse().unwrap(), CandidateKind::Endpoint),
+        ("203.0.113.1:3".parse().unwrap(), CandidateKind::Reflected),
+        ("203.0.113.1:4".parse().unwrap(), CandidateKind::Observed),
+    ];
+    for protocol in [Transport::Tcp, Transport::Wss] {
+        let addresses = dial_candidates(&candidates, protocol, true).collect::<Vec<_>>();
+        assert_eq!(addresses, [candidates[0].0, candidates[1].0]);
+        assert_eq!(direct_kind(addresses[0]), "public");
+        assert_eq!(direct_kind(addresses[1]), "lan");
+    }
+    assert_eq!(
+        dial_candidates(&candidates, Transport::Udp, true).count(),
+        4
+    );
+    for local in [
+        "100.64.1.1:1",
+        "169.254.1.1:1",
+        "[fd00::1]:1",
+        "[fe80::1]:1",
+    ] {
+        assert_eq!(direct_kind(local.parse().unwrap()), "lan");
+    }
 }
 
 #[test]

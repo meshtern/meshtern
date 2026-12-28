@@ -125,6 +125,12 @@ impl Default for Binding {
     }
 }
 
+impl Binding {
+    fn allow(&self, ip: IpAddr, now: Instant) -> bool {
+        self.global.allow((), now) && self.source.allow(ip, now)
+    }
+}
+
 impl Socket {
     pub(super) async fn probe(&self, assistant: SocketAddr) -> Option<SocketAddr> {
         let txid = rand::random();
@@ -155,8 +161,7 @@ impl Socket {
             let now = Instant::now();
             if self.stun.enabled.load(Ordering::Relaxed)
                 && let Some(txid) = is_stun_request(packet)
-                && self.stun.source.allow(source.ip(), now)
-                && self.stun.global.allow((), now)
+                && self.stun.allow(source.ip(), now)
             {
                 let _ = self.send_to(&encode_response(txid, source), source).await;
             }
@@ -186,6 +191,19 @@ mod tests {
     const TXID: TxId = [
         0xb7, 0xe7, 0xa7, 1, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
     ];
+
+    #[test]
+    fn spoofed_stun_sources_cannot_fill_the_table_after_global_exhaustion() {
+        let binding = Binding::default();
+        let now = Instant::now();
+        for host in 1..=9000 {
+            binding.allow(Ipv4Addr::from(host).into(), now);
+        }
+        assert!(binding.allow(
+            IpAddr::from([192, 0, 2, 1]),
+            now + Duration::from_millis(10)
+        ));
+    }
 
     #[test]
     fn binding_matches_rfc5769_xor_address_vectors() {

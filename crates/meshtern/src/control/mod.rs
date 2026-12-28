@@ -8,8 +8,7 @@ pub use crate::domain::settings::parse_proxies;
 pub use crate::lease::Snapshot;
 
 use crate::{
-    auth::{self, Actor, Role},
-    changes::{self, DeliveryState, Progress},
+    changes::{DeliveryState, Progress},
     enroll,
     error::{DENIED, Fault, RATE_LIMITED, Result, UNAVAILABLE},
     identity::Issuer,
@@ -182,27 +181,6 @@ fn inactive_certificate(db: &Connection, fingerprint: &str) -> Fault {
         Ok(_) => Fault(DENIED.0, "DEVICE_REVOKED"),
         Err(_) => UNAVAILABLE,
     }
-}
-
-fn employee_device(db: &Connection, cert: &str) -> Result<(Actor, String)> {
-    // Deployment and invitation credentials may be scoped more narrowly than their owner.
-    let (tenant, owner, device): (String, String, String) = db
-        .query_row(
-            "SELECT d.tenant,d.owner,d.id FROM device d JOIN tenant t ON t.id=d.tenant
-         JOIN enrollment e ON e.tenant=d.tenant AND e.device=d.id
-         JOIN enrollment_key k ON k.tenant=e.tenant AND k.digest=e.credential
-         WHERE d.fingerprint=? AND d.status='active' AND t.status='active'
-         AND e.status='active' AND k.kind='employee' AND k.owner=d.owner",
-            [cert],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?
-        .ok_or(DENIED)?;
-    let actor = auth::account(db, &tenant, &owner)?;
-    if actor.role == Role::Auditor {
-        return Err(DENIED);
-    }
-    Ok((actor, device))
 }
 
 fn status(err: Fault) -> Status {
@@ -423,15 +401,15 @@ impl Control for Center {
         request: Request<wire::Empty>,
     ) -> std::result::Result<Response<wire::NetworkList>, Status> {
         let cert = certificate(&request)?;
+        self.limits
+            .list_networks
+            .take(cert.clone())
+            .map_err(status)?;
         self.store
             .read(|db| {
-                let (actor, device) = employee_device(db, &cert)?;
-                let members = network::memberships(db, &actor.tenant, &device)?;
-                let current_network_id = match members.as_slice() {
-                    [member] => member.network.clone(),
-                    _ => String::new(),
-                };
-                let networks = network::directory(db, &actor)?
+                let device = network::employee_device(db, &cert)?;
+                let current_network_id = device.member.map(|m| m.network).unwrap_or_default();
+                let networks = network::directory(db, &device.actor)?
                     .into_iter()
                     .map(|entry| wire::NetworkEntry {
                         id: entry.id,
@@ -451,22 +429,41 @@ impl Control for Center {
         request: Request<wire::SwitchNetworkRequest>,
     ) -> std::result::Result<Response<wire::SwitchNetworkReply>, Status> {
         let cert = certificate(&request)?;
+        self.limits
+            .switch_network
+            .take(cert.clone())
+            .map_err(status)?;
         let network_id = request.into_inner().network_id;
-        self.store
-            .change(|db| {
-                let (actor, device) = employee_device(db, &cert)?;
-                let online = self.online(&actor.tenant, now());
-                let (_, (network_name, address)) =
-                    changes::track_in_transaction(db, &actor, Some(&online), |db, current| {
-                        network::switch(db, &actor, &device, &network_id, current)
-                    })?;
-                Ok(Response::new(wire::SwitchNetworkReply {
-                    network_id,
-                    network_name,
-                    address: address.to_string(),
-                }))
+        let switch = |db: &Connection, device: network::EmployeeDevice| {
+            let online = self.online(&device.actor.tenant, now());
+            network::switch(db, device, &network_id, &online)
+        };
+        let current = self
+            .store
+            .read(|db| {
+                let device = network::employee_device(db, &cert)?;
+                if device
+                    .member
+                    .as_ref()
+                    .is_some_and(|m| m.network == network_id)
+                {
+                    return switch(db, device).map(Some);
+                }
+                Ok(None)
             })
-            .map_err(status)
+            .map_err(status)?;
+        let (network_name, address) = match current {
+            Some(current) => current,
+            None => self
+                .store
+                .change(|db| switch(db, network::employee_device(db, &cert)?))
+                .map_err(status)?,
+        };
+        Ok(Response::new(wire::SwitchNetworkReply {
+            network_id,
+            network_name,
+            address: address.to_string(),
+        }))
     }
 
     async fn sync(

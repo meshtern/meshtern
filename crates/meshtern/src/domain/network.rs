@@ -1,9 +1,9 @@
 pub use crate::client::Membership;
 use crate::{
     auth::{Actor, Role, account, group_policies, label},
-    enroll,
+    changes, enroll,
     error::{DENIED, Fault, MISSING, Result, conflict, invalid},
-    policy::{Compiled, ensure_router_unused},
+    policy::{Compiled, Policy, ensure_router_unused},
     satellites,
     store::{advance, audit, id, now},
 };
@@ -39,47 +39,89 @@ pub(crate) fn directory(db: &Connection, actor: &Actor) -> Result<Vec<Entry>> {
     Ok(networks)
 }
 
-pub(crate) fn switch(
-    db: &Connection,
-    actor: &Actor,
-    device: &str,
-    target: &str,
-    current: &Compiled,
-) -> Result<(String, Ipv4Addr)> {
-    if current
-        .views
-        .values()
-        .any(|view| view.local.device == device && view.sign_out_locked())
-    {
-        return Err(Fault(DENIED.0, "MANAGED_EXIT"));
-    }
-    let tenant = &actor.tenant;
-    let entry = directory(db, actor)?
-        .into_iter()
-        .find(|entry| entry.id == target)
+pub(crate) struct EmployeeDevice {
+    pub actor: Actor,
+    id: String,
+    os: String,
+    pub member: Option<Membership>,
+}
+
+pub(crate) fn employee_device(db: &Connection, cert: &str) -> Result<EmployeeDevice> {
+    // Deployment and invitation credentials may be scoped more narrowly than their owner.
+    let (tenant, owner, device): (String, String, String) = db
+        .query_row(
+            "SELECT d.tenant,d.owner,d.id FROM device d JOIN tenant t ON t.id=d.tenant
+         JOIN enrollment e ON e.tenant=d.tenant AND e.device=d.id
+         JOIN enrollment_key k ON k.tenant=e.tenant AND k.digest=e.credential
+         WHERE d.fingerprint=? AND d.status='active' AND t.status='active'
+         AND e.status='active' AND k.kind='employee' AND k.owner=d.owner",
+            [cert],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
         .ok_or(DENIED)?;
-    let (info, _) = satellites::device(db, tenant, device)?;
-    let members = memberships(db, tenant, device)?;
+    let actor = account(db, &tenant, &owner)?;
+    if actor.role == Role::Auditor {
+        return Err(DENIED);
+    }
+    let (info, _) = satellites::device(db, &tenant, &device)?;
+    let mut members = memberships(db, &tenant, &device)?;
     if info.satellite || members.len() > 1 {
         return Err(DENIED);
     }
-    let manual = enroll::requires_approval(db, actor, &info.os, Some(device))?;
-    if let Some(member) = members.first()
+    Ok(EmployeeDevice {
+        actor,
+        id: device,
+        os: info.os,
+        member: members.pop(),
+    })
+}
+
+pub(crate) fn switch(
+    db: &Connection,
+    device: EmployeeDevice,
+    target: &str,
+    online: &BTreeSet<String>,
+) -> Result<(String, Ipv4Addr)> {
+    let actor = &device.actor;
+    let tenant = &actor.tenant;
+    let authorize = |current: &Compiled| {
+        if current
+            .views
+            .values()
+            .any(|view| view.local.device == device.id && view.sign_out_locked())
+        {
+            return Err(Fault(DENIED.0, "MANAGED_EXIT"));
+        }
+        let entry = directory(db, actor)?
+            .into_iter()
+            .find(|entry| entry.id == target)
+            .ok_or(DENIED)?;
+        let manual = enroll::requires_approval(db, actor, &device.os, Some(&device.id))?;
+        Ok((entry.name, manual))
+    };
+    if let Some(member) = &device.member
         && member.network == target
     {
-        return Ok((entry.name, member.address));
+        let current = Policy::load(db, tenant)?.compile_with_relays(now(), Some(online))?;
+        let (name, _) = authorize(&current)?;
+        return Ok((name, member.address));
     }
-    if manual {
-        return Err(Fault(DENIED.0, "APPROVAL_REQUIRED"));
-    }
-    if let Some(previous) = members.first() {
-        ensure_router_unused(db, tenant, device, Some(&previous.network))?;
-        leave(db, tenant, &previous.network, device)?;
-    }
-    let member = join(db, tenant, target, device, None)?;
-    advance(db, tenant)?;
-    audit(db, tenant, device, "device.network_switched", target)?;
-    Ok((entry.name, member.address))
+    let (_, result) = changes::track_in_transaction(db, actor, Some(online), |db, current| {
+        let (name, manual) = authorize(current)?;
+        if manual {
+            return Err(Fault(DENIED.0, "APPROVAL_REQUIRED"));
+        }
+        if let Some(previous) = &device.member {
+            ensure_router_unused(db, tenant, &device.id, Some(&previous.network))?;
+            leave(db, tenant, &previous.network, &device.id)?;
+        }
+        let member = join(db, tenant, target, &device.id, None)?;
+        advance(db, tenant)?;
+        audit(db, tenant, &device.id, "device.network_switched", target)?;
+        Ok((name, member.address))
+    })?;
+    Ok(result)
 }
 
 #[derive(Serialize, Deserialize)]

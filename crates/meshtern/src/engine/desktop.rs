@@ -212,6 +212,7 @@ impl Desktop {
                 self.config
                     .configured_remote()
                     .ok_or(StatusCode::PRECONDITION_FAILED)?,
+                agent.uplink(),
                 &mut response,
             );
             response["auto_connect"] = json!(selected.auto_connect);
@@ -365,9 +366,10 @@ impl Desktop {
                     return Err(StatusCode::FORBIDDEN);
                 }
                 selected
-                    .switch_network(&self.config.home, remote?, &network)
+                    .switch_network(&self.config.home, remote?, &network, agent.uplink())
                     .await
                     .map_err(|error| match error.to_string().as_str() {
+                        "RATE_LIMITED" => StatusCode::TOO_MANY_REQUESTS,
                         "APPROVAL_REQUIRED" => StatusCode::PRECONDITION_REQUIRED,
                         "ACTION_DENIED" | "MANAGED_EXIT" => StatusCode::FORBIDDEN,
                         _ => StatusCode::BAD_GATEWAY,

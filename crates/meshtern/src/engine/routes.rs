@@ -648,7 +648,10 @@ impl Uplink {
     }
 }
 
-pub async fn channel(p: &Profile, uplink: Uplink) -> Result<ControlClient<Channel>> {
+pub async fn channel(p: &Profile, uplink: Option<Uplink>) -> Result<ControlClient<Channel>> {
+    let Some(uplink) = uplink else {
+        return p.channel().await;
+    };
     let addr = uplink.addr;
     let transport = p
         .endpoint()?

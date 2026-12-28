@@ -98,11 +98,9 @@ impl Stream {
     }
 }
 
-#[tokio::test]
-async fn employee_switch_reuses_identity_and_enforces_current_policy() -> Result<()> {
+async fn employee_fixture() -> Result<(Lab, Profile, String, String)> {
     let lab = Lab::new("10.0.0.0/24")?;
     let remote = lab.start().await?;
-    let tenant = &lab.admin.tenant;
     let (target, hidden) = lab.store.change(|db| {
         let create = |name: &str, cidr: &str| {
             network::create(
@@ -116,18 +114,7 @@ async fn employee_switch_reuses_identity_and_enforces_current_policy() -> Result
             create("private", "10.2.0.0/24")?,
         ))
     })?;
-    let policy = |mut rules: Value| {
-        rules["networks"] = json!([lab.network, target]);
-        lab.store.change(|db| {
-            db.execute(
-                "INSERT INTO group_policy VALUES (?,'staff',?)
-                ON CONFLICT(tenant,name) DO UPDATE SET policy=excluded.policy",
-                params![tenant, rules.to_string()],
-            )?;
-            advance(db, tenant)
-        })
-    };
-    policy(json!({}))?;
+    employee_policy(&lab, &target, json!({}))?;
     let member = auth::add_user(
         &lab.store,
         &lab.admin,
@@ -144,6 +131,137 @@ async fn employee_switch_reuses_identity_and_enforces_current_policy() -> Result
         )
     })?;
     let profile = lab.profile(&remote, &key, "employee")?;
+    Ok((lab, profile, target, hidden))
+}
+
+fn employee_policy(lab: &Lab, target: &str, mut rules: Value) -> Result<()> {
+    rules["networks"] = json!([lab.network, target]);
+    lab.store.change(|db| {
+        db.execute(
+            "INSERT INTO group_policy VALUES (?,'staff',?)
+            ON CONFLICT(tenant,name) DO UPDATE SET policy=excluded.policy",
+            params![lab.admin.tenant, rules.to_string()],
+        )?;
+        advance(db, &lab.admin.tenant)
+    })?;
+    Ok(())
+}
+
+async fn denied(profile: &Profile, network: &str, reason: &str) -> Result<()> {
+    let error = profile
+        .switch_network(network)
+        .await
+        .unwrap_err()
+        .downcast::<tonic::Status>()?;
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    assert_eq!(error.message(), reason);
+    assert_eq!(
+        profile.list_networks().await?.1,
+        profile.registration.memberships[0].network
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn employee_switch_enforces_directory_and_admission() -> Result<()> {
+    let (lab, profile, target, hidden) = employee_fixture().await?;
+    denied(&profile, &hidden, "DENIED").await?;
+    employee_policy(&lab, &target, json!({"approval":"deny"}))?;
+    denied(&profile, &target, "DENIED").await?;
+    employee_policy(&lab, &target, json!({"systems":["android"]}))?;
+    denied(&profile, &target, "DENIED").await
+}
+
+#[tokio::test]
+async fn employee_same_network_switch_is_authorized_and_read_only() -> Result<()> {
+    let (lab, profile, target, _) = employee_fixture().await?;
+    employee_policy(&lab, &target, json!({"approval":"manual"}))?;
+    denied(&profile, &target, "APPROVAL_REQUIRED").await?;
+    let counts = || {
+        lab.store.read(|db| {
+            Ok(db.query_row(
+                "SELECT (SELECT count(*) FROM operation), (SELECT count(*) FROM reservation)",
+                [],
+                |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)),
+            )?)
+        })
+    };
+    let before = counts()?;
+    let changed = lab.store.changed.subscribe();
+    assert_eq!(
+        profile.switch_network(&lab.network).await?.2,
+        profile.registration.memberships[0].address
+    );
+    assert_eq!(counts()?, before);
+    assert!(!changed.has_changed()?);
+    employee_policy(&lab, &target, json!({"force_exit":"corporate"}))?;
+    denied(&profile, &lab.network, "MANAGED_EXIT").await
+}
+
+#[tokio::test]
+async fn employee_directory_and_switch_budgets_are_independent_per_certificate() -> Result<()> {
+    let (lab, profile, target, _) = employee_fixture().await?;
+    for network in [&target, &lab.network, &target] {
+        profile.switch_network(network).await?;
+    }
+    let error = profile
+        .switch_network(&lab.network)
+        .await
+        .unwrap_err()
+        .downcast::<tonic::Status>()?;
+    assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(error.message(), "RATE_LIMITED");
+    for _ in 0..10 {
+        assert_eq!(profile.list_networks().await?.1, target);
+    }
+    let error = profile
+        .list_networks()
+        .await
+        .unwrap_err()
+        .downcast::<tonic::Status>()?;
+    assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(error.message(), "RATE_LIMITED");
+    let other = lab.profile(&profile.remote, &lab.key(1, "employee")?, "second")?;
+    assert_eq!(other.list_networks().await?.1, lab.network);
+    other.switch_network(&target).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn employee_directory_rejects_promoted_and_multi_network_devices() -> Result<()> {
+    let (lab, profile, target, _) = employee_fixture().await?;
+    let other = lab.profile(&profile.remote, &lab.key(1, "employee")?, "second")?;
+    lab.store.change(|db| {
+        db.execute(
+            "INSERT INTO satellite_meta(tenant,device,updated_at) VALUES(?,?,?)",
+            params![lab.admin.tenant, profile.registration.device, now()],
+        )?;
+        network::join(
+            db,
+            &lab.admin.tenant,
+            &target,
+            other.registration.device.as_ref().unwrap(),
+            None,
+        )?;
+        advance(db, &lab.admin.tenant)
+    })?;
+    for device in [profile, other] {
+        for error in [
+            device.list_networks().await.unwrap_err(),
+            device.switch_network(&target).await.unwrap_err(),
+        ] {
+            let status = error.downcast::<tonic::Status>()?;
+            assert_eq!(status.code(), tonic::Code::PermissionDenied);
+            assert_eq!(status.message(), "DENIED");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn employee_switch_reuses_identity_and_enforces_current_policy() -> Result<()> {
+    let (lab, profile, target, _) = employee_fixture().await?;
+    let tenant = &lab.admin.tenant;
     let device = profile.registration.device.as_ref().unwrap();
     let (available, current) = profile.list_networks().await?;
     assert_eq!(current, lab.network);
@@ -154,31 +272,9 @@ async fn employee_switch_reuses_identity_and_enforces_current_policy() -> Result
             (lab.network.clone(), "office".into())
         ]
     );
-    let denied = async |network: &str, reason: &str| -> Result<()> {
-        let error = profile
-            .switch_network(network)
-            .await
-            .unwrap_err()
-            .downcast::<tonic::Status>()?;
-        assert_eq!(error.code(), tonic::Code::PermissionDenied);
-        assert_eq!(error.message(), reason);
-        assert_eq!(profile.list_networks().await?.1, lab.network);
-        Ok(())
-    };
-    denied(&hidden, "DENIED").await?;
-    policy(json!({"approval":"deny"}))?;
-    denied(&target, "DENIED").await?;
-    policy(json!({"systems":["android"]}))?;
-    denied(&target, "DENIED").await?;
-    policy(json!({"approval":"manual"}))?;
-    denied(&target, "APPROVAL_REQUIRED").await?;
-    assert_eq!(
-        profile.switch_network(&lab.network).await?.2,
-        profile.registration.memberships[0].address
-    );
-    policy(json!({"force_exit":"corporate"}))?;
-    denied(&target, "MANAGED_EXIT").await?;
-    policy(json!({"max_devices":1,"group_limit":1}))?;
+    employee_policy(&lab, &target, json!({"force_exit":"corporate"}))?;
+    denied(&profile, &target, "MANAGED_EXIT").await?;
+    employee_policy(&lab, &target, json!({"max_devices":1,"group_limit":1}))?;
     lab.store.change(|db| {
         db.execute(
             "UPDATE pool SET team='restricted' WHERE tenant=? AND network=?",
@@ -186,7 +282,7 @@ async fn employee_switch_reuses_identity_and_enforces_current_policy() -> Result
         )?;
         advance(db, tenant)
     })?;
-    denied(&target, "POOL_EXHAUSTED_OR_RESERVED").await?;
+    denied(&profile, &target, "POOL_EXHAUSTED_OR_RESERVED").await?;
     lab.store.change(|db| {
         let original = network::memberships(db, tenant, device)?;
         assert_eq!(original[0].id, profile.registration.memberships[0].id);

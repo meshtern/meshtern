@@ -206,10 +206,27 @@ async fn network_switch_updates_live_vpn_and_restores_original_identity() -> Res
         })
         .await?
     };
+    let exit = home
+        .path()
+        .join("profiles")
+        .read_dir()?
+        .next()
+        .unwrap()?
+        .path()
+        .join("exit.json");
+    std::fs::write(&exit, r#"{"selected":"old","range":"0.0.0.0/0"}"#)?;
     bridge.prepare_tunnel(Default::default()).await?;
     let initial = online(&mut bridge, "10.1.0.1").await?;
+    assert_eq!(initial["selected_exit"], "old");
+    assert_eq!(initial["exit_status"], "blocked");
     let status = bridge.switch_network(&target).await?;
     assert_eq!(status["network_id"], target);
+    assert_eq!(status["exit_status"], "local");
+    assert_eq!(status["sign_out_locked"], false);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&exit)?)?,
+        json!({"selected":null,"range":null})
+    );
     assert_eq!(status["address"], "10.2.0.1");
     let switched = online(&mut bridge, "10.2.0.1").await?;
     assert_eq!(switched["device"], initial["device"]);
@@ -221,6 +238,18 @@ async fn network_switch_updates_live_vpn_and_restores_original_identity() -> Res
     restored.prepare_tunnel(Default::default()).await?;
     let resumed = online(&mut restored, "10.2.0.1").await?;
     assert_eq!(resumed["device"], initial["device"]);
+    for state in [switched, resumed] {
+        assert!(state["selected_exit"].is_null());
+        assert_eq!(state["exit_status"], "local");
+        assert_eq!(state["sign_out_locked"], false);
+        assert!(
+            !state["vpn"]["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|route| route == "0.0.0.0/0" || route == "::/0")
+        );
+    }
     restored.stop_tunnel().await?;
     Ok(())
 }

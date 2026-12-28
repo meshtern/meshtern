@@ -357,12 +357,15 @@ impl Profile {
     }
 
     pub async fn list_networks(&self) -> Result<(Vec<(String, String)>, String)> {
-        let reply = tokio::time::timeout(
-            Duration::from_secs(5),
-            self.channel().await?.list_networks(wire::Empty {}),
-        )
-        .await??
-        .into_inner();
+        Self::list_networks_with(self.channel().await?).await
+    }
+
+    pub(crate) async fn list_networks_with(
+        mut rpc: ControlClient<Channel>,
+    ) -> Result<(Vec<(String, String)>, String)> {
+        let reply = tokio::time::timeout(Duration::from_secs(5), rpc.list_networks(wire::Empty {}))
+            .await??
+            .into_inner();
         Ok((
             reply.networks.into_iter().map(|n| (n.id, n.name)).collect(),
             reply.current_network_id,
@@ -370,15 +373,19 @@ impl Profile {
     }
 
     pub async fn switch_network(&self, network_id: &str) -> Result<(String, String, Ipv4Addr)> {
+        Self::switch_network_with(self.channel().await?, network_id).await
+    }
+
+    pub(crate) async fn switch_network_with(
+        mut rpc: ControlClient<Channel>,
+        network_id: &str,
+    ) -> Result<(String, String, Ipv4Addr)> {
         let request = wire::SwitchNetworkRequest {
             network_id: network_id.into(),
         };
-        let reply = tokio::time::timeout(
-            Duration::from_secs(10),
-            self.channel().await?.switch_network(request),
-        )
-        .await??
-        .into_inner();
+        let reply = tokio::time::timeout(Duration::from_secs(10), rpc.switch_network(request))
+            .await??
+            .into_inner();
         Ok((reply.network_id, reply.network_name, reply.address.parse()?))
     }
 

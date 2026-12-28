@@ -73,6 +73,8 @@ struct Candidate {
     connected: bool,
     udp: Option<(u16, Instant)>,
     reports: HashMap<String, Report>,
+    pending: HashMap<String, Report>,
+    next_report: Instant,
 }
 
 #[derive(Default)]
@@ -80,6 +82,17 @@ struct Entries {
     listening: bool,
     pending: HashMap<[u8; 32], Challenge>,
     tenants: HashMap<String, HashMap<String, Candidate>>,
+}
+
+impl Entries {
+    fn active(&mut self, scope: &Scope) -> Option<&mut Candidate> {
+        self.tenants
+            .get_mut(&scope.tenant_id)?
+            .get_mut(&scope.device_id)
+            .filter(|c| {
+                c.connected && c.session == scope.session_epoch && c.binding == scope.binding_ver
+            })
+    }
 }
 
 #[derive(Default)]
@@ -106,14 +119,16 @@ impl Directory {
                 connected: true,
                 udp,
                 reports: HashMap::new(),
+                pending: HashMap::new(),
+                next_report: Instant::now(),
             },
         );
     }
 
-    pub fn report(&self, scope: &Scope, probe: &Probe, pools: &BTreeSet<IpNet>) -> bool {
+    pub fn report(&self, scope: &Scope, probe: &Probe, pools: &BTreeSet<IpNet>) {
         let parse = |values: &[String], reflected, cap| {
             let mut endpoints = Vec::new();
-            for value in values {
+            for value in values.iter().take(32) {
                 let Ok(addr) = value.parse::<SocketAddr>() else {
                     continue;
                 };
@@ -138,24 +153,34 @@ impl Directory {
             symmetric: probe.nat_symmetric,
         };
         let mut entries = self.0.lock();
-        let Some(candidate) = entries
-            .tenants
-            .get_mut(&scope.tenant_id)
-            .and_then(|devices| devices.get_mut(&scope.device_id))
-            .filter(|c| {
-                c.connected && c.session == scope.session_epoch && c.binding == scope.binding_ver
-            })
-        else {
+        if let Some(candidate) = entries.active(scope) {
+            candidate.pending.insert(scope.network_id.clone(), report);
+        }
+    }
+
+    pub fn publish(&self, scope: &Scope, now: Instant) -> bool {
+        let mut entries = self.0.lock();
+        let Some(candidate) = entries.active(scope) else {
             return false;
         };
-        if report == Report::default() {
-            return candidate.reports.remove(&scope.network_id).is_some();
-        }
-        if candidate.reports.get(&scope.network_id) == Some(&report) {
+        if now < candidate.next_report {
             return false;
         }
-        candidate.reports.insert(scope.network_id.clone(), report);
-        true
+        let mut changed = false;
+        for (network, report) in candidate.pending.drain() {
+            if report == Report::default() {
+                changed |= candidate.reports.remove(&network).is_some();
+                continue;
+            }
+            if candidate.reports.get(&network) != Some(&report) {
+                candidate.reports.insert(network, report);
+                changed = true;
+            }
+        }
+        if changed {
+            candidate.next_report = now + Duration::from_secs(2);
+        }
+        changed
     }
 
     pub fn disconnect(&self, scope: &Scope) {
@@ -168,6 +193,7 @@ impl Directory {
         {
             candidate.connected = false;
             candidate.reports.clear();
+            candidate.pending.clear();
             if candidate.udp.is_none() {
                 devices.remove(&scope.device_id);
             }
@@ -314,6 +340,41 @@ impl Directory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probes_bound_scans_and_coalesce_changes_across_networks() {
+        let directory = Directory::default();
+        let mut scope = Scope::default();
+        directory.resume(&scope, None);
+        let now = Instant::now();
+        let pools = BTreeSet::new();
+        let mut probe = Probe {
+            local_endpoints: vec!["invalid".into(); 32],
+            reflected_endpoints: vec!["invalid".into(); 32],
+            ..Default::default()
+        };
+        probe.local_endpoints.push("192.168.1.10:31000".into());
+        probe.reflected_endpoints.push("203.0.113.10:31000".into());
+        directory.report(&scope, &probe, &pools);
+        assert!(!directory.publish(&scope, now));
+        probe.local_endpoints.clear();
+        probe.local_endpoints.push("192.168.1.10:31000".into());
+        directory.report(&scope, &probe, &pools);
+        assert!(directory.publish(&scope, now));
+        for i in 0..100 {
+            probe.nat_symmetric = i % 2 == 1;
+            directory.report(&scope, &probe, &pools);
+            assert!(!directory.publish(&scope, now + Duration::from_millis(i)));
+        }
+        scope.network_id = "second".into();
+        directory.report(&scope, &probe, &pools);
+        assert!(!directory.publish(&scope, now + Duration::from_secs(1)));
+        assert!(directory.publish(&scope, now + Duration::from_secs(2)));
+        let entries = directory.0.lock();
+        let reports = &entries.tenants[""][""].reports;
+        assert_eq!(reports.len(), 2);
+        assert!(reports.values().all(|report| report.symmetric));
+    }
 
     #[test]
     fn only_a_fresh_single_use_challenge_can_change_the_observed_port() {

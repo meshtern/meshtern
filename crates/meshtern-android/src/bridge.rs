@@ -290,7 +290,7 @@ impl Bridge {
         );
         info.address = info
             .selection
-            .switch_network(&self.root, &info.remote, network)
+            .switch_network(&self.root, &info.remote, network, None)
             .await?;
         let applied = self
             .tunnel
@@ -362,8 +362,13 @@ impl Bridge {
                 };
                 status["state"] = json!("active");
                 status["organization"] = json!(info.selection.organization);
-                self.networks
-                    .update_status(&info.selection, &self.root, &info.remote, &mut status);
+                self.networks.update_status(
+                    &info.selection,
+                    &self.root,
+                    &info.remote,
+                    None,
+                    &mut status,
+                );
                 status["login"] = json!(info.selection.login);
                 status["address"] = status["networks"][0]["address"]
                     .as_str()

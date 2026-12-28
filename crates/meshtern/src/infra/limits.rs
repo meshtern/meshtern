@@ -19,6 +19,8 @@ pub(crate) struct Limits {
     pub mfa: RateLimit<IpAddr>,
     pub passwords: Arc<Semaphore>,
     pub sync: RateLimit<String>,
+    pub list_networks: RateLimit<String>,
+    pub switch_network: RateLimit<String>,
 }
 
 #[cfg(feature = "center")]
@@ -31,6 +33,8 @@ impl Default for Limits {
             mfa: RateLimit::new(8, Duration::from_secs(10)),
             passwords: Arc::new(Semaphore::new(8)),
             sync: RateLimit::new(6, Duration::from_secs(2)),
+            list_networks: RateLimit::new(10, Duration::from_secs(2)),
+            switch_network: RateLimit::new(3, Duration::from_secs(60)),
         }
     }
 }

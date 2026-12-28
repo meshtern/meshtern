@@ -1,3 +1,7 @@
+use super::{
+    ExitPref,
+    routes::{self, Uplink},
+};
 use crate::{
     client::{Profile, Remote},
     store::{digest, directory, now, write_file},
@@ -46,6 +50,7 @@ impl NetworkCache {
         selection: &Selection,
         root: &Path,
         remote: &Remote,
+        uplink: Option<Uplink>,
         status: &mut Value,
     ) {
         if let Some(Ok(Ok(entries))) = self.refresh.try_join_next() {
@@ -69,7 +74,9 @@ impl NetworkCache {
         self.next = Some(Instant::now() + Duration::from_secs(30));
         let home = selection.folder(root, remote);
         self.refresh.spawn(async move {
-            let (networks, _) = Profile::load(&home)?.list_networks().await?;
+            let profile = Profile::load(&home)?;
+            let rpc = routes::channel(&profile, uplink).await?;
+            let (networks, _) = Profile::list_networks_with(rpc).await?;
             Ok(networks
                 .into_iter()
                 .map(|(id, name)| Network { id, name })
@@ -156,11 +163,18 @@ impl Selection {
         root: &Path,
         remote: &Remote,
         network: &str,
+        uplink: Option<Uplink>,
     ) -> Result<Ipv4Addr> {
-        let profile = Profile::load(&self.folder(root, remote))?;
+        let home = self.folder(root, remote);
+        let profile = Profile::load(&home)?;
+        let rpc = routes::channel(&profile, uplink).await?;
         let (id, name, address) =
-            profile.switch_network(network).await.map_err(|error| {
-                match error.downcast_ref::<tonic::Status>() {
+            Profile::switch_network_with(rpc, network)
+                .await
+                .map_err(|error| match error.downcast_ref::<tonic::Status>() {
+                    Some(status) if status.code() == tonic::Code::ResourceExhausted => {
+                        anyhow::anyhow!("RATE_LIMITED")
+                    }
                     Some(status) if status.code() == tonic::Code::PermissionDenied => {
                         match status.message() {
                             "APPROVAL_REQUIRED" => anyhow::anyhow!("APPROVAL_REQUIRED"),
@@ -169,8 +183,11 @@ impl Selection {
                         }
                     }
                     _ => error,
-                }
-            })?;
+                })?;
+        write_file(
+            &home.join("exit.json"),
+            serde_json::to_vec(&ExitPref::default())?,
+        )?;
         self.profile_network
             .get_or_insert_with(|| self.network.id.clone());
         self.network = Network { id, name };

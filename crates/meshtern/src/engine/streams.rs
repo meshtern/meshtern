@@ -118,6 +118,10 @@ impl Streams {
         })
     }
 
+    pub fn uplink(&self) -> Option<Uplink> {
+        *self.uplink.read()
+    }
+
     pub fn update_uplink(&self, uplink: Uplink, pin_v6: bool) -> Result<bool> {
         uplink.pin(&self.listener, pin_v6)?;
         Ok(self
@@ -153,8 +157,7 @@ impl Streams {
             true => TcpSocket::new_v4()?,
             false => TcpSocket::new_v6()?,
         };
-        self.uplink
-            .read()
+        self.uplink()
             .context("Missing uplink")?
             .pin(&socket, addr.is_ipv6())?;
         let mut stream = socket.connect(addr).await?;
@@ -359,6 +362,34 @@ mod tests {
             node: Arc::new(parking_lot::Mutex::new(node)),
             reconnect: Default::default(),
         }
+    }
+
+    #[cfg(feature = "center")]
+    #[tokio::test]
+    async fn employee_rpc_only_uses_an_active_uplink() -> Result<()> {
+        configure_tls();
+        let ca = rcgen::generate_simple_self_signed(vec!["localhost".into()])?
+            .cert
+            .pem();
+        let (local, peer) = endpoint("client", &ca).await?;
+        let tun = Interface::vpn_service(Default::default());
+        let uplink = Uplink::new(peer.endpoint.unwrap(), &tun)?;
+        let agent = crate::engine::Instance {
+            shared: shared_node(Arc::new(local), peer, tun),
+            workers: JoinSet::new(),
+        };
+        assert!(agent.uplink().is_none());
+        agent
+            .shared
+            .node
+            .lock()
+            .local
+            .streams
+            .update_uplink(uplink, false)?;
+        assert!(agent.uplink() == Some(uplink));
+        agent.shared.node.lock().connected = false;
+        assert!(agent.uplink().is_none());
+        Ok(())
     }
 
     #[tokio::test]

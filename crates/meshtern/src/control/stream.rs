@@ -10,7 +10,11 @@ use crate::{
     },
 };
 use rusqlite::params;
-use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc;
 use tonic::{Status, Streaming};
 
@@ -197,9 +201,7 @@ impl Center {
                         {
                             session.last_seen = at;
                         }
-                        if self.discovery.report(&scope, &p, &catalog.compiled.pools) {
-                            self.store.changed.send_modify(|n| *n += 1);
-                        }
+                        self.discovery.report(&scope, &p, &catalog.compiled.pools);
                         let mut probes = self.probes.lock();
                         let obs = probes
                             .entry((s.tenant_id.clone(), s.device_id.clone(), n))
@@ -212,6 +214,9 @@ impl Center {
                 }
             }
 
+            if self.discovery.publish(&s, Instant::now()) {
+                self.store.changed.send_modify(|n| *n += 1);
+            }
             for (network, sub) in subscriptions.iter_mut().filter(|(_, sub)| sub.resumed) {
                 let scope = Scope {
                     network_id: network.clone(),

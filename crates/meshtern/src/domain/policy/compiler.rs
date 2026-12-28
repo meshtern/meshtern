@@ -43,7 +43,8 @@ impl Policy {
             if relay || p2p {
                 out.satellites.insert(key.0.clone(), online);
             }
-            if p2p && online && m.peer.transports.contains(&Transport::Udp) {
+            let p2p_stun_enabled = p2p && m.peer.transports.contains(&Transport::Udp);
+            if p2p_stun_enabled && online {
                 out.assistants
                     .entry(key.1.clone())
                     .or_default()
@@ -100,7 +101,7 @@ impl Policy {
                 View {
                     local: m.peer.clone(),
                     p2p_assistants: Vec::new(),
-                    p2p_stun_enabled: p2p,
+                    p2p_stun_enabled,
                     restrictions,
                     internal: BTreeSet::new(),
                     enforced: BTreeSet::new(),

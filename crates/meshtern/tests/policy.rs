@@ -43,6 +43,25 @@ fn member(lab: &Lab, login: &str, groups: &[&str]) -> Result<(Actor, String)> {
 }
 
 #[test]
+fn p2p_satellite_requires_udp_to_serve_stun() -> Result<()> {
+    let lab = Lab::new("10.0.0.0/24")?;
+    let device = lab
+        .register(&lab.key(1, "setup")?, &Keys::generate()?, "satellite")?
+        .device
+        .unwrap();
+    lab.store.change(|db| {
+        db.execute(
+            r#"UPDATE device SET tags='["p2p"]',transports='["tcp"]' WHERE tenant=? AND id=?"#,
+            params![lab.admin.tenant, device],
+        )?;
+        let compiled = Policy::load(db, &lab.admin.tenant)?.compile(now())?;
+        assert!(!compiled.views[&(device, lab.network.clone())].p2p_stun_enabled);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
 fn lin_and_zhou_only_receive_permitted_cross_network_services() -> Result<()> {
     let lab = Lab::new("100.64.0.0/24")?;
     let t = &lab.admin.tenant;
