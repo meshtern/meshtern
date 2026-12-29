@@ -31,9 +31,10 @@ def exercise(exe, exit_node):
         prefix = "192.0.2" if exit_node else "10.201.1"
         target = resource("site",center.net,[a,b],kind="exit",mapped="192.0.2.0/24",mandatory=True) if exit_node \
             else publication("site",center.net,[a,b],balance="primary")
+        service = {"kind": target["resource"]["kind"], "id": "site"}
         center.confirm(center.policy(target,
-            rule("keep",center.net,"site",[left,right],[("tcp", KEEP)]),
-            rule("withdraw",center.net,"site",[left,right],[("tcp", TCP),("udp", UDP)])))
+            rule("keep",center.net,service,[left,right],[("tcp", KEEP)]),
+            rule("withdraw",center.net,service,[left,right],[("tcp", TCP),("udp", UDP)])))
         for sender in [left,right]:
             wait_for(lambda: len([s for s in sender.local()["services"] if s["reachable"]]) == 2, "both grants")
         backend = prefix if exit_node else site.prefix

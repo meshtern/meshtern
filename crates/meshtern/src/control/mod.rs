@@ -72,6 +72,7 @@ pub async fn listen(
     Ok(())
 }
 
+#[derive(Default)]
 struct Catalog {
     rev: u64,
     compiled: Compiled,
@@ -145,14 +146,17 @@ struct Subscription {
     rev: u64,
 }
 
-fn check(db: &Connection, scope: &Scope) -> Result<u64> {
+// A bound session without an active identity can still acknowledge withdrawals.
+fn session_revision(db: &Connection, scope: &Scope) -> Result<Option<u64>> {
     Ok(db
-        .prepare_cached(
-            "SELECT t.rev FROM device d JOIN tenant t ON t.id=d.tenant
-        JOIN account a ON a.tenant=t.id AND a.id=d.owner WHERE t.id=? AND d.id=?
-        AND d.binding=? AND d.session=? AND d.status='active' AND t.status='active' AND a.active=1
-        AND (a.expires IS NULL OR a.expires>?)",
-        )?
+        .prepare_cached(&format!(
+            "SELECT CASE WHEN {} OR (a.active=1 AND a.role!='auditor' AND (a.expires IS NULL OR a.expires>?5))
+        THEN t.rev END
+        FROM device d JOIN tenant t ON t.id=d.tenant JOIN account a ON a.tenant=t.id AND a.id=d.owner
+        WHERE t.id=?1 AND d.id=?2 AND d.binding=?3 AND d.session=?4
+        AND d.status='active' AND t.status='active'",
+            crate::satellites::INFRASTRUCTURE
+        ))?
         .query_row(
             params![
                 scope.tenant_id,
@@ -181,7 +185,7 @@ fn inactive_certificate(db: &Connection, fingerprint: &str) -> Fault {
         )
         .optional()
     {
-        Ok(Some(status)) if status == "disabled" => DENIED,
+        Ok(Some(status)) if matches!(status.as_str(), "disabled" | "active") => DENIED,
         Ok(_) => Fault(DENIED.0, "DEVICE_REVOKED"),
         Err(_) => UNAVAILABLE,
     }
@@ -368,7 +372,16 @@ impl Center {
     }
 
     fn catalog(&self, db: &Connection, s: &Scope, at: i64) -> Result<Arc<Catalog>> {
-        let rev = check(db, s)?;
+        let Some(rev) = session_revision(db, s)? else {
+            db.query_row(
+                "SELECT 1 FROM delivery WHERE tenant=? AND device=? AND applied IS NULL LIMIT 1",
+                params![s.tenant_id, s.device_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .ok_or(DENIED)?;
+            return Ok(Arc::default());
+        };
         let mut policies = self.policies.lock();
         if let Some(c) = policies.get(&s.tenant_id)
             && c.rev == rev
@@ -425,7 +438,7 @@ impl Center {
                 )
                 .optional()?
                 .ok_or_else(|| inactive_certificate(db, cert))?;
-            check(db, &s)?;
+            session_revision(db, &s)?.ok_or(DENIED)?;
             let sessions = self.sessions.lock();
             let concurrent = sessions
                 .get(&s.tenant_id)
@@ -605,20 +618,23 @@ impl Control for Center {
         if enroll::invalid_endpoint(addr) {
             return Err(Status::invalid_argument("Invalid endpoint"));
         }
-        let rev = self.store.change(|db| {
-            let (tenant, owner, rev, current): (String, String, u64, Option<String>) = db.query_row(
-                "SELECT d.tenant,d.owner,t.rev,d.endpoint FROM device d JOIN tenant t ON t.id=d.tenant
-                 WHERE d.fingerprint=? AND d.status='active' AND t.status='active'",
-                [&cert], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            ).optional()?.ok_or_else(|| inactive_certificate(db, &cert))?;
-            crate::auth::account(db, &tenant, &owner)?;
-            let endpoint = addr.to_string();
-            if current.as_ref() == Some(&endpoint) {
-                return Ok(rev);
-            }
-            db.execute("UPDATE device SET endpoint=? WHERE fingerprint=?", params![endpoint,cert])?;
-            advance(db, &tenant)
-        }).map_err(status)?;
+        let rev = self
+            .store
+            .change(|db| {
+                let (tenant, rev, current) = enroll::authorize_device(db, &cert)
+                    .optional()?
+                    .ok_or_else(|| inactive_certificate(db, &cert))?;
+                let endpoint = addr.to_string();
+                if current.as_ref() == Some(&endpoint) {
+                    return Ok(rev);
+                }
+                db.execute(
+                    "UPDATE device SET endpoint=? WHERE fingerprint=?",
+                    params![endpoint, cert],
+                )?;
+                advance(db, &tenant)
+            })
+            .map_err(status)?;
         Ok(Response::new(wire::Accepted { policy_rev: rev }))
     }
 }

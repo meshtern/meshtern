@@ -225,8 +225,11 @@ pub(crate) fn requires_approval(
     existing_device: Option<&str>,
 ) -> Result<bool> {
     let count: u32 = db.query_row(
-        "SELECT count(*) FROM device WHERE tenant=? AND owner=? AND id IS NOT ?
-         AND status IN ('active','disabled')",
+        &format!(
+            "SELECT count(*) FROM device d WHERE tenant=? AND owner=? AND id IS NOT ?
+         AND status IN ('active','disabled') AND NOT {}",
+            crate::satellites::INFRASTRUCTURE
+        ),
         params![actor.tenant, actor.id, existing_device],
         |r| r.get(0),
     )?;
@@ -242,9 +245,9 @@ pub(crate) fn requires_approval(
         }
         if let Some(limit) = p.group_limit {
             let total: u32 = db.query_row(
-                "SELECT count(*) FROM device d JOIN account a ON a.tenant=d.tenant AND a.id=d.owner
+                &format!("SELECT count(*) FROM device d JOIN account a ON a.tenant=d.tenant AND a.id=d.owner
                  WHERE d.tenant=? AND d.id IS NOT ? AND d.status IN ('active','disabled')
-                 AND EXISTS(SELECT 1 FROM json_each(a.groups_json) WHERE value=?)",
+                 AND EXISTS(SELECT 1 FROM json_each(a.groups_json) WHERE value=?) AND NOT {}",crate::satellites::INFRASTRUCTURE),
                 params![actor.tenant, existing_device, name],
                 |r| r.get(0),
             )?;
@@ -377,6 +380,23 @@ pub fn approve(store: &Store, ca: &Issuer, actor: &Actor, request: &str) -> Resu
     })
 }
 
+pub(crate) fn authorize_device(
+    db: &Connection,
+    fingerprint: &str,
+) -> rusqlite::Result<(String, u64, Option<String>)> {
+    db.query_row(
+        &format!(
+            "SELECT d.tenant,t.rev,d.endpoint FROM device d JOIN tenant t ON t.id=d.tenant
+        JOIN account a ON a.tenant=t.id AND a.id=d.owner
+        WHERE d.fingerprint=? AND d.status='active' AND t.status='active'
+        AND ({} OR (a.active=1 AND a.role!='auditor' AND (a.expires IS NULL OR a.expires>?)))",
+            crate::satellites::INFRASTRUCTURE
+        ),
+        params![fingerprint, now()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+}
+
 pub fn rotate(store: &Store, ca: &Issuer, proof: Proof, peer_cert: &str) -> Result<Registration> {
     let i = &proof.intent;
     let device = i.rotation.as_deref().ok_or(MISSING)?;
@@ -392,13 +412,12 @@ pub fn rotate(store: &Store, ca: &Issuer, proof: Proof, peer_cert: &str) -> Resu
     let cert = signed(ca, i, device.into())?;
     store.change(|db| {
         consume_nonce(db,&proof,store.epoch)?;
-        let owner: String = db.query_row(
+        authorize_device(db, peer_cert)?;
+        crate::store::changed(db.execute(
             "UPDATE device SET csr=?,cert=?,fingerprint=?,data_key=?,binding=binding+1,session=session+1
-            WHERE tenant=? AND id=? AND fingerprint=? AND status='active' RETURNING owner",
+            WHERE tenant=? AND id=? AND fingerprint=? AND status='active'",
             params![i.csr,cert.cert,cert.fingerprint,i.data_key,i.tenant,device,peer_cert],
-            |row| row.get(0),
-        )?;
-        account(db, tenant, &owner)?;
+        )?)?;
         audit(db,tenant,device,"binding.rotated",device)?;
         advance(db,tenant)?;
         result(db,ca,store.epoch,i,Some(device.into()))

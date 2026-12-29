@@ -223,6 +223,8 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
                 })
                 .count();
             services.insert(key,json!({"id":g.resource,"name":target.name,"kind":g.kind,
+                "same_owner":target.same_owner,
+                "relay_name":target.relay_name.as_deref().filter(|_| path == "relay"),
                 "healthy_executors":healthy,
                 "names":target.names,"address":g.destination,"services":g.services,"reachable":choice.is_some(),
                 "path":path,"direct_kind":direct_kind,"transport":transport,"latency_ms":latency,"active":node.exit_active(live,target),"mandatory":target.mandatory}));

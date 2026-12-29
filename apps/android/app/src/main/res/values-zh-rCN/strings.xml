@@ -42,7 +42,9 @@
     <string name="virtual_ip">虚拟 IP</string>
     <string name="control_online">控制面在线</string>
     <string name="control_offline">控制面离线</string>
-    <string name="resources">授权资源</string>
+    <string name="my_devices">我的设备</string>
+    <string name="other_devices">其他设备</string>
+    <string name="subnet_routes">子网路由</string>
     <string name="copy_ip">复制 IP 或网段</string>
     <string name="copy_domain">复制内网域名</string>
     <string name="copy_diagnostics">复制诊断信息</string>
@@ -52,12 +54,13 @@
         <item quantity="other">策略已拦截 %1$d 个数据包。</item>
     </plurals>
     <string name="revoked">设备已撤销，请重新登录并申请入网。</string>
-    <string name="no_resources">暂无已授权资源，请联系管理员配置放行策略。</string>
+    <string name="no_targets">暂无已授权的设备或子网路由，请联系管理员。</string>
     <string name="wait_control">正在等待控制面响应…</string>
     <string name="direct">直连</string>
     <string name="lan_direct">局域网直连</string>
     <string name="public_direct">公网直连</string>
-    <string name="relay">卫星中转</string>
+    <string name="relay">中继</string>
+    <string name="via_edge">经边缘节点 %1$s</string>
     <string name="switch_network">切换网络</string>
     <string name="approval_required">请联系管理员审批加入此网络。</string>
     <string name="unavailable">不可用</string>

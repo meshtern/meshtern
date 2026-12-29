@@ -40,7 +40,7 @@ class Center {
     return this.send<T>(method, "/tenants/" + this.tenant + path, data, this.session, extra);
   }
 
-  async seed() {
+  async seed(teamTargets = false) {
     const { actor, token } = await this.send<Required<Session>>("POST", "/bootstrap/init", {
       setup_token: this.operator, organization: "星云科技", login: "林晨", password: this.password,
     });
@@ -63,13 +63,11 @@ class Center {
     const ports = [445, 443, 445, 22, 443];
     const changes = [];
     for (const [i, name] of Array.from(names.entries()).reverse()) {
-      const device = await this.enroll(actor.id, name);
-      const id = `site-${i}`;
-      changes.push({ action: "put_resource", resource: {
-        id, name, network: this.network, executors: [device.device], names: [`app${i}.mesh`],
-      } });
+      const owner = teamTargets && sources[i].includes("研发组") ? member.id : actor.id;
+      const device = await this.enroll(owner, name);
       changes.push({ action: "put_rule", rule: {
-        id: policies[i], network: this.network, resource: id, subjects: { any_groups: sources[i] },
+        id: policies[i], network: this.network, subjects: { any_groups: sources[i] },
+        target: { kind: "device", network: this.network, device_id: device.device, names: [`app${i}.mesh`] },
         services: [{ protocol: "tcp", port: ports[i] }],
       } });
     }
@@ -115,7 +113,7 @@ class Center {
     await page.getByLabel("账号", { exact: true }).fill(user);
     await page.getByLabel("密码", { exact: true }).fill(this.password);
     await page.getByRole("button", { name: "登录", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "总览" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "设备", exact: true })).toBeVisible();
   }
 }
 

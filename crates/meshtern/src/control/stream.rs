@@ -1,4 +1,4 @@
-use super::{Center, Subscription, check};
+use super::{Center, Subscription, session_revision};
 use crate::{
     error::{DENIED, Result, UNAVAILABLE},
     policy::Transport,
@@ -240,7 +240,7 @@ impl Center {
                     .discovery
                     .candidates(&scope, view, remote, &catalog.compiled);
                 let pending = sub.rev != catalog.rev && self.store.read(|db| {
-                    if check(db, &scope)? != catalog.rev {
+                    if session_revision(db, &scope)? != Some(catalog.rev) {
                         return Ok(true);
                     }
                     Ok(db.prepare_cached(

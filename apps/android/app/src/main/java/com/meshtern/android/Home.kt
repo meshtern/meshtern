@@ -108,36 +108,35 @@ private fun Reasons(online: Boolean, error: String?, denied: Long) {
 }
 
 @Composable
-private fun Target(resource: Resource) {
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.weight(1f)) {
-            Text(resource.name, fontWeight = FontWeight.Medium)
-            resource.names.firstOrNull()?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-            Text(resource.address, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Column(horizontalAlignment = Alignment.End) {
-            val path = when (resource.path) {
-                "direct" -> when (resource.directKind) {
-                    "lan" -> R.string.lan_direct
-                    "public" -> R.string.public_direct
-                    else -> R.string.direct
-                }
-                "relay" -> R.string.relay
-                else -> R.string.unavailable
-            }
-            Text(stringResource(path), style = MaterialTheme.typography.bodyMedium)
-            val metrics = listOfNotNull(resource.transport?.uppercase(),
-                resource.latency?.let { stringResource(R.string.latency, it) })
-            if (metrics.isNotEmpty()) {
-                Text(metrics.joinToString(" · "), fontFamily = FontFamily.Monospace,
+private fun Target(service: Service) {
+    val path = when (service.path) {
+        "direct" -> stringResource(when (service.directKind) {
+            "lan" -> R.string.lan_direct
+            "public" -> R.string.public_direct
+            else -> R.string.direct
+        })
+        "relay" -> service.relayName?.let { stringResource(R.string.via_edge, it) }
+            ?: stringResource(R.string.relay)
+        else -> stringResource(R.string.unavailable)
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(service.name, fontWeight = FontWeight.Medium)
+        service.names.firstOrNull()?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        Text(service.address, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val transport = service.transport?.uppercase()
+            Text(listOfNotNull(path, transport).joinToString(" · "), Modifier.weight(1f),
+                style = MaterialTheme.typography.bodyMedium)
+            service.latency?.let {
+                Text(stringResource(R.string.latency, it), fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-    }
-    Row {
-        Copy(R.string.copy_ip, resource.address.removeSuffix("/32").removeSuffix("/128"))
-        resource.names.firstOrNull()?.let { Copy(R.string.copy_domain, it) }
+        Row {
+            Copy(R.string.copy_ip, service.address.removeSuffix("/32").removeSuffix("/128"))
+            service.names.firstOrNull()?.let { Copy(R.string.copy_domain, it) }
+        }
     }
 }
 
@@ -149,7 +148,7 @@ private fun Diagnostics(data: JSONObject, empty: Boolean, onDismiss: () -> Unit)
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(stringResource(R.string.diagnostics), style = MaterialTheme.typography.titleLarge)
             Reasons(data.getBoolean("control_online"), data.optString("error").takeUnless { data.isNull("error") }, data.getLong("denied"))
-            if (empty && data.getBoolean("control_online")) Text(stringResource(R.string.no_resources))
+            if (empty && data.getBoolean("control_online")) Text(stringResource(R.string.no_targets))
             Copy(R.string.copy_diagnostics, JSONObject(data, arrayOf(
                 "error", "control_online", "connected", "links", "session_count", "delivered", "denied",
                 "retired", "queue_drops", "dns_available", "transports"
@@ -221,22 +220,31 @@ fun Home(status: Status, model: MeshViewModel, toggle: () -> Unit) {
     }
     if (status.running) {
         Panel {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.resources), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-                TextButton(onClick = model::refresh, enabled = !model.busy) { Text(stringResource(R.string.refresh_latency)) }
-            }
-            if (status.services.isEmpty()) {
-                Text(stringResource(if (status.online) R.string.no_resources else R.string.wait_control),
+            if (status.targetGroups.isEmpty()) {
+                Text(stringResource(if (status.online) R.string.no_targets else R.string.wait_control),
                     color = colors.onSurfaceVariant)
+                TextButton(onClick = model::refresh, enabled = !model.busy) {
+                    Text(stringResource(R.string.refresh))
+                }
             }
-            status.services.forEachIndexed { index, resource ->
-                if (index > 0) HorizontalDivider()
-                Target(resource)
+            status.targetGroups.forEach { (group, services) ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(stringResource(group.title), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                    if (group == status.targetGroups.firstKey()) {
+                        TextButton(onClick = model::refresh, enabled = !model.busy) {
+                            Text(stringResource(R.string.refresh_latency))
+                        }
+                    }
+                }
+                services.forEachIndexed { index, service ->
+                    if (index > 0) HorizontalDivider()
+                    Target(service)
+                }
             }
         }
         OutlinedButton(onClick = model::diagnose, shape = corners, modifier = Modifier.fillMaxWidth(), enabled = !model.busy) {
             Text(stringResource(R.string.diagnostics))
         }
     }
-    model.diagnostics?.let { Diagnostics(it, status.services.isEmpty()) { model.diagnostics = null } }
+    model.diagnostics?.let { Diagnostics(it, status.targetGroups.isEmpty()) { model.diagnostics = null } }
 }

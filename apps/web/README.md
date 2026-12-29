@@ -18,19 +18,18 @@ Initialize a new home only once. Trust its public CA and open `https://localhost
 
 For a smaller control-only binary, add `--no-default-features` to the build. For UI development, build the assets, then run `meshtern --home ./center serve --web apps/web/dist`. Restart after rebuilding assets. Only the fixed console assets and the login callback are served.
 
+**Devices** opens by default. Select **Dashboard** at the top of the sidebar to see online devices and edge nodes, access rules, the P2P direct rate, connection trends and relay throughput. Review pending enrollments, edge node status and recent deliveries below the charts.
+
 ## Configure a network
 
-1. Create a network and an address pool. In **Groups**, choose the permitted networks, approval mode, device limits and sign-in requirements.
-2. Assign members to that group. Eligible accounts can enroll automatically. Use **Admission** to issue enrollment keys and approve pending requests.
-3. In **Access policies**, choose an existing resource or an active device on the selected network. The console reuses the device's resource or creates one with the policy. Choose the source group and a service preset or custom ports. **Save and apply** checks the impact and applies an enabled rule immediately if it removes no access. Review and confirm changes that remove access, disable a rule or delete it.
-4. Check delivery progress by device. A submitted change can still be awaiting an executor. If another change invalidated a preview, refresh it and review the new result.
-5. Open **Settings → Certificates and operations** to download the public CA or an online backup and manage temporary support access. The server checks the operator’s grant on each delegated API request.
-
-In **Devices → Details → Tunnel protocols, tags and compliance**, choose UDP or TCP, or enable both. Clearing both protocols blocks data connections on the node. The device can still receive policy updates.
-
-To route a subnet through an active Linux device, enable **Subnet router** in its details. The subnet and DNS gateway pickers list these devices alongside gateway satellites in the selected network.
-
-For a dedicated DNS gateway, edit **Resources → DNS upstream** and select **Subnets for DNS answers**. Choose resources in the same network with distinct backend ranges. Leave this empty when the same gateway publishes the subnets. Access policies must grant both the resolver and the relevant subnet services.
+1. In **Networks**, create a network and an address pool. **Deny by default** starts with zero rules. Administrators with global network and policy write permissions can start with **My devices** or **Same network**. Both create an ordinary, editable rule.
+2. In **Members → Member groups**, set permitted networks, approval mode, limits and sign-in requirements. Assign accounts in **Members**. Manage roles and API token profiles under **Roles & permissions** and issue keys under **Enrollment keys**.
+3. On the **Devices** home page, open **Pending approval** to review requests. Expand **Relay throughput** for connection and traffic history. Open a device to set protocols, bandwidth and identity tags. A global device administrator can assign `tag:nas` to make a device independent of its registrant. Selecting neither UDP nor TCP blocks data tunnels while preserving policy delivery.
+4. Open **Devices → Edge nodes** to manage relay, STUN, gateway and exit capabilities. Deployment generates Docker Compose and CLI instructions with a one-time key. Publish routes and exits from a node’s drawer. A Linux device with **Subnet router** enabled can also route subnets and DNS.
+5. In **DNS**, review MagicDNS names and configure Split DNS upstreams. For a separate DNS gateway select **Subnets for DNS answers** in the same network with distinct backend ranges. Leave this empty for subnets on the same gateway. Grant access to both the resolver and the relevant subnets.
+6. In **Access control → Visual rules**, choose a source network, devices or groups, a target and ports. Device targets support bidirectional access. Set short `.mesh` aliases on a specific device rule. Save to the draft and switch to **JSON policy** to edit, import or export the same `{"rules":[...]}` document. Omitted rules are marked for deletion. Preview the entire batch and confirm after reviewing gains, losses, retained grants and conflicts.
+7. Use **Connectivity test** to check a source device, network, destination, protocol and port against the applied policy. Check delivery progress under the notification bell. Refresh a stale preview and confirm the new impact.
+8. In **Settings → Certificates and operations**, download the public CA or an online backup and manage temporary support access. The server checks the operator’s grant on each delegated request.
 
 ## Browser tests
 
@@ -42,4 +41,4 @@ npm test --prefix apps/web
 MESHTERN_EMBEDDED=1 npm test --prefix apps/web
 ```
 
-Tests launch a disposable center with a temporary CA on loopback and enroll real CLI devices. They cover the desktop and compact layouts, keyboard navigation, role boundaries, support revocation, concurrent edits, first-run setup and enrollment decisions. Windows uses Edge by default. Set `MESHTERN_BIN` to the absolute executable path or `MESHTERN_BROWSER` to a Playwright browser channel to override the defaults. The first run serves `apps/web/dist/` from disk. The second uses the embedded console. Set `MESHTERN_VERIFICATION_DIR` to an absolute directory outside the repository for 1440×900 screenshots of sign-in, the dashboard, settings and satellites. Other snapshots use Playwright’s test output directory.
+Tests launch a disposable center with a temporary CA on loopback and enroll real CLI devices. They cover the desktop and compact layouts, keyboard navigation, role boundaries, support revocation, concurrent edits, first-run setup and enrollment decisions. Windows uses Edge by default. Set `MESHTERN_BIN` to the absolute executable path or `MESHTERN_BROWSER` to a Playwright browser channel to override the defaults. The first run serves `apps/web/dist/` from disk. The second uses the embedded console. Set `MESHTERN_VERIFICATION_DIR` to an absolute directory outside the repository for 1440×900 screenshots of sign-in, devices, settings and edge nodes. Other snapshots use Playwright’s test output directory.

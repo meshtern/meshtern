@@ -20,10 +20,17 @@ function rows(values) {
 	}));
 }
 
-function pathLabel(resource) {
-	if (!resource.reachable) return _('Unavailable');
-	const path = resource.path === 'direct' ? _('Direct') : _('Relay');
-	return resource.transport ? path + ' · ' + resource.transport.toUpperCase() : path;
+function pathLabel(target) {
+	if (!target.reachable) return _('Unavailable');
+	const transport = target.transport ? ' · ' + target.transport.toUpperCase() : '';
+	if (target.path === 'relay') {
+		const relay = target.relay_name ? _('Via edge node %s').format(target.relay_name) : _('Relay');
+		return relay + transport;
+	}
+	if (target.path !== 'direct') return _('Unavailable');
+	if (target.direct_kind === 'lan') return _('LAN direct') + transport;
+	if (target.direct_kind === 'public') return _('Public direct') + transport;
+	return _('Direct') + transport;
 }
 
 function showDiagnostics() {
@@ -52,7 +59,7 @@ return view.extend({
 
 	render: function(initial) {
 		const summary = E('div');
-		const resources = E('div');
+		const destinations = E('div');
 		const toggle = E('button', { 'class': 'btn cbi-button-action', 'type': 'button' });
 		const diagnostics = E('button', {
 			'class': 'btn', 'type': 'button', 'click': ui.createHandlerFn(this, showDiagnostics)
@@ -83,23 +90,23 @@ return view.extend({
 			diagnostics.disabled = !reply.running;
 			const targets = agent.services || [];
 			if (!targets.length) {
-				dom.content(resources, E('p', {}, _('No authorized resources')));
+				dom.content(destinations, E('p', {}, _('No authorized destinations')));
 				return;
 			}
 			const table = E('table', { 'class': 'table' }, [
 				E('tr', { 'class': 'tr table-titles' },
-					[_('Resource'), _('Address'), _('Path'), _('Latency')].map(function(title) {
+					[_('Destination'), _('Address'), _('Path'), _('Latency')].map(function(title) {
 						return cell('th', title);
 					}))
 			]);
-			targets.forEach(function(resource) {
+			targets.forEach(function(target) {
 				table.appendChild(E('tr', { 'class': 'tr' }, [
-					cell('td', resource.name), cell('td', resource.address),
-					cell('td', pathLabel(resource)),
-					cell('td', resource.latency_ms == null ? '—' : resource.latency_ms + ' ms')
+					cell('td', target.name), cell('td', target.address),
+					cell('td', pathLabel(target)),
+					cell('td', target.latency_ms == null ? '—' : target.latency_ms + ' ms')
 				]));
 			});
-			dom.content(resources, table);
+			dom.content(destinations, table);
 		}.bind(this);
 
 		renderStatus(initial);
@@ -107,7 +114,7 @@ return view.extend({
 		return E('div', {}, [
 			E('h2', {}, _('MeshTern')), summary,
 			E('div', { 'class': 'cbi-page-actions' }, [diagnostics, ' ', toggle]),
-			E('h3', {}, _('Authorized resources')), resources
+			E('h3', {}, _('Authorized destinations')), destinations
 		]);
 	},
 

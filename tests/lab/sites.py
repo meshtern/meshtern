@@ -90,9 +90,9 @@ def sites(exe):
         for node in center.devices.values():
             node.start()
         primary = publication("bj", center.net, [a,b], balance="primary")
-        to = lambda host: rule("bj-web", center.net, "bj", [client], [("tcp", WEB)], host=host)
+        to = lambda host: rule("bj-web", center.net, {"kind": "subnet", "id": "bj"}, [client], [("tcp", WEB)], host=host)
         center.confirm(center.policy(primary, publication("sh", center.net, [c]), to(NAS),
-            rule("sh-web", center.net, "sh", [client], [("tcp", WEB)], host=NAS)))
+            rule("sh-web", center.net, {"kind": "subnet", "id": "sh"}, [client], [("tcp", WEB)], host=NAS)))
         address = "10.201.1.10"
         other = "10.201.2.10"
         for site, mapped in [("bj", address), ("sh", other)]:
@@ -106,7 +106,7 @@ def sites(exe):
             denied(client, address, 18022)
             denied(client, "10.201.1.11", WEB)
         center.api("POST", "policy/preview", {"changes": [to("192.168.2.10")]}, expected=[400])
-        op = center.confirm(center.policy(rule("bj-ssh", center.net, "bj", [client], [("tcp", 18022)])))
+        op = center.confirm(center.policy(rule("bj-ssh", center.net, {"kind": "subnet", "id": "bj"}, [client], [("tcp", 18022)])))
         wait_for(lambda: client.local()["networks"][0]["revision"] >= op["policy_rev"], "subnet permit")
         check(exchange(client, bj, address, 18022) == "192.168.1.2", "host rule masked subnet SSH")
         check(exchange(client, bj, address, WEB) == "192.168.1.2", "subnet rule masked host service")
@@ -189,7 +189,10 @@ def sites(exe):
             emit("balance", case="T43", result="ok", mode=mode, connections=len(peers),
                  counts={k:peers.count(k) for k in sorted(set(peers))})
 
-        pending = center.api("DELETE", f"networks/{center.net}/members/{c.id}")
+        membership = f"networks/{center.net}/members/{c.id}"
+        center.api("DELETE", membership, expected=[409])
+        pending = center.policy(remove("sh-web"), {"action": "remove_resource", "resource_id": "sh"})
+        center.api("DELETE", membership)
         check(center.api("GET", "operations/" + pending["operation_id"])["applied_executors"] == 0,
               "offline gateway was counted as applied")
         c.start()

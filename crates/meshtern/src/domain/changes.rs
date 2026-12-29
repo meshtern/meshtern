@@ -2,7 +2,7 @@ use crate::{
     auth::{Actor, label},
     enroll,
     error::{DENIED, MISSING, Result, conflict, invalid},
-    policy::{Access, Compiled, Kind, Policy, Resource, Rule, Target},
+    policy::{Access, Compiled, Kind, Policy, Resource, Rule, RuleTarget, Target},
     store::{Store, advance, audit_event, digest, id, now},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -114,7 +114,13 @@ impl Batch {
         snapshot
     }
 
-    fn apply(&self, db: &Connection, actor: &Actor, p: &mut Policy) -> Result<()> {
+    fn apply(
+        &self,
+        db: &Connection,
+        actor: &Actor,
+        p: &mut Policy,
+        hidden: &BTreeSet<String>,
+    ) -> Result<()> {
         if self.changes.is_empty() {
             return Err(invalid("EMPTY_BATCH"));
         }
@@ -122,13 +128,13 @@ impl Batch {
             match change {
                 Change::PutResource { resource: r } => {
                     actor.require("resources:write")?;
-                    if !actor.visible_resource(r)
+                    if !actor.visible_resource(r, hidden)
                         || p.resources
                             .get(&r.id)
-                            .is_some_and(|old| !actor.visible_resource(old))
-                        || p.rules
-                            .values()
-                            .any(|rule| rule.resource == r.id && !actor.visible_rule(rule, r))
+                            .is_some_and(|old| !actor.visible_resource(old, hidden))
+                        || p.rules.values().any(|rule| {
+                            rule.target.references(&r.id) && !actor.visible_rule(rule, p, hidden)
+                        })
                     {
                         return Err(DENIED);
                     }
@@ -139,10 +145,15 @@ impl Batch {
                             &actor.tenant,
                             &mut resource,
                             p.resources.values(),
+                            p.rules.values().filter_map(|r| r.target.mapped()),
                         )?;
                     }
                     p.check_resource(&resource)?;
-                    for rule in p.rules.values().filter(|rule| rule.resource == r.id) {
+                    for rule in p
+                        .rules
+                        .values()
+                        .filter(|rule| rule.target.references(&r.id))
+                    {
                         rule.check_target(&resource)?;
                         p.generations.insert(rule.id.clone(), id());
                     }
@@ -150,10 +161,16 @@ impl Batch {
                 }
                 Change::RemoveResource { resource_id } => {
                     actor.require("resources:admin")?;
-                    if !actor.visible_resource(p.resources.get(resource_id).ok_or(MISSING)?) {
+                    let resource = p.resources.get(resource_id).ok_or(MISSING)?;
+                    if !actor.visible_resource(resource, hidden) {
                         return Err(DENIED);
                     }
-                    if p.rules.values().any(|r| r.resource == *resource_id)
+                    if actor.group_scoped() {
+                        for device in &resource.executors {
+                            crate::satellites::target(db, actor, device)?;
+                        }
+                    }
+                    if p.rules.values().any(|r| r.target.references(resource_id))
                         || p.requires_exit(resource_id)
                         || p.resources
                             .values()
@@ -161,22 +178,41 @@ impl Batch {
                     {
                         return Err(conflict("RESOURCE_IN_USE"));
                     }
-                    p.resources.remove(resource_id).ok_or(MISSING)?;
+                    p.resources.remove(resource_id);
                 }
                 Change::PutRule { rule } => {
                     if !actor.delegated() {
                         actor.require("policies:write")?;
                     }
                     if let Some(old) = p.rules.get(&rule.id) {
-                        old.check_scope(actor, &p.resources[&old.resource])?;
+                        old.check_scope(actor, p, hidden)?;
                     }
-                    let resource = p.resources.get(&rule.resource).ok_or(MISSING)?;
-                    rule.check_scope(actor, resource)?;
+                    let service = rule
+                        .target
+                        .service()
+                        .map(|(id, _)| p.resources.get(id).ok_or(MISSING))
+                        .transpose()?;
+                    rule.check_scope(actor, p, hidden)?;
+                    if let Some(resource) = service {
+                        rule.check_target(resource)?;
+                    }
                     rule.validate()?;
                     if rule.lease_seconds.is_some_and(|s| s > p.max_lease_secs) {
                         return Err(invalid("LEASE_TOO_LONG"));
                     }
-                    rule.check_target(resource)?;
+                    if let RuleTarget::Device {
+                        device_id, network, ..
+                    } = &rule.target
+                    {
+                        if actor.group_scoped() {
+                            crate::satellites::target(db, actor, device_id)?;
+                        }
+                        db.query_row(
+                            "SELECT 1 FROM member WHERE tenant=? AND network=? AND device=?",
+                            params![actor.tenant, network, device_id],
+                            |_| Ok(()),
+                        )?;
+                    }
                     db.query_row(
                         "SELECT 1 FROM network WHERE tenant=? AND id=?",
                         params![actor.tenant, rule.network],
@@ -212,7 +248,14 @@ impl Batch {
                                 params![actor.tenant,rule.network,hop],|_|Ok(()))?;
                         }
                     }
-                    p.rules.insert(rule.id.clone(), rule.as_ref().clone());
+                    let previous = p.rules.insert(rule.id.clone(), rule.as_ref().clone());
+                    // The engine rechecks each flow against the new services on this grant.
+                    if let Some(mut old) = previous {
+                        old.services.clone_from(&rule.services);
+                        if old == **rule {
+                            continue;
+                        }
+                    }
                     p.generations.insert(rule.id.clone(), id());
                 }
                 Change::RemoveRule { rule_id } => {
@@ -220,7 +263,7 @@ impl Batch {
                         actor.require("policies:admin")?;
                     }
                     let old = p.rules.remove(rule_id).ok_or(MISSING)?;
-                    old.check_scope(actor, &p.resources[&old.resource])?;
+                    old.check_scope(actor, p, hidden)?;
                     p.generations.remove(rule_id);
                 }
             }
@@ -270,7 +313,11 @@ impl Batch {
                     };
                     db.execute("INSERT INTO resource VALUES(?,?,?,?,?) ON CONFLICT(tenant,id) DO UPDATE SET
                         network=excluded.network,name=excluded.name,spec=excluded.spec",params![t,r.id,r.network,r.name,serde_json::to_string(r)?])?;
-                    for rule in p.rules.values().filter(|rule| rule.resource == r.id) {
+                    for rule in p
+                        .rules
+                        .values()
+                        .filter(|rule| rule.target.references(&r.id))
+                    {
                         db.execute(
                             "UPDATE rule SET generation=? WHERE tenant=? AND id=?",
                             params![p.generations[&rule.id], t, rule.id],
@@ -289,6 +336,37 @@ impl Batch {
     }
 }
 
+fn visible_access<'a>(
+    compiled: &'a Compiled,
+    policy: &Policy,
+    actor: &Actor,
+    hidden: &BTreeSet<String>,
+) -> BTreeSet<&'a Access> {
+    let rules = policy
+        .rules
+        .values()
+        .filter(|rule| actor.visible_rule(rule, policy, hidden))
+        .map(|rule| &rule.id)
+        .collect::<BTreeSet<_>>();
+    compiled
+        .reasons
+        .iter()
+        .filter(|(key, sources)| {
+            actor.can_network(&key.network)
+                && !hidden.contains(&key.source)
+                && key
+                    .resource
+                    .strip_prefix("device:")
+                    .and_then(|v| v.split_once(':'))
+                    .is_none_or(|(network, device)| {
+                        actor.can_network(network) && !hidden.contains(device)
+                    })
+                && sources.keys().any(|id| rules.contains(id))
+        })
+        .map(|(key, _)| key)
+        .collect()
+}
+
 pub fn preview(db: &Connection, actor: &Actor, batch: &Batch) -> Result<Preview> {
     preview_with_relays(db, actor, batch, None)
 }
@@ -303,40 +381,27 @@ pub(crate) fn preview_with_relays(
     let mut policy = Policy::load(db, &actor.tenant)?;
     let old = policy.compile_with_relays(at, online)?;
     let hidden = crate::satellites::hidden_devices(db, actor)?;
-    batch.apply(db, actor, &mut policy)?;
+    let previous = visible_access(&old, &policy, actor, &hidden);
+    batch.apply(db, actor, &mut policy, &hidden)?;
     let new = policy.compile_with_relays(at, online)?;
     new.check_changes(&old)?;
+    let current = visible_access(&new, &policy, actor, &hidden);
     let mut preview = Preview {
         base_policy_rev: policy.rev,
-        gained: vec![],
-        lost: vec![],
-        retained: vec![],
-        required_executors: affected(&old, &new).len(),
+        gained: current.difference(&previous).copied().cloned().collect(),
+        lost: previous.difference(&current).copied().cloned().collect(),
+        retained: previous
+            .intersection(&current)
+            .filter(|_| actor.can("policies:read"))
+            .copied()
+            .cloned()
+            .collect(),
+        required_executors: affected(&old, &new)
+            .iter()
+            .filter(|(device, network)| actor.can_network(network) && !hidden.contains(device))
+            .count(),
         conflicts: vec![],
     };
-    let visible = |key: &Access| {
-        actor.can_network(&key.network)
-            && !hidden.contains(&key.source)
-            && policy
-                .resources
-                .get(&key.resource)
-                .is_none_or(|r| actor.visible_resource(r))
-    };
-    for key in old.reasons.keys().filter(|k| visible(k)) {
-        if new.reasons.contains_key(key) {
-            if actor.can("policies:read") {
-                preview.retained.push(key.clone());
-            }
-            continue;
-        }
-        preview.lost.push(key.clone());
-    }
-    preview.gained.extend(
-        new.reasons
-            .keys()
-            .filter(|k| visible(k) && !old.reasons.contains_key(k))
-            .cloned(),
-    );
     preview.conflicts.extend(
         new.views
             .values()
@@ -540,7 +605,7 @@ pub(crate) fn submit_with_relays(
                     return Err(conflict("STALE_PREVIEW"));
                 }
                 let before = b.audit_snapshot(&p);
-                b.apply(db, a, &mut p)?;
+                b.apply(db, a, &mut p, &crate::satellites::hidden_devices(db, a)?)?;
                 b.save(db, t, &p)?;
                 (
                     advance(db, t)?,

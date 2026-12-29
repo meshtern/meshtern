@@ -9,6 +9,8 @@ export type Service = {
   address: string;
   services: { protocol: string; port: number; last: number | null }[];
   path: "direct" | "relay" | "unavailable";
+  same_owner?: boolean;
+  relay_name?: string | null;
   direct_kind?: "lan" | "public" | null;
   transport: "udp" | "tcp" | "wss" | null;
   latency_ms: number | null;

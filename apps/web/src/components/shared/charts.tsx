@@ -57,7 +57,7 @@ export function TelemetryChart({ satelliteId, className }: { satelliteId?: strin
   </>;
 }
 
-function formatRate(bytes: number) {
+export function formatRate(bytes: number) {
   const units = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
   const index = Math.min(units.length - 1, Math.floor(Math.log10(Math.max(1, bytes)) / 3));
   return valueFormat.format(bytes / 1000 ** index) + "\u00a0" + units[index];
@@ -82,8 +82,8 @@ function Trend({ points, labels, title, range, children, latency, throughput }: 
   const max = Math.max(1, ...points.map(p => Math.max(p.first ?? 0, latency ? 0 : p.second ?? 0)));
   const ceiling = Math.ceil(max / 4) * 4;
   const lines = [
-    { key: "first", color: "var(--chart-p2p)", limit: ceiling, suffix: latency ? "\u00a0ms" : "" },
-    { key: "second", color: "var(--chart-relay)", limit: latency ? 100 : ceiling, suffix: latency ? "%" : "" },
+    { key: "first", color: "var(--chart-p2p)", dash: undefined, limit: ceiling, suffix: latency ? "\u00a0ms" : "" },
+    { key: "second", color: "var(--chart-relay)", dash: "5 3", limit: latency ? 100 : ceiling, suffix: latency ? "%" : "" },
   ] as const;
   const left = throughput ? 86 : latency ? 55 : 40;
   const right = width - (latency ? 40 : 22);
@@ -107,12 +107,14 @@ function Trend({ points, labels, title, range, children, latency, throughput }: 
     </div>
     <div className="flex flex-wrap gap-x-5 gap-y-1 text-[13px] text-secondary-foreground">
       {lines.map((line, index) => <span key={line.key} className="inline-flex items-center gap-2">
-        <svg width="14" height="2" aria-hidden="true"><path d="M0 1H14" stroke={line.color} strokeWidth="1.5" /></svg>
+        <svg width="21" height="2" aria-hidden="true">
+          <path d="M0 1H21" stroke={line.color} strokeWidth="1.5" strokeDasharray={line.dash} />
+        </svg>
         {labels[index]}<strong className="text-foreground">{format(latest?.[line.key] ?? null, line.suffix)}</strong>
       </span>)}
     </div>
     <svg ref={canvas} width="100%" height={bottom + 28} role="img" aria-label={title} tabIndex={points.length ? 0 : -1}
-      className="block cursor-crosshair rounded-sm fill-muted-foreground text-xs"
+      className="block cursor-crosshair rounded-sm fill-secondary-foreground text-xs"
       onPointerMove={event => {
         if (!points.length) return;
         const position = event.clientX - event.currentTarget.getBoundingClientRect().left;
@@ -149,7 +151,7 @@ function Trend({ points, labels, title, range, children, latency, throughput }: 
           return command + x(point.time) + " " + y(value, line.limit);
         }).join(" ");
         return <g key={line.key} stroke={line.color} strokeWidth="1.5" strokeLinejoin="round">
-          <path d={path} fill="none" />
+          <path d={path} fill="none" strokeDasharray={line.dash} />
           {points.map((point, index) => {
             const value = point[line.key];
             if (value === null) return null;

@@ -4,7 +4,7 @@ On OpenWrt 23.05 and 24.10 the agent runs under procd. The optional LuCI app add
 
 ## Install
 
-The `v0.0.1-alpha.6` release workflow builds agent `.ipk` packages for `x86_64` and `aarch64` (`aarch64_generic`). To build for a different ARM64 package architecture, set `OPENWRT_ARM_ARCH` when building with the router SDK. The Rust Tier 3 targets `mips` and `mipsel` lack prebuilt standard libraries. They remain future community targets requiring a custom toolchain.
+The `v0.0.1-beta.1` release workflow builds agent `.ipk` packages for `x86_64` and `aarch64` (`aarch64_generic`). To build for a different ARM64 package architecture, set `OPENWRT_ARM_ARCH` when building with the router SDK. The Rust Tier 3 targets `mips` and `mipsel` lack prebuilt standard libraries. They remain future community targets requiring a custom toolchain.
 
 Run `opkg print-architecture` on the router. Copy one matching agent package and the `all` LuCI package from `out/openwrt/` to the router's `/tmp/`. On a router with LuCI and working package feeds, run the following over SSH.
 
@@ -22,7 +22,7 @@ For a headless installation, omit the LuCI package. The agent uses `kmod-tun`, `
 2. Import the public CA as a single PEM certificate up to 16 KiB. The upload replaces `/etc/meshtern/ca.pem`. You can also select an existing PEM path under `/etc/meshtern/` or `/etc/ssl/certs/`.
 3. Leave the TUN name at `mt0` and the listener at `0.0.0.0:31000` unless they conflict with another service. Leave the advertised endpoint empty for automatic discovery. For a fixed endpoint, enter a reachable host and port. The package leaves WAN input policy unchanged. See [discovery and fixed endpoints](../../docs/deployment.md#discovery-and-fixed-endpoints).
 4. Check **Enable MeshTern** and choose **Save & Apply**. Paste the enrollment key and choose **Enroll**. The form clears the key immediately. If approval is pending, wait for approval and submit the same key again without changing the device name or home.
-5. Open **Status**. Check the virtual IP and control connection. Each authorized resource shows its path, transport and latency when available. **Disconnect** pauses the tunnel while the agent keeps running. Clear **Enable MeshTern** and apply to stop the service.
+5. Open **Status**. Check the virtual IP and control connection. Each authorized destination shows its path, transport and latency when available. Direct paths distinguish LAN from public connections. Relayed paths identify the first edge node when known. **Disconnect** pauses the tunnel while the agent keeps running. Clear **Enable MeshTern** and apply to stop the service.
 
 The enrollment helper uses the router hostname. Keep the [UCI home](meshtern/files/meshtern.config) private and persistent. The enrolled profile retains the original origins and CA. Changing these fields affects subsequent enrollment.
 
@@ -66,15 +66,15 @@ nft list chain inet fw4 forward
 nft list chain inet fw4 srcnat
 ```
 
-In the center, enable the router's subnet capability or assign the `gateway` tag. Publish a **Subnet gateway** resource with the router as executor and the real LAN prefix. Grant only the required clients and services, then connect from an authorized client to a host on that LAN. For overlapping sites use [distinct mapped prefixes](../../docs/deployment.md#gateways-and-dns).
+In **Devices**, enable subnet routing for the router and add the real LAN prefix. In **Access control**, select this subnet route as the destination. Grant only the required clients and services, then connect from an authorized client to a host on that LAN. For overlapping sites use [distinct mapped prefixes](../../docs/deployment.md#gateways-and-dns).
 
-The [init script](meshtern/files/meshtern.init) selects directly connected RFC 1918 and IPv6 ULA prefixes in that zone. It enables the matching forwarding sysctls, accepts TUN traffic to those prefixes and established replies, masquerades on the LAN interface and drops other forwarding through this TUN. The engine enforces the resource grants. The rules survive a firewall reload. After changing LAN addresses, reload MeshTern to refresh the prefixes. Set `subnet_router` back to `0` and apply, or stop the service, to remove the rules and restore forwarding flags the script enabled.
+The [init script](meshtern/files/meshtern.init) selects directly connected RFC 1918 and IPv6 ULA prefixes in that zone. It enables the matching forwarding sysctls, accepts TUN traffic to those prefixes and established replies, masquerades on the LAN interface and drops other forwarding through this TUN. The engine enforces the access rules. The rules survive a firewall reload. After changing LAN addresses, reload MeshTern to refresh the prefixes. Set `subnet_router` back to `0` and apply, or stop the service, to remove the rules and restore forwarding flags the script enabled.
 
 ### Services on the router
 
 Traffic to a LAN host crosses the firewall's `forward` chain. Traffic addressed to the router itself goes through `input`, which the package leaves unchanged. With the default reject policy, a granted service on the router can still refuse connections even when a LAN host works.
 
-To publish a local service, grant the router's **Device** resource and the required protocol and port in the center. Check that the service listens on the virtual IP. In **Network → Firewall**, assign the TUN device to a dedicated zone with rejected input and forwarding by default. Add a traffic rule from that zone to **Device (input)** for the router's virtual IP and just the service port, for example TCP 18443. Keep WAN input unchanged. If a granted LAN service fails, check its mapped destination, LAN zone and forwarding rules instead.
+To allow a local service, select the router itself as the destination in **Access control** and grant only the required protocol and port. Check that the service listens on the virtual IP. In **Network → Firewall**, assign the TUN device to a dedicated zone with rejected input and forwarding by default. Add a traffic rule from that zone to **Device (input)** for the router's virtual IP and just the service port, for example TCP 18443. Keep WAN input unchanged. If a granted LAN service fails, check its mapped destination, LAN zone and forwarding rules instead.
 
 ## Build packages
 

@@ -7,7 +7,7 @@ import socket
 import time
 from contextlib import ExitStack
 
-from mesh import Center, check, emit, listen, ms, resource, rule, stop, wait_for
+from mesh import Center, check, emit, listen, ms, rule, stop, wait_for
 
 CASES = {
     "L01": ("ordinary", 300, 0, "blackhole"),
@@ -46,10 +46,10 @@ def scenario(exe, case, relay, fault_ms, heartbeat_only, transport):
                            {"compliant": True, "tags": ["relay"] if agent in hops else [],
                             "transports": [transport]})
             agent.start()
-        center.confirm(center.policy(resource("service", center.net, [b]),
-            rule("read", center.net, "service", [a], [("udp", 18053)], hops,
+        center.confirm(center.policy(
+            rule("read", center.net, b.target(), [a], [("udp", 18053)], hops,
                  grade=grade, grace_seconds=grace)))
-        wait_for(lambda: a.ready("service") and b.ready(), "initial permission")
+        wait_for(lambda: a.ready(b.target_id) and b.ready(), "initial permission")
         if transport:
             for agent in center.devices.values():
                 check(set(agent.local("diagnose")["transports"]) == {transport}, "unexpected transport")

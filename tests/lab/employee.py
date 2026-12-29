@@ -86,16 +86,16 @@ def scenario(exe):
             return wait_for(user.ready, "employee online")
 
         initial = sign_in("lin")
-        center.confirm(center.policy(resource("nas", center.net, [nas], names=["nas.bj.mesh"]),
-                                     rule("share", center.net, "nas", [user], [("tcp", 18443)])))
-        wait_for(lambda: user.ready("nas"), "employee authorized")
+        center.confirm(center.policy(rule("share", center.net, nas.target(names=["nas.bj.mesh"]),
+                                          [user], [("tcp", 18443)])))
+        wait_for(lambda: user.ready(nas.target_id), "employee authorized")
         exchange(user, nas, nas.address)
         reopened = json.loads(user.cli("status").stdout)
         check(reopened["device"] == initial["device"] and reopened["connected"], "closed client lost session")
         check(reopened["services"][0]["names"][0] == "nas.bj.mesh", "alias missing")
         check(not user.local("disconnect")["connected"], "disconnect")
         user.local("connect")
-        wait_for(lambda: user.ready("nas"), "reconnect")
+        wait_for(lambda: user.ready(nas.target_id), "reconnect")
         exchange(user, nas, nas.address)
         emit("employee", case="T30", backend="Linux", device_reused=True, traffic=True, result="ok")
         for permission in ("locked", "hidden"):
@@ -106,11 +106,11 @@ def scenario(exe):
             check(cli.returncode != 0 and "403" in cli.stderr, "CLI bypassed group")
             check(user.local()["selected_exit"] is None, "unauthorized selection")
         emit("employee", case="T31", ipc=[403,403], cli=[403,403], result="ok")
-        absent = user.local("diagnose", resource="nas")
+        absent = user.local("diagnose", resource=nas.target_id)
         check(absent["control_online"] and absent["status"] == "resource_unavailable", "NAS failed")
         check(user.local("diagnose", resource="unknown")["status"] == "not_authorized", "leaked target")
         with listen(nas.net, 18443):
-            good = json.loads(user.cli("diagnose", "nas").stdout)
+            good = json.loads(user.cli("diagnose", nas.target_id).stdout)
         check(good["status"] == "resource_reachable", "diagnose service")
         check(not any(k in json.dumps(good) for k in ["token", "private", "login", "certificate", nas.id]),
               "sensitive field exported")
@@ -119,7 +119,7 @@ def scenario(exe):
         center.api("PUT", "groups/zhou", {"networks": [center.net], "approval": "manual"})
         second = sign_in("zhou", manual=True)
         check(second["services"] == [] and second["device"] != initial["device"], "old service list")
-        diag = user.local("diagnose", resource="nas")
+        diag = user.local("diagnose", resource=nas.target_id)
         check(diag["status"]=="not_authorized" and diag["delivered"]==0 and diag["links"]==0, "old stats")
         user.local("auto_connect", enabled=False)
         user.proc.send_signal(signal.SIGINT)
@@ -140,11 +140,11 @@ def scenario(exe):
         user.local("sign_out")
         check(sign_in("lin", manual=True)["device"] != initial["device"], "reused revoked identity")
         center.api("PUT", "groups/lin", {"networks": [center.net], "exit": "choose"})
-        share = rule("share", center.net, "nas", [user], [("tcp", 18443)])
+        share = rule("share", center.net, nas.target(names=["nas.bj.mesh"]), [user], [("tcp", 18443)])
         share["rule"]["subjects"]["compliant"] = True
         center.api("PUT", f"devices/{user.id}/posture", {"tags": [], "compliant": True})
         center.confirm(center.policy(share))
-        wait_for(lambda: user.ready("nas"), "new identity received access")
+        wait_for(lambda: user.ready(nas.target_id), "new identity received access")
         exchange(user, nas, nas.address)
         emit("employee", case="offline_reapproval", offline_start=True, reapproved=True, traffic=True, result="ok")
 
@@ -178,17 +178,17 @@ def scenario(exe):
         exit_node.start()
         center.confirm(center.policy(
             resource("world", center.net, [exit_node], kind="exit", mapped="0.0.0.0/0"),
-            rule("global", center.net, "world", [user], [("tcp", 18443)])))
+            rule("global", center.net, {"kind": "exit", "id": "world"}, [user], [("tcp", 18443)])))
         wait_for(lambda: user.ready("world"), "personal exit")
         user.local("exit", resource="world")
         check(exchange(user, isp, "192.0.2.10") == "203.0.113.3", "personal exit missing")
-        for invalid in ("missing", "nas"):
+        for invalid in ("missing", nas.target_id):
             center.api("PUT", "groups/lin", {"networks": [center.net], "force_exit": invalid},
                        expected=(400,))
         center.api("PUT", "groups/lin", {"networks": [center.net], "force_exit": "world"})
         wait_for(lambda: user.local()["exit_status"] == "managed", "forced exit")
         for change in ({"action": "remove_resource", "resource_id": "world"},
-                       resource("world", center.net, [exit_node])):
+                       resource("world", center.net, [exit_node], kind="subnet", backend="192.168.9.0/24")):
             center.api("POST", "policy/preview", {"changes": [remove("global"), change]},
                        expected=(409,))
         check(user.local()["sign_out_locked"], "service advertised a blocked sign-out")
@@ -229,7 +229,7 @@ def scenario(exe):
         user.local("connect")
         check(user.local()["exit_status"] == "local", "personal exit returned on reconnect")
         user.local("switch_network", network=center.net)
-        wait_for(lambda: user.ready("nas"), "original network restored")
+        wait_for(lambda: user.ready(nas.target_id), "original network restored")
         check(user.local()["selected_exit"] is None, "old personal exit restored")
         user.local("switch_network", network=center.net)
         user.local("switch_network", network=second, expected=(429,))

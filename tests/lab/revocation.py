@@ -5,13 +5,14 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import errno
+import secrets
 import select
 import selectors
 import socket
 import struct
 import time
 
-from mesh import Center, check, denied, emit, exchange, listen, ms, remove, resource, rule, wait_for
+from mesh import Center, check, denied, emit, exchange, listen, ms, remove, rule, wait_for
 
 KEEP = 18443
 TCP = 18022
@@ -253,10 +254,11 @@ def overlapping_rules(exe, hops):
             wait_for(lambda: source.local()["networks"][0]["revision"] >= result["policy_rev"],
                      "source policy revision")
 
-        grants = [rule(key, center.net, "files", [source], [("tcp", KEEP)], relays)
+        grants = [rule(key, center.net, target.target(), [source], [("tcp", KEEP)], relays)
                   for key in ("first", "second")]
-        apply(resource("files", center.net, [target]), *grants)
-        wait_for(lambda: source.ready("files"), "overlapping TCP grants")
+        expanded = rule("first", center.net, target.target(), [source], [("tcp", KEEP), ("tcp", TCP)], relays)
+        apply(expanded)
+        wait_for(lambda: source.ready(target.target_id), "initial TCP grants")
         with listen(target.net, KEEP) as server, source.tcp(target.address, KEEP, 3) as client, \
                 server.accept()[0] as peer:
             peer.settimeout(2)
@@ -268,6 +270,23 @@ def overlapping_rules(exe, hops):
                 check(client.recv(1) == b"b", "overlapping grant lost the reply")
 
             probe()
+            apply(grants[0])
+            probe()
+            apply(expanded)
+            probe()
+            service = expanded["rule"]["services"][1]
+            service["last"] = TCP + 3
+            apply(expanded)
+            check(exchange(source, target, target.address, TCP + 3) == source.address, "range expansion")
+            service["last"] = TCP + 1
+            apply(expanded)
+            probe()
+            with listen(target.net, TCP + 3):
+                denied(source, target.address, TCP + 3)
+            apply(grants[0])
+            probe()
+            apply(grants[1])
+            probe()
             for key, grant in zip(("first", "second"), grants):
                 apply(remove(key))
                 probe()
@@ -277,7 +296,7 @@ def overlapping_rules(exe, hops):
                 drop = ("INPUT", "-s", source.ip, "-p", "udp", "--dport", "31000", "-j", "DROP")
                 relays[0].command("iptables", "-I", *drop)
             expires = int(time.time() * 1000) + 3500
-            apply(rule("second", center.net, "files", [source], [("tcp", KEEP)], relays,
+            apply(rule("second", center.net, target.target(), [source], [("tcp", KEEP)], relays,
                        expires=expires))
             apply(remove("first"))
             if relays:
@@ -285,7 +304,7 @@ def overlapping_rules(exe, hops):
                 check(not select.select([client], [], [], 0.1)[0], "reply bypassed relay handshake")
                 relays[0].command("iptables", "-D", *drop)
                 check(client.recv(1) == b"c", "relay handshake retired the reply session")
-            wait_for(lambda: source.ready("files"), "expiring path ready", 3)
+            wait_for(lambda: source.ready(target.target_id), "expiring path ready", 3)
             probe()
             apply(grants[0])
             check(time.time() * 1000 < expires, "replacement was not installed before expiry")
@@ -294,7 +313,7 @@ def overlapping_rules(exe, hops):
             apply(remove("first"), remove("second"))
             denied(source, target.address, KEEP)
             apply(grants[0])
-            wait_for(lambda: source.ready("files"), "regrant")
+            wait_for(lambda: source.ready(target.target_id), "regrant")
             client.sendall(b"x")
             peer.settimeout(0.5)
             try:
@@ -303,6 +322,59 @@ def overlapping_rules(exe, hops):
                 pass
         check(exchange(source, target, target.address) == source.address, "fresh TCP after regrant")
         emit("overlapping_rules", hops=hops, deletion=True, expiry=True, old_connection_blocked=True)
+
+
+def dynamic(exe):
+    with ExitStack() as stack:
+        center = Center(stack, exe, 3)
+        source, target = center.enroll(1), center.enroll(2)
+        source.start()
+        target.start()
+        center.confirm(center.policy(rule("personal", center.net, {"kind": "self"}, [source],
+                                          [("tcp", KEEP)], bidirectional=True)))
+        for client, server in [(source, target), (target, source)]:
+            peer = wait_for(lambda: client.ready(server.target_id), "bidirectional personal route")
+            check(peer["same_owner"], "personal route lacks ownership")
+            check(exchange(client, server, server.address) == client.address, "wrong origin")
+        center.confirm(center.api("PUT", f"devices/{target.id}/posture", {"tags": ["tag:nas"]}))
+        wait_for(lambda: not source.local()["services"] and not target.local()["services"],
+                 "tagged node removed from both personal views")
+        center.confirm(center.policy(
+            rule("keep", center.net, target.target(), [source], [("tcp", KEEP)]),
+            rule("tagged", center.net, {"kind": "tag", "tag": "tag:nas"}, [source],
+                 [("tcp", TCP), ("udp", UDP)])))
+        wait_for(lambda: len([s for s in source.local()["services"] if s["reachable"]]) == 2,
+                 "authorized tag and device routes")
+        check(not any(s["same_owner"] for s in source.local()["services"]), "tag inherited ownership")
+        check(not target.local()["services"], "unexpected reverse authorization")
+        run_round(center, source, [target], [remove("tagged")], "tag", 1)
+
+        center.api("PUT", "groups/staff", {"networks": [center.net]})
+        member = center.api("POST", "accounts", {"role": "member", "groups": ["staff"],
+                            "login": "operator", "password": secrets.token_urlsafe(24)})
+        node = center.enroll(3, key=center.issue([center.net], owner=member["id"]))
+        posture = f"devices/{node.id}/posture"
+        center.api("PUT", posture, {"tags": ["tag:storage"]})
+        center.api("PUT", f"accounts/{member['id']}", {"active": False, "groups": []})
+        node.start()
+        center.confirm(center.policy(*[
+            rule(grade, center.net, {"kind": "tag", "tag": "tag:storage"}, [source],
+                 [("tcp", port)], grade=grade) for grade, port in [("ordinary", KEEP), ("sensitive", TCP)]
+        ]))
+        wait_for(lambda: source.ready(node.target_id), "tagged node after owner deactivation")
+        for port in (KEEP, TCP):
+            check(exchange(source, node, node.address, port) == source.address, "missing tagged service")
+        source.freeze()
+        stack.callback(source.freeze, False)
+        result = center.confirm(center.api("PUT", posture, {"tags": []}), 5)
+        receipt, = result["targets"]
+        ack = receipt["applied_at"] - result["accepted_at"]
+        check(receipt["device_id"] == node.id and ack <= 5000, "late final withdrawal")
+        check(not node.local()["networks"], "removed tag left an active membership")
+        for port in (KEEP, TCP):
+            with listen(node.net, port):
+                denied(source, node.address, port)
+        emit("tag_withdrawal", applied_ms=ack, confirmed=result["applied_executors"])
 
 
 def direct(exe, nodes, singles, batches, hops, transport=None, reciprocal=False):
@@ -320,14 +392,12 @@ def direct(exe, nodes, singles, batches, hops, transport=None, reciprocal=False)
             agent.start()
         static = []
         if reciprocal:
-            reverse = rule("reverse", center.net, "client", targets, [("tcp", 1), ("udp", 1)], relays[::-1])
+            reverse = rule("reverse", center.net, sender.target(), targets, [("tcp", 1), ("udp", 1)], relays[::-1])
             for service in reverse["rule"]["services"]:
                 service["last"] = 65535
-            static.extend([resource("client", center.net, [sender]), reverse])
+            static.append(reverse)
         for t in targets:
-            name = f"nas-{t.index}"
-            static.append(resource(name, center.net, [t]))
-            static.append(rule(f"keep-{t.index}", center.net, name, [sender], [("tcp", KEEP)], relays))
+            static.append(rule(f"keep-{t.index}", center.net, t.target(), [sender], [("tcp", KEEP)], relays))
         center.confirm(center.policy(*static), 45)
         ready_start = ms()
         wait_for(lambda: len([s for s in sender.local()["services"] if s["reachable"]]) == nodes,
@@ -342,7 +412,7 @@ def direct(exe, nodes, singles, batches, hops, transport=None, reciprocal=False)
         emit("paths_ready", targets=nodes, hops=hops, transport=transport, after_confirmation_ms=ms() - ready_start)
         for n in range(singles + batches):
             subset = [targets[n % nodes]] if n < singles else targets
-            activate = [rule(f"revoke-{t.index}", center.net, f"nas-{t.index}", [sender],
+            activate = [rule(f"revoke-{t.index}", center.net, t.target(), [sender],
                              [("tcp", TCP), ("udp", UDP)], relays) for t in subset]
             op = center.confirm(center.policy(*activate), 35)
 
@@ -363,7 +433,7 @@ def direct(exe, nodes, singles, batches, hops, transport=None, reciprocal=False)
                 raise
             label = "relay" if relays else "single" if n < singles else "batch"
             if reciprocal:
-                wait_for(lambda: targets[0].ready("client"), "reverse authorization")
+                wait_for(lambda: targets[0].ready(sender.target_id), "reverse authorization")
                 reverse_traffic(targets[0], sender, "before")
                 label = "reciprocal"
             run_round(center, sender, subset, [remove(f"revoke-{t.index}") for t in subset], label, n + 1)
@@ -382,7 +452,11 @@ if __name__ == "__main__":
     p.add_argument("--transport", choices=["udp", "tcp", "wss"])
     p.add_argument("--reciprocal", action="store_true")
     p.add_argument("--overlap", action="store_true")
+    p.add_argument("--dynamic", action="store_true")
     args = p.parse_args()
+    if args.dynamic:
+        dynamic(args.exe)
+        raise SystemExit
     if args.overlap:
         overlapping_rules(args.exe, args.hops)
         raise SystemExit

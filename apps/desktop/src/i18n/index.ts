@@ -36,6 +36,6 @@ export function description(status: Diagnostic["status"]) {
     case "path_unavailable": return t("authorizedNoAvailablePath");
     case "no_common_transport": return t("noCommonTransport");
     case "endpoint_conflict": return t("multipleDevicesShareTheSameEndpoint");
-    case "no_target": return t("noResourceSelected");
+    case "no_target": return t("noTargetSelected");
   }
 }

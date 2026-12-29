@@ -11,6 +11,8 @@ import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { BatchActions, ListTable } from "@/components/shared/list-table";
 import { Table } from "@/components/ui/table";
+import { Groups } from "./groups";
+import { Admission } from "./people";
 import { Tabs } from "@/components/ui/tabs";
 
 function roleName(t: Text, role: Role) {
@@ -54,11 +56,12 @@ function ScopeFields({ initial, locked }: { initial?: Scopes; locked?: boolean }
   </fieldset>;
 }
 
+const domains = ["satellites", "devices", "networks", "resources", "policies", "members", "audit", "settings"] as const;
+const actions = ["read", "write", "deploy", "admin"] as const;
+
 function Matrix({ initial, locked }: { initial?: Grant; locked?: boolean }) {
   const { data, can } = useBoard();
   const t = useText();
-  const domains = ["satellites", "devices", "networks", "resources", "policies", "members", "audit", "settings"] as const;
-  const actions = ["read", "write", "deploy", "admin"] as const;
   return <>
     <Table className="matrix">
       <thead><tr><th scope="col">{t("permissionMatrix")}</th>
@@ -279,7 +282,9 @@ function Profiles() {
     <div className="records">
       {profiles.map(profile => <article key={profile.id}>
         <KeyRound /><div className="grow"><strong>{profile.name}</strong><small>{profile.description}</small></div>
-        <code className="grow">{profile.permissions.join(", ") || "—"}</code>
+        <span className="grow">{domains.flatMap(domain => actions
+          .filter(action => profile.permissions.includes(domain + ":" + action))
+          .map(action => t(domain) + " · " + t(action))).join(", ") || "—"}</span>
         <span>{profile.max_ttl_secs}&nbsp;s</span>
         {admin && <Action variant="outline" className="text-danger" run={async () => {
           await request("/token-profiles/" + profile.id, { method: "DELETE" });
@@ -307,14 +312,23 @@ function Profiles() {
 }
 
 export function Rbac() {
-  const { data, can } = useBoard();
+  const { data, can, canEnroll } = useBoard();
   const t = useText();
   const items = [];
-  if (data.roles) items.push({ id: "roles", label: t("rbac"), content: <Roles roles={data.roles} /> });
-  if (data.roles && can("members:read")) items.push({ id: "members", label: t("memberAssignments"), content: <Members roles={data.roles} /> });
-  if (can("members:read") || can("settings:read")) items.push({ id: "profiles", label: t("apiTokenProfiles"), content: <Profiles /> });
+  if (data.roles && can("members:read")) items.push({ id: "members", label: t("members"), content: <Members roles={data.roles} /> });
+  if (can("members:read") || data.groups.length) items.push({ id: "groups", label: t("groups"), content: <Groups /> });
+  if (data.roles || can("settings:read")) items.push({
+    id: "roles", label: t("rbac"), content: <>
+      {data.roles && <Roles roles={data.roles} />}
+      {(can("members:read") || can("settings:read")) && <details className="mt-4">
+        <summary>{t("apiTokenProfiles")}</summary>
+        <Profiles />
+      </details>}
+    </>,
+  });
+  if (canEnroll || data.credentials) items.push({ id: "keys", label: t("enrollmentKeys"), content: <Admission /> });
   return <>
-    <div className="page-title"><h1>{t("rbac")}</h1></div>
-    <Tabs items={items} label={t("rbac")} />
+    <div className="page-title"><h1>{t("members")}</h1></div>
+    <Tabs items={items} label={t("members")} />
   </>;
 }

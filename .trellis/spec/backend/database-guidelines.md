@@ -16,12 +16,14 @@ An error returned by the closure rolls back its writes. If commit fails after a 
 
 [Center::update_settings](../../../crates/meshtern/src/domain/settings.rs) is the model for dependent updates. It requires global `settings:write`, saves the change and audit row, reloads settings inside `change`, then publishes the new cache only after success.
 
-## Queries and schema v6
+## Queries and schema v9
 
 - Bind values with `params!` or positional arrays. Scope lookups and joins by tenant as well as object ID. Reuse `prepare_cached` for repeated queries and `json_column` for typed JSON fields stored as text.
 - Keep the fresh schema in [schema.sql](../../../crates/meshtern/src/infra/schema.sql) and upgrade existing files in `Store::open`. Read `PRAGMA user_version` inside the immediate transaction. `CREATE TABLE IF NOT EXISTS` alone cannot add a column to an existing table.
 - Version 1 gains `delivery.lease_not_after`. Versions 1 and 2 move revoked or deleted memberships into five-minute address reservations and preserve legacy UDP/TCP/WSS transport support. Databases older than v5 also receive built-in roles for non-deleted tenants.
-- The v6 migration adds missing `enrollment_key.satellite_plan` and `device.subnet_router` columns. It preserves existing transport choices while changing the default for new devices to UDP/TCP. The schema creates `mfa_challenge`, `settings` and the `tenant_settings` trigger, and sets `user_version = 6`. Backfill settings for existing non-deleted tenants in the same transaction.
+- The v6 migration adds missing `enrollment_key.satellite_plan` and `device.subnet_router` columns. It preserves existing transport choices while changing the default for new devices to UDP/TCP. The schema creates `mfa_challenge`, `settings` and the `tenant_settings` trigger. Backfill settings for existing non-deleted tenants in the same transaction.
+- v7 adds timezone, enrollment key lifetime and login rate settings. v8 adds device bandwidth limits, audit details, indexes and retention.
+- [v9](../../../crates/meshtern/src/infra/policy_v9.sql) resolves each rule's target inside its tenant before removing device resources. Preserve aliases, mapped addresses, network scope and one-way access. An unresolved reference must roll back the entire migration, including `user_version`. Exercise both paths in [policy_v9.rs](../../../crates/meshtern/tests/policy_v9.rs).
 
 ## Online backup and recovery
 

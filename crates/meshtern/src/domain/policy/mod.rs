@@ -2,7 +2,7 @@ mod compiler;
 mod rules;
 mod view;
 
-pub use rules::{Resource, Rule, Schedule, Selector, Via};
+pub use rules::{Resource, Rule, RuleTarget, Schedule, Selector, Via};
 pub use view::{
     Balance, BandwidthLimit, CandidateKind, DnsMapping, ExitControl, Grade, Grant, Inbound, Kind,
     Limit, MAX_LOCAL_ENDPOINTS, MAX_REFLECTED_ENDPOINTS, ObservedEndpoint, Outbound, Peer,
@@ -25,8 +25,9 @@ use std::{
 
 struct Member {
     peer: Peer,
+    name: String,
     bandwidth: BandwidthLimit,
-    owner: String,
+    owner: Option<String>,
     groups: BTreeSet<String>,
     tags: BTreeSet<String>,
     compliant: bool,
@@ -220,16 +221,18 @@ impl Policy {
             [t],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let mut q = db.prepare_cached(
+        let infrastructure = crate::satellites::INFRASTRUCTURE;
+        let mut q = db.prepare_cached(&format!(
             "SELECT m.device,m.network,m.id,m.address,d.binding,d.data_key,d.endpoint,
             d.owner,a.groups_json,d.tags,d.compliant,d.os,d.version,a.expires,d.transports,d.subnet_router,
-            d.rx_bps,d.tx_bps FROM member m
+            d.rx_bps,d.tx_bps,d.name,{infrastructure} FROM member m
             JOIN device d ON m.tenant=d.tenant AND m.device=d.id
             JOIN account a ON d.tenant=a.tenant AND d.owner=a.id
-            WHERE d.tenant=? AND d.status='active' AND a.active=1 AND a.role!='auditor'",
-        )?;
+            WHERE d.tenant=? AND d.status='active' AND ({infrastructure} OR (a.active=1 AND a.role!='auditor'))"
+        ))?;
         let members = q
             .query_map([t], |r| {
+                let personal = !r.get::<_, bool>(19)?;
                 let peer = Peer {
                     device: r.get(0)?,
                     network: r.get(1)?,
@@ -252,13 +255,17 @@ impl Policy {
                     (peer.device.clone(), peer.network.clone()),
                     Member {
                         peer,
-                        owner: r.get(7)?,
-                        groups: json_column(r, 8)?,
+                        name: r.get(18)?,
+                        owner: personal.then(|| r.get(7)).transpose()?,
+                        groups: match personal {
+                            true => json_column(r, 8)?,
+                            false => BTreeSet::new(),
+                        },
                         tags: json_column(r, 9)?,
                         compliant: r.get(10)?,
                         os: r.get(11)?,
                         version: r.get::<_, String>(12)?.parse().ok(),
-                        expires: r.get(13)?,
+                        expires: personal.then(|| r.get(13)).transpose()?.flatten(),
                         subnet_router: r.get(15)?,
                         bandwidth: BandwidthLimit {
                             rx_bps: r.get(16)?,
@@ -329,11 +336,12 @@ impl Policy {
         {
             return Err(conflict("RESOURCE_IN_USE"));
         }
-        if r.executors.is_empty()
+        if r.kind == Kind::Device
+            || r.id.starts_with("device:")
+            || r.executors.is_empty()
             || r.kind != Kind::Dns && !r.dns_subnets.is_empty()
             || r.executors.iter().collect::<BTreeSet<_>>().len() != r.executors.len()
-            || (r.kind == Kind::Device && (r.executors.len() != 1 || r.backend.is_some()))
-            || (r.kind != Kind::Device && r.mapped.is_none())
+            || r.mapped.is_none()
             || (matches!(r.kind, Kind::Subnet | Kind::Dns) && r.backend.is_none())
             || r.names.iter().any(|name| !valid_domain(name))
             || r.alias_host.is_some_and(|host| {
@@ -361,9 +369,7 @@ impl Policy {
             check_capability(m, r.kind)?;
         }
         if r.mapped.is_some_and(|ip| {
-            ip.addr() != ip.network()
-                || r.kind != Kind::Exit && ip.prefix_len() == 0
-                || r.kind == Kind::Device && ip.prefix_len() != ip.max_prefix_len()
+            ip.addr() != ip.network() || r.kind != Kind::Exit && ip.prefix_len() == 0
         }) {
             return Err(invalid("INVALID_PREFIX"));
         }
@@ -410,6 +416,11 @@ pub(crate) fn ensure_router_unused(
         return Err(conflict("SUBNET_ROUTER_IN_USE"));
     }
     Ok(())
+}
+
+pub(crate) fn identity_tag(tag: &str) -> bool {
+    tag.strip_prefix("tag:")
+        .is_some_and(|slug| !slug.contains('.') && valid_domain(slug))
 }
 
 fn valid_domain(s: &str) -> bool {

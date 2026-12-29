@@ -71,6 +71,7 @@ impl Lab {
                 &admin,
                 NetworkInput {
                     name: "office".into(),
+                    initial_policy: Default::default(),
                     pool: PoolInput {
                         cidr: cidr.parse().unwrap(),
                         expand: None,

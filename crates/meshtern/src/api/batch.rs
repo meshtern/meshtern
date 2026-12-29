@@ -8,12 +8,12 @@ use crate::{
     network,
     policy::ensure_router_unused,
     rbac, satellites,
-    store::{advance, audit_event, audit_source_ip, now},
+    store::{advance, audit_event, audit_source_ip, json_column, now},
 };
 use axum::{Json, extract::State};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 #[derive(Deserialize, Serialize)]
@@ -33,7 +33,7 @@ impl Batch {
         c: &Center,
         actor: &Actor,
         entity: &str,
-        apply: impl FnOnce(&Connection, &BTreeSet<String>) -> Result<()>,
+        apply: impl FnOnce(&Connection, &BTreeSet<String>, &mut Value) -> Result<()>,
     ) -> Reply {
         if !(1..=100).contains(&self.ids.len())
             || self.ids.iter().collect::<BTreeSet<_>>().len() != self.ids.len()
@@ -45,7 +45,8 @@ impl Batch {
         }
         let online = c.online(&actor.tenant, now());
         let progress = changes::track(&c.store, actor, Some(&online), |db| {
-            apply(db, &online)?;
+            let mut detail = json!(self);
+            apply(db, &online, &mut detail)?;
             audit_event(
                 db,
                 &actor.tenant,
@@ -54,7 +55,7 @@ impl Batch {
                 &self.action,
                 "ok",
                 &audit_source_ip(),
-                &json!(self),
+                &detail,
             )
         })?;
         Ok(Json(json!(c.progress(&actor.tenant, progress))))
@@ -68,7 +69,7 @@ pub(super) async fn devices(
 ) -> Reply {
     a.require("devices:write")?;
     let t = &a.tenant;
-    batch.execute(&c, &a, "devices", |db, _| {
+    batch.execute(&c, &a, "devices", |db, _, _| {
         if let Some(network) = &batch.network {
             a.require("networks:write")?;
             if !a.can_network(network) {
@@ -109,12 +110,12 @@ pub(super) async fn networks(
         return Err(invalid("INVALID_INPUT"));
     }
     let t = &a.tenant;
-    batch.execute(&c, &a, "networks", |db, _| {
+    batch.execute(&c, &a, "networks", |db, _, _| {
         for id in &batch.ids {
             if db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM member WHERE tenant=?1 AND network=?2)
                     OR EXISTS(SELECT 1 FROM resource WHERE tenant=?1 AND network=?2)
-                    OR EXISTS(SELECT 1 FROM rule WHERE tenant=?1 AND json_extract(spec,'$.network')=?2)
+                    OR EXISTS(SELECT 1 FROM rule WHERE tenant=?1 AND (spec->>'$.network'=?2 OR spec->>'$.target.network'=?2))
                     OR EXISTS(SELECT 1 FROM rbac_role r, json_each(r.resource_scopes,'$.networks') n
                         WHERE r.tenant=?1 AND n.value=?2)
                     OR EXISTS(SELECT 1 FROM account_rbac a, json_each(a.resource_scopes,'$.networks') n
@@ -154,19 +155,7 @@ pub(super) async fn resources(
     if batch.action != "delete" {
         return Err(invalid("INVALID_INPUT"));
     }
-    batch.execute(&c, &a, "resources", |db, online| {
-        if a.group_scoped() {
-            let mut executors = db.prepare_cached(
-                "SELECT DISTINCT e.value FROM resource r, json_each(r.spec,'$.executors') e
-                 WHERE r.tenant=? AND r.id IN (SELECT value FROM json_each(?))",
-            )?;
-            for device in executors.query_map(
-                params![a.tenant, serde_json::to_string(&batch.ids)?],
-                |row| row.get::<_, String>(0),
-            )? {
-                satellites::target(db, &a, &device?)?;
-            }
-        }
+    batch.execute(&c, &a, "resources", |db, online, detail| {
         let removal = changes::Batch {
             changes: batch
                 .ids
@@ -178,10 +167,12 @@ pub(super) async fn resources(
         };
         changes::preview_with_relays(db, &a, &removal, Some(online))?;
         for id in &batch.ids {
-            db.execute(
-                "DELETE FROM resource WHERE tenant=? AND id=?",
+            detail["before"]["resources"][id] = db.query_row(
+                "DELETE FROM resource WHERE tenant=? AND id=? RETURNING spec",
                 params![a.tenant, id],
+                |row| json_column(row, 0),
             )?;
+            detail["after"]["resources"][id] = Value::Null;
         }
         advance(db, &a.tenant)?;
         Ok(())
@@ -201,7 +192,7 @@ pub(super) async fn accounts(
         "set_groups" => json!({"groups":batch.groups}),
         _ => return Err(invalid("INVALID_INPUT")),
     };
-    batch.execute(&c, &a, "accounts", |db, _| {
+    batch.execute(&c, &a, "accounts", |db, _, _| {
         if batch.action == "disable" && batch.ids.contains(&a.id) {
             return Err(DENIED);
         }

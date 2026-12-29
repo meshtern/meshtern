@@ -1,6 +1,6 @@
 include $(TOPDIR)/rules.mk
 
-PKG_VERSION:=0.0.1-alpha.6
+PKG_VERSION:=0.0.1-beta.1
 PKG_RELEASE:=1
 PKG_LICENSE:=AGPL-3.0-only
 LUCI_TITLE:=LuCI support for MeshTern

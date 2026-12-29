@@ -86,6 +86,7 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor, settings: &Settings
         pools.retain(|p| p.group.is_empty() || a.can_group(&p.group));
         net["pools"] = json!(pools);
     }
+    let hidden = satellites::hidden_devices(db, a)?;
     let mut groups = rows(
         db,
         t,
@@ -100,7 +101,10 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor, settings: &Settings
             .unwrap()
             .retain(|id| a.can_network(id.as_str().unwrap()));
         if let Some(exit) = policy["force_exit"].as_str()
-            && !p.resources.get(exit).is_some_and(|r| a.visible_resource(r))
+            && !p
+                .resources
+                .get(exit)
+                .is_some_and(|r| a.visible_resource(r, &hidden))
         {
             policy["force_exit"] = Value::Null;
         }
@@ -162,7 +166,7 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor, settings: &Settings
     let resources = p
         .resources
         .values()
-        .filter(|r| a.can("resources:read") && a.visible_resource(r))
+        .filter(|r| a.can("resources:read") && a.visible_resource(r, &hidden))
         .collect::<Vec<_>>();
     let rules = db
         .prepare_cached("SELECT id FROM rule WHERE tenant=? ORDER BY rowid DESC")?
@@ -171,7 +175,7 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor, settings: &Settings
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let rules = rules
         .into_iter()
-        .filter(|r| a.can("policies:read") && a.visible_rule(r, &p.resources[&r.resource]))
+        .filter(|r| a.can("policies:read") && a.visible_rule(r, &p, &hidden))
         .collect::<Vec<_>>();
     let organization: String =
         db.query_row("SELECT name FROM tenant WHERE id=?", [t], |r| r.get(0))?;

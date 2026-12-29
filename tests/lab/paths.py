@@ -8,7 +8,7 @@ import sys
 import time
 from contextlib import ExitStack
 
-from mesh import Center, check, denied, emit, exchange, listen, remove, resource, rule, stop, wait_for
+from mesh import Center, check, denied, emit, exchange, listen, remove, rule, stop, wait_for
 from path_withdrawal import cut
 from sites import WEB
 
@@ -29,14 +29,14 @@ def paths(exe):
             os.environ.pop("MESHTERN_LAB_HOLD_QUEUE", None)
 
         def access(hops=(), **controls):
-            change = rule("service", center.net, "files", [source], [("tcp", WEB), ("udp", PORT)], hops)
+            change = rule("service", center.net, target.target(), [source], [("tcp", WEB), ("udp", PORT)], hops)
             if controls:
                 change["rule"]["via"].update(controls)
             return change
 
         def via(path):
             current = wait_for(
-                lambda: source.ready("files") and source.ready("files")["path"] == path, f"{path} path"
+                lambda: source.ready(target.target_id) and source.ready(target.target_id)["path"] == path, f"{path} path"
             )
             check(current, f"missing {path}")
             check(exchange(source, target, target.address) == source.address, "wrong original identity")
@@ -44,7 +44,7 @@ def paths(exe):
         def diag(node):
             return node.local("diagnose")
 
-        center.confirm(center.policy(resource("files", center.net, [target]), access()))
+        center.confirm(center.policy(access()))
         via("direct")
         for change, expected in [(access([relay, relay2], max_hops=1), 400), (access([other]), 404)]:
             center.api("POST", "policy/preview", {"changes": [change]}, expected=(expected,))
@@ -61,7 +61,7 @@ def paths(exe):
         via("relay")
         check(diag(relay2)["relay_forwarded"] > 0, "missing second hop")
         center.confirm(center.policy(access([relay], quota_bytes=3500)))
-        wait_for(lambda: source.ready("files"), "metered route")
+        wait_for(lambda: source.ready(target.target_id), "metered route")
         with listen(target.net, PORT, False) as server, source.net.socket(socket.SOCK_DGRAM) as client:
             server.settimeout(0.1)
             for _ in range(30):
@@ -98,11 +98,11 @@ def paths(exe):
             rejected=diag(relay)["relay_rejected"],
         )
 
-        keep = rule("other", center.net, "files", [other], [("tcp", PORT)], [relay])
-        shared = rule("keep", center.net, "files", [source], [("tcp", PORT)], [relay])
+        keep = rule("other", center.net, target.target(), [other], [("tcp", PORT)], [relay])
+        shared = rule("keep", center.net, target.target(), [source], [("tcp", PORT)], [relay])
         center.confirm(center.policy(access([relay]), keep, shared))
         via("relay")
-        wait_for(lambda: other.ready("files"), "second source")
+        wait_for(lambda: other.ready(target.target_id), "second source")
         check(exchange(other, target, target.address, PORT) == other.address, "wrong second identity")
         with listen(target.net, WEB):
             denied(other, target.address, WEB)

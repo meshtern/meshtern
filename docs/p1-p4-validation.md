@@ -289,6 +289,7 @@ Use the host default temporary directory for disk measurements. In the current s
 
 ```bash
 ulimit -n 10240
+unshare -Urn -- python3 tests/lab/revocation.py "$device" --dynamic
 unshare -Urn -- python3 tests/lab/transports.py "$device"
 unshare -Urn -- python3 tests/lab/transports.py "$device" --nat
 unshare -Urn -- python3 tests/lab/mesh.py "$device" 0 --nat-remap

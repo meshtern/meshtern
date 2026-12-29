@@ -231,7 +231,7 @@ async fn account_and_role_scopes_limit_inventory_and_writes() -> Result<()> {
             .await?;
         devices.push(device);
     }
-    let role=admin.post("roles",json!({"name":"West","permissions":["networks:read","satellites:read","satellites:write","devices:read"],
+    let role=admin.post("roles",json!({"name":"West","permissions":["networks:read","satellites:read","satellites:write","devices:read","devices:write","devices:admin","policies:write","policies:read","resources:write"],
         "resource_scopes":{"networks":[lab.network]}})).await?;
     let actor: Actor = serde_json::from_value(
         admin
@@ -259,6 +259,54 @@ async fn account_and_role_scopes_limit_inventory_and_writes() -> Result<()> {
         scoped.get("satellites").await?["satellites"][0]["id"],
         devices[0]
     );
+    let posture = format!("devices/{}/posture", devices[0]);
+    for (body, status) in [
+        (json!({"compliant":true}), 200),
+        (json!({"tags":["tag:db"]}), 403),
+    ] {
+        assert_eq!(
+            scoped
+                .request(Method::PUT, &posture)
+                .json(&body)
+                .send()
+                .await?
+                .status(),
+            status
+        );
+    }
+    let hidden = &devices[1];
+    let target = format!("device:{}:{hidden}", lab.network);
+    assert_eq!(
+        scoped
+            .request(
+                Method::GET,
+                &format!(
+                    "access/explain?device={}&network={}&resource={target}&protocol=tcp&port=443",
+                    devices[0], lab.network
+                )
+            )
+            .send()
+            .await?
+            .status(),
+        404
+    );
+    for change in [
+        json!({"action":"put_rule","rule":{"id":"hidden","network":lab.network,
+            "target":{"kind":"device","network":lab.network,"device_id":hidden},
+            "subjects":{"devices":[devices[0]]},"services":[{"protocol":"tcp","port":443}]}}),
+        json!({"action":"put_resource","resource":{"id":"hidden","name":"site","kind":"subnet",
+            "network":lab.network,"executors":[hidden],"backend":"10.2.0.0/24"}}),
+    ] {
+        assert_eq!(
+            scoped
+                .request(Method::POST, "policy/preview")
+                .json(&json!({"changes":[change]}))
+                .send()
+                .await?
+                .status(),
+            403
+        );
+    }
     for (device, status) in [(&devices[0], 200), (&devices[1], 403)] {
         assert_eq!(
             scoped

@@ -684,7 +684,14 @@ pub(crate) fn edit_account(
         params![t, u],
     )?;
     if !active {
-        db.execute("UPDATE device SET session=session+1,status='disabled' WHERE tenant=? AND owner=? AND status='active'",params![t,u])?;
+        db.execute(
+            &format!(
+                "UPDATE device AS d SET session=session+1,status='disabled'
+            WHERE tenant=? AND owner=? AND status='active' AND NOT {}",
+                crate::satellites::INFRASTRUCTURE
+            ),
+            params![t, u],
+        )?;
     }
     audit_event(
         db,

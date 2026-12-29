@@ -25,7 +25,7 @@ def scenario(exe):
             center.policy(
                 publication("office", center.net, [primary, reserve], balance="primary"),
                 rule(
-                    "sensitive", center.net, "office", [sender], [("udp", 18053)], grade="sensitive", host=NAS
+                    "sensitive", center.net, {"kind": "subnet", "id": "office"}, [sender], [("udp", 18053)], grade="sensitive", host=NAS
                 ),
             )
         )
@@ -37,7 +37,13 @@ def scenario(exe):
         server.settimeout(0.07)
         client = stack.enter_context(sender.net.socket(socket.SOCK_DGRAM))
         target = ("10.201.1.10", 18053)
-        issued = [node.local()["networks"][0]["issued_ms"] for node in nodes]
+        # Initial endpoint discovery can replace the first signed view.
+        def settled_views():
+            views = [node.local()["networks"][0] for node in nodes]
+            if min(view["snapshot_age_ms"] for view in views) >= 2000:
+                return [view["issued_ms"] for view in views]
+
+        issued = wait_for(settled_views, "stable signed views")
 
         def age():
             return time.time_ns() // 1_000_000 - issued[0]

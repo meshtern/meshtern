@@ -164,6 +164,15 @@ class Agent:
         self.port = None
         self.nat = nat
 
+    def target(self, **options):
+        network, = self.networks
+        return {"kind": "device", "network": network, "device_id": self.id, **options}
+
+    @property
+    def target_id(self):
+        network, = self.networks
+        return f"device:{network}:{self.id}"
+
     def start(self, hosts=None, *, listen=None, tun=None):
         ipc = self.home / "service.json"
         ipc.unlink(missing_ok=True)
@@ -225,7 +234,7 @@ def resource(name, network, agents, **options):
 
 
 def rule(name, network, target, sources, services, hops=(), **options):
-    spec = {"id": name, "network": network, "resource": target, "subjects": {"devices": [s.id for s in sources]},
+    spec = {"id": name, "network": network, "target": target, "subjects": {"devices": [s.id for s in sources]},
             "services": [{"protocol": p, "port": n} for p, n in services], **options}
     if hops:
         spec["via"] = {"hops": [h.id for h in hops], "max_hops": len(hops), "bytes_per_second": 8000000,
@@ -267,7 +276,7 @@ def denied(src, ip, port):
 
 def replay_gap(center, source, target, relays):
     ports = [18444, 18445]
-    grants = [rule(f"service-{port}", center.net, "nas", [source], [("tcp", port)], relays)
+    grants = [rule(f"service-{port}", center.net, target.target(), [source], [("tcp", port)], relays)
               for port in ports]
     added = center.confirm(center.policy(*grants))
     wait_for(lambda: source.local()["networks"][0]["revision"] >= added["policy_rev"], "initial grants")
@@ -329,7 +338,7 @@ def replay_gap(center, source, target, relays):
         node.freeze(False)
     completed = [center.confirm(op) for op in operations]
     source.freeze(False)
-    wait_for(lambda: source.ready("nas") and len(source.local()["services"]) == 1, "retained path")
+    wait_for(lambda: source.ready(target.target_id) and len(source.local()["services"]) == 1, "retained path")
     check(exchange(source, target, target.address) == source.address, "unrelated service lost")
     emit("snapshot_gap", case="T07", result="ok", hops=len(relays), old_seq=previous, new_seq=seq,
          withdrawn=ports, rejected=refused, data_ready_ms=data_ready_ms,
@@ -341,7 +350,7 @@ def recover_service(center, source, target):
     snapshot = center.root / "granted.db"
     run(*center.cmd, "backup", snapshot)
     center.confirm(center.policy(remove("files")))
-    wait_for(lambda: not source.ready("nas"), "service withdrawal before restore")
+    wait_for(lambda: not source.ready(target.target_id), "service withdrawal before restore")
     with listen(target.net, 18443):
         denied(source, target.address, 18443)
     stop(center.server)
@@ -391,11 +400,13 @@ def smoke(exe, hops=0, nat=False, recovery=False, gap=False, remap=False):
         if nat:
             wait_for(lambda: all(agent.ready() for agent in center.devices.values()), "local announcements")
         started = ms()
-        op = center.policy(resource("nas", other, [b], names=["nas.work.test"]),
-                           rule("files", center.net, "nas", [a], [("tcp", 18443)], relays))
+        op = center.policy(rule("files", center.net, b.target(names=["nas.work.test"]),
+                                [a], [("tcp", 18443)], relays))
         center.confirm(op)
-        route = wait_for(lambda: a.ready("nas"), "ready path")
+        route = wait_for(lambda: a.ready(b.target_id), "ready path")
         check(route["path"] == ("relay" if hops else "direct"), "wrong path")
+        check(route["same_owner"], "personal peer ownership missing")
+        check(route["relay_name"] == ("workstation-4" if hops else None), "incorrect relay name")
         if nat:
             check(route["transport"] == "udp", "NAT did not use UDP")
             check(not c.local("diagnose")["links"], "unrelated NAT peer acquired a tunnel")
@@ -418,11 +429,11 @@ def smoke(exe, hops=0, nat=False, recovery=False, gap=False, remap=False):
             denied(b, a.address, 18443)
             denied(a, b.address, 18022)
             denied(c, b.address, 18022)
-        check(a.local("diagnose", resource="nas")["status"] == "resource_unavailable", "NAS health")
+        check(a.local("diagnose", resource=b.target_id)["status"] == "resource_unavailable", "NAS health")
         check(a.local("diagnose", resource="other")["status"] == "not_authorized", "ungranted health")
         check(a.local("disconnect")["connected"] is False, "disconnect")
         a.local("connect")
-        wait_for(lambda: a.ready("nas"), "reconnect")
+        wait_for(lambda: a.ready(b.target_id), "reconnect")
         check(exchange(a, b, b.address) == a.address, "reconnected source")
         with listen(b.net, 18443) as listener:
             kept = stack.enter_context(a.tcp(b.address, 18443, 3))
@@ -437,7 +448,7 @@ def smoke(exe, hops=0, nat=False, recovery=False, gap=False, remap=False):
         check(exchange(a, b, b.address) == a.address, "ordinary lease interrupted")
         start = ms()
         a.freeze(False)
-        wait_for(lambda: a.ready("nas") and a.local()["networks"][0]["sequence"] > seq,
+        wait_for(lambda: a.ready(b.target_id) and a.local()["networks"][0]["sequence"] > seq,
                  "fresh snapshot after a silent control link", 10)
         resumed = ms() - start
         kept.sendall(b"b")

@@ -2,7 +2,7 @@ import { Button } from "@/components/ui/button";
 import { receiptReason, statusText } from "@/i18n";
 import { useEffect, useState } from "react";
 import { CircleCheck, Clock3, RefreshCcw } from "lucide-react";
-import { type Change, type Preview, type Progress, type Request, serviceText } from "@/lib/api";
+import { deviceTargets, Failure, type Change, type Preview, type Progress, type Request, serviceText } from "@/lib/api";
 import { Action, ActionForm, Alert, dateTime, Empty, errorText, Modal, Query, useBoard, useText } from "./ui";
 
 export interface Review {
@@ -11,9 +11,10 @@ export interface Review {
   inspect: boolean;
   result: Preview;
   key: string;
+  applied?: () => void;
 }
 
-export function submitReview(request: Request, review: Review) {
+function submitReview(request: Request, review: Review) {
   const revision = review.result.base_policy_rev;
   return request<Progress>("/policy/changes", {
     key: review.key, revision, body: { base_policy_rev: revision, changes: review.changes },
@@ -24,12 +25,14 @@ export function ReviewDialog({ review, close }: { review: Review; close: () => v
   const { data, request, preview, track } = useBoard();
   const t = useText();
   const { result, inspect, changes } = review;
-  const outdated = result.base_policy_rev !== data.policy_rev;
+  const [stale, setStale] = useState(false);
+  const outdated = stale || result.base_policy_rev !== data.policy_rev;
   const [tab, setTab] = useState<"lost" | "gained" | "retained">(result.lost.length ? "lost" : "gained");
   const [query, setQuery] = useState("");
   const devices = new Map(data.devices.map(device => [device.id, device.name]));
   const resources = new Map(data.resources.map(resource => [resource.id, resource.name]));
   const networks = new Map(data.networks.map(item => [item.id, item.name]));
+  for (const target of deviceTargets(data)) resources.set(target.id, target.name);
   for (const change of changes) {
     if (change.action === "put_resource") resources.set(change.resource.id, change.resource.name);
   }
@@ -40,7 +43,14 @@ export function ReviewDialog({ review, close }: { review: Review; close: () => v
     gained: t("granted"), lost: t("removed"), retained: t("retained"),
   };
   async function submit() {
-    track(await submitReview(request, review));
+    try {
+      const operation = await submitReview(request, review);
+      review.applied?.();
+      track(operation);
+    } catch (error) {
+      if (!(error instanceof Failure) || error.message !== "STALE_PREVIEW") throw error;
+      setStale(true);
+    }
   }
   return <Modal title={review.title} close={close} wide>
     <p>{changes.map(change => {
@@ -72,7 +82,7 @@ export function ReviewDialog({ review, close }: { review: Review; close: () => v
       result.conflicts.map(id => devices.get(id) ?? id).join(", ")} />}
     {outdated && <Alert message={t("previewOutdated")} />}
     <div className="form-foot">
-      <Action run={() => preview(changes, review.title, inspect ? "inspect" : undefined)}><RefreshCcw />{t("refreshPreview")}</Action>
+      <Action run={() => preview(changes, review.title, inspect ? "inspect" : undefined, review.applied)}><RefreshCcw />{t("refreshPreview")}</Action>
       {inspect ? <Button variant="outline" onClick={close}>{t("close")}</Button>
         : <ActionForm run={submit} disabled={outdated}
           danger={changes.some(item => item.action.startsWith("remove_"))}

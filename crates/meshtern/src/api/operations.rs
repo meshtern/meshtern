@@ -125,19 +125,33 @@ pub(super) async fn explain(
     Query(q): Query<Explain>,
 ) -> Reply {
     a.require("policies:read")?;
-    if !a.can_network(&q.network) {
-        return Err(MISSING);
-    }
     c.store.read(|db| {
-        if satellites::hidden_devices(db, &a)?.contains(&q.device) {
-            return Err(MISSING);
-        }
+        let hidden = satellites::hidden_devices(db, &a)?;
+        let visible_member = |device: &str, network: &str| {
+            if !a.can_network(network) || hidden.contains(device) {
+                return Err(MISSING);
+            }
+            db.query_row(
+                "SELECT 1 FROM member WHERE tenant=? AND network=? AND device=?",
+                params![a.tenant, network, device],
+                |_| Ok(()),
+            )?;
+            Ok(())
+        };
+        visible_member(&q.device, &q.network)?;
         let p = Policy::load(db, &a.tenant)?;
-        let r = p
-            .resources
-            .get(&q.resource)
-            .filter(|r| a.visible_resource(r))
-            .ok_or(MISSING)?;
+        match q.resource.strip_prefix("device:") {
+            Some(target) => {
+                let (network, device) = target.split_once(':').ok_or(MISSING)?;
+                visible_member(device, network)?;
+            }
+            None => {
+                p.resources
+                    .get(&q.resource)
+                    .filter(|r| a.visible_resource(r, &hidden))
+                    .ok_or(MISSING)?;
+            }
+        }
         let at = now();
         let compiled = p.compile_with_relays(at, Some(&c.online(&a.tenant, at)))?;
         let reasons = compiled
@@ -146,11 +160,11 @@ pub(super) async fn explain(
             .filter(|(k, _)| {
                 k.source == q.device
                     && k.network == q.network
-                    && k.resource == r.id
+                    && k.resource == q.resource
                     && k.service.includes(q.protocol, q.port)
             })
             .flat_map(|(_, sources)| sources)
-            .filter(|(rule, _)| a.visible_rule(&p.rules[*rule], r))
+            .filter(|(rule, _)| a.visible_rule(&p.rules[*rule], &p, &hidden))
             .collect::<BTreeMap<_, _>>();
         Ok(Json(
             json!({"allowed":!reasons.is_empty(),"sources":reasons,"rev":p.rev}),
