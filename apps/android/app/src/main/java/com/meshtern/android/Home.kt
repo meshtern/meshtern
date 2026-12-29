@@ -129,7 +129,6 @@ private fun Target(target: Destination) {
     var expanded by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(service.name, fontWeight = FontWeight.Medium)
-        target.names.firstOrNull()?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         Text(service.address, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -165,9 +164,12 @@ private fun Target(target: Destination) {
                 }
             }
         }
-        Row {
-            Copy(R.string.copy_ip, service.address.removeSuffix("/32").removeSuffix("/128"))
-            target.names.firstOrNull()?.let { Copy(R.string.copy_domain, it) }
+        Copy(R.string.copy_ip, service.address.removeSuffix("/32").removeSuffix("/128"))
+        target.names.forEach { name ->
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                Copy(R.string.copy_domain, name)
+            }
         }
     }
 }

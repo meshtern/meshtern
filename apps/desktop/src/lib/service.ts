@@ -68,6 +68,13 @@ export type SignedOut = {
 };
 export type Status = SignedOut | Choosing | Active;
 export type Captcha = { state: "captcha"; id: string; svg: string; invalid: boolean };
+export type DiagnosticCheck = {
+  id: "control" | "tunnel" | "dns" | "target";
+  status: "ok" | "warn" | "fail";
+  code: string;
+  latency_ms?: number | null;
+};
+
 export type Diagnostic = {
   error: string | null;
   control_online: boolean;
@@ -78,7 +85,35 @@ export type Diagnostic = {
   queue_drops: number;
   session_count: number;
   links: number;
+  dns_available?: boolean;
   status: "no_target" | "resource_unavailable" | "resource_reachable" | "not_authorized" | "path_ready" | "path_unavailable" | "subnet_unavailable" | "address_conflict" | "no_common_transport" | "endpoint_conflict";
+  checks?: DiagnosticCheck[];
+  netcheck?: {
+    addresses: string[];
+    local_transports: string[];
+    observed_endpoint: string | null;
+    relays: { id: string; name: string; reachable: boolean; latency_ms: number | null; transport: string | null }[];
+  };
+  dns_probe?: {
+    listen: string;
+    query: string | null;
+    resolved: string[];
+    latency_ms: number | null;
+    ok: boolean;
+  };
+  target_probe?: {
+    name: string;
+    address: string;
+    path: Service["path"];
+    direct_kind: "lan" | "public" | null;
+    relay_name: string | null;
+    transport: Service["transport"];
+    tunnel_rtt_ms: number | null;
+    local_transports: string[];
+    peer_transports: string[];
+    tcp_probe: { port: number; reachable: boolean; latency_ms: number | null } | null;
+    reason: string;
+  } | null;
 };
 
 export type Command =
@@ -153,6 +188,17 @@ export function serviceSummary(ports: Port[]) {
   return ports.length > 3 ? summary + " +" + (ports.length - 3) : summary;
 }
 
+const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+const canonicalName = new RegExp("^" + uuid + "\\." + uuid + "\\.mesh$", "i");
+
+export function isInternalCanonicalName(name: string) {
+  return canonicalName.test(name);
+}
+
+export function displayNames(names: string[]) {
+  return [...new Set(names.filter(name => !isInternalCanonicalName(name)))];
+}
+
 export function targets(services: Service[]) {
   const groups = new Map<string, { group: Group; grants: Service[] }>();
   for (const service of services) {
@@ -169,20 +215,20 @@ export function targets(services: Service[]) {
   return Array.from(groups, ([key, { group, grants }]) => ({
     ...(grants.find(grant => grant.reachable) ?? grants[0]),
     key, group, grants,
-    names: [...new Set(grants.flatMap(grant => grant.names))],
+    names: displayNames(grants.flatMap(grant => grant.names)),
     services: grants.flatMap(grant => grant.services),
   }));
 }
 
 export function matchesTarget(item: Service, query: string) {
-  if (!query || [item.name, item.address, ...item.names].some(value => value.toLowerCase().includes(query))) return true;
+  if (!query || [item.id, item.name, item.address, ...item.names].some(value => value.toLowerCase().includes(query))) return true;
   const number = Number(query);
   return item.services.some(port => serviceLabel(port).toLowerCase().includes(query) ||
     (Number.isInteger(number) && port.port <= number && number <= (port.last ?? port.port)));
 }
 
 export function host(item: Service) {
-  return item.names[0] ?? address(item);
+  return item.names.find(name => !isInternalCanonicalName(name)) ?? address(item);
 }
 
 export function address(item: Service) {
@@ -195,11 +241,16 @@ export function report(value: Diagnostic) {
     error: value.error,
     control_online: value.control_online,
     connected: value.connected,
+    dns_available: value.dns_available,
+    checks: value.checks,
+    netcheck: value.netcheck,
+    dns_probe: value.dns_probe,
+    target_probe: value.target_probe,
     links: value.links,
     sessions: value.session_count,
     delivered: value.delivered,
     denied: value.denied,
     retired: value.retired,
     queue_drops: value.queue_drops,
-  }, null, 2);
+  }, (_, field) => typeof field === "string" && isInternalCanonicalName(field) ? null : field, 2);
 }

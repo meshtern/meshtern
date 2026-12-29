@@ -1,13 +1,141 @@
 import { description } from "../i18n";
-import { computed, Scroll, signal, Storage, Text, View } from "nsh";
+import { computed, Scroll, signal, Storage, Text, View, type JSX } from "nsh";
 import { Application } from "nsh/desktop";
 import { changeLanguage, changeTheme, t, theme } from "../lib/language";
 import { pathName, Reasons } from "./Home";
-import { address, report, serviceLabel, targets, type Active } from "../lib/service";
+import {
+  address, isInternalCanonicalName, report, serviceLabel, targets,
+  type Active, type Diagnostic, type DiagnosticCheck,
+} from "../lib/service";
 import type { Model } from "../lib/model";
 import { Action, compact, Pair, Title, Toggle } from "../ui/Controls";
 
 type Props = { model: Model; account: Active };
+
+function timed(text: string, latency?: number | null) {
+  return latency == null ? text : text + " · " + latency + " ms";
+}
+
+function protocols(values: string[]) {
+  return values.join(", ").toUpperCase() || "—";
+}
+
+function dnsResult(probe: NonNullable<Diagnostic["dns_probe"]>) {
+  if (!probe.query) return probe.listen;
+  const query = isInternalCanonicalName(probe.query) ? t("internalDomain") : probe.query;
+  return timed(query + " → " + (probe.resolved.join(", ") || "—"), probe.latency_ms);
+}
+
+function targetDiagnosis(result: Diagnostic) {
+  const reason = result.target_probe?.reason ?? result.checks?.find(check => check.id === "target")?.code;
+  if (!result.connected || reason === "disconnected") return { summary: t("disconnected") };
+  if (reason === "control_offline") return { summary: t("controlServerUnavailable") };
+  if (reason === "peer_offline") return { summary: t("peerOfflineHint") };
+  const status = reason === "no_common_transport" ? reason : result.status;
+  const summary = description(status);
+  switch (status) {
+    case "no_common_transport": return { summary, hint: t("transportHint") };
+    case "resource_unavailable": return { summary, hint: t("tcpHint") };
+    case "not_authorized": return { summary, hint: t("authorizationHint") };
+    case "path_unavailable": return { summary, hint: t("pathHint") };
+    case "subnet_unavailable": return { summary, hint: t("forwardingHint") };
+    case "endpoint_conflict": return { summary, hint: t("endpointHint") };
+    default: return { summary };
+  }
+}
+
+function Layer(props: {
+  label: string;
+  check?: DiagnosticCheck;
+  fallback?: string;
+  children?: JSX.Element;
+}) {
+  const status = () => {
+    const check = props.check;
+    if (!check) return props.fallback;
+    const label = check.status === "ok" ? t("checkPassed") : check.status === "warn" ? t("checkWarning") : t("checkFailed");
+    return timed(label, check.latency_ms);
+  };
+  return (
+    <View class="gap-1 border-b border-border py-2">
+      <View class="flex-row items-center gap-2">
+        <Text class="flex-1 text-[15px] font-semibold text-foreground">{props.label}</Text>
+        <If when={status()}>{value =>
+          <Text class={props.check?.status === "fail" ? "text-sm text-destructive" : "text-sm text-foreground"}>{value()}</Text>
+        }</If>
+      </View>
+      {props.children}
+    </View>
+  );
+}
+
+function DiagnosticLayers(props: { result: Diagnostic }) {
+  const check = (id: DiagnosticCheck["id"]) => props.result.checks?.find(item => item.id === id);
+  const dnsOk = () => props.result.dns_probe?.ok ?? props.result.dns_available;
+  const noQuery = () => check("dns")?.code === "no_query" ||
+    (props.result.dns_probe?.query === null && props.result.dns_available === true);
+  const diagnosis = computed(() => targetDiagnosis(props.result));
+  return (
+    <View>
+      <Layer label={t("controlServer")} check={check("control")}
+        fallback={props.result.control_online ? t("online") : t("offline")} />
+      <Layer label={props.result.netcheck || check("tunnel") ? t("tunnelNat") : t("device")} check={check("tunnel")}
+        fallback={props.result.connected ? t("on") : t("off")}>
+        <If when={!props.result.connected}><Text class="text-sm text-muted-foreground">{t("connectHint")}</Text></If>
+        <If when={check("tunnel")?.code === "no_links"}><Text class="text-sm text-muted-foreground">{t("noLinksHint")}</Text></If>
+        <If when={props.result.netcheck}>{net => (
+          <View class="gap-1">
+            <If when={net().addresses.length}>
+              <Text class="text-sm font-mono text-foreground">{net().addresses.join(", ")}</Text>
+            </If>
+            <Text class="text-sm font-mono text-foreground">{t("localProtocols", { protocols: protocols(net().local_transports) })}</Text>
+            <Text class="text-sm font-mono text-foreground">{t("observedEndpoint", { endpoint: net().observed_endpoint ?? "—" })}</Text>
+            <Each of={net().relays} key={relay => relay.id}>
+              {relay => <Text class="text-sm font-mono text-foreground">
+                {timed([t("viaEdge", { name: relay().name }), relay().transport?.toUpperCase(),
+                  relay().reachable ? t("reachable") : t("unavailable")].filter(Boolean).join(" · "), relay().latency_ms)}
+              </Text>}
+            </Each>
+          </View>
+        )}</If>
+      </Layer>
+      <If when={check("dns") || dnsOk() != null}>
+        <Layer label={t("dnsProbe")} check={check("dns")}
+          fallback={noQuery() ? t("checkWarning") : dnsOk() ? t("checkPassed") : t("unavailable")}>
+          <If when={props.result.dns_probe}>{dns => (
+            <Text class="text-sm font-mono text-foreground">{dnsResult(dns())}</Text>
+          )}</If>
+          <If when={noQuery()}><Text class="text-sm text-muted-foreground">{t("noQueryHint")}</Text></If>
+          <If when={!noQuery() && (dnsOk() === false || check("dns")?.status === "fail")}>
+            <Text class="text-sm text-muted-foreground">{t("dnsHint")}</Text>
+          </If>
+        </Layer>
+      </If>
+      <If when={props.result.status !== "no_target"}>
+        <Layer label={t("destination")} check={check("target")}>
+          <Text class="text-sm text-foreground">{diagnosis().summary}</Text>
+          <If when={props.result.target_probe}>{probe => (
+            <View class="gap-1">
+              <If when={probe().path !== "unavailable"}>
+                <Text class="text-sm text-foreground">{timed(pathName(probe()), probe().tunnel_rtt_ms)}</Text>
+              </If>
+              <If when={probe().path === "unavailable" && (probe().peer_transports.length || props.result.status === "no_common_transport")}>
+                <Text class="text-sm font-mono text-foreground">{t("localProtocols", { protocols: protocols(probe().local_transports) })}</Text>
+                <Text class="text-sm font-mono text-foreground">{t("peerProtocols", { protocols: protocols(probe().peer_transports) })}</Text>
+              </If>
+              <If when={probe().tcp_probe}>{tcp => (
+                <Text class="text-sm font-mono text-foreground">
+                  {timed("TCP " + tcp().port + " · " + (tcp().reachable ? t("reachable") : t("unavailable")), tcp().latency_ms)}
+                </Text>
+              )}</If>
+            </View>
+          )}</If>
+          <If when={diagnosis().hint}>{hint => <Text class="text-sm text-muted-foreground">{hint()}</Text>}</If>
+        </Layer>
+      </If>
+    </View>
+  );
+}
 
 export function Details(props: Props) {
   const model = props.model;
@@ -36,9 +164,17 @@ export function Details(props: Props) {
           <View>
             <Pair label={t("targetName")} value={item().name} />
             <Pair label={t("address")} value={item().address} />
-            <If when={item().names.length}>
-              <Pair label="DNS" value={item().names.join(", ")} />
-            </If>
+            <If when={item().names.length}><View class="border-b border-border py-2">
+              <Text class="text-sm text-muted-foreground">DNS</Text>
+              <Each of={item().names} key={name => name}>
+                {name => (
+                  <View class="flex-row items-center gap-2">
+                    <Text class="flex-1 text-sm text-foreground">{name()}</Text>
+                    <Action label={t("copyName", { name: name() })} variant="icon" icon="copy" onPress={() => model.copy(name())} />
+                  </View>
+                )}
+              </Each>
+            </View></If>
             <If when={item().services.length}><View class="gap-1 border-b border-border py-2">
               <Text class="text-sm text-muted-foreground">{t("allowedServices")}</Text>
               <Each of={item().grants} key="index">
@@ -60,9 +196,6 @@ export function Details(props: Props) {
               <Pair label={t("path")} value={props.account.connected ? pathName(item()) : t("notConnected")} />
             </If>
             <Action label={t("copyIp")} variant="quiet" icon="copy" onPress={() => model.copy(address(item()))} />
-            <Each of={item().names} key={name => name}>
-              {name => <Action label={name()} variant="quiet" icon="copy" onPress={() => model.copy(name())} />}
-            </Each>
           </View>
         )}</If>
         <If when={!removed()}>
@@ -70,17 +203,11 @@ export function Details(props: Props) {
             onPress={() => model.send({ action: "diagnose", resource: target()?.id })} />
           <If when={model.diagnostic()}>{result => (
             <View>
-              <Reasons status={result()} />
+              <Reasons status={result()} hideCounters />
               <If when={result().control_online && !props.account.services.some(item => item.kind === "device" || item.kind === "subnet")}>
                 <Text class="text-sm text-muted-foreground">{t("noTargets")}</Text>
               </If>
-              <Pair label={t("controlServer")}
-                value={result().control_online ? t("online") : t("offline")} />
-              <Pair label={t("device")}
-                value={result().connected ? t("on") : t("off")} />
-              <If when={result().status !== "no_target"}>
-                <Pair label={t("destination")} value={description(result().status)} />
-              </If>
+              <DiagnosticLayers result={result()} />
               <Toggle label={t("showDetailedCounters")} value={details()}
                 change={value => {
                   details.set(value);

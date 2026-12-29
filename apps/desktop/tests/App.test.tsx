@@ -1,5 +1,5 @@
 import { expect, open, test } from "nsh/test";
-import type { Active, Command, Service, SignedOut, Status } from "../src/lib/service";
+import type { Active, Command, Diagnostic, Service, SignedOut, Status } from "../src/lib/service";
 
 const items = [
   ["北京 NAS", "nas.bj.mesh", 445, 12],
@@ -30,6 +30,7 @@ const active: Active = {
 const signedOut = { configured: true, state: "signed_out", server: "https://vpn.example", grpc: "https://control.example" } as const;
 const endpoint = "POST http://127.0.0.1:49116/local/v1";
 const screen = { platform: "windows", width: 600, height: 660 } as const;
+const canonical = "54da2ad0-ccab-43f0-93aa-bacd0c0b1234.89ab1234-fac0-4acc-8043-111122223333.mesh";
 
 const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="56" viewBox="0 0 180 56">
 <rect width="180" height="56" rx="6" fill="#f4f7fb"/>
@@ -312,6 +313,145 @@ test("only authorized devices and subnet routes appear in their own groups", asy
   expect(app.texts()).not.toContain("Other devices");
   await app.press("label:Copy IP or subnet");
   expect(app.clipboard()).toBe("10.0.0.0/8");
+  app.dispose();
+});
+
+test("DNS actions hide canonical names and fit long searchable aliases at high zoom", async () => {
+  const alias = "production-line-controller-building-north-110.production.example.mesh";
+  const services = [
+    { ...devices[0], names: [canonical, "plc110.mesh", "plc110.mesh", alias] },
+    { ...devices[1], names: [canonical.toUpperCase()] },
+  ];
+  for (const uiScale of [1, 2]) {
+    const app = await open("./Client.tsx", {
+      ...screen, uiScale, storage: { language: "en" },
+      network: { [endpoint]: { body: { ...active, services } } },
+    });
+    await app.waitFor("plc110.mesh");
+    expect(app.texts().join("").toLowerCase()).not.toContain(canonical);
+    await app.type("id:search", "PLC110.mesh");
+    expect(app.texts()).not.toContain(devices[1].name);
+    await app.press("label:Copy internal domain");
+    expect(app.clipboard()).toBe("plc110.mesh");
+    await app.clear("id:search");
+    await app.type("id:search", "north-110");
+    await app.press(devices[0].name);
+    await app.waitFor("DNS");
+    expect(JSON.stringify(app.accessibility()).toLowerCase()).not.toContain(canonical);
+    const bounds = app.layout("label:Run diagnostics")!;
+    for (const name of ["plc110.mesh", alias]) {
+      const button = "label:Copy " + name;
+      expect(app.count(button)).toBe(1);
+      const text = app.layout(name)!;
+      const action = app.layout(button)!;
+      expect(text.x + text.width).toBeLessThanOrEqual(action.x);
+      expect(action.x + action.width).toBeLessThanOrEqual(bounds.x + bounds.width);
+      await app.press(button);
+      expect(app.clipboard()).toBe(name);
+    }
+    await app.press("label:Back");
+    await app.clear("id:search");
+    await app.type("id:search", "100.78.4.31");
+    expect(app.texts()).toContain("100.78.4.31");
+    expect(app.count("label:Copy internal domain")).toBe(0);
+    await app.press(devices[1].name);
+    await app.waitFor("Run diagnostics");
+    expect(app.texts()).not.toContain("DNS");
+    expect(JSON.stringify(app.accessibility()).toLowerCase()).not.toContain(canonical);
+    app.dispose();
+  }
+});
+
+test("layered diagnostics show measured paths, explain failures and accept older replies", async () => {
+  const legacy: Diagnostic = {
+    status: "path_ready", control_online: true, connected: true, error: null,
+    delivered: 3, denied: 2, retired: 1, queue_drops: 0, session_count: 2, links: 1,
+  };
+  const result: Diagnostic = {
+    ...legacy, status: "resource_unavailable", dns_available: true,
+    checks: [
+      { id: "control", status: "ok", code: "online", latency_ms: 0 },
+      { id: "tunnel", status: "ok", code: "connected", latency_ms: 27 },
+      { id: "dns", status: "ok", code: "resolved" },
+      { id: "target", status: "fail", code: "port_unreachable" },
+    ],
+    netcheck: {
+      addresses: ["100.78.4.12"], observed_endpoint: "203.0.113.4:18901", local_transports: ["udp", "wss"],
+      relays: [{ id: "edge", name: "Tokyo", reachable: true, transport: "wss", latency_ms: 24 }],
+    },
+    dns_probe: { listen: "127.0.0.1:53", query: "plc110.mesh", resolved: ["100.78.4.30"], latency_ms: 1, ok: true },
+    target_probe: {
+      name: devices[0].name, address: devices[0].address, path: "relay", relay_name: "Tokyo",
+      direct_kind: null, transport: "wss", tunnel_rtt_ms: 27, local_transports: ["wss"], peer_transports: ["wss"],
+      tcp_probe: { port: 445, reachable: false, latency_ms: 1200 }, reason: "port_unreachable",
+    },
+  };
+  let reply = result;
+  const app = await open("./Client.tsx", {
+    ...screen, storage: { language: "en" },
+    network: { [endpoint](request) {
+      const command: Command = JSON.parse(request.body!);
+      return { body: command.action === "diagnose" ? reply : active };
+    } },
+  });
+  await app.waitFor(devices[0].name);
+  await app.press(devices[0].name);
+  await app.press("Run diagnostics");
+  await app.waitFor("Control server");
+  for (const line of [
+    "Passed · 0 ms", "Local tunnel and NAT", "Passed · 27 ms", "Public endpoint · 203.0.113.4:18901",
+    "Local protocols · UDP, WSS", "Via edge node Tokyo · WSS · Reachable · 24 ms",
+    "Local DNS", "plc110.mesh → 100.78.4.30 · 1 ms", "Destination", "Failed",
+    "Via edge node Tokyo · WSS · 27 ms", "TCP 445 · Unavailable · 1200 ms",
+    "Check that the service is listening and its firewall allows this port.",
+  ]) expect(app.texts()).toContain(line);
+  expect(app.texts()).not.toContain("Policy denied 2 packets.");
+  expect(app.texts()).not.toContain("Active links");
+  await app.press("label:Show detailed counters");
+  for (const line of ["Active links", "Sessions", "Delivered packets", "Denied packets", "Queue drops"]) {
+    expect(app.texts()).toContain(line);
+  }
+  await app.press("Copy diagnostics");
+  const report = JSON.parse(app.clipboard()!);
+  expect(report.checks).toEqual(result.checks);
+  expect(report.netcheck).toEqual(result.netcheck);
+  expect(report.dns_probe).toEqual(result.dns_probe);
+  expect(report.target_probe).toEqual(result.target_probe);
+  reply = {
+    ...result, status: "no_common_transport",
+    dns_probe: { ...result.dns_probe!, query: canonical },
+    target_probe: { ...result.target_probe!, path: "unavailable", transport: null, tunnel_rtt_ms: null,
+      peer_transports: ["tcp"], reason: "no_common_transport", tcp_probe: null },
+  };
+  await app.press("Run diagnostics");
+  await app.waitFor("No tunnel protocol is allowed by both nodes.");
+  expect(app.texts()).toContain("Local protocols · WSS");
+  expect(app.texts()).toContain("Peer protocols · TCP");
+  expect(app.texts()).toContain("Ask your administrator to enable a common tunnel protocol on both devices.");
+  expect(app.texts().join("")).not.toContain(canonical);
+  await app.press("Copy diagnostics");
+  expect(app.clipboard()).not.toContain(canonical);
+  reply = {
+    ...legacy, status: "not_authorized", connected: false, dns_available: true,
+    checks: [
+      { id: "tunnel", status: "fail", code: "disconnected" },
+      { id: "dns", status: "warn", code: "no_query" },
+      { id: "target", status: "fail", code: "disconnected" },
+    ],
+    dns_probe: { listen: "127.0.0.1:53", query: null, resolved: [], latency_ms: null, ok: false },
+  };
+  await app.press("Run diagnostics");
+  await app.waitFor("This device is disconnected. Connect to the network and retry.");
+  expect(app.texts()).toContain("Warning");
+  expect(app.texts()).toContain("No DNS query was run. Check that a private domain is available.");
+  expect(app.texts()).not.toContain("Check the local DNS settings and reconnect to retry the query.");
+  expect(app.texts()).not.toContain("Access denied");
+  reply = legacy;
+  await app.press("Run diagnostics");
+  await app.waitFor("Path ready, application untested");
+  for (const line of ["Online", "Device", "On"]) expect(app.texts()).toContain(line);
+  expect(app.texts()).not.toContain("Local DNS");
+  expect(app.texts()).not.toContain("Peer protocols · TCP");
   app.dispose();
 });
 

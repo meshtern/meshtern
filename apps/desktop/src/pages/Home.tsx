@@ -6,7 +6,9 @@ import { address, host, matchesTarget, sections, serviceSummary, targets, type A
 import { Action, compact, interactive } from "../ui/Controls";
 import { Icon, type SymbolName } from "../ui/Icon";
 
-function route(service: Service) {
+type Path = Pick<Service, "path" | "relay_name" | "direct_kind" | "transport">;
+
+function route(service: Path) {
   if (service.path === "relay") {
     return service.relay_name ? t("viaEdge", { name: service.relay_name }) : t("relay");
   }
@@ -15,7 +17,7 @@ function route(service: Service) {
   return t("direct");
 }
 
-export function pathName(service: Service) {
+export function pathName(service: Path) {
   if (service.path === "unavailable") return t("unavailable");
   return service.transport ? route(service) + " · " + service.transport.toUpperCase() : route(service);
 }
@@ -29,7 +31,7 @@ function symbol(item: Service): SymbolName {
 
 type Props = { model: Model; account: Active };
 
-export function Reasons(props: { status: Pick<Active, "connected" | "control_online" | "error" | "denied"> }) {
+export function Reasons(props: { status: Pick<Active, "connected" | "control_online" | "error" | "denied">; hideCounters?: boolean }) {
   const reason = () => {
     if (props.status.error === "device_revoked") return t("deviceRevokedHint");
     if (props.status.error === "network_installation_failed") return t("networkFailed");
@@ -38,7 +40,7 @@ export function Reasons(props: { status: Pick<Active, "connected" | "control_onl
   };
   return <View>
     <If when={reason()}><Text class="text-sm text-destructive py-1">{reason()}</Text></If>
-    <If when={props.status.denied > 0}>
+    <If when={!props.hideCounters && props.status.denied > 0}>
       <Text class="text-sm text-muted-foreground py-1">{t("policyDenied", { count: props.status.denied })}</Text>
     </If>
   </View>;

@@ -112,6 +112,28 @@ class StatusTest {
         assertNull(status.services[3].relayName)
     }
 
+    @Test fun hidesOnlyCanonicalDnsNamesAndKeepsAliasesAcrossGrants() {
+        val uuid = "54da2ad0-ccab-43f0-93aa-bacd0c0b1234"
+        val canonical = "$uuid.89ab1234-fac0-4acc-8043-111122223333.mesh"
+        val status = Status.from(decodeReply("""{
+            "state":"active","services":[
+                {"id":"a","kind":"device","name":"PLC","address":"10.2.0.1","active":true,"mandatory":false,
+                 "path":"direct","names":["$canonical","plc110.mesh"]},
+                {"id":"a","kind":"device","name":"PLC","address":"10.2.0.1","active":true,"mandatory":false,
+                 "path":"relay","names":["${canonical.uppercase()}","plc110.mesh","line.example","$uuid.lab.mesh"]},
+                {"id":"b","kind":"device","name":"PC","address":"10.2.0.2","active":true,"mandatory":false,
+                 "path":"direct","names":["$canonical"]}
+            ]
+        }"""))
+        val targets = status.targetGroups.getValue(TargetGroup.OTHER_DEVICES)
+        assertEquals(listOf("plc110.mesh", "line.example", "$uuid.lab.mesh"), targets.first().names)
+        assertTrue(targets.last().names.isEmpty())
+        assertTrue(status.matchingTargets(canonical).isEmpty())
+        for (query in listOf("PLC110.MESH", "line.example")) {
+            assertEquals(listOf(targets.first()), status.matchingTargets(query).values.single())
+        }
+    }
+
     @Test fun aggregatesAllPortsBeforeFilteringByAliasProtocolOrRange() {
         val status = Status.from(decodeReply("""{
             "state":"active","services":[

@@ -50,17 +50,23 @@ data class Service(
     val identity get() = Triple(id, address, name)
 }
 
+private const val uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+private val canonicalName = Regex("""^$uuid\.$uuid\.mesh$""", RegexOption.IGNORE_CASE)
+
+private fun isInternalCanonicalName(name: String) = canonicalName.matches(name)
+
 class Destination(val grants: List<Service>) {
     val primary = grants.firstOrNull { it.path != "unavailable" } ?: grants.first()
     val id get() = primary.id
-    val names = grants.flatMap { it.names }.distinct()
+    val names = grants.flatMap { it.names }.filterNot(::isInternalCanonicalName).distinct()
     val ports = grants.flatMap { it.ports }
     val summary = ports.take(3).groupBy { it.protocol }.entries.joinToString(" · ") { (protocol, entries) ->
         protocol + " " + entries.joinToString(", ") { it.range }
     } + if (ports.size > 3) " +${ports.size - 3}" else ""
 
     fun matches(query: String): Boolean {
-        if (primary.name.contains(query, ignoreCase = true) || primary.address.contains(query, ignoreCase = true) ||
+        if (id.contains(query, ignoreCase = true) || primary.name.contains(query, ignoreCase = true) ||
+            primary.address.contains(query, ignoreCase = true) ||
             names.any { it.contains(query, ignoreCase = true) }) return true
         val number = query.toIntOrNull()
         return ports.any { it.label.contains(query, ignoreCase = true) ||
