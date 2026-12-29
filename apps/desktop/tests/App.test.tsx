@@ -8,11 +8,12 @@ const items = [
   ["报销系统", "pay.corp.mesh", 443, 26],
 ] as const;
 
-const resources: Service[] = items.map(([name, dns, port, latency], i) => ({
+const devices: Service[] = items.map(([name, dns, port, latency], i) => ({
   id: String(i), name, names: [dns], kind: "device",
   address: "100.78.4." + (30 + i) + "/32",
   services: [{ protocol: "tcp", port, last: null }],
   path: i === 2 ? "relay" : "direct", transport: i === 2 ? "wss" : "udp", latency_ms: latency,
+  same_owner: i === 0, relay_name: i === 2 ? "北京" : null,
   direct_kind: i === 0 ? "lan" : i === 1 ? "public" : null,
   reachable: true, active: true, mandatory: false,
 }));
@@ -22,7 +23,7 @@ const active: Active = {
   connected: true, control_online: true, auto_connect: true, network_name: "研发网络",
   network_id: "network", available_networks: [{ id: "network", name: "研发网络" }],
   exit_control: "choose", selected_exit: null, exit_status: "local", managed_unavailable: false, sign_out_locked: false,
-  dns_available: true, error: null, denied: 0, services: resources,
+  dns_available: true, error: null, denied: 0, services: devices,
   networks: [{ id: "network", address: "100.78.4.12", online: true, revision: 2, sequence: 1, confirmation_age_ms: 1000 }],
 };
 
@@ -260,7 +261,7 @@ test("employee login, connection, filtering and account isolation", async () => 
   expect(app.texts()).not.toContain("林晨");
 });
 
-test("switching networks keeps the account and clears the previous resource search", async () => {
+test("switching networks keeps the account and clears the previous device search", async () => {
   const available_networks = [...active.available_networks, { id: "office", name: "办公网络" }];
   let state = { ...active, available_networks };
   const app = await open("./Client.tsx", {
@@ -274,8 +275,8 @@ test("switching networks keeps the account and clears the previous resource sear
       return { body: state };
     } },
   });
-  await app.waitFor("局域网直连");
-  for (const text of ["公网直连", "卫星中转", "直连", "UDP", "WSS"]) expect(app.texts()).toContain(text);
+  await app.waitFor("局域网直连 · UDP");
+  for (const text of ["我的设备", "其他设备", "公网直连 · UDP", "经边缘节点 北京 · WSS", "直连 · UDP"]) expect(app.texts()).toContain(text);
   await app.type("id:search", "nas");
   await app.press("label:切换网络");
   await app.press("办公网络");
@@ -283,8 +284,34 @@ test("switching networks keeps the account and clears the previous resource sear
   expect(app.texts()).toContain("代码仓库");
   expect(app.texts()).toContain(active.login);
   await app.press("北京 NAS");
-  await app.waitFor("局域网直连");
-  expect(app.texts()).toContain("UDP");
+  await app.waitFor("局域网直连 · UDP");
+  expect(app.texts()).toContain("TCP 445");
+  app.dispose();
+});
+
+test("only authorized devices and subnet routes appear in their own groups", async () => {
+  const services: Service[] = [
+    { ...devices[1], kind: "subnet", name: "Lab", names: [], address: "10.0.0.0/8" },
+    { ...devices[2], same_owner: undefined, relay_name: undefined },
+    { ...devices[3], kind: "dns", name: "Resolver" },
+    { ...devices[3], kind: "exit", name: "Gateway" },
+    devices[0],
+  ];
+  const app = await open("./Client.tsx", {
+    ...screen, storage: { language: "en" },
+    network: { [endpoint]: { body: { ...active, services } } },
+  });
+  await app.waitFor("My devices");
+  const labels = ["My devices", "北京 NAS", "Other devices", "测试主机", "Subnet routes", "Lab"];
+  expect(app.texts().filter(text => labels.includes(text))).toEqual(labels);
+  expect(app.texts()).toContain("Relay · WSS");
+  expect(app.texts()).not.toContain("Resolver");
+  expect(app.texts().filter(text => text === "Gateway")).toEqual(["Gateway"]);
+  await app.type("id:search", "10.0.0.0");
+  expect(app.texts()).not.toContain("My devices");
+  expect(app.texts()).not.toContain("Other devices");
+  await app.press("label:Copy IP or subnet");
+  expect(app.clipboard()).toBe("10.0.0.0/8");
   app.dispose();
 });
 
@@ -295,7 +322,7 @@ test("network selection is hidden for managed devices and disabled offline", asy
       network: { [endpoint]: { body: { ...active, sign_out_locked: locked, control_online: locked,
         available_networks: [...active.available_networks, { id: "office", name: "Office" }] } } },
     });
-    await app.waitFor("LAN direct");
+    await app.waitFor("LAN direct · UDP");
     expect(app.count("label:Switch network")).toBe(locked ? 0 : 1);
     if (!locked) expect(app.enabled("label:Switch network")).toBe(false);
     expect(app.texts()).not.toContain("Office");
@@ -320,7 +347,7 @@ test("locked exits cannot be changed and hidden controls are absent", async () =
   }
 });
 
-test("zoom keeps actions separate and the resource list scrollable", async () => {
+test("zoom keeps actions separate and the target list scrollable", async () => {
   for (const uiScale of [1, 1.25, 1.5, 2]) {
     const app = await open("./Client.tsx", {
       ...screen, uiScale, storage: { language: "en" },
@@ -333,7 +360,7 @@ test("zoom keeps actions separate and the resource list scrollable", async () =>
     expect(state.x + state.width).toBeLessThan(app.layout("Disconnect")!.x);
     expect(address.x + address.width).toBeLessThanOrEqual(app.layout("label:Copy address")!.x);
     expect(first.y + first.height).toBeLessThanOrEqual(app.layout("label:Settings")!.y);
-    if (uiScale >= 1.5) await app.scroll("id:resources", 540);
+    if (uiScale >= 1.5) await app.scroll("id:targets", 540);
     await app.press("报销系统");
     await app.waitFor("Run diagnostics");
     app.dispose();
@@ -428,5 +455,5 @@ test("appearance and language change without losing the active account", async (
   await app.press("label:Back");
   await app.waitFor("Connected");
   expect(app.texts()).toContain("北京 NAS");
-  expect(app.texts()).toContain("Relay");
+  expect(app.texts()).toContain("Via edge node 北京 · WSS");
 });

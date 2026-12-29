@@ -25,20 +25,17 @@ export function Details(props: Props) {
           model.page.set("home");
         }} />
         <If when={removed()}>
-          <Text class="text-destructive text-sm">{t("thisResourceIsNoLongerAssigned")}</Text>
+          <Text class="text-destructive text-sm">{t("targetRemoved")}</Text>
         </If>
         <If when={target()}>{item => (
           <View>
-            <Pair label={t("resource")} value={item().name} />
+            <Pair label={t("targetName")} value={item().name} />
             <Pair label={t("address")} value={item().address} />
             <If when={item().names.length}>
               <Pair label="DNS" value={item().names.join(", ")} />
             </If>
             <Pair label={t("allowedServices")} value={serviceLabels(item())} />
             <Pair label={t("path")} value={props.account.connected ? pathName(item()) : t("notConnected")} />
-            <If when={props.account.connected ? item().transport : null}>{protocol =>
-              <Pair label={t("localTunnel")} value={protocol().toUpperCase()} />
-            }</If>
             <Action label={t("copyIp")} variant="quiet" icon="copy" onPress={() => model.copy(address(item()))} />
             <Each of={item().names} key={name => name}>
               {name => <Action label={name()} variant="quiet" icon="copy" onPress={() => model.copy(name())} />}
@@ -51,8 +48,8 @@ export function Details(props: Props) {
           <If when={model.diagnostic()}>{result => (
             <View>
               <Reasons status={result()} />
-              <If when={result().control_online && !props.account.services.length}>
-                <Text class="text-sm text-muted-foreground">{t("noResourcesAssigned")}</Text>
+              <If when={result().control_online && !props.account.services.some(item => item.kind === "device" || item.kind === "subnet")}>
+                <Text class="text-sm text-muted-foreground">{t("noTargets")}</Text>
               </If>
               <Pair label={t("controlServer")}
                 value={result().control_online ? t("online") : t("offline")} />

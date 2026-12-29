@@ -3,19 +3,24 @@ import { Button, Input, Select } from "nsh/base";
 import { t } from "../lib/language";
 import type { Model } from "../lib/model";
 import { address, host, serviceKey, serviceLabels, type Active, type Service } from "../lib/service";
-import { Action, compact, interactive, Title } from "../ui/Controls";
+import { Action, compact, interactive } from "../ui/Controls";
 import { Icon, type SymbolName } from "../ui/Icon";
 
-export function pathName(service: Service) {
-  if (service.path === "unavailable") return t("unavailable");
-  if (service.path === "relay") return t("relay");
+function route(service: Service) {
+  if (service.path === "relay") {
+    return service.relay_name ? t("viaEdge", { name: service.relay_name }) : t("relay");
+  }
   if (service.direct_kind === "lan") return t("lanDirect");
   if (service.direct_kind === "public") return t("publicDirect");
   return t("direct");
 }
 
+export function pathName(service: Service) {
+  if (service.path === "unavailable") return t("unavailable");
+  return service.transport ? route(service) + " · " + service.transport.toUpperCase() : route(service);
+}
+
 function symbol(item: Service): SymbolName {
-  if (item.kind === "dns") return "globe";
   if (item.services.some(s => s.port === 22)) return "terminal";
   if (item.names.some(name => name.startsWith("git."))) return "branch";
   if (item.services.some(s => [80, 443].includes(s.port))) return "globe";
@@ -55,7 +60,7 @@ function Connection(props: Props) {
   const canSwitch = () => props.account.available_networks.length > 1 && !props.account.sign_out_locked;
   return (
     <View>
-      <View class={compact() ? "flex-row items-center py-1 gap-2 border-b border-border" : "flex-row items-center gap-4 py-5 border-b border-border"}>
+      <View class={compact() ? "flex-row items-center gap-2 border-b border-border" : "flex-row items-center gap-4 py-5 border-b border-border"}>
         <If when={!compact()}><View class={`size-[68px] items-center justify-center rounded-full ${ready() ? "bg-connected" : "bg-muted"}`}>
           <Icon name={ready() ? "shield" : "idle"} size={42} color={ready() ? "primary" : "muted-foreground"} />
         </View></If>
@@ -170,47 +175,46 @@ function Exit(props: Props) {
 
 function Overview(props: Props) {
   const model = props.model;
-  const search = () => (
-    <View class={"h-9 flex-row items-center gap-2 border border-input rounded-(--radius) px-2.5 " + (compact() ? "w-full" : "w-[212px]")}>
-      <Icon name="search" color="muted-foreground" />
-      <Input class="flex-1 h-8 text-[15px] text-foreground placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring"
-        accessibilityLabel={t("searchResources")}
-        testID="search"
-        value={model.search()} placeholder={t("searchResources")}
-        onChange={event => model.search.set(event.value)}
-      />
-    </View>
-  );
   return (
     <View>
       <Connection model={model} account={props.account} />
       <Reasons status={props.account} />
-      <View class={compact() ? "py-1.5" : "pt-4 pb-3"}>
-        <If when={compact()}>
-          <View class="flex-row items-center gap-1">
-            <View class="flex-1">{search()}</View>
-            <Action label={t("refreshLatency")} variant="icon" icon="activity" disabled={model.busy()}
-              onPress={() => model.send({ action: "status" })} />
-          </View>
-        </If>
-        <If when={!compact()}>
-          <Title title={t("resources")}>
-            <Action label={t("refreshLatency")} variant="quiet" disabled={model.busy()}
-              onPress={() => model.send({ action: "status" })} />
-            {search()}
-          </Title>
-        </If>
+      <View class={"flex-row items-center gap-2 " + (compact() ? "py-1" : "pt-4 pb-3")}>
+        <View class="flex-1 h-9 flex-row items-center gap-2 border border-input rounded-(--radius) px-2.5">
+          <Icon name="search" color="muted-foreground" />
+          <Input class="flex-1 h-8 text-[15px] text-foreground placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            accessibilityLabel={t("searchTargets")}
+            testID="search"
+            value={model.search()} placeholder={t("searchTargets")}
+            onChange={event => model.search.set(event.value)}
+          />
+        </View>
+        <Action label={t("refreshLatency")} variant={compact() ? "icon" : "quiet"} icon="activity"
+          disabled={model.busy()} onPress={() => model.send({ action: "status" })} />
       </View>
     </View>
   );
 }
 
+const sections = ["myDevices", "otherDevices", "subnetRoutes"] as const;
+
 export function Home(props: Props) {
   const model = props.model;
   const rows = computed(() => {
     const query = model.search().trim().toLowerCase();
-    return props.account.services.filter(entry => entry.kind !== "exit" &&
-      [entry.name, entry.address, serviceLabels(entry), ...entry.names].join(" ").toLowerCase().includes(query));
+    const groups: Record<typeof sections[number], Service[]> = {
+      myDevices: [], otherDevices: [], subnetRoutes: [],
+    };
+    for (const entry of props.account.services) {
+      if (entry.kind !== "device" && entry.kind !== "subnet") continue;
+      if (query && ![entry.name, entry.address, serviceLabels(entry), ...entry.names]
+        .join(" ").toLowerCase().includes(query)) continue;
+      const group = entry.kind === "subnet" ? "subnetRoutes" : entry.same_owner === true ? "myDevices" : "otherDevices";
+      groups[group].push(entry);
+    }
+    return sections.flatMap(group => groups[group].map((entry, index) => ({
+      ...entry, group, first: index === 0, last: index === groups[group].length - 1,
+    })));
   });
 
   function open(item: Service) {
@@ -232,53 +236,66 @@ export function Home(props: Props) {
         </If>
         <If when={props.account.error !== "device_revoked"}>
           <If when={!compact()}><Overview model={model} account={props.account} /></If>
-          <List class="flex-1" testID="resources" each={rows()} keyExtractor={serviceKey}
+          <List class="flex-1" testID="targets" each={rows()} estimatedItemSize={80} keyExtractor={serviceKey}
             header={() => <If when={compact()}><Overview model={model} account={props.account} /></If>}
             empty={() => (
               <View class="py-10 items-center gap-2">
                 <Icon name="search" color="muted-foreground" size={24} />
                 <Text class="text-sm text-muted-foreground">
-                  {model.search().trim() ? t("noMatchingResources") : props.account.control_online ? t("noResourcesAssigned") : t("syncPending")}
+                  {model.search().trim() ? t("noMatches") : props.account.control_online ? t("noTargets") : t("syncPending")}
                 </Text>
               </View>
             )}>
-            {(item, index) => (
-              <View class={"flex-row items-center border-x border-b border-border " +
-                  (compact() ? "px-2 py-1.5 " : "px-3.5 py-2.5 ") +
-                  (index() === 0 ? "border-t rounded-t-(--radius) " : "rounded-t-none ") +
-                  (index() === rows().length - 1 ? "rounded-b-(--radius)" : "rounded-b-none")}>
-                <Button class={interactive + " flex-1 justify-start hover:bg-muted active:bg-accent"}
-                  onPress={() => open(item())}
-                  accessibilityLabel={item().name}
-                >
-                  <View class={compact() ? "size-8 items-center justify-center bg-accent rounded-(--radius)" : "items-center justify-center size-11 bg-accent rounded-(--radius)"}>
-                    <Icon name={symbol(item())} size={compact() ? 21 : 26} color="primary" />
-                  </View>
-                  <View class="flex-1 gap-0.5 pl-2">
-                    <Text class="text-[17px] font-semibold text-foreground truncate">{item().name}</Text>
-                    <Text class="text-sm text-muted-foreground truncate">{host(item())}</Text>
-                  </View>
-                  <View class={compact() ? "items-end" : "flex-row gap-2 items-center"}>
-                    <Text class="text-muted-foreground text-sm">
-                      {props.account.connected ? pathName(item()) : t("notConnected")}
-                    </Text>
-                    <View class="flex-row items-center gap-1">
-                      <If when={props.account.connected ? item().transport : null}>{transport =>
-                        <Text class="text-muted-foreground text-sm">{transport().toUpperCase()}</Text>
-                      }</If>
-                      <Text class={compact() ? "text-right text-foreground text-sm" : "min-w-[56px] text-right text-foreground text-sm"}>
-                        {props.account.connected && item().reachable && item().latency_ms !== null ? item().latency_ms + " ms" : "—"}
-                      </Text>
+            {item => {
+              const path = () => props.account.connected ? pathName(item()) : t("notConnected");
+              const latency = () => props.account.connected && item().reachable && item().latency_ms !== null
+                ? item().latency_ms + " ms" : "—";
+              return (
+                <View>
+                  <If when={item().first}>
+                    <Text class={"text-[15px] font-semibold text-foreground " + (compact() ? "py-0.5" : "pt-2 pb-1")}>{t(item().group)}</Text>
+                  </If>
+                  <View class={"border-x border-b border-border " +
+                      (compact() ? "px-2 py-1 " : "px-3.5 py-2.5 ") +
+                      (item().first ? "border-t rounded-t-(--radius) " : "rounded-t-none ") +
+                      (item().last ? "rounded-b-(--radius)" : "rounded-b-none")}>
+                    <View class="flex-row items-center">
+                      <Button class={interactive + " flex-1 justify-start hover:bg-muted active:bg-accent"}
+                        onPress={() => open(item())}
+                        accessibilityLabel={item().name}
+                      >
+                        <If when={!compact()}>
+                          <View class="items-center justify-center size-11 bg-accent rounded-(--radius)">
+                            <Icon name={symbol(item())} size={26} color="primary" />
+                          </View>
+                        </If>
+                        <View class={compact() ? "flex-1 gap-0.5" : "flex-1 gap-0.5 pl-2"}>
+                          <Text class="text-[17px] font-semibold text-foreground truncate">{item().name}</Text>
+                          <Text class="text-sm text-muted-foreground truncate">{host(item())}</Text>
+                        </View>
+                        <If when={!compact()}>
+                          <View class="items-end max-w-[50%] gap-0.5">
+                            <Text class="text-muted-foreground text-sm truncate">{path()}</Text>
+                            <Text class="text-right text-foreground text-sm">{latency()}</Text>
+                          </View>
+                        </If>
+                        <Icon name="next" color="muted-foreground" />
+                      </Button>
+                      <Action label={t("copyIp")} variant="icon" icon="copy" onPress={() => model.copy(address(item()))} />
+                      <If when={item().names.length}>
+                        <Action label={t("copyDomain")} variant="icon" icon="globe" onPress={() => model.copy(item().names[0])} />
+                      </If>
                     </View>
+                    <If when={compact()}>
+                      <View class="flex-row items-center gap-2">
+                        <Text class="flex-1 text-muted-foreground text-sm truncate">{path()}</Text>
+                        <Text class="text-foreground text-sm">{latency()}</Text>
+                      </View>
+                    </If>
                   </View>
-                  <Icon name="next" color="muted-foreground" />
-                </Button>
-                <Action label={t("copyIp")} variant="icon" icon="copy" onPress={() => model.copy(address(item()))} />
-                <If when={item().names.length}>
-                  <Action label={t("copyDomain")} variant="icon" icon="globe" onPress={() => model.copy(item().names[0])} />
-                </If>
-              </View>
-            )}
+                </View>
+              );
+            }}
           </List>
         </If>
       </View>

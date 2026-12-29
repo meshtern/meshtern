@@ -4,7 +4,7 @@ The NSH window and tray control a long-running MeshTern service. The service own
 
 To change the management server, sign out and open **Server settings**. Enter the HTTPS origin or paste a `meshtern://connect` link from the console’s Devices page. Use **Advanced options** for a gRPC override or a self-signed server’s public CA in PEM format. **Save and connect** checks the organization and stores the discovered configuration in `remote.json` in the private service home. Subsequent service starts use this configuration before the installation defaults.
 
-After device revocation, sign in again and choose the network to request a new device identity. The organization's admission rules apply again. If network protection blocks sign-out, the client directs the employee to the administrator for re-registration. Resource details show the protocol for the local hop, including the first hop of a relayed connection. Diagnostics distinguish incompatible tunnel settings, duplicate endpoints and local subnet conflicts.
+After device revocation, sign in again and choose the network to request a new device identity. The organization's admission rules apply again. If network protection blocks sign-out, the client directs the employee to the administrator for re-registration. Diagnostics distinguish incompatible tunnel settings, duplicate endpoints and local subnet conflicts.
 
 If a tunnel worker stops, use **Reconnect** to restart it with the selected profile. The service keeps the active account and existing exit protection until it can check policy again.
 
@@ -45,7 +45,9 @@ Extract the full Windows ZIP. In an elevated PowerShell window in the extracted 
 
 Use `-Agent`, `-Wintun` or `-Desktop` for custom source paths. The script supports `-WhatIf` and reinstalls. It adjusts the NSH IPC read permission for relocated ProgramData. Keep the desktop separate from the service executable because their names differ only by case. Launch `desktop\MeshTern.exe` under the employee account. To unregister a ZIP installation, run `.\deploy\install-service.ps1 -Operation Uninstall` as administrator.
 
-On Home, refresh latency and copy a resource address or internal domain. Diagnostics copies only status codes and counters. A Windows device with subnet routing enabled can proxy authorized TCP, UDP and DNS traffic over a physical route without enabling system-wide forwarding. Exit nodes remain Linux-only.
+Home groups authorized destinations under **My devices**, **Other devices** and **Subnet routes**. Only personal devices confirmed to belong to your account appear in **My devices**. Search by name, domain, address or allowed service. Select a result to see its allowed ports and run diagnostics. Direct paths show LAN or public connectivity and the transport when known. A relayed path shows the first edge node and the protocol used to reach it when available.
+
+On Home, refresh latency and copy an IP address, subnet or internal domain. Diagnostics copies only status codes and counters. A Windows device with subnet routing enabled can proxy authorized TCP, UDP and DNS traffic over a physical route without enabling system-wide forwarding. Exit nodes remain Linux-only.
 
 To inspect the same instance from the command line, run the following as the employee.
 
