@@ -1,6 +1,6 @@
 msgid ""
 msgstr ""
-"Project-Id-Version: MeshTern 0.0.1-alpha.6\n"
+"Project-Id-Version: MeshTern 0.0.1-beta.1\n"
 "PO-Revision-Date: 2026-12-27 00:00+0000\n"
 "Last-Translator: MeshTern\n"
 "Language-Team: MeshTern\n"
@@ -21,7 +21,7 @@ msgstr ""
 msgid "Agent unavailable"
 msgstr ""
 
-msgid "Authorized resources"
+msgid "Authorized destinations"
 msgstr ""
 
 msgid "Automatic"
@@ -108,6 +108,9 @@ msgstr ""
 msgid "Invalid enrollment key"
 msgstr ""
 
+msgid "LAN direct"
+msgstr ""
+
 msgid "LAN firewall zone"
 msgstr ""
 
@@ -129,7 +132,7 @@ msgstr ""
 msgid "MeshTern"
 msgstr ""
 
-msgid "No authorized resources"
+msgid "No authorized destinations"
 msgstr ""
 
 msgid "Offline"
@@ -141,13 +144,16 @@ msgstr ""
 msgid "Path"
 msgstr ""
 
+msgid "Public direct"
+msgstr ""
+
 msgid "Queue drops"
 msgstr ""
 
 msgid "Relay"
 msgstr ""
 
-msgid "Resource"
+msgid "Destination"
 msgstr ""
 
 msgid "Running"
@@ -190,6 +196,9 @@ msgid "Unavailable"
 msgstr ""
 
 msgid "Use up to 15 letters, numbers or hyphens"
+msgstr ""
+
+msgid "Via edge node %s"
 msgstr ""
 
 msgid "Virtual IP"
