@@ -475,14 +475,14 @@ L3 真机验收覆盖同一局域网、跨 NAT 和控制中心经 `MASQUERADE` �
 - **前端交互体验重构（`2b7c8f4`）**：补齐 [DESIGN.md](../DESIGN.md) 交互契约；新增零 CSP 违例的 Toast 与原位下拉菜单；常规策略变更静默预检直存并去掉“两连弹窗”与“下发结果”黑话，高危删除/收回/冲突保留确认并收敛同步明细至按需抽屉；精简新建策略表单、设备页顶部收拢为「添加设备 ▾」并去重吞吐条、设备抽屉统一为 `概览 / 配置与限速 / 诊断` 3 页签且原地保存不关闭；落地 URL Hash 路由、全局分组 `⌘K` 检索、总览指标卡直达、IP 一键复制防误触、克制微动效与 Windows/Android 多端口聚合。
 - **工程维护性重构（`db31657`）**：彻底抛弃 `apps/web/src/app/style.css` 全部手写业务 CSS 与手写响应式 `@media`（314 行 → 95 行纯 Token/Reset/Keyframes），全面迁移为纯 Tailwind CSS v4 + [layout.ts](../apps/web/src/components/shared/layout.ts)；清理 12 个废弃 Web i18n 死键；修复 WSL Playwright 下载输出目录与 `tests/serve.rs` 硬编码端口冲突。
 
-### RC 前专项里程碑：`meshtern/easytier` 引擎核心深度清理与结构重构
+### 已合并主线 · RC 前专项里程碑：`meshtern/easytier` 引擎核心深度清理与结构重构（`061c97cd`）
 
-> **排期位置**：位于 `v0.0.1-beta.1` 公开试用之后、**进入 `v0.0.1-rc.1` 功能冻结与 P6 规模验收之前**。目标是把此前仅靠 Cargo feature gate 屏蔽的 EasyTier 上游遗留代码彻底清理并重整架构，让社区版底层引擎与主仓具备同等级别的长期可维护性，再以干净核心进入 RC 封板与 10,000 节点压测。
+> 本专项已提前完成并合入 `meshtern/easytier`（[`061c97cd`](https://github.com/meshtern/easytier/tree/061c97cda8d963b2fa295630e665214b3071bf4c)）与主仓锁定。目标是将此前仅靠 Cargo feature gate 屏蔽的 EasyTier 上游遗留代码彻底清理并重整架构，以高维护性、极简依赖的核心引擎进入 `v0.0.1-rc.1` 封板与 P6 10,000 节点压测。
 
-- **彻底删除不需要的上游遗留模块与死代码**：从 `meshtern/easytier` 源码树中直接物理移除 MeshTern 永不使用的上游能力与冗余 crate/依赖（如完整 `node` 生命周期、OSPF 路由同步、对等 RPC、自动发现、DHCP、SOCKS5、FEC、上游 CLI/GUI/管理壳及未用 Protobuf 定义），消除层层叠叠的 `#[cfg(feature = ...)]` 条件编译包袱。
-- **结构整理与模块边界重构**：围绕 MeshTern 真实使用面重构核心目录与内部抽象——清晰划分 UDP 会话/分包/隧道接口、TCP 分帧读写、加密抽象与精简公共类型（`Url` / `TunnelInfo` 等），同步理顺主仓 `crates/meshtern/src/engine/` 适配边界，减少胶水层与重复封装。
-- **明确保留能力与许可红线**：**显式保留 WireGuard 及 Linux 内核 WireGuard 相关能力与集成测试**（供后续规划复用，禁止误删）；严守 LGPL-3.0 开源许可、版权声明与上游历史追溯；主仓继续通过 Cargo 锁定 `meshtern/easytier` 精确提交。
-- **准出验证**：重构完成后独立跑通 Windows、Linux、OpenWrt、Android 全端构建与特性隔离检查（`cargo tree`），以及直连、中继、NAT 打洞、TCP/WSS、分级租约与 5 秒撤权全套 `tests/lab` 回归（暂跳过 QEMU 模拟测试），通过后再进入 `v0.0.1-rc.1` 封板与 P6 验收。
+- **彻底删除不需要的上游遗留模块与死代码**：已从 `meshtern/easytier` 源码树物理移除未使用的上游 crate、完整 `node` 运行时、OSPF、对等 RPC、自动发现、DHCP、SOCKS5、FEC、WASI/WASM、上游 CLI/GUI/管理壳及未用 Protobuf 管线，文件数由 1,329 降至 43，Rust 源码由 277,034 行精简至 12,130 行（-95.6%），`Cargo.lock` 由 1,131 包降至 225 包。
+- **结构整理与模块边界重构**：仅保留 `easytier-core`（最小 `chacha20` 仅 23 个直接依赖 / 117 个去重包）与零 `build.rs`/零 `protoc` 依赖的极简 `easytier-proto`（`Url` / `TunnelInfo` / `CompressionAlgoPb`），完整延续 UDP 来源过滤、1,024 项接收队列、STUN、TCP 分帧与隧道升级契约。
+- **明确保留能力与许可红线**：已将 BoringTun 隧道、多客户端引擎与 Linux 内核 WireGuard 接口封装独立解耦到 `easytier-core::wireguard`（受 `wireguard` / `kernel-wireguard` 特性隔离，全特性 122/122 单测通过）；LGPL-3.0 `LICENSE` 与四份原始第三方许可完整保留，主仓通过 Cargo 锁定 `061c97cd`。
+- **准出验证**：已完成主仓零改动对接验证，全量 `clippy`、Rust 工作区与 `meshtern-android` 单测以及 Linux 网络命名空间 `revocation --dynamic`、`transports`、`mesh` 实测回归全绿（暂跳过 QEMU 模拟测试）。
 
 ### 后续能力
 

@@ -11,7 +11,7 @@ gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$name.tar*" --
 if [[ -f $archive.gz ]]; then
     gzip -dc "$archive.gz" > "$archive"
 fi
-echo "e3636bf36ba4a35f9896b98172e380d4054e38fdbb9b4de035059eb14c0c7c21  $archive" | sha256sum -c -
+echo "f9023971a8de8d4469426cfe1788ec0860e9976e21c0c23ff2a0715570d94538  $archive" | sha256sum -c -
 test "$(git get-tar-commit-id < "$archive")" = "$rev"
 
 if [[ ${1:-} == prepare ]]; then

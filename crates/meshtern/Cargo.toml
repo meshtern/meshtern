@@ -43,7 +43,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"], option
 chrono-tz = { version = "0.10", features = ["serde"], optional = true }
 clap = { version = "4", features = ["derive", "env"] }
 data-encoding = { version = "2", optional = true }
-easytier-core = { git = "https://github.com/meshtern/easytier.git", rev = "5676650b199793ac74c8e1e2cad790686d5cd778", default-features = false, features = ["chacha20"], optional = true }
+easytier-core = { git = "https://github.com/meshtern/easytier.git", rev = "061c97cda8d963b2fa295630e665214b3071bf4c", default-features = false, features = ["chacha20"], optional = true }
 etherparse = { version = "0.19", optional = true }
 futures = { version = "0.3", optional = true }
 getifaddrs = { version = "0.6", optional = true }

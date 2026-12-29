@@ -19,22 +19,23 @@ Upstream baseline
 https://github.com/EasyTier/EasyTier/tree/f7186de73ef4fbd63f1c0b778fbd56919977058a
 
 MeshTern fork pinned in Cargo.lock
-https://github.com/meshtern/easytier/tree/5676650b199793ac74c8e1e2cad790686d5cd778
+https://github.com/meshtern/easytier/tree/061c97cda8d963b2fa295630e665214b3071bf4c
 
 The fork changes are described in docs/easytier-fork.md.
   - Filter UDP session sources before allocating a managed session.
   - Build easytier-core as a Rust library (rlib) only.
   - Expand the multiplexed UDP receive queue to 1,024 entries and test
     reserved capacity against the receive queue size.
-  - Gate the node runtime, peer discovery, OSPF, RPC, gateways, FEC and
-    their dependencies behind the default node feature. Generate only
-    the transport protobuf types for the embedded build.
-  - Retain WireGuard, including UDP classification and the Linux kernel
-    WireGuard client integration in the fork.
+  - Remove unused upstream node runtime, peer discovery, OSPF, RPC,
+    gateways, FEC, GUI/CLI/web crates and build-time protobuf codegen,
+    retaining only minimal wire-compatible transport types.
+  - Retain WireGuard, including UDP classification, BoringTun tunnels,
+    multi-client engine and Linux kernel WireGuard helpers behind
+    optional features.
 
 Binary packages include the upstream LGPL in third-party/EasyTier/LICENSE
 and the GNU GPL it incorporates in third-party/EasyTier/GPL-3.0.txt.
-The matching fork source archive is MeshTern-EasyTier-5676650b1997.tar.gz.
+The matching fork source archive is MeshTern-EasyTier-061c97cda8d9.tar.gz.
 To rebuild with a modified library, use the matching Community sources
 from https://github.com/meshtern/meshtern, point easytier-core in
 crates/meshtern/Cargo.toml at the modified checkout's easytier-core directory,
