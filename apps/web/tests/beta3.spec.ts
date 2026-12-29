@@ -284,6 +284,7 @@ test("a Windows or Linux subnet router can publish a subnet and appear in DNS", 
   await page.keyboard.press("Escape");
   await nav.getByText("设备").click();
   await row.getByText("详情").click();
+  await dialog.getByRole("tab", { name: "配置与限速" }).click();
   await dialog.getByRole("button", { name: "子网路由" }).click();
   const editor = page.getByRole("dialog", { name: "新建网络服务" });
   await editor.getByLabel("服务名称").fill("办公子网");
