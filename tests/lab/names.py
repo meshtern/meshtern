@@ -129,14 +129,14 @@ def names(exe, hops):
         check(not resolver.local()["dns_available"] and client.local()["dns_available"],
               "local resolver binding status is incorrect")
         actions = [publication("bj", center.net, [gateway]), publication("sh", center.net, [east]),
-                   rule("bj-web", center.net, "bj", [client], [("tcp", WEB)], relays, host=NAS),
-                   rule("sh-web", center.net, "sh", [client], [("tcp", WEB)], host=NAS)]
+                   rule("bj-web", center.net, {"kind": "subnet", "id": "bj"}, [client], [("tcp", WEB)], relays, host=NAS),
+                   rule("sh-web", center.net, {"kind": "subnet", "id": "sh"}, [client], [("tcp", WEB)], host=NAS)]
         for i in range(2):
             name = ["primary", "spare"][i]
             actions.append(resource(name, center.net, [gateway if i else resolver], kind="dns", names=[ZONE],
                                     dns_subnets=[] if i else ["bj"],
                                     dns_priority=i, backend=f"192.168.1.{53+i}/32"))
-            actions.append(rule(name, center.net, name, [client], [("udp", 53)], relays))
+            actions.append(rule(name, center.net, {"kind": "dns", "id": name}, [client], [("udp", 53)], relays))
         center.confirm(center.policy(*actions))
         for name in ["bj", "sh", "primary", "spare"]:
             wait_for(lambda: client.ready(name), name)

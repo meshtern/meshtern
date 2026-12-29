@@ -82,7 +82,7 @@ def exits(exe):
         center.confirm(
             center.policy(
                 resource("world", center.net, [chosen], kind="exit", mapped="0.0.0.0/0"),
-                rule("external", center.net, "world", [user], services),
+                rule("external", center.net, {"kind": "exit", "id": "world"}, [user], services),
             )
         )
         wait_for(lambda: user.ready("world"), "selectable exit")
@@ -113,7 +113,7 @@ def exits(exe):
                         mandatory=True,
                         balance="primary",
                     ),
-                    rule("managed", center.net, "corp", [user], services),
+                    rule("managed", center.net, {"kind": "exit", "id": "corp"}, [user], services),
                 )
             )
             wait_for(
@@ -215,9 +215,8 @@ def shared_routes(exe):
         nas.start()
         files.start()
         center.confirm(center.policy(
-            resource("nas", center.net, [nas]), resource("files", center.net, [files]),
-            rule("nas-access", center.net, "nas", [first], [("tcp", WEB)]),
-            rule("files-access", center.net, "files", [second], [("tcp", WEB)]),
+            rule("nas-access", center.net, nas.target(), [first], [("tcp", WEB)]),
+            rule("files-access", center.net, files.target(), [second], [("tcp", WEB)]),
         ))
 
         def routes():

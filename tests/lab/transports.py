@@ -17,7 +17,6 @@ from mesh import (
     exchange,
     listen,
     ms,
-    resource,
     rule,
     run,
     stop,
@@ -40,13 +39,13 @@ def announce(agent, address):
         subprocess.run([*agent.cmd, "announce", address], check=True, stdout=subprocess.DEVNULL)
 
 
-def check_path(source, target, protocol, path="direct", name="files"):
+def check_path(source, target, protocol, path="direct"):
     def match():
-        item = source.ready(name)
+        item = source.ready(target.target_id)
         return item and item["transport"] == protocol and item["path"] == path
 
     wait_for(match, f"{protocol} over {path}")
-    scope = source.ready(name)["direct_kind"]
+    scope = source.ready(target.target_id)["direct_kind"]
     check(scope in ("lan", "public") if path == "direct" else scope is None, "incorrect direct scope")
     check(exchange(source, target, target.address) == source.address, "source identity changed")
     with listen(target.net, DNS, False) as server, source.net.socket(socket.SOCK_DGRAM) as client:
@@ -60,10 +59,10 @@ def check_path(source, target, protocol, path="direct", name="files"):
 
 
 def unavailable(source, target, reason):
-    wait_for(lambda: source.local("diagnose", resource="files")["status"] == reason, reason)
+    wait_for(lambda: source.local("diagnose", resource=target.target_id)["status"] == reason, reason)
     with listen(target.net, WEB):
         denied(source, target.address, WEB)
-    check(not source.ready("files"), "access still available")
+    check(not source.ready(target.target_id), "access still available")
 
 
 def reorder(source, target):
@@ -79,7 +78,7 @@ def reorder(source, target):
             check(sorted(received) == list(range(96)), "missing or duplicated reordered datagram")
             inversions = sum(b < a for a, b in pairwise(received))
             check(inversions > 0, "network did not reorder datagrams")
-            emit("reordering", path=source.ready("files")["path"], received=len(received),
+            emit("reordering", path=source.ready(target.target_id)["path"], received=len(received),
                  adjacent_inversions=inversions)
     finally:
         source.command("tc", "qdisc", "del", "dev", "wan", "root")
@@ -98,8 +97,7 @@ def transports(exe):
         for agent in center.devices.values():
             agent.start()
         services = [("tcp", WEB), ("udp", DNS)]
-        center.confirm(center.policy(resource("files", center.net, [target]),
-                                     rule("access", center.net, "files", [source], services)))
+        center.confirm(center.policy(rule("access", center.net, target.target(), [source], services)))
         check_path(source, target, "udp")
         wait_for(lambda: peer_counts() == (1, 0), "direct peer telemetry")
         reorder(source, target)
@@ -122,7 +120,7 @@ def transports(exe):
                     check(peer.recv(1) == b"a", "missing stream before upgrade")
                     for agent in [source, target]:
                         agent.command("iptables", "-D", *rule_args)
-                    wait_for(lambda: (source.ready("files") or {}).get("transport") == "udp",
+                    wait_for(lambda: (source.ready(target.target_id) or {}).get("transport") == "udp",
                              "automatic UDP upgrade", 25)
                     client.sendall(b"b")
                     check(peer.recv(1) == b"b", "upgrade lost the existing TCP session")
@@ -173,7 +171,7 @@ def transports(exe):
 
         set_protocols(source, ["tcp"])
         set_protocols(relay, ["tcp", "wss"], relay=True)
-        center.confirm(center.policy(rule("access", center.net, "files", [source], services, [relay])))
+        center.confirm(center.policy(rule("access", center.net, target.target(), [source], services, [relay])))
         check_path(source, target, "tcp", "relay")
         wait_for(lambda: peer_counts() == (0, 1), "relay peer telemetry")
         check(relay.local("diagnose")["transports"] == {"tcp": 1, "wss": 1}, "wrong relay transports")
@@ -185,32 +183,30 @@ def transports(exe):
         reorder(source, target)
         direct = ("OUTPUT", "-p", "udp", "-d", target.ip, "--dport", "31000", "-j", "DROP")
         source.command("iptables", "-I", *direct)
-        optional = rule("access", center.net, "files", [source], services, [relay])
+        optional = rule("access", center.net, target.target(), [source], services, [relay])
         optional["rule"]["via"]["required"] = False
         center.confirm(center.policy(optional))
         check_path(source, target, "udp", "relay")
         source.command("iptables", "-D", *direct)
-        wait_for(lambda: (source.ready("files") or {}).get("path") == "direct",
+        wait_for(lambda: (source.ready(target.target_id) or {}).get("path") == "direct",
                  "automatic relay to UDP upgrade", 25)
         check_path(source, target, "udp")
         wait_for(lambda: peer_counts() == (1, 0), "upgraded peer telemetry")
         emit("upgrade", previous="relay", selected="udp")
         center.confirm(center.policy(
-            rule("access", center.net, "files", [source], services),
-            resource("secondary", center.net, [relay]),
-            rule("secondary", center.net, "secondary", [source], services),
-            resource("healthy", center.net, [other]),
-            rule("healthy", center.net, "healthy", [source], services)))
+            rule("access", center.net, target.target(), [source], services),
+            rule("secondary", center.net, relay.target(), [source], services),
+            rule("healthy", center.net, other.target(), [source], services)))
         check_path(source, target, "udp")
-        check_path(source, relay, "udp", name="secondary")
-        check_path(source, other, "udp", name="healthy")
+        check_path(source, relay, "udp")
+        check_path(source, other, "udp")
         announce(relay, target.endpoint)
         unavailable(source, target, "endpoint_conflict")
-        check(not source.ready("secondary"), "second claimant remained connected")
-        check_path(source, other, "udp", name="healthy")
+        check(not source.ready(relay.target_id), "second claimant remained connected")
+        check_path(source, other, "udp")
         announce(relay, relay.endpoint)
         check_path(source, target, "udp")
-        check_path(source, relay, "udp", name="secondary")
+        check_path(source, relay, "udp")
         emit("endpoint_conflict", isolated=2, unaffected=1, restored=2)
 
 
@@ -234,8 +230,7 @@ def nat_streams(exe):
         set_protocols(source, ["udp", "tcp"])
         set_protocols(target, ["udp", "wss"])
         set_protocols(relay, ["udp", "tcp", "wss"], relay=True)
-        center.confirm(center.policy(resource("files", center.net, [target]),
-                                     rule("access", center.net, "files", [source],
+        center.confirm(center.policy(rule("access", center.net, target.target(), [source],
                                           [("tcp", WEB), ("udp", DNS)], [relay])))
         check_path(source, target, "tcp", "relay")
         check(relay.local("diagnose")["transports"] == {"tcp": 1, "wss": 1}, "NAT stream fallback")
@@ -273,8 +268,7 @@ def automatic_control(exe, ipv6, delayed):
                      "agents started before control DNS was available")
             hosts.write_text(record)
         wait_for(lambda: source.ready() and target.ready(), f"automatic control via {address}")
-        center.confirm(center.policy(resource("files", center.net, [target]),
-                                     rule("access", center.net, "files", [source],
+        center.confirm(center.policy(rule("access", center.net, target.target(), [source],
                                           [("tcp", WEB), ("udp", DNS)])))
         set_protocols(target, ["udp", "tcp", "wss"])
         for protocol in ("udp", "tcp", "wss"):
