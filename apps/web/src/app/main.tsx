@@ -5,7 +5,7 @@ import { createRoot } from "react-dom/client";
 import {
   Bell, ChevronDown, CircleHelp, Globe2, Laptop, LayoutDashboard, Server, LogOut,
   Network, PanelLeft, RefreshCw, ScrollText, Search, Settings, ShieldCheck,
-  UsersRound,
+  UserCog, UsersRound,
 } from "lucide-react";
 import { client, deviceLabel, Failure, type Inventory, type Progress, type Request } from "@/lib/api";
 import { Action, Alert, applyTheme, Brand, errorText, Language, Modal, ThemeButton, useText, Workspace, type Destination, type Page } from "@/components/shared/ui";
@@ -16,6 +16,7 @@ import { Sheet } from "@/components/ui/sheet";
 import { ToastProvider, useNotify } from "@/components/ui/toast";
 import { Command } from "@/components/ui/command";
 import { SignIn } from "@/components/shared/auth";
+import { AccountSettings } from "@/components/shared/account-settings";
 import { ReviewDialog, Operation, submitReview, type Review } from "@/components/shared/changes";
 import { Policies } from "@/pages/policies";
 import { RuleEditor } from "@/components/shared/rule-editor";
@@ -248,6 +249,9 @@ function Console({ data, request, refresh, language, signOut }: {
               <ChevronDown className="max-[761px]:hidden motion-safe:transition-transform motion-safe:duration-150 group-aria-expanded:rotate-180" />
             </>}>
             <small className="max-w-60 border-b px-3 py-2">{actor.login}</small>
+            {actor.role !== "support" && <Button role="menuitem" tabIndex={-1} variant="ghost" onClick={() => open("account")}>
+              <UserCog />{t("accountSettings")}
+            </Button>}
             <Action role="menuitem" tabIndex={-1} variant="ghost" run={refresh}><RefreshCw />{t("refreshData")}</Action>
             <Button role="menuitem" tabIndex={-1} variant="ghost" onClick={() => open("help")}><CircleHelp />{t("help")}</Button>
             <Action role="menuitem" tabIndex={-1} variant="ghost" run={logout}><LogOut />{t("signOut")}</Action>
@@ -293,6 +297,7 @@ function Console({ data, request, refresh, language, signOut }: {
       <p>{t("grantHint")}</p>
       <p>{t("graphHint")}</p>
     </Modal>}
+    {panel === "account" && actor.role !== "support" && <AccountSettings close={close} />}
     {panel === "history" && <Sheet title={t("recentChanges")} close={close}>
       <RecentDeliveries />
     </Sheet>}

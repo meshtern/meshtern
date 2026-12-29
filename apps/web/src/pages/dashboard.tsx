@@ -1,8 +1,9 @@
 import * as layout from "@/components/shared/layout";
 import { useEffect, useState } from "react";
 import { ArrowUpRight, Laptop, Plus, Server, ShieldCheck, UserPlus, Waypoints, X } from "lucide-react";
-import type { Delivery, Progress } from "@/lib/api";
-import { Action, Alert, dateTime, Empty, errorText, useBoard, useText } from "@/components/shared/ui";
+import type { Delivery, OperationSummary, Progress } from "@/lib/api";
+import { Action, Alert, dateTime, Empty, errorText, useBoard, useText, type Text } from "@/components/shared/ui";
+import { Badge } from "@/components/ui/badge";
 import { Pending } from "@/components/shared/device-actions";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -11,6 +12,43 @@ import { Online } from "./satellites";
 
 const countFormat = new Intl.NumberFormat();
 const rateFormat = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 });
+const shortTime = new Intl.DateTimeFormat(undefined, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+
+function changeDescription(t: Text, summary?: OperationSummary) {
+  if (!summary) return t("policyUpdate");
+  const changes = [
+    [summary.added_rules, "addedItems", "oneRule", "ruleCount"],
+    [summary.updated_rules, "updatedItems", "oneRule", "ruleCount"],
+    [summary.removed_rules, "removedItems", "oneRule", "ruleCount"],
+    [summary.added_resources, "addedItems", "oneResource", "resourceCount"],
+    [summary.updated_resources, "updatedItems", "oneResource", "resourceCount"],
+    [summary.removed_resources, "removedItems", "oneResource", "resourceCount"],
+  ] as const;
+  const descriptions = changes.flatMap(([count, action, single, plural]) =>
+    count ? [t(action, { items: t(count === 1 ? single : plural, { count }) })] : []);
+  if (!descriptions.length) {
+    const kinds = {
+      policy: "policyUpdate", other: "policyUpdate", revoke: "deviceRevocation",
+      device: "deviceUpdated", network: "networkChange", group: "groupChange",
+    } as const;
+    descriptions.push(t(kinds[summary.kind]));
+  }
+  return [...descriptions, ...summary.labels].join(" · ");
+}
+
+function SyncBadge({ item }: { item: Delivery }) {
+  const t = useText();
+  if (item.state === "failed" || item.failed_executors) return <Badge className="bg-danger/10 text-danger-text">
+    {item.failed_executors ? t("syncFailedCount", { count: item.failed_executors }) : t("failed")}
+  </Badge>;
+  if (item.state === "no_targets" || item.required_executors === 0) return <Badge>{t("inEffect")}</Badge>;
+  if (!item.state) return null;
+  const complete = item.state === "applied";
+  return <Badge className={complete ? "bg-ok/10 text-foreground" : "bg-(--status-warn)/10 text-foreground"}>
+    {t(complete ? "synced" : "syncing")}
+    {item.required_executors != null && item.applied_executors != null && ` ${item.applied_executors}/${item.required_executors}`}
+  </Badge>;
+}
 
 export function RecentDeliveries({ limit }: { limit?: number }) {
   const { request, showSync, data } = useBoard();
@@ -24,15 +62,30 @@ export function RecentDeliveries({ limit }: { limit?: number }) {
       setError("");
     }).catch(failure => { if (!controller.signal.aborted) setError(errorText(t, failure)); });
     return () => controller.abort();
-  }, [request, data.policy_rev, limit, t]);
+  }, [request, data, limit, t]);
   return <>
     <Alert message={error} />
     <div className={layout.records} aria-busy={!recent && !error}>
-      {recent?.map(item => <Action key={item.id} variant="ghost" className="flex-wrap py-3 text-left" run={async () =>
-        showSync(await request<Progress>(`/operations/${item.id}`))}>
-        <ShieldCheck />{t("revision")}{item.rev}
-        <small className="ml-auto"><time dateTime={new Date(item.accepted).toISOString()}>{dateTime(item.accepted)}</time></small><ArrowUpRight />
-      </Action>)}
+      {recent?.map(item => {
+        const description = changeDescription(t, item.summary);
+        return <Action key={item.id} variant="ghost" className="h-auto min-w-0 justify-start py-2.5 text-left tabular-nums has-[>svg]:px-1.5"
+          run={async () => showSync(await request<Progress>(`/operations/${item.id}`))}>
+          <span className="grid min-w-0 flex-1 gap-0.5">
+            <span className="truncate text-foreground" title={description}>{description}</span>
+            <small className="flex items-center gap-2 font-normal">
+              {item.actor_login && <span className="truncate" translate="no">{item.actor_login}</span>}
+              <code className="text-xs text-muted-foreground">#{item.rev}</code>
+            </small>
+          </span>
+          <span className="grid justify-items-end gap-0.5">
+            <SyncBadge item={item} />
+            <time className="text-xs font-normal" title={dateTime(item.accepted)} dateTime={new Date(item.accepted).toISOString()}>
+              {shortTime.format(item.accepted)}
+            </time>
+          </span>
+          <ArrowUpRight className="size-3.5" />
+        </Action>;
+      })}
       {recent?.length === 0 && !error && <Empty title={t("noDeliveries")} />}
     </div>
   </>;
@@ -74,7 +127,7 @@ export function Dashboard() {
       <TelemetryChart className="grid gap-6 xl:grid-cols-2" />
     </Card>}
     <div className="mb-4 grid gap-4 lg:auto-cols-fr lg:grid-flow-col empty:hidden">
-      {can("devices:read") && <Card>
+      {can("devices:read") && s.pending_enrollments > 0 && <Card>
         <div className={layout.row}>
           <h2 className="m-0">{t("pendingEnrollments")} · {s.pending_enrollments}</h2>
           <Button variant="link" size="sm" className="ml-auto px-0" onClick={() => show("pending")}>{t("viewAll")}<ArrowUpRight /></Button>

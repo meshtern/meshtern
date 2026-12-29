@@ -177,9 +177,12 @@ export function DeviceActions({ device, close, showPosture = true, showIdentity 
 }
 
 export function Pending({ compact = false }: { compact?: boolean }) {
-  const { data, request, refresh, can, notify } = useBoard();
+  const { data, request, refresh, can, notify, show } = useBoard();
   const t = useText();
-  if (!data.pending.length) return <Empty title={t("noDevicesAwaitingApproval")} />;
+  if (!data.pending.length) return <Empty title={t("noDevicesAwaitingApproval")}>
+    <small className="max-w-md">{t("pendingApprovalHint")}</small>
+    {can("members:read") && <Button variant="link" size="sm" onClick={() => show("members")}>{t("openMembers")}</Button>}
+  </Empty>;
   return <div className={layout.records}>
     {data.pending.slice(0, compact ? 5 : undefined).map(item => {
       const owner = data.accounts.find(user => user.id === item.owner);

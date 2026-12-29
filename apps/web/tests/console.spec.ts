@@ -54,7 +54,7 @@ test("device summary, quick search, edge node capabilities and scoped deployment
   await expect(page.locator("nav button")).toHaveText(["总览", "设备", "网络", "DNS", "访问控制", "成员", "审计日志", "设置"]);
   await expect(page.getByRole("tab")).toHaveText(["全部", "边缘节点", "待审批 · 3"]);
   await page.getByRole("button", { name: "同步状态" }).click();
-  await expect(page.getByRole("dialog")).toContainText("策略版本");
+  await expect(page.getByRole("dialog", { name: "近期变更" })).toContainText(/#\d+/);
   await page.keyboard.press("Escape");
   if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "devices-light.png") });
   await page.getByRole("navigation").getByText("总览").click();
@@ -73,7 +73,7 @@ test("device summary, quick search, edge node capabilities and scoped deployment
   }
   await chart.hover();
   await expect(chart.getByRole("tooltip")).toContainText("边缘节点中继");
-  await expect(page.getByRole("main").getByRole("button", { name: /策略版本/ }).first()).toBeVisible();
+  await expect(page.getByRole("main").getByRole("button", { name: /#\d+/ }).first()).toBeVisible();
   await page.mouse.move(0, 0);
   if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "dashboard-light.png") });
   await page.getByRole("button", { name: "深色模式" }).click();
@@ -383,11 +383,29 @@ test("delivery receipts localize protocol failure reasons", async ({ center, pag
   });
   await center.signIn(page);
   await page.getByRole("button", { name: "同步状态" }).click();
-  await page.getByRole("dialog").getByRole("button", { name: /策略版本/ }).first().click();
+  await page.getByRole("dialog").getByRole("button", { name: /新增 5 条规则/ }).click();
   const receipt = page.getByRole("dialog", { name: "同步状态" });
   for (const reason of ["设备未能应用配置", "设备需要重新同步配置", "等待设备确认超时", "设备拒绝了配置"]) {
     await expect(receipt).toContainText(reason);
   }
+});
+
+test("recent changes show the rule, actor and sync status and open progress from the dashboard", async ({ center, page }) => {
+  await center.seed();
+  const { rules } = await center.inventory();
+  const change = await center.change([{ action: "put_rule", rule: {
+    id: "Allow SSH", network: center.network, target: rules.find(rule => rule.id === "代码托管")!.target,
+    subjects: { any_groups: ["研发组"] }, services: [{ protocol: "tcp", port: 22 }],
+  } }]);
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("总览").click();
+  const row = page.getByRole("main").getByRole("button", { name: /新增 1 条规则 · Allow SSH/ });
+  await expect(row).toContainText("林晨");
+  await expect(row).toContainText("#" + change.policy_rev);
+  await expect(row.locator("[data-slot=badge]")).toHaveText(change.required_executors
+    ? `同步中 ${change.applied_executors}/${change.required_executors}` : "已生效");
+  await row.click();
+  await expect(page.getByRole("dialog", { name: "同步状态" })).toBeVisible();
 });
 
 test("address copy, hash navigation, dashboard shortcuts and global search open the right detail", async ({ center, page }) => {

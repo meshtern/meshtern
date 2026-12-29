@@ -30,6 +30,21 @@ export interface Captcha {
   svg: string;
 }
 
+export interface AccountProfile extends Pick<Actor, "id" | "login" | "role" | "role_id" | "groups" | "resource_scopes"> {
+  role_name: string;
+  mfa: boolean;
+  oidc: boolean;
+  has_password: boolean;
+  require_mfa: boolean;
+  min_password_len: number;
+  sessions: { id: string; method: string; mfa: boolean; expires: number; current: boolean }[];
+}
+
+export interface TotpSetup {
+  secret: string;
+  otpauth_uri: string;
+}
+
 export type LoginResult = Session | { mfa_required: true; mfa_token: string; organization: string };
 
 export const protocols = ["udp", "tcp"] as const;
@@ -108,6 +123,33 @@ export interface Device extends Bandwidth {
   online: boolean;
   last_seen: number | null;
   memberships: { id: string; network: string; address: string }[];
+}
+
+export interface DiagnosticCheck {
+  id: "control" | "policy_sync" | "transports" | "relay_fallback" | "compliance";
+  status: "ok" | "warn" | "fail";
+  code: string;
+}
+
+export interface DeviceDiagnostics {
+  device_id: string;
+  name: string;
+  status: string;
+  online: boolean;
+  last_seen: number | null;
+  last_seen_age_ms: number | null;
+  policy_rev: number;
+  target_rev: number;
+  applied_rev: number | null;
+  sync_lag: number;
+  compliant: boolean;
+  transports: string[];
+  endpoint: string | null;
+  qos_throttled: number;
+  online_relays: number;
+  pending_deliveries: number;
+  failed_deliveries: { operation_id: string; network_id?: string; rev: number; reason: string; at: number }[];
+  checks: DiagnosticCheck[];
 }
 
 export interface Network {
@@ -248,10 +290,29 @@ export interface DeployPlan {
   expires_at: number | null;
 }
 
+export interface OperationSummary {
+  kind: "policy" | "revoke" | "device" | "network" | "group" | "other";
+  added_rules: number;
+  updated_rules: number;
+  removed_rules: number;
+  added_resources: number;
+  updated_resources: number;
+  removed_resources: number;
+  labels: string[];
+}
+
 export interface Delivery {
   id: string;
   rev: number;
   accepted: number;
+  actor_id?: string;
+  actor_login?: string;
+  required_executors?: number;
+  applied_executors?: number;
+  failed_executors?: number;
+  offline_executors?: number;
+  state?: "applied" | "pending" | "failed" | "no_targets";
+  summary?: OperationSummary;
 }
 
 export interface Inventory {

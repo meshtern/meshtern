@@ -30,6 +30,7 @@ const errors: Record<string, MessageKey> = {
   SUBNET_ROUTER_IN_USE: "errorSubnetRouterInUse",
   LEASE_TOO_LONG: "errorLeaseTooLong",
   MFA_RESTART: "errorMfaRestart",
+  MFA_ALREADY_ENABLED: "errorMfaAlreadyEnabled",
   MFA_REQUIRED: "errorMfaRequired",
   INVALID_SETUP_TOKEN: "errorInvalidSetupToken",
   INVALID_PLATFORM_TOKEN: "errorInvalidPlatformToken",

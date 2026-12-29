@@ -4,6 +4,62 @@ import { join } from "node:path";
 import type { Settings, Telemetry } from "@/lib/api";
 import { chooseOption, expect, test } from "./center";
 
+function authenticatorCode(secret: string) {
+  const bits = Array.from(secret.replace(/=+$/, ""), digit =>
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(digit).toString(2).padStart(5, "0")).join("");
+  const key = Buffer.from(bits.match(/.{8}/g)!.map(byte => parseInt(byte, 2)));
+  const step = Buffer.alloc(8);
+  step.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000)));
+  const digest = createHmac("sha1", key).update(step).digest();
+  const digits = (digest.readUInt32BE(digest[19] & 15) & 0x7fffffff) % 1000000;
+  return String(digits).padStart(6, "0");
+}
+
+test("account settings show access, end other sessions, change password and verify a new authenticator", async ({ center, page }) => {
+  await center.seed();
+  await center.signIn(page);
+  await page.getByRole("button", { name: "林晨", exact: true }).click();
+  await page.getByRole("menuitem", { name: "个人设置" }).click();
+  const sheet = page.getByRole("dialog", { name: "个人设置" });
+  const content = sheet.getByRole("tabpanel");
+  await expect(content).toContainText("林晨");
+  await expect(content).toContainText("数据作用范围");
+  await expect(content).toContainText("OIDC");
+  await sheet.getByRole("tab", { name: "活跃会话" }).click();
+  await expect(content.getByText("当前会话")).toBeVisible();
+  await content.getByRole("button", { name: "退出其他会话" }).click();
+  await expect(content.getByRole("article")).toHaveCount(1);
+  await expect(content.getByRole("article")).toContainText("当前会话");
+  await sheet.getByRole("tab", { name: "密码" }).click();
+  const password = center.password + "-new";
+  await content.getByLabel("当前密码").fill(center.password);
+  await content.getByLabel("新密码", { exact: true }).fill("测试密码");
+  await content.getByLabel("确认新密码").fill("测试密码");
+  await content.getByRole("button", { name: "修改密码" }).click();
+  await expect(content.getByRole("alert")).toContainText("512");
+  await content.getByLabel("新密码", { exact: true }).fill(password);
+  await content.getByLabel("确认新密码").fill(center.password);
+  await content.getByRole("button", { name: "修改密码" }).click();
+  await expect(content.getByRole("alert")).toHaveText("两次输入的新密码不一致");
+  await content.getByLabel("确认新密码").fill(password);
+  await content.getByRole("button", { name: "修改密码" }).click();
+  await expect(sheet.getByText("密码已修改")).toBeVisible();
+  await expect(content.getByLabel("当前密码")).toHaveValue("");
+  await sheet.getByRole("tab", { name: "2FA" }).click();
+  await content.getByRole("button", { name: "启用两步验证" }).click();
+  const values = content.locator("[data-slot=copy] code");
+  await expect(values).toHaveCount(2);
+  const [secret, uri] = await values.allTextContents();
+  expect(secret).toMatch(/^[A-Z2-7]{32,}=*$/);
+  expect(uri).toMatch(/^otpauth:\/\/totp\//);
+  expect(new URL(uri).searchParams.get("secret")).toBe(secret);
+  await content.getByLabel("当前密码").fill(password);
+  await content.getByLabel("动态验证码").fill(authenticatorCode(secret));
+  await content.getByRole("button", { name: "验证并启用" }).click();
+  await expect(content.getByRole("button", { name: "停用两步验证" })).toBeVisible();
+  await expect(content.locator("[data-slot=copy]")).toHaveCount(0);
+});
+
 test("device onboarding copies an offline connection link and downloads only the public CA", async ({ center, page }) => {
   await center.seed();
   const server = "https://vpn.example.org:8443";
@@ -31,9 +87,10 @@ test("device onboarding copies an offline connection link and downloads only the
 
 test("password sign-in hands off to a separate six-digit TOTP challenge and supports going back", async ({ center, page }) => {
   await center.seed();
+  const secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
   await center.scoped("POST", "/accounts", {
     login: "双因素管理员", role: "admin", password: center.password,
-    totp: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+    totp: secret,
   });
   await page.goto(center.url);
   const login = page.getByLabel("账号", { exact: true });
@@ -55,11 +112,7 @@ test("password sign-in hands off to a separate six-digit TOTP challenge and supp
   await expect(password).toHaveValue("");
   await start();
   // RFC 6238 test secret, provisioned only on this disposable center.
-  const step = Buffer.alloc(8);
-  step.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000)));
-  const digest = createHmac("sha1", "12345678901234567890").update(step).digest();
-  const digits = (digest.readUInt32BE(digest[19] & 15) & 0x7fffffff) % 1000000;
-  await totp.fill(String(digits).padStart(6, "0"));
+  await totp.fill(authenticatorCode(secret));
   const verified = page.waitForResponse(res => res.url().endsWith("/login/mfa"));
   await page.getByRole("button", { name: "验证并登录" }).click();
   expect((await verified).ok()).toBe(true);
@@ -70,6 +123,12 @@ test("password sign-in hands off to a separate six-digit TOTP challenge and supp
   await page.getByRole("button", { name: "保存更改" }).click();
   await expect(page.getByText("设置已保存")).toBeVisible();
   await expect(page.getByRole("switch", { name: "强制管理员两步验证" })).toBeChecked();
+  await page.getByRole("button", { name: "双因素管理员", exact: true }).click();
+  await page.getByRole("menuitem", { name: "个人设置" }).click();
+  const sheet = page.getByRole("dialog", { name: "个人设置" });
+  await sheet.getByRole("tab", { name: "2FA" }).click();
+  await expect(sheet).toContainText("组织或成员组策略要求启用两步验证");
+  await expect(sheet.getByRole("button", { name: "停用两步验证" })).toHaveCount(0);
 });
 
 test("offline captcha follows policy and server challenges, and refreshes the SVG without inline markup", async ({ center, page }) => {

@@ -43,7 +43,7 @@ test("T34 a tenant can restrict support to one network and end a live session", 
   }
 });
 
-test("access check shows each matching rule and its expiry", async ({ center, page }) => {
+test("live node diagnostics refresh separately from static policy checks and rule expiry", async ({ center, page }) => {
   await center.seed();
   const expires = Date.now() + 3600000;
   await center.change([{ action: "put_rule", rule: {
@@ -56,12 +56,24 @@ test("access check shows each matching rule and its expiry", async ({ center, pa
   await page.getByRole("row").filter({ hasText: "笔记本" }).getByText("详情").click();
   const modal = page.getByRole("dialog");
   await modal.getByRole("tab", { name: "诊断" }).click();
-  await modal.getByRole("combobox", { name: "访问目标" }).click();
+  const live = modal.getByRole("region", { name: "实时节点诊断" });
+  const policy = modal.getByRole("region", { name: "访问策略检查（静态）" });
+  await expect(live.getByRole("listitem")).toHaveCount(5);
+  for (const label of ["控制中心连接", "策略同步", "隧道协议", "备用中转", "设备合规性"]) {
+    await expect(live.getByRole("list")).toContainText(label);
+  }
+  await expect(live.locator("dl")).toContainText("距上次心跳");
+  await expect(live.locator("dl")).toContainText("限速触发次数");
+  await policy.getByRole("combobox", { name: "访问目标" }).click();
   await modal.getByRole("option", { name: /GitLab · 研发网络/ }).click();
-  await modal.getByRole("button", { name: "查询" }).click();
+  await policy.getByRole("button", { name: "查询" }).click();
   const time = await page.evaluate(ms => new Date(ms).toLocaleString(), expires);
-  await expect(modal.getByRole("status")).toContainText("临时访问 · 到期时间 " + time);
-  await expect(modal.getByRole("status")).toContainText("代码托管 · 无到期时间");
+  await expect(policy.getByRole("status")).toContainText("临时访问 · 到期时间 " + time);
+  const response = page.waitForResponse(/\/devices\/[^/]+\/diagnostics$/);
+  await live.getByRole("button", { name: "重新诊断" }).click();
+  expect((await response).ok()).toBe(true);
+  await expect(live.getByRole("listitem")).toHaveCount(5);
+  await expect(policy.getByRole("status")).toContainText("代码托管 · 无到期时间");
 });
 
 test("bandwidth edits preserve untouched directions and clear device overrides", async ({ center, page }) => {
@@ -340,14 +352,23 @@ test("an administrator approves one pending device and rejects another", async (
   await center.enroll(center.principal, "出差电脑", true);
   await center.enroll(center.principal, "旧电脑", true);
   await center.signIn(page);
-  await page.getByRole("navigation").getByText("设备").click();
-  await page.getByRole("tab", { name: /待审批/ }).click();
+  const dashboard = page.getByRole("navigation").getByText("总览");
+  await dashboard.click();
+  const card = page.locator("[data-slot=card]").filter({ hasText: "待审批入网" });
+  await expect(card).toContainText("待审批入网 · 2");
+  await card.getByRole("button", { name: "查看全部" }).click();
   const pending = page.getByRole("article").filter({ hasText: "SHA-256" });
   await expect(pending).toHaveCount(2);
   await pending.filter({ hasText: "旧电脑" }).getByRole("button", { name: "拒绝" }).click();
   await expect(pending).toHaveCount(1);
   await pending.getByRole("button", { name: "通过" }).click();
   await expect(pending).toHaveCount(0);
+  await expect(page.getByRole("tabpanel")).toContainText("需要审批的入网密钥");
+  await page.getByRole("button", { name: "前往成员" }).click();
+  await expect(page).toHaveURL(/#\/members$/);
+  await dashboard.click();
+  await expect(page.getByRole("heading", { name: "边缘节点状态" })).toBeVisible();
+  await expect(card).toHaveCount(0);
   const data = await center.inventory();
   expect(data.devices.some(item => item.name === "出差电脑")).toBe(true);
   expect(data.devices.some(item => item.name === "旧电脑")).toBe(false);

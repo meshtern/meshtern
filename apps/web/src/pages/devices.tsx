@@ -11,12 +11,15 @@ import { NodeServices } from "./resources";
 import { Explain } from "./policies";
 import { Tabs } from "@/components/ui/tabs";
 import { EdgeNodes, EdgePanel, Online } from "./satellites";
-import { statusText } from "@/i18n";
+import { receiptReason, statusText } from "@/i18n";
 import { DropdownMenu } from "@/components/ui/dropdown";
-import { useState } from "react";
-import { ChevronDown, Download, KeyRound, Laptop, Server, Network as NetworkIcon, Plus, QrCode } from "lucide-react";
-import { enrollmentUrls, protocols, type Device, type Network, type Progress, type Satellite } from "@/lib/api";
-import { Action, ActionForm, ActionSwitch, dateTime, Modal, useBandwidth, useBoard, useText, value } from "@/components/shared/ui";
+import { useEffect, useState } from "react";
+import {
+  ChevronDown, CircleCheck, CircleX, Download, KeyRound, Laptop, Server, Network as NetworkIcon,
+  Plus, QrCode, RefreshCw, TriangleAlert,
+} from "lucide-react";
+import { enrollmentUrls, protocols, type Device, type DeviceDiagnostics, type Network, type Progress, type Satellite } from "@/lib/api";
+import { Action, ActionForm, ActionSwitch, Alert, dateTime, errorText, Modal, useBandwidth, useBoard, useText, value } from "@/components/shared/ui";
 import { DeviceActions, DevicePosture, IdentityTags, Pending, VirtualAddresses } from "@/components/shared/device-actions";
 import { CopyValue } from "@/components/shared/auth";
 import { Qr } from "@/components/shared/qr";
@@ -39,6 +42,81 @@ function ConnectClient({ close }: { close: () => void }) {
       </Action>
     </div>}
   </Modal>;
+}
+
+function DiagnosticResults({ result }: { result: DeviceDiagnostics }) {
+  const t = useText();
+  const checks = {
+    control: [t("controlConnection"), result.status === "active" ? t("heartbeatMissing") : t("inactiveNodeHint")],
+    policy_sync: [t("policySync"), t("policySyncHint", { lag: result.sync_lag, pending: result.pending_deliveries })],
+    transports: [t("tunnelProtocols"), t("transportsHint")],
+    relay_fallback: [t("relayFallback"), t("relayFallbackHint")],
+    compliance: [t("nodeCompliance"), t("complianceHint")],
+  };
+  const states = {
+    ok: [CircleCheck, "text-ok", t("checkPassed")],
+    warn: [TriangleAlert, "text-(--status-warn)", t("checkWarning")],
+    fail: [CircleX, "text-danger", t("failed")],
+  } as const;
+  return <>
+    <ul className="grid gap-2">
+      {result.checks.map(check => {
+        const [label, hint] = checks[check.id];
+        const [Icon, color, status] = states[check.status];
+        return <li key={check.id} className="flex items-start gap-2">
+          <Icon aria-hidden="true" className={color + " mt-0.5"} />
+          <div><span className="sr-only">{status} · </span>{label}
+            {check.status !== "ok" && <small>{hint}</small>}
+          </div>
+        </li>;
+      })}
+    </ul>
+    <dl className={layout.properties + " rounded-md bg-muted p-3 text-[13px] tabular-nums"}>
+      <dt>{t("status")}</dt><dd><Online node={result} /></dd>
+      <dt>{t("heartbeatAge")}</dt><dd>{result.last_seen_age_ms == null ? "—"
+        : t("countSeconds", { count: Math.floor(result.last_seen_age_ms / 1000) })}</dd>
+      <dt>{t("policySync")}</dt><dd>{result.target_rev ? `${result.applied_rev ?? "—"} / ${result.target_rev}` : "—"}</dd>
+      <dt>{t("allowedProtocols")}</dt><dd>{result.transports.join(" · ").toUpperCase() || "—"}</dd>
+      <dt>{t("observedEndpoint")}</dt><dd><code>{result.endpoint ?? "—"}</code></dd>
+      <dt>{t("onlineRelays")}</dt><dd>{result.online_relays}</dd>
+      <dt>{t("qosThrottled")}</dt><dd>{result.qos_throttled}</dd>
+    </dl>
+    {result.failed_deliveries.length > 0 && <div className="grid gap-2">
+      <strong>{t("recentSyncFailures")}</strong>
+      {result.failed_deliveries.map(item => <div key={`${item.operation_id}:${item.network_id ?? ""}`}>
+        <code>#{item.rev}</code> · {receiptReason(t, item.reason)}
+        <small className="tabular-nums">{dateTime(item.at)}</small>
+      </div>)}
+    </div>}
+  </>;
+}
+
+function LiveDiagnostics({ id }: { id: string }) {
+  const { request } = useBoard();
+  const t = useText();
+  const [run, setRun] = useState(0);
+  const [result, setResult] = useState<DeviceDiagnostics>();
+  const [error, setError] = useState("");
+  const busy = !result && !error;
+  useEffect(() => {
+    const controller = new AbortController();
+    setResult(undefined);
+    setError("");
+    request<DeviceDiagnostics>(`/devices/${id}/diagnostics`, { signal: controller.signal }).then(setResult).catch(failure => {
+      if (!controller.signal.aborted) setError(errorText(t, failure));
+    });
+    return () => controller.abort();
+  }, [request, id, run, t]);
+  return <section aria-label={t("liveDiagnostics")} aria-busy={busy} className={layout.fields}>
+    <div className={layout.row}>
+      <h3>{t("liveDiagnostics")}</h3>
+      <Button className="ml-auto" variant="outline" size="sm" disabled={busy} onClick={() => setRun(run + 1)}>
+        <RefreshCw className={busy ? "motion-safe:animate-spin" : ""} />{t("rerunDiagnostics")}
+      </Button>
+    </div>
+    <Alert message={error} />
+    {result && <DiagnosticResults result={result} />}
+  </section>;
 }
 
 function DevicePanel({ device, close }: { device: Device; close: () => void }) {
@@ -87,8 +165,15 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
     { id: "overview", label: t("overview"), content: overview },
     { id: "config", label: t("configAndLimits"), content: config },
   ];
-  if (can("policies:read") && !!device.memberships.length) {
-    tabs.push({ id: "diagnostics", label: t("diagnostics"), content: <Explain key={data.policy_rev} source={device} /> });
+  const explain = can("policies:read") && device.memberships.length > 0;
+  if (can("devices:read") || explain) {
+    tabs.push({ id: "diagnostics", label: t("diagnostics"), content: <div className={layout.fields}>
+      {can("devices:read") && <LiveDiagnostics id={device.id} />}
+      {explain && <section className={layout.fields + " border-t pt-4"} aria-label={t("staticPolicyCheck")}>
+        <h3>{t("staticPolicyCheck")}</h3>
+        <Explain key={data.policy_rev} source={device} />
+      </section>}
+    </div> });
   }
   return <Sheet title={device.name} close={close}>
     <div className={layout.row}>
