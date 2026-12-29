@@ -3,11 +3,11 @@
   <h1>MeshTern</h1>
   <p>A self-hosted Zero Trust mesh VPN with per-service access enforced at the destination.</p>
   <p>
-    <a href="https://github.com/meshtern/meshtern/releases"><img src="https://img.shields.io/badge/release-v0.0.1--alpha.6-18181b" alt="Release v0.0.1-alpha.6" /></a>
+    <a href="https://github.com/meshtern/meshtern/releases"><img src="https://img.shields.io/badge/development-v0.0.1--beta.1-18181b" alt="Development v0.0.1-beta.1" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0_%2F_LGPL--3.0-526471" alt="License AGPL-3.0 / LGPL-3.0" /></a>
     <a href="#start-a-local-center"><img src="https://img.shields.io/badge/built_with-Rust_%2B_TypeScript-2672a5" alt="Built with Rust + TypeScript" /></a>
     <a href="#container-deployment"><img src="https://img.shields.io/badge/Docker-amd64_%2F_arm64-167891" alt="Docker amd64 / arm64" /></a>
-    <a href="#platform-support--alpha-status"><img src="https://img.shields.io/badge/platforms-Linux_%C2%B7_Windows_%C2%B7_OpenWrt_%C2%B7_Android-18181b" alt="Platforms Linux · Windows · OpenWrt · Android" /></a>
+    <a href="#platform-support--beta-status"><img src="https://img.shields.io/badge/platforms-Linux_%C2%B7_Windows_%C2%B7_OpenWrt_%C2%B7_Android-18181b" alt="Platforms Linux · Windows · OpenWrt · Android" /></a>
   </p>
   <p><strong>English</strong> | <a href="README.zh-CN.md">简体中文</a></p>
   <p>
@@ -21,17 +21,19 @@
   </p>
 </div>
 
-**New in `v0.0.1-alpha.6`** — An optional Redis layer caches sessions, challenges and rate counters. Set upload and download limits for devices, groups and satellites, track relay throughput, and manage multiple devices, networks, resources or members at once. Filter audit events, compare changes and export CSV or JSON.
+**Developing `v0.0.1-beta.1`** · Start in Devices. Grant access to a specific device, your own devices, network members or tagged nodes. Review the [policy model](docs/beta1-policy.md) and preview changes before applying them. New networks deny access by default.
 
 ## Screenshots
 
-<a href="docs/images/console-en.png"><img src="docs/images/console-en.png" width="100%" alt="Web Console v3 dashboard with 24-hour P2P and relay trends, five online satellites and three pending enrollments" /></a>
+These screenshots show the alpha.6 interface.
+
+<a href="docs/images/console-en.png"><img src="docs/images/console-en.png" width="100%" alt="Web Console v3 dashboard with 24-hour P2P and relay trends, five online edge nodes and three pending enrollments" /></a>
 
 <table>
   <tr>
     <td width="50%" align="center" valign="top">
-      <a href="docs/images/satellites-en.png"><img src="docs/images/satellites-en.png" width="100%" alt="Five regional satellites and the Singapore node’s latency, load and client version" /></a>
-      <br /><strong>Satellites</strong> · Latency and load
+      <a href="docs/images/satellites-en.png"><img src="docs/images/satellites-en.png" width="100%" alt="Five regional edge nodes and the Singapore node’s latency, load and client version" /></a>
+      <br /><strong>Edge Nodes</strong> · Latency and load
     </td>
     <td width="50%" align="center" valign="top">
       <a href="docs/images/rbac-dark.png"><img src="docs/images/rbac-dark.png" width="100%" alt="Dark mode permission matrix and resource scopes for the custom APAC Operations role" /></a>
@@ -53,12 +55,12 @@
 ## Features
 
 - **Destination-enforced allowlists.** Give Design access to Studio NAS on TCP 445 and reserve SSH for Operations. The destination checks each signed, time-limited lease. Access expires on schedule even if the center goes offline.
-- **Device Subnet Router.** Let an ordinary Linux device forward traffic to LAN services and DNS while retaining its device identity. Satellites still support Subnet Gateway, Relay, P2P assistance and Internet Exit. Generate a Docker Compose or Linux CLI deployment plan from the console.
+- **Device Subnet Router.** Let an ordinary Linux device forward traffic to LAN services and DNS while retaining its device identity. Edge Nodes still support Subnet Gateway, Relay, P2P assistance and Internet Exit. Generate a Docker Compose or Linux CLI deployment plan from the console.
 - **Two-step sign-in.** With 2FA enabled, enter your password and then a six-digit TOTP code. Administrators can require an offline SVG captcha for every password sign-in or after repeated failures.
-- **Settings Center and Groups.** Configure organization details, login policy, network defaults and OIDC. Download the CA or export a live SQLite backup. Set permitted networks and device limits on the standalone Groups page. Use Admission to manage keys and pending requests.
-- **Live telemetry.** The Vercel Monochrome Obsidian interface uses Tailwind CSS v4 and shadcn/ui. Compare direct P2P and satellite relay counts over 24 hours, 7 days or 30 days. Open a satellite to inspect latency and load. Switch between light and dark themes, English and Simplified Chinese, or use `Ctrl+K` / `⌘K` to search.
+- **Settings Center and Groups.** Configure organization details, login policy, network defaults and OIDC. Download the CA or export a live SQLite backup. Manage groups and enrollment keys under Members. Review pending requests under Devices.
+- **Live telemetry.** The Vercel Monochrome Obsidian interface uses Tailwind CSS v4 and shadcn/ui. Compare direct P2P and edge node relay counts over 24 hours, 7 days or 30 days. Open an edge node to inspect latency and load. Switch between light and dark themes, English and Simplified Chinese, or use `Ctrl+K` / `⌘K` to search.
 - **Lightweight agent.** The engine-only `meshtern-agent` is about 5–6 MB on Linux, depending on the target. It omits the center, SQLite and the embedded console. The [trimmed EasyTier fork](NOTICE) retains WireGuard support, including Linux kernel client integration.
-- **Fine-grained RBAC.** Use built-in roles or create custom roles in a domain × action matrix. Scope access to networks, groups and satellites. Permission or scope changes immediately end affected sessions. API Token Profiles set permissions, scopes and maximum lifetimes.
+- **Fine-grained RBAC.** Use built-in roles or create custom roles in a domain × action matrix. Scope access to networks, groups and edge nodes. Permission or scope changes immediately end affected sessions. API Token Profiles set permissions, scopes and maximum lifetimes.
 - **Flexible ports and reverse proxies.** Configure all listeners with [environment variables](docs/deployment.md#listener-configuration). The CLI and desktop service trust public and system roots alongside your deployment CA for management HTTPS. Rate limits use forwarded client IPs only from [trusted proxies](docs/deployment.md#https-reverse-proxy) in `MESHTERN_TRUSTED_PROXIES`.
 - **Native Windows client.** Employees use the NSH app to find services and check connection paths. A separate privileged service manages device keys, tunnels and exit policy.
 
@@ -76,7 +78,7 @@ flowchart TB
         Win <-->|Direct| Peer["Linux / OpenWrt agent"]
         Android["Android VpnService"] <-->|JNI| Mobile["Rust engine"]
         Mobile <--> Peer
-        Win <--> Sat["Satellites<br/>Relay · P2P · Gateway · Exit"]
+        Win <--> Sat["Edge Nodes<br/>Relay · P2P · Gateway · Exit"]
         Sat <--> Peer
         Sat --> Site["Private subnets<br/>Internet"]
     end
@@ -85,18 +87,18 @@ flowchart TB
 
 Device gRPC trusts only the deployment CA. Application traffic flows directly or through an authorized relay with end-to-end Noise encryption. New devices default to UDP and TCP. Existing WSS configurations remain supported. Linux gateways support NAT for overlapping subnets, split DNS and managed internet exits.
 
-## Platform Support & Alpha Status
+## Platform Support & Beta Status
 
 <a name="verification"></a>
 
-`v0.0.1-alpha.6` is a Community alpha prerelease. The [P1–P4 validation report](docs/p1-p4-validation.md) covers development tests and [remaining qualification](docs/p1-p4-validation.md#remaining-qualification).
+`v0.0.1-beta.1` is in development. The [P1–P4 validation report](docs/p1-p4-validation.md) covers development tests and [remaining qualification](docs/p1-p4-validation.md#remaining-qualification).
 
 | Platform | Components | Verification |
 | --- | --- | --- |
-| Linux amd64 | Center, CLI, agent and Satellites | Lifecycle and network namespace tests on WSL2 |
-| Linux arm64 | Center, CLI, agent and Satellites | Lifecycle tested under QEMU. Physical hardware pending |
-| [OpenWrt 23.05 / 24.10](apps/openwrt/README.md) | `meshtern-agent` under procd with optional LuCI settings and status pages | The `v0.0.1-alpha.6` release workflow builds `.ipk` packages for `x86_64` and `aarch64` (`aarch64_generic`) and an architecture-independent LuCI package |
-| [Android 8.0+](apps/android/README.md) | Kotlin and Jetpack Compose. A foreground `VpnService` passes the TUN file descriptor to Rust through JNI | Verified that the debug APK includes `arm64-v8a` and `x86_64` JNI libraries |
+| Linux amd64 | Center, CLI, agent and Edge Nodes | Lifecycle and network namespace tests on WSL2 |
+| Linux arm64 | Center, CLI, agent and Edge Nodes | Lifecycle tested under QEMU. Physical hardware pending |
+| [OpenWrt 23.05 / 24.10](apps/openwrt/README.md) | `meshtern-agent` under procd with optional LuCI settings and status pages | The `v0.0.1-beta.1` release workflow builds `.ipk` packages for `x86_64` and `aarch64` (`aarch64_generic`) and an architecture-independent LuCI package |
+| [Android 8.0+](apps/android/README.md) | Kotlin and Jetpack Compose. A foreground `VpnService` passes the TUN file descriptor to Rust through JNI | Release builds require the same signing certificate for in-place upgrades |
 | Windows x64 | Center, CLI, NSH app and service | UI and foreground service tested without a tunnel. Wintun traffic, WFP enforcement and SCM installation await bare-metal testing |
 | Docker | Center with embedded Web Console v3 | Local amd64 and emulated arm64 builds passed HTTPS, proxy-mode HTTP and first-run checks |
 
@@ -108,7 +110,7 @@ For an ARM64 source build, set `OPENWRT_ARM_ARCH` to the architecture reported b
 
 ### Releases
 
-Check [GitHub Releases](https://github.com/meshtern/meshtern/releases) for `v0.0.1-alpha.6`. Download the Linux amd64, Linux arm64 or Windows x64 bundle and `SHA256SUMS.txt` from the same release. If the bundles are not yet available, [build from source](#start-a-local-center).
+Check [GitHub Releases](https://github.com/meshtern/meshtern/releases) for `v0.0.1-beta.1`. Download the Linux amd64, Linux arm64 or Windows x64 bundle and `SHA256SUMS.txt` from the same release. If the bundles are not yet available, [build from source](#start-a-local-center).
 
 The Linux bundles include a static musl executable with the embedded console, a Dockerfile for Alpine 3.21 and a Compose file. The [Windows installer and ZIP](apps/desktop/README.md#install-on-a-new-machine) include the desktop app, service and Wintun. Both platforms ship license notices. Download the source archive for documentation and build tools.
 
@@ -117,7 +119,7 @@ On Linux, verify and extract the bundle in a new directory. Use `arch=arm64` for
 ```sh
 arch=amd64
 sha256sum -c --ignore-missing SHA256SUMS.txt &&
-  tar -xzf "MeshTern-v0.0.1-alpha.6-Linux-$arch.tar.gz"
+  tar -xzf "MeshTern-v0.0.1-beta.1-Linux-$arch.tar.gz"
 ```
 
 To start a local center, run the binary below or skip to [Docker Compose](#container-deployment). Initialize each home or volume **once**. To [connect remote devices](docs/deployment.md#remote-access), configure the bind address and include the server's public name in `--hosts` before initialization.
@@ -136,7 +138,7 @@ Trust `ca.pem` from the center home and open [https://localhost:3001/](https://l
 
 <a name="build-locally"></a>
 
-The [Compose file](deploy/compose.yaml) uses [`ghcr.io/meshtern/meshtern:0.0.1-alpha.6`](https://github.com/orgs/meshtern/packages/container/package/meshtern) for `linux/amd64` and `linux/arm64`. [Sign in to GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry) with `read:packages` access to pull this private image.
+The [Compose file](deploy/compose.yaml) uses [`ghcr.io/meshtern/meshtern:0.0.1-beta.1`](https://github.com/orgs/meshtern/packages/container/package/meshtern) for `linux/amd64` and `linux/arm64`. [Sign in to GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry) with `read:packages` access to pull this private image.
 
 Run these commands from the repository root or the extracted Linux bundle. Compose binds to loopback by default. For remote access, set `MESHTERN_LISTEN` and adjust `--hosts` before initialization.
 

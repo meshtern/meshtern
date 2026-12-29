@@ -86,10 +86,10 @@ Set `MESHTERN_PASSWORD` for CLI sign-in. If the center requests a captcha, open 
 
 ## First network
 
-1. Create a network with an unused address pool.
+1. Create a network with an unused address pool. Leave the policy empty for default deny, or select an explicit personal or same-network rule.
 2. Set group membership, allowed networks, admission mode and device limits.
-3. Enroll a client and a destination. Use employee sign-in or issue a scoped key for each unattended device under **Admission → Issue enrollment key**. When rules allow automatic admission, review only the exceptions in **Devices**.
-4. Publish a destination under **Resources**. In **Access policies**, grant a source group access to one service, such as TCP 445 on a NAS. Preview the change, submit it and check delivery receipts for each device.
+3. Enroll a client and a destination. Use employee sign-in or issue a scoped key for each unattended device under **Members → Enrollment keys**. When rules allow automatic admission, review only the exceptions in **Devices**.
+4. In **Access control**, select the destination device directly. Grant a source group access to one service, such as TCP 445 on a NAS. Enable bidirectional access only when both sides need to initiate connections. Preview the change, submit it and check delivery receipts for each device.
 5. Verify that the service responds and an unrelated port stays closed. Withdraw the grant, check the enforcement receipts and confirm the service is no longer reachable.
 
 See the [console guide](../apps/web/README.md#configure-a-network) for group rules and the [Windows guide](../apps/desktop/README.md#install-on-a-new-machine) for employee devices.
@@ -136,7 +136,7 @@ Open a second shell with access to the same device home and set `export MESHTERN
 | Command | Result |
 | --- | --- |
 | `meshtern status` | Show each service's path, local transport and the local DNS listener status |
-| `meshtern diagnose RESOURCE_ID` | Diagnose one authorized resource |
+| `meshtern diagnose TARGET_ID` | Diagnose a device or logical service using its ID from status |
 | `meshtern disconnect` / `meshtern connect` | Disconnect or reconnect the local agent |
 | `meshtern exit RESOURCE_ID` | Select an authorized personal exit |
 | `meshtern exit` | Clear the personal choice. Enforced exit policy takes precedence |
@@ -149,7 +149,7 @@ Only Linux devices can act as subnet, DNS or exit gateways.
 
 ### Subnets and internet exits
 
-On a dedicated gateway, enable IP forwarding for the address families in use. Publish a **Subnet gateway** resource with the real LAN prefix and grant the required services. If sites share a subnet, assign each a distinct mapped prefix for clients. A conflict with a client's local subnet makes the affected mapping unavailable.
+On a dedicated gateway, enable IP forwarding for the address families in use. In **Devices**, configure a subnet route with the real LAN prefix and grant the required services. If sites share a subnet, assign each a distinct mapped prefix for clients. A conflict with a client's local subnet makes the affected mapping unavailable.
 
 Run [gateway.sh](../deploy/gateway.sh) with administrative rights. This example forwards traffic from tunnel `mt0` through `eth0` to the site's actual LAN prefix, `192.168.1.0/24`.
 
@@ -159,13 +159,13 @@ bash deploy/gateway.sh up mt0 eth0 192.168.1.0/24
 
 The script installs forwarding and masquerading rules with iptables and ip6tables. To remove this deployment, replace `up` with `down` and keep all other arguments identical.
 
-For an **Internet exit**, allow the approved external destinations on the egress path. Exits exclude their own addresses, directly connected networks, private address space and the organization's reserved ranges. Use a subnet resource for private sites. Managed exit restrictions can persist after the service stops. Release them through policy while the agent is connected before retiring it.
+For an **Internet exit**, allow the approved external destinations on the egress path. Exits exclude their own addresses, directly connected networks, private address space and the organization's reserved ranges. Use a subnet route for private sites. Managed exit restrictions can persist after the service stops. Release them through policy while the agent is connected before retiring it.
 
 ### Private DNS
 
-A dedicated DNS gateway needs a route to its upstream resolver and can leave IP forwarding disabled. Under **Resources → DNS upstream → Subnets for DNS answers**, select the site subnets served by that resolver. An empty selection uses only subnets published by the same gateway.
+A dedicated DNS gateway needs a route to its upstream resolver and can leave IP forwarding disabled. Under **DNS**, select the site subnets served by that resolver. An empty selection uses only subnets published by the same gateway.
 
-Grant access to both the resolver and the relevant subnet services. The resolver maps only addresses the client can access. Use separate upstream resources for sites with overlapping private ranges.
+Grant access to both the resolver and the relevant subnet services. The resolver maps only addresses the client can access. Use separate upstream resolvers for sites with overlapping private ranges.
 
 The client agent serves authorized A and AAAA records over UDP and TCP at `127.77.0.53:53`. It provides no public recursion. Check `dns_available` in `meshtern status` before changing the system resolver, then test a private name.
 
@@ -185,7 +185,7 @@ If the agent cannot bind the port, the tunnel and DNS gateway keep running. Free
 
 Check the suffixes, then run the command without `-WhatIf`. Use `-Action down` with the same suffixes to remove matching MeshTern rules. The script uses [Add-DnsClientNrptRule](https://learn.microsoft.com/en-us/powershell/module/dnsclient/add-dnsclientnrptrule) and [Remove-DnsClientNrptRule](https://learn.microsoft.com/en-us/powershell/module/dnsclient/remove-dnsclientnrptrule).
 
-These system settings persist across sign-out and service stops so private names stay on the private resolver path when the agent is unavailable. Applications that use their own DNS clients may bypass system settings. Resource permissions still apply to service traffic.
+These system settings persist across sign-out and service stops so private names stay on the private resolver path when the agent is unavailable. Applications that use their own DNS clients may bypass system settings. Access rules still apply to service traffic.
 
 ## Build locally
 
@@ -227,6 +227,12 @@ For an OpenWrt router, use a matching musl target such as `--target aarch64-unkn
 
 For the Android ARM64 CLI, use the Android NDK toolchain and `--target aarch64-linux-android`. Enrollment and key rotation run from a shell with a writable device home. Running the tunnel directly requires network administration privileges, access to `/dev/tun`, iproute2 and nftables. A regular Android app needs a separate `VpnService` integration.
 
+## Upgrading to beta.1
+
+Back up the center before upgrading. On first start, the center upgrades SQLite v8 to v9 in a transaction. Rules now bind directly to the destination device and network. Existing IP mappings, aliases and logical subnet, DNS and exit services remain in place. A failed migration leaves the v8 transaction uncommitted. Do not run an older center against the upgraded database.
+
+A replacement device has its own ID even if its name is unchanged. For personal devices, use a self rule to cover new enrollments under the same account. For infrastructure, assign an administrator-managed tag and grant access to that tag. Check the resulting changes in **Access control**.
+
 ## Backup and recovery
 
 Run the backup against the current **center** home. Choose a new destination for each snapshot. Preserve the deployment home and issuer material separately. The SQLite snapshot alone cannot restore the whole deployment.
@@ -256,7 +262,7 @@ Start the center with its original listener settings. Review the restored config
 
 ## Release reference
 
-Run `./meshtern --version` on Linux or `.\service\meshtern.exe --version` on Windows. Keep `desktop\MeshTern.exe` with its `nsh` directory and `service\meshtern.exe` with `service\wintun.dll`. The Windows ZIP includes `deploy\install-service.ps1`. Both platforms include `LICENSE`, `NOTICE` and `third-party/`. The [release](https://github.com/meshtern/meshtern/releases/tag/v0.0.1-alpha.6) includes matching EasyTier source as `MeshTern-EasyTier-5676650b1997.tar.gz`. See [NOTICE](../NOTICE) for rebuild instructions.
+Run `./meshtern --version` on Linux or `.\service\meshtern.exe --version` on Windows. Keep `desktop\MeshTern.exe` with its `nsh` directory and `service\meshtern.exe` with `service\wintun.dll`. The Windows ZIP includes `deploy\install-service.ps1`. Both platforms include `LICENSE`, `NOTICE` and `third-party/`. The [release](https://github.com/meshtern/meshtern/releases) includes matching EasyTier source as `MeshTern-EasyTier-5676650b1997.tar.gz`. See [NOTICE](../NOTICE) for rebuild instructions.
 
 The center, agent, console and desktop app share a version. Releases progress through four maturity stages: early preview builds use `-alpha.N`, public beta builds use `-beta.N`, feature-frozen release candidates use `-rc.N` (each starting at 1), and production releases drop the prerelease suffix (`vX.Y.Z`). During 0.x, compatible fixes increment the patch number. New capabilities or breaking changes increment the minor number. Release notes document migrations. Published tags and binaries are immutable.
 

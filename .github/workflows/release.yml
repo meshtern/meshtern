@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag (e.g. v0.0.1-alpha.6)
+        description: Existing release tag (e.g. v0.0.1-beta.1)
         required: true
         type: string
 
@@ -57,9 +57,9 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           ## MeshTern $TAG
 
-          可选 Redis 缓存会话、验证码和限流计数。控制台支持按设备、成员组和卫星设置上下行带宽，查看中转吞吐趋势，并批量管理设备、网络、资源和成员。审计日志支持查看变更前后差异、按条件筛选并导出 CSV 或 JSON。
+          设备可直接授权。访问控制支持本人设备、同网设备、标签、双向互访和 JSON 策略。控制台整合边缘节点与 DNS 管理，Windows 与 Android 按设备归属和子网路由分组。首次更换 Android 签名时，旧调试包无法直接覆盖安装。
 
-          An optional Redis layer caches sessions, challenges and rate counters. Set upload and download limits for devices, groups and satellites, track relay throughput, and manage multiple devices, networks, resources or members at once. Filter audit events, compare changes and export CSV or JSON.
+          Grant access directly to devices, personal peers, network members or tags. Edit rules visually or in JSON and preview changes before applying them. The console integrates edge nodes and DNS. Windows and Android group peers and subnet routes. Android builds signed with a different debug key cannot be upgraded in place.
 
           - [安装与升级 / Setup and migration](https://github.com/$GH_REPO/blob/$TAG/docs/deployment.md) · [OpenWrt](https://github.com/$GH_REPO/blob/$TAG/apps/openwrt/README.md) · [Android](https://github.com/$GH_REPO/blob/$TAG/apps/android/README.md)
           - 升级前请备份数据。 / Back up your data before upgrading.
@@ -253,7 +253,7 @@ jobs:
           unzip -q gradle-8.13-bin.zip
           echo "$RUNNER_TEMP/gradle-8.13/bin" >> "$GITHUB_PATH"
       - run: bash apps/android/scripts/build-jni.sh arm64-v8a x86_64
-      - name: Build the signed release or debug APK
+      - name: Build the signed release APK
         id: apk
         working-directory: apps/android
         shell: bash
@@ -263,31 +263,22 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          variant=debug
-          asset="MeshTern-$TAG-Android-debug.apk"
-          task=:app:assembleDebug
-          if [[ -n "$ANDROID_KEYSTORE_BASE64" ]]; then
-            : "${ANDROID_KEYSTORE_PASSWORD:?}" "${ANDROID_KEY_ALIAS:?}" "${ANDROID_KEY_PASSWORD:?}"
-            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
-            trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
-            umask 077
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
-            unset ANDROID_KEYSTORE_BASE64
-            variant=release
-            asset="MeshTern-$TAG-Android.apk"
-            task=:app:assembleRelease
-          fi
-          gradle --no-daemon :app:testDebugUnitTest :app:lintDebug "$task"
-          echo "variant=$variant" >> "$GITHUB_OUTPUT"
-          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+          : "${ANDROID_KEYSTORE_BASE64:?}" "${ANDROID_KEYSTORE_PASSWORD:?}" "${ANDROID_KEY_ALIAS:?}" "${ANDROID_KEY_PASSWORD:?}"
+          export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+          trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+          unset ANDROID_KEYSTORE_BASE64
+          gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleRelease
+          echo "asset=MeshTern-$TAG-Android.apk" >> "$GITHUB_OUTPUT"
       - name: Verify signature and 16 KiB APK and ELF alignment for both ABIs
         shell: bash
         env:
-          VARIANT: ${{ steps.apk.outputs.variant }}
           ASSET: ${{ steps.apk.outputs.asset }}
         run: |
-          apk="apps/android/app/build/outputs/apk/$VARIANT/app-$VARIANT.apk"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
+          apk="apps/android/app/build/outputs/apk/release/app-release.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/signer"
+          grep -Fxq 'Signer #1 certificate SHA-256 digest: d00f4ea55b5574e7ca2e73f8cb9630d22e484323b0b08fc6254250ddccdf91c9' "$RUNNER_TEMP/signer"
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
           for abi in arm64-v8a x86_64; do
             unzip -p "$apk" "lib/$abi/libmeshtern_android.so" > "$RUNNER_TEMP/$abi.so"
@@ -316,8 +307,7 @@ jobs:
         run: |
           gh release view "$TAG" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/assets"
           test -n "$ANDROID_ASSET"
-          for temp in "${SOURCE%.gz}" meshtern-win-service.tar.gz "MeshTern-$TAG-Android-debug.apk" "MeshTern-$TAG-Android.apk"; do
-            if [[ "$temp" == "$ANDROID_ASSET" ]]; then continue; fi
+          for temp in "${SOURCE%.gz}" meshtern-win-service.tar.gz "MeshTern-$TAG-Android-debug.apk"; do
             if grep -Fxq "$temp" "$RUNNER_TEMP/assets"; then
               gh release delete-asset "$TAG" "$temp" --yes
             fi
