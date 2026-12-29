@@ -91,6 +91,27 @@ class StatusTest {
         assertEquals(listOf(0L, 15L, 24L), status.services.map { it.latency })
     }
 
+    @Test fun groupsGrantedTargetsWithoutInferringOwnershipOrRelayNames() {
+        val status = Status.from(decodeReply("""{
+            "state":"active","services":[
+                {"id":"lan","kind":"subnet","name":"Lab","address":"10.0.0.0/8","active":true,"mandatory":false,
+                 "path":"relay","relay_name":"Tokyo"},
+                {"id":"old","kind":"device","name":"NAS","address":"10.2.0.1","active":true,"mandatory":false,"path":"relay"},
+                {"id":"dns","kind":"dns","name":"Resolver","address":"10.2.0.2","active":true,"mandatory":false,"path":"direct"},
+                {"id":"mine","kind":"device","name":"NAS","address":"10.2.0.3","active":true,"mandatory":false,
+                 "path":"direct","same_owner":true,"relay_name":null},
+                {"id":"peer","kind":"device","name":"PC","address":"10.2.0.4","active":true,"mandatory":false,
+                 "path":"unavailable","same_owner":false}
+            ]
+        }"""))
+        assertEquals(listOf(TargetGroup.MY_DEVICES, TargetGroup.OTHER_DEVICES, TargetGroup.SUBNET_ROUTES),
+            status.targetGroups.keys.toList())
+        assertEquals(listOf("mine", "old", "peer", "lan"), status.targetGroups.values.flatten().map { it.id })
+        assertEquals("Tokyo", status.services.first().relayName)
+        assertNull(status.services[1].relayName)
+        assertNull(status.services[3].relayName)
+    }
+
     @Test fun preservesProtectedRoutesAndDeduplicatesExitChoices() {
         val status = Status.from(decodeReply("""{
             "state":"active","sign_out_locked":true,"running":true,"connected":true,
@@ -105,6 +126,7 @@ class StatusTest {
         }"""))
         assertTrue(status.locked && status.online && status.connected)
         assertEquals("HQ", status.exits.single().name)
+        assertEquals("s", status.targetGroups.values.single().single().id)
         assertFalse(status.canSelectExit)
         assertNull(status.selectedExit)
         assertEquals(0L, status.services.first().latency)

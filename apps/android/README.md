@@ -31,7 +31,7 @@ Use `adb -s SERIAL` if several devices are connected. The debug APK is signed wi
 
 ## Release signing
 
-Configure these four GitHub Actions secrets for signed Android releases.
+Every Android release requires all four GitHub Actions secrets.
 
 | Secret | Value |
 | --- | --- |
@@ -40,7 +40,7 @@ Configure these four GitHub Actions secrets for signed Android releases.
 | `ANDROID_KEY_ALIAS` | Release key alias |
 | `ANDROID_KEY_PASSWORD` | Password for that key |
 
-CI decodes the keystore into the runner's temporary directory, sets `ANDROID_KEYSTORE_PATH`, runs `:app:assembleRelease` and publishes `MeshTern-$TAG-Android.apk`. Without the Base64 secret it builds `:app:assembleDebug` and publishes `MeshTern-$TAG-Android-debug.apk`. A configured but invalid signing key fails the build. Both variants must pass signature, ZIP and ELF alignment checks.
+Missing or invalid signing credentials fail the release. There is no debug fallback. CI decodes the keystore into the runner's temporary directory, sets `ANDROID_KEYSTORE_PATH` and runs `:app:assembleRelease`. The signed `MeshTern-$TAG-Android.apk` must pass signature, ZIP and ELF alignment checks before publication.
 
 For a local signed build, export `ANDROID_KEYSTORE_PATH` as the absolute keystore path and set the three password and alias variables above. Run `gradle :app:assembleRelease` in this directory. Keep the same signing key across upgrades. A debug APK signed with a different key must be uninstalled before installing the release.
 
@@ -49,7 +49,7 @@ For a local signed build, export `ANDROID_KEYSTORE_PATH` as the absolute keystor
 1. Enter the center's HTTPS origin (for example `https://vpn.example.org`) or scan the **Connect client** QR on the console’s Devices page. A scan starts discovery automatically. An initialized center returns its public CA only over TLS or a trusted HTTPS proxy. Discovery uses the advertised gRPC origin or port 28444 on the same host. For a self-signed HTTPS server, import the public CA (PEM, up to 16 KiB) under **Advanced options**. You can also override the gRPC origin there.
 2. Choose **Continue** and confirm the organization. For password sign-in, solve the locally rendered image challenge if shown and enter your six-digit authenticator code if prompted. For single sign-on, tap **Sign in with SSO**, finish in the browser and paste the one-time authorization code into MeshTern. Include your authenticator code if enabled. **Cancel** returns to the same organization.
 3. Choose an assigned network. For a manual approval, wait for the administrator and tap **Check approval** for the same network.
-4. Choose **Connect**, allow notifications and approve the Android VPN prompt. Check the virtual IP and control status. Open an authorized service by address or MeshTern name. The home screen shows the path and latency, and **Diagnostics** shows live link, session and packet counters.
+4. Choose **Connect**, allow notifications and approve the Android VPN prompt. Check the virtual IP and control status. Find an authorized destination under **My devices**, **Other devices** or **Subnet routes**. Only personal devices confirmed to belong to your account appear in **My devices**. Copy an IP address, subnet or internal domain to connect. Direct paths show LAN or public connectivity when known. Relayed paths identify the first edge node when available. Check the transport and latency on Home, and open **Diagnostics** for DNS status and live link, session and packet counters.
 5. Choose a personal exit if policy allows. A managed exit can lock exit selection, disconnect and sign-out. An unavailable protected route stays in the VPN while the service is active. **Disconnect** stops the service. **Sign out** clears the active account selection. The device profile remains in the app's private, backup-excluded storage for re-enrollment.
 
 ## VPN and network changes

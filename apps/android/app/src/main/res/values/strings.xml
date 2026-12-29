@@ -42,7 +42,9 @@
     <string name="virtual_ip">Virtual IP</string>
     <string name="control_online">Control online</string>
     <string name="control_offline">Control offline</string>
-    <string name="resources">Authorized resources</string>
+    <string name="my_devices">My devices</string>
+    <string name="other_devices">Other devices</string>
+    <string name="subnet_routes">Subnet routes</string>
     <string name="copy_ip">Copy IP or subnet</string>
     <string name="copy_domain">Copy internal domain</string>
     <string name="copy_diagnostics">Copy diagnostics</string>
@@ -53,7 +55,7 @@
         <item quantity="other">Policy denied %1$d packets.</item>
     </plurals>
     <string name="revoked">Device revoked. Sign in again to request access.</string>
-    <string name="no_resources">No resources authorized. Ask your administrator to grant access.</string>
+    <string name="no_targets">No devices or subnet routes authorized. Ask your administrator for access.</string>
     <string name="wait_control">Waiting for the control plane…</string>
     <string name="direct">Direct</string>
     <string name="lan_direct">LAN direct</string>
@@ -61,6 +63,7 @@
     <string name="switch_network">Switch network</string>
     <string name="approval_required">Ask your administrator to approve access to this network.</string>
     <string name="relay">Relay</string>
+    <string name="via_edge">Via edge node %1$s</string>
     <string name="unavailable">Unavailable</string>
     <string name="latency">%1$d ms</string>
     <string name="exit_label">Exit node</string>

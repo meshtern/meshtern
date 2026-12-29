@@ -20,13 +20,21 @@ data class VpnConfig(
 )
 
 data class NetworkChoice(val id: String, val name: String)
-data class Resource(
+enum class TargetGroup(val title: Int) {
+    MY_DEVICES(R.string.my_devices),
+    OTHER_DEVICES(R.string.other_devices),
+    SUBNET_ROUTES(R.string.subnet_routes)
+}
+
+data class Service(
     val id: String,
     val name: String,
     val address: String,
     val names: List<String>,
     val kind: String,
+    val sameOwner: Boolean,
     val path: String,
+    val relayName: String?,
     val directKind: String?,
     val transport: String?,
     val latency: Long?,
@@ -59,7 +67,7 @@ data class Status(
     val lastError: String?,
     val denied: Long,
     val locked: Boolean,
-    val services: List<Resource>,
+    val services: List<Service>,
     val exitControl: String,
     val exitStatus: String,
     val managedUnavailable: Boolean,
@@ -67,6 +75,14 @@ data class Status(
     val vpn: VpnConfig?
 ) {
     fun canStartSso(error: String?) = state == "password" && (oidcEnabled || error == "SSO_REQUIRED")
+    val targetGroups = services.filter { it.kind == "device" || it.kind == "subnet" }
+        .groupBy {
+            when {
+                it.kind == "subnet" -> TargetGroup.SUBNET_ROUTES
+                it.sameOwner -> TargetGroup.MY_DEVICES
+                else -> TargetGroup.OTHER_DEVICES
+            }
+        }.toSortedMap()
     val exits get() = services.filter { it.kind == "exit" && !it.mandatory }.distinctBy { it.id }
     val canSwitchNetwork get() = availableNetworks.size > 1 && !locked
     val canSelectExit get() = exitControl == "choose" && (exits.isNotEmpty() || selectedExit != null)
@@ -100,10 +116,11 @@ data class Status(
                 denied = optLong("denied"),
                 locked = optBoolean("sign_out_locked"),
                 services = objects("services").map { service ->
-                    Resource(
+                    Service(
                         service.getString("id"), service.getString("name"), service.getString("address"),
                         service.optJSONArray("names")?.strings().orEmpty(),
-                        service.getString("kind"), service.getString("path"),
+                        service.getString("kind"), service.opt("same_owner") == true, service.getString("path"),
+                        service.optString("relay_name").takeUnless { service.isNull("relay_name") || it.isBlank() },
                         service.optString("direct_kind").takeUnless { service.isNull("direct_kind") },
                         service.optString("transport").takeUnless { service.isNull("transport") },
                         service.optLong("latency_ms").takeUnless { service.isNull("latency_ms") },
