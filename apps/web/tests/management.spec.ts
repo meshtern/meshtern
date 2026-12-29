@@ -55,7 +55,7 @@ test("access check shows each matching rule and its expiry", async ({ center, pa
   await page.getByRole("navigation").getByText("设备").click();
   await page.getByRole("row").filter({ hasText: "笔记本" }).getByText("详情").click();
   const modal = page.getByRole("dialog");
-  await modal.getByText("核对访问权限").click();
+  await modal.getByRole("tab", { name: "诊断" }).click();
   await modal.getByRole("combobox", { name: "访问目标" }).click();
   await modal.getByRole("option", { name: /GitLab · 研发网络/ }).click();
   await modal.getByRole("button", { name: "查询" }).click();
@@ -83,11 +83,18 @@ test("bandwidth edits preserve untouched directions and clear device overrides",
 
   await nav.getByText("设备", { exact: true }).click();
   await page.getByRole("row").filter({ hasText: "笔记本" }).getByText("详情").click();
+  await dialog.getByRole("tab", { name: "配置与限速" }).click();
   await expect(rx).toHaveValue("0.008192");
   await expect(tx).toHaveValue("1");
   await rx.clear();
   await dialog.getByRole("button", { name: "保存限速" }).click();
-  await expect(page.getByRole("dialog", { name: "下发结果" })).toContainText("笔记本");
+  await expect(dialog.getByText("限速已保存")).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "保存限速" })).toBeDisabled();
+  await expect(rx).toHaveValue("");
+  await dialog.getByRole("button", { name: "查看同步" }).click();
+  await expect(page.getByRole("dialog", { name: "同步状态" })).toContainText("笔记本");
+  await page.keyboard.press("Escape");
+  await expect(dialog.getByLabel("上行限速 (Mbps)")).toHaveValue("1");
   expect(await laptop()).toMatchObject({ rx_bps: null, tx_bps: 125000 });
 });
 
@@ -102,18 +109,18 @@ test("T49 device protocol changes expose UDP and TCP while metadata edits preser
   await row.getByText("详情").click();
   const modal = page.getByRole("dialog");
   await expect(modal.getByRole("button", { name: "提升为边缘节点" })).toHaveCount(0);
+  await modal.getByRole("tab", { name: "配置与限速" }).click();
   await modal.getByText("隧道协议与合规状态").click();
   await expect(modal.getByRole("checkbox", { name: "WSS" })).toHaveCount(0);
   await modal.locator("summary").filter({ hasText: "身份标签" }).click();
   await modal.getByLabel("身份标签").fill("tag:office");
   await modal.getByRole("button", { name: "保存标签" }).click();
-  await expect(page.getByRole("dialog", { name: "下发结果" })).toBeVisible();
+  await expect(modal.getByText("标签已保存")).toBeVisible();
   await expect.poll(laptop).toMatchObject({ transports: expect.arrayContaining(["wss"]), tags: ["tag:office"] });
-  await page.keyboard.press("Escape");
-  await row.getByText("详情").click();
-  await modal.getByText("隧道协议与合规状态").click();
+  await expect(modal.locator("summary").filter({ hasText: "身份标签" })).toContainText("tag:office");
   await modal.getByRole("checkbox", { name: "UDP" }).uncheck();
   await modal.getByRole("button", { name: "更新设备" }).click();
+  await expect(modal.getByText("设备已更新")).toBeVisible();
   await expect.poll(laptop).toMatchObject({ transports: ["tcp"], tags: ["tag:office"] });
 });
 
@@ -133,7 +140,7 @@ test("first visit sets up the organization and enters the console immediately", 
   await create.click();
   await expect(page.getByRole("heading", { name: "设备", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "林晨" }).click();
-  await page.getByRole("button", { name: "退出账号" }).click();
+  await page.getByRole("menuitem", { name: "退出账号" }).click();
   await expect(page.getByRole("heading", { name: "星云科技" })).toBeVisible();
   await expect(page.getByText("星云科技")).toBeVisible();
   await expect(page.getByLabel("组织 ID")).toHaveCount(0);
@@ -157,7 +164,7 @@ test("leaving the console discards the consumed OIDC callback", async ({ center,
   await page.getByLabel("密码", { exact: true }).fill(center.password);
   await page.getByRole("button", { name: "登录", exact: true }).click();
   await page.getByRole("button", { name: "林晨", exact: true }).click();
-  await page.getByRole("button", { name: "退出账号" }).click();
+  await page.getByRole("menuitem", { name: "退出账号" }).click();
   await expect(page.getByRole("heading", { name: "星云科技" })).toBeVisible();
   await expect(page.getByLabel("组织 ID")).toHaveCount(0);
 });
@@ -226,7 +233,8 @@ test("bulk DNS removal previews the exact changes and audits both configurations
   const submit = page.waitForRequest(req => req.url().endsWith("/policy/changes"));
   await preview.getByRole("button", { name: "确认提交" }).click();
   expect((await submit).postDataJSON().changes).toEqual(before.map(r => ({ action: "remove_resource", resource_id: r.id })));
-  await expect(page.getByRole("dialog", { name: "下发结果" })).toBeVisible();
+  await expect(page.getByText("网络服务已更新")).toBeVisible();
+  await expect(preview).toHaveCount(0);
   expect((await center.inventory()).resources).toHaveLength(0);
   const [event] = await center.scoped<unknown[]>("GET", "/audit?action=policy.changed");
   expect(event).toMatchObject({ actor: center.principal, source_ip: "127.0.0.1", detail: {
@@ -261,9 +269,10 @@ test("onboarding opens a guarded editor and publishes Ping and SSH rules directl
   await expect(modal.getByLabel("策略名称")).toHaveValue(name);
   await modal.getByLabel("不限成员组").check();
   await modal.getByRole("button", { name: "Ping (ICMP)" }).click();
-  await modal.getByRole("button", { name: "预览影响" }).click();
-  await modal.getByRole("button", { name: "确认提交" }).click();
-  await expect(modal).toContainText("下发结果");
+  await modal.getByRole("button", { name: "保存并生效" }).click();
+  await expect(modal).toHaveCount(0);
+  await expect(page.getByText("规则已生效")).toBeVisible();
+  await page.getByRole("button", { name: "关闭通知" }).click();
   const data = await center.inventory();
   const rule = data.rules.find(item => item.id === name)!;
   expect(rule.services).toEqual(expect.arrayContaining([
@@ -281,9 +290,10 @@ test("onboarding opens a guarded editor and publishes Ping and SSH rules directl
   await modal.getByRole("option", { name: /笔记本 · 研发网络/ }).click();
   await modal.getByLabel("不限成员组").check();
   await modal.getByRole("button", { name: "SSH (22)" }).click();
-  await modal.getByRole("button", { name: "预览影响" }).click();
-  await modal.getByRole("button", { name: "确认提交" }).click();
-  await expect(modal).toContainText("下发结果");
+  await modal.getByRole("button", { name: "保存并生效" }).click();
+  await expect(modal).toHaveCount(0);
+  await expect(page.getByText("规则已生效")).toBeVisible();
+  await page.getByRole("button", { name: "关闭通知" }).click();
   const updated = await center.inventory();
   expect(updated.resources).toHaveLength(data.resources.length);
   expect(updated.rules.find(item => item.id === "Laptop SSH")?.target).toEqual(rule.target);
@@ -301,8 +311,7 @@ test("a stale policy preview requires fresh consent before submission", async ({
   await page.getByRole("button", { name: "编辑策略" }).click();
   const modal = page.getByRole("dialog");
   await modal.getByLabel("端口或类型").fill("8443");
-  await modal.getByRole("button", { name: "保存到草稿" }).click();
-  await page.getByRole("button", { name: "预览影响" }).click();
+  await modal.getByRole("button", { name: "保存并生效" }).click();
   await expect(modal).toContainText("TCP 445");
   await center.change([{ action: "remove_rule", rule_id: "设计素材" }]);
   await modal.getByRole("button", { name: "确认提交" }).click();
@@ -312,8 +321,8 @@ test("a stale policy preview requires fresh consent before submission", async ({
   await modal.getByRole("button", { name: "重新预览" }).click();
   await expect(modal.getByRole("button", { name: "确认提交" })).toBeEnabled();
   await modal.getByRole("button", { name: "确认提交" }).click();
-  await expect(modal).toContainText("下发结果");
-  await page.keyboard.press("Escape");
+  await expect(page.getByText("规则已生效")).toBeVisible();
+  await expect(modal).toHaveCount(0);
   await expect(page.locator(".expanded")).toContainText("TCP 8443");
   await expect(page.locator(".policy").filter({ hasText: "设计素材" })).toHaveCount(0);
 });
@@ -372,7 +381,7 @@ test("editing identity tags preserves edge node capabilities", async ({ center, 
   await center.scoped("PUT", `/devices/${node.device}/posture`, { tags: ["relay", "p2p"] });
   await center.signIn(page);
   for (const tag of ["tag:office", ""]) {
-    await page.getByRole("row").filter({ hasText: "独立中继" }).click();
+    await page.getByRole("row").filter({ hasText: "独立中继" }).getByRole("button", { name: "详情" }).click();
     const panel = page.getByRole("dialog", { name: "独立中继" });
     await panel.getByRole("tab", { name: "子网与出口" }).click();
     await panel.locator("summary").filter({ hasText: "身份标签" }).click();
@@ -384,7 +393,8 @@ test("editing identity tags preserves edge node capabilities", async ({ center, 
     }
     await tags.fill(tag);
     await panel.getByRole("button", { name: "保存标签" }).click();
-    await expect(page.getByRole("dialog", { name: "下发结果" })).toBeVisible();
+    await expect(panel.getByText("标签已保存")).toBeVisible();
+    await panel.getByRole("button", { name: "关闭通知" }).click();
     await page.keyboard.press("Escape");
     const edge = (await center.inventory()).satellites.find(item => item.id === node.device)!;
     expect(edge.tags.sort()).toEqual((tag ? ["relay", "p2p", tag] : ["relay", "p2p"]).sort());

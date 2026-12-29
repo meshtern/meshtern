@@ -3,15 +3,38 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
-import { useState } from "react";
-import { Check, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Check, Copy, X } from "lucide-react";
+import { useCopy } from "./auth";
 import { statusText } from "@/i18n";
 import { Failure, protocols, type Device, type Progress, type Satellite } from "@/lib/api";
 import { Action, ActionForm, Empty, changedProtocols, list, Modal, useBoard, useText, value } from "./ui";
 
 const identityPattern = /^tag:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
-export function IdentityTags({ device, close }: { device: Device | Satellite; close: () => void }) {
+export function VirtualAddresses({ device }: { device: Device | Satellite }) {
+  const copy = useCopy();
+  const [copied, setCopied] = useState("");
+  const timer = useRef<number>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  return device.memberships.length ? device.memberships.map(member => {
+    const done = copied === member.id;
+    return <Action key={member.id} className="group flex h-auto items-center gap-1.5 px-1.5 py-0.5" variant="ghost"
+      onClick={event => event.stopPropagation()} run={async () => {
+        await copy(member.address);
+        setCopied(member.id);
+        clearTimeout(timer.current);
+        timer.current = window.setTimeout(() => setCopied(""), 1400);
+      }}>
+      <code>{member.address}</code>
+      {done
+        ? <Check className="size-3.5 text-ok motion-safe:animate-[check-pop_.14s_cubic-bezier(.22,1,.36,1)]" />
+        : <Copy className="size-3.5 text-muted-foreground opacity-0 motion-safe:transition-opacity motion-safe:duration-150 group-hover:opacity-100 group-focus-visible:opacity-100" />}
+    </Action>;
+  }) : "—";
+}
+
+export function IdentityTags({ device }: { device: Device | Satellite }) {
   const { can, request, track } = useBoard();
   const t = useText();
   const tags = device.tags.filter(tag => tag.startsWith("tag:"));
@@ -26,17 +49,50 @@ export function IdentityTags({ device, close }: { device: Device | Satellite; cl
       const result = await request<Progress>(`/devices/${device.id}/posture`, {
         method: "PUT", body: { tags: [...device.tags.filter(tag => !tag.startsWith("tag:")), ...selected] },
       });
-      close();
-      track(result);
+      await track(result, t("tagsSaved"));
     }}>
-      <Label>{t("identityTags")}<Input name="identity" defaultValue={tags.join(", ")} placeholder="tag:nas, tag:office" /></Label>
+      <Label>{t("identityTags")}<Input key={tags.join(",")} name="identity" defaultValue={tags.join(", ")} placeholder="tag:nas, tag:office" /></Label>
       <small>{t("identityHint")}</small>
     </ActionForm>
   </details>;
 }
 
-export function DeviceActions({ device, close }: { device: Device | Satellite; close: () => void }) {
-  const { data, request, track, refresh, can } = useBoard();
+export function DevicePosture({ device }: { device: Device }) {
+  const { request, track, can } = useBoard();
+  const t = useText();
+  if (device.status !== "active" || !can("devices:write")) return null;
+  return <details>
+    <summary>{t("tunnelProtocolsAndCompliance")}</summary>
+    <ActionForm label={t("updateDevice")} run={async form => {
+      const result = await request<Progress>(`/devices/${device.id}/posture`, {
+        method: "PUT",
+        body: {
+          compliant: form.has("compliant"),
+          transports: changedProtocols(form, device.transports),
+        },
+      });
+      await track(result, t("deviceUpdated"));
+    }}>
+      <fieldset>
+        <legend>{t("allowedTunnelProtocols")}</legend>
+        <div className="row">
+          {protocols.map(protocol => <Label key={protocol} className="check">
+            <Checkbox name="transports" value={protocol} defaultChecked={device.transports.includes(protocol)} />
+            {protocol.toUpperCase()}
+          </Label>)}
+        </div>
+        <small>{t("clearAllToBlockDataTunnelsOn")}</small>
+      </fieldset>
+      <Label className="check"><Checkbox name="compliant" defaultChecked={!!device.compliant} />
+        {t("compliantDevice")}</Label>
+    </ActionForm>
+  </details>;
+}
+
+export function DeviceActions({ device, close, showPosture = true, showIdentity = true }: {
+  device: Device | Satellite; close: () => void; showPosture?: boolean; showIdentity?: boolean;
+}) {
+  const { data, request, track, can } = useBoard();
   const t = useText();
   const [action, choose] = useState("");
   const [nonce] = useState(() => crypto.randomUUID());
@@ -51,13 +107,8 @@ export function DeviceActions({ device, close }: { device: Device | Satellite; c
   };
   async function update(route: string, body: unknown, method: "PUT" | "DELETE" = "PUT") {
     const result = await request<Progress>(route, { method, body });
-    if (result.required_executors) {
-      close();
-      track(result);
-      return;
-    }
-    await refresh();
     choose("");
+    await track(result, t("deviceUpdated"));
   }
   return <>
     <div className="records">
@@ -72,34 +123,18 @@ export function DeviceActions({ device, close }: { device: Device | Satellite; c
     {active && <>
       {can("networks:write") && !!available.length && <details>
         <summary>{t("joinAnotherNetwork")}</summary>
-        <ActionForm label={t("join")} run={form =>
+        <ActionForm key={device.memberships.length} label={t("join")} run={form =>
           update(`/networks/${value(form, "network")}/members/${device.id}`, { address: value(form, "address") || null })}>
           <Label>{t("network")}<Select name="network" options={available} /></Label>
           <Label>{t("virtualAddress")}
             <Input name="address" placeholder={t("automaticAssignment")} /></Label>
         </ActionForm>
       </details>}
-      {!satellite && can("devices:write") && <details>
-        <summary>{t("tunnelProtocolsAndCompliance")}</summary>
-        <ActionForm label={t("updateDevice")} run={form =>
-          update(`/devices/${device.id}/posture`, {
-            compliant: form.has("compliant"),
-            transports: changedProtocols(form, device.transports),
-          })}>
-          <fieldset>
-            <legend>{t("allowedTunnelProtocols")}</legend>
-            <div className="row">
-              {protocols.map(protocol => <Label key={protocol} className="check">
-                <Checkbox name="transports" value={protocol} defaultChecked={device.transports.includes(protocol)} />
-                {protocol.toUpperCase()}
-              </Label>)}
-            </div>
-            <small>{t("clearAllToBlockDataTunnelsOn")}</small>
-          </fieldset>
-          <Label className="check"><Checkbox name="compliant" defaultChecked={!!device.compliant} />
-            {t("compliantDevice")}</Label>
-        </ActionForm>
-      </details>}
+      {!satellite && showPosture && <DevicePosture device={device} />}
+    </>}
+    {!satellite && showIdentity && <>
+      <h3 className="border-t pt-4">{t("identityActions")}</h3>
+      <IdentityTags device={device} />
     </>}
     {admin && <div className="row">
       {device.status !== "revoked" && <>
@@ -111,13 +146,13 @@ export function DeviceActions({ device, close }: { device: Device | Satellite; c
     {action && <Modal title={commands[action] ?? t("removeFromNetwork")} close={() => choose("")}>
       <ActionForm label={t("confirm")} danger={action !== "active"} cancel={() => choose("")} run={async () => {
         if (action === "revoked") {
-          track(await request<Progress>(`/devices/${device.id}/revoke`, { method: "POST", key: nonce }));
+          await track(await request<Progress>(`/devices/${device.id}/revoke`, { method: "POST", key: nonce }), t("identityRevoked"));
           close();
           return;
         }
         if (!commands[action]) return update(`/networks/${action}/members/${device.id}`, undefined, "DELETE");
         await update(`/devices/${device.id}/status`, { status: action });
-        close();
+        if (action === "deleted") close();
       }}>
         <p>{device.name} · {commands[action] ?? data.networks.find(net => net.id === action)?.name}</p>
         {["revoked", "deleted"].includes(action) &&
@@ -128,7 +163,7 @@ export function DeviceActions({ device, close }: { device: Device | Satellite; c
 }
 
 export function Pending({ compact = false }: { compact?: boolean }) {
-  const { data, request, refresh, can } = useBoard();
+  const { data, request, refresh, can, notify } = useBoard();
   const t = useText();
   if (!data.pending.length) return <Empty title={t("noDevicesAwaitingApproval")} />;
   return <div className="records">
@@ -146,10 +181,12 @@ export function Pending({ compact = false }: { compact?: boolean }) {
           {owner?.can_enroll && <Action size="sm" run={async () => {
             await request(`/enrollments/${encodeURIComponent(item.id)}/approve`, { method: "POST" });
             await refresh();
+            notify(t("deviceApproved"));
           }}><Check />{t("approve")}</Action>}
           {can("devices:admin", true) && <Action size="sm" variant="ghost" className="hover:text-danger" run={async () => {
             await request(`/enrollments/${encodeURIComponent(item.id)}`, { method: "DELETE" });
             await refresh();
+            notify(t("deviceRejected"));
           }}><X />{t("reject")}</Action>}
         </div>
       </article>;

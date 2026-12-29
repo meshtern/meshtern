@@ -3,9 +3,12 @@ import { Search, type LucideIcon } from "lucide-react";
 import { Dialog } from "./dialog";
 import { useText } from "@/i18n";
 
-export function Command({ close, items }: {
+export function Command({ close, groups }: {
   close: () => void;
-  items: { label: string; icon: LucideIcon; run: () => void }[];
+  groups: {
+    heading: string;
+    items: { id: string; label: string; keywords?: string[]; icon: LucideIcon; run: () => void }[];
+  }[];
 }) {
   const t = useText();
   return <Dialog title={t("quickSearch")} close={close}>
@@ -17,10 +20,14 @@ export function Command({ close, items }: {
       </div>
       <Root.List className="mt-1 max-h-80 overflow-y-auto overscroll-contain p-1">
         <Root.Empty className="py-8 text-center text-muted-foreground">{t("noMatches")}</Root.Empty>
-        {items.map(({ label, icon: Icon, run }) => <Root.Item key={label} value={label} onSelect={run}
-          className="flex cursor-pointer items-center gap-3 rounded-md px-3 py-2.5 data-[selected=true]:bg-secondary">
-          <Icon className="text-muted-foreground" />{label}
-        </Root.Item>)}
+        {groups.map(({ heading, items }) => items.length > 0 && <Root.Group key={heading} heading={heading}
+          className="[&_[cmdk-group-heading]]:px-3 [&_[cmdk-group-heading]]:py-2 [&_[cmdk-group-heading]]:text-xs [&_[cmdk-group-heading]]:text-muted-foreground">
+          {items.map(({ id, label, keywords, icon: Icon, run }) =>
+            <Root.Item key={id} value={heading + "/" + id} keywords={[label, ...(keywords ?? [])]} onSelect={run}
+              className="flex cursor-pointer items-center gap-3 rounded-md px-3 py-2.5 tabular-nums data-[selected=true]:bg-secondary">
+              <Icon className="text-muted-foreground" /><span className="wrap-anywhere">{label}</span>
+            </Root.Item>)}
+        </Root.Group>)}
       </Root.List>
     </Root>
   </Dialog>;

@@ -1,3 +1,4 @@
+import { useNotify } from "@/components/ui/toast";
 import { useEffect, useState } from "react";
 import { ArrowLeft, Copy, Globe2, KeyRound, RefreshCw } from "lucide-react";
 import { client, Failure, type BootstrapStatus, type Captcha, type LoginResult, type Session } from "@/lib/api";
@@ -193,17 +194,27 @@ export function SignIn({ enter, language, message }: {
   </main>;
 }
 
+export function useCopy() {
+  const t = useText();
+  const notify = useNotify();
+  return async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      throw new Failure(0, "COPY_FAILED");
+    }
+    notify(t("copied"));
+  };
+}
+
 export function CopyValue({ text, label }: { text: string; label?: string }) {
   const t = useText();
+  const copy = useCopy();
   const [copied, setCopied] = useState(false);
   return <div className="copy"><code translate="no">{text}</code>
     <Action size="sm" aria-live="polite" run={async () => {
-      try {
-        await navigator.clipboard.writeText(text);
-        setCopied(true);
-      } catch {
-        throw new Failure(0, "COPY_FAILED");
-      }
+      await copy(text);
+      setCopied(true);
     }}>
       <Copy />{copied ? t("copied") : label ?? t("copy")}
     </Action>

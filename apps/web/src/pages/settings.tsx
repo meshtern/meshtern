@@ -4,7 +4,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useEffect, useState, type ReactNode } from "react";
-import { Check, Clock3, DatabaseBackup, Download, FileKey2, Plus } from "lucide-react";
+import { Clock3, DatabaseBackup, Download, FileKey2, Plus } from "lucide-react";
 import { protocols, type Settings as ApiSettings } from "@/lib/api";
 import { CopyValue } from "@/components/shared/auth";
 import { Badge } from "@/components/ui/badge";
@@ -121,22 +121,14 @@ function SettingsForm({ title, description, children, run }: {
 }) {
   const { can } = useBoard();
   const t = useText();
-  const [saved, setSaved] = useState(false);
   const writable = can("settings:write", true);
-  return <Card className="settings-card overflow-hidden p-0 max-sm:p-0" onChange={() => setSaved(false)}>
+  return <Card className="settings-card overflow-hidden p-0 max-sm:p-0">
     <header className="space-y-1 border-b px-4 py-5 sm:px-6">
       <h2>{title}</h2>
       <p className="text-sm text-secondary-foreground">{description}</p>
     </header>
     <ActionForm disabled={!writable} label={writable ? t("saveChanges") : t("readOnly")}
-      status={<span role="status" className="mr-auto flex items-center gap-2 text-sm text-secondary-foreground">
-        {saved && <><Check />{t("settingsSaved")}</>}
-      </span>}
-      run={async form => {
-        setSaved(false);
-        await run(form);
-        setSaved(true);
-      }}>
+      run={run}>
       <fieldset disabled={!writable} className="settings-fields">
         {children}
       </fieldset>
@@ -192,7 +184,7 @@ function Maintenance({ version }: { version: string }) {
 }
 
 export function OrganizationSettings() {
-  const { request, refresh, can } = useBoard();
+  const { request, refresh, can, notify } = useBoard();
   const t = useText();
   const [config, setConfig] = useState<Settings>();
   const [error, setError] = useState("");
@@ -214,6 +206,7 @@ export function OrganizationSettings() {
     const next = await request<Settings>("/settings", { method: "PUT", body });
     setConfig(next);
     await refresh();
+    notify(t("settingsSaved"));
   };
   const general = <SettingsForm title={t("organizationInfo")} description={t("publicAddressHint")} run={form => save({
     organization: value(form, "organization"),
@@ -324,6 +317,7 @@ export function OrganizationSettings() {
     {provider && <Provider close={() => configure(false)} reload={async () => {
       setConfig(await request<Settings>("/settings"));
       await refresh();
+      notify(t("settingsSaved"));
     }} />}
   </Card>;
 

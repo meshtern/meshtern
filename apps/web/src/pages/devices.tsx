@@ -11,11 +11,12 @@ import { Explain } from "./policies";
 import { Tabs } from "@/components/ui/tabs";
 import { EdgeNodes, EdgePanel, Online } from "./satellites";
 import { statusText } from "@/i18n";
+import { DropdownMenu } from "@/components/ui/dropdown";
 import { useState } from "react";
-import { Download, Laptop, Server, Network as NetworkIcon, Plus, QrCode } from "lucide-react";
+import { ChevronDown, Download, KeyRound, Laptop, Server, Network as NetworkIcon, Plus, QrCode } from "lucide-react";
 import { enrollmentUrls, protocols, type Device, type Network, type Progress, type Satellite } from "@/lib/api";
 import { Action, ActionForm, ActionSwitch, dateTime, Modal, useBandwidth, useBoard, useText, value } from "@/components/shared/ui";
-import { DeviceActions, IdentityTags, Pending } from "@/components/shared/device-actions";
+import { DeviceActions, DevicePosture, IdentityTags, Pending, VirtualAddresses } from "@/components/shared/device-actions";
 import { CopyValue } from "@/components/shared/auth";
 import { Qr } from "@/components/shared/qr";
 
@@ -40,12 +41,12 @@ function ConnectClient({ close }: { close: () => void }) {
 }
 
 function DevicePanel({ device, close }: { device: Device; close: () => void }) {
-  const { data, request, can, refresh, track } = useBoard();
+  const { data, request, can, track } = useBoard();
   const t = useText();
   const writable = can("devices:write") && device.status === "active";
   const bandwidth = useBandwidth(device, !writable);
   const account = (id: string | null) => data.accounts.find(user => user.id === id)?.login ?? id ?? "—";
-  return <Sheet title={device.name} close={close}>
+  const overview = <div className="fields">
     <CopyValue text={device.id} />
     <dl className="properties">
       <dt>{device.tags.some(tag => tag.startsWith("tag:")) ? t("registrant") : t("account")}</dt><dd>{account(device.owner)}</dd>
@@ -57,10 +58,13 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
       <dd>{device.approver === "auto" ? t("automatic") : account(device.approver)}</dd>
       {!!device.qos_throttled && <><dt>{t("qosThrottled")}</dt><dd className="tabular-nums">{device.qos_throttled}</dd></>}
     </dl>
+    <DeviceActions device={device} close={close} showPosture={false} showIdentity={false} />
+  </div>;
+  const config = <div className="fields">
     {writable ? <ActionForm label={t("saveLimits")} disabled={!bandwidth.edited} run={async () => {
       const result = await request<Progress>(`/devices/${device.id}/posture`, { method: "PUT", body: bandwidth.limits });
-      close();
-      track(result);
+      await track(result, t("limitsSaved"));
+      bandwidth.reset();
     }}>{bandwidth.fields}</ActionForm> : bandwidth.fields}
     {(device.os === "linux" || device.os === "windows") && <label className="feature border-t">
       <span className="grow">
@@ -70,48 +74,69 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
       <ActionSwitch label={t("subnetRouter")} checked={device.subnet_router}
         disabled={!writable}
         run={async subnet_router => {
-          await request(`/devices/${device.id}/posture`, { method: "PUT", body: { subnet_router } });
-          await refresh();
+          const result = await request<Progress>(`/devices/${device.id}/posture`, { method: "PUT", body: { subnet_router } });
+          await track(result, t("subnetUpdated"));
         }} />
     </label>}
-    <IdentityTags device={device} close={close} />
     <NodeServices node={device} />
-    <DeviceActions device={device} close={close} />
-    {can("policies:read") && !!device.memberships.length && <details>
-      <summary>{t("checkAccess")}</summary>
-      <Explain source={device} />
-    </details>}
+    <IdentityTags device={device} />
+    <DevicePosture device={device} />
+  </div>;
+  const tabs = [
+    { id: "overview", label: t("overview"), content: overview },
+    { id: "config", label: t("configAndLimits"), content: config },
+  ];
+  if (can("policies:read") && !!device.memberships.length) {
+    tabs.push({ id: "diagnostics", label: t("diagnostics"), content: <Explain key={data.policy_rev} source={device} /> });
+  }
+  return <Sheet title={device.name} close={close}>
+    <div className="row">
+      <Online node={device} />
+      <span className="text-sm text-secondary-foreground" translate="no">{device.os} · {device.version}</span>
+      {device.memberships[0] && <code className="ml-auto" translate="no">{device.memberships[0].address}</code>}
+    </div>
+    <Tabs label={device.name} items={tabs} />
   </Sheet>;
 }
 
-export function Devices({ initialTab }: { initialTab?: string }) {
-  const { data, can, canEnroll, enroll, canDeploy, deploy } = useBoard();
+export function Devices({ initialTab, initialId }: { initialTab?: string; initialId?: string }) {
+  const { data, can, canEnroll, enroll, canDeploy, deploy, show } = useBoard();
   const [connecting, setConnecting] = useState(false);
   const t = useText();
-  const filters = [{ id: "all", label: t("allDevices"), content: <DeviceTable /> }];
+  const filters = [{ id: "all", label: t("allDevices"), content: <DeviceTable initialId={initialId} /> }];
   if (can("satellites:read")) filters.push({ id: "edges", label: t("satellites"), content: <EdgeNodes /> });
   if (can("devices:read")) filters.push({
     id: "pending", label: t("pendingDevices") + " · " + data.pending.length, content: <Pending />,
   });
+  const addItems = [
+    { id: "connect", icon: QrCode, label: t("connectClient"), run: () => setConnecting(true) },
+    ...(canEnroll ? [{ id: "enroll", icon: KeyRound, label: t("enrollDevices"), run: enroll }] : []),
+    ...(canDeploy ? [{ id: "deploy", icon: Server, label: t("deploySatellite"), run: deploy }] : []),
+  ];
   return <>
     <div className="page-title">
       <h1>{t("devices")}</h1><Badge>{data.summary.devices_total + data.summary.satellites_total}</Badge>
       <div className="row ml-auto">
-        <Button variant="outline" onClick={() => setConnecting(true)}><QrCode />{t("connectClient")}</Button>
-        {canEnroll && <Button variant="outline" onClick={enroll}><Plus />{t("enrollDevices")}</Button>}
-        {canDeploy && <Button onClick={deploy}><Plus />{t("deploySatellite")}</Button>}
+        {addItems.length === 1
+          ? <Button onClick={addItems[0].run}><QrCode />{addItems[0].label}</Button>
+          : <DropdownMenu variant="default" className="group" label={t("addDevice")}
+            trigger={<><Plus />{t("addDevice")}<ChevronDown className="motion-safe:transition-transform motion-safe:duration-150 group-aria-expanded:rotate-180" /></>}>
+            {addItems.map(({ id, icon: Icon, label, run }) =>
+              <Button key={id} role="menuitem" tabIndex={-1} variant="ghost" onClick={run}><Icon />{label}</Button>)}
+          </DropdownMenu>}
       </div>
     </div>
     {connecting && <ConnectClient close={() => setConnecting(false)} />}
     <DeviceSummary />
-    <Tabs items={filters} label={t("devices")} initialTab={initialTab} />
+    <Tabs items={filters} label={t("devices")} initialTab={initialTab === "devices" ? "all" : initialTab}
+      onChange={tab => show(tab === "edges" || tab === "pending" ? tab : "devices")} />
   </>;
 }
 
-function DeviceTable() {
+function DeviceTable({ initialId = "" }: { initialId?: string }) {
   const { data, can } = useBoard();
   const t = useText();
-  const [selected, select] = useState("");
+  const [selected, select] = useState(initialId);
   const manage = can("devices:admin");
   const membership = can("networks:write") && data.networks.length > 0;
   const devices = [...data.devices.filter(device => !device.satellite), ...data.satellites];
@@ -158,10 +183,10 @@ function DeviceTable() {
           ? device.tags.some(tag => tag.startsWith("tag:")) ? t("infrastructure") : owners.get(device.owner) ?? "—"
           : t("satellites")}
           <small>{device.tags.filter(tag => "owner" in device || tag.startsWith("tag:")).join(", ")}</small></td>
-        <td translate="no">{device.memberships.length ? device.memberships.map(m => <code className="block" key={m.id}>{m.address}</code>) : "—"}</td>
+        <td translate="no"><VirtualAddresses device={device} /></td>
         <td translate="no"><code>{protocols.filter(p => device.transports.includes(p)).join(" · ").toUpperCase() || "—"}</code></td>
         <td><Online node={device} /></td>
-        <td><Button variant="outline" size="sm">{t("details")}</Button></td>
+        <td><Button variant="outline" size="sm" onClick={event => { event.stopPropagation(); select(device.id); }}>{t("details")}</Button></td>
       </tr>}
     </ListTable>
     {current && ("capabilities" in current
@@ -170,8 +195,8 @@ function DeviceTable() {
   </>;
 }
 
-function NetworkPanel({ network, close }: { network?: Network; close: () => void }) {
-  const { data, refresh, request, track, can } = useBoard();
+function NetworkPanel({ network, blockers, close }: { network?: Network; blockers?: string[]; close: () => void }) {
+  const { data, refresh, request, track, can, notify } = useBoard();
   const t = useText();
   const [group, setGroup] = useState("");
   const [previous, changePool] = useState("");
@@ -182,11 +207,16 @@ function NetworkPanel({ network, close }: { network?: Network; close: () => void
     if (network) await request(`/networks/${network.id}/pools`, { body: pool });
     if (!network) await request("/networks", { body: { name: value(form, "name"), pool, initial_policy: value(form, "initial_policy") || "deny" } });
     await refresh();
+    notify(t(network ? "networkUpdated" : "networkCreated"));
     close();
   }
   return <Modal title={network?.name ?? t("newNetwork")} close={close}>
     {network && <>
       <CopyValue text={network.id} />
+      {!!blockers?.length && <div className="grid gap-1 tabular-nums">
+        <strong>{t("networkBlocked")}</strong>
+        {blockers.map(item => <small key={item}>{item}</small>)}
+      </div>}
       <div className="records">
         {network.pools.map(pool => <article key={pool.cidr}>
           <code className="grow">{pool.cidr}</code><span>{pool.group || t("default")}</span>
@@ -231,13 +261,35 @@ function NetworkPanel({ network, close }: { network?: Network; close: () => void
   </Modal>;
 }
 
-export function Networks() {
+export function Networks({ initialId = "" }: { initialId?: string }) {
   const { data, can } = useBoard();
   const t = useText();
-  const [selected, select] = useState("");
+  const [selected, select] = useState(initialId);
   const counts = new Map<string, number>();
   for (const device of data.devices) {
     for (const member of device.memberships) counts.set(member.network, (counts.get(member.network) ?? 0) + 1);
+  }
+  const batch = can("networks:admin", true);
+  const blockers = new Map<string, string[]>();
+  if (batch) for (const net of data.networks) {
+    const rules = data.rules.filter(rule => rule.network === net.id ||
+      rule.target.kind === "device" && rule.target.network === net.id);
+    const resources = data.resources.filter(resource => resource.network === net.id);
+    const groups = data.groups.filter(group => group.policy.networks.includes(net.id));
+    const credentials = data.credentials?.filter(key => !key.disabled && key.remaining > 0 &&
+      key.expires > Date.now() && key.networks.includes(net.id));
+    const scoped = data.accounts.some(account => account.scope.includes(net.id) || account.resource_scopes.networks.includes(net.id)) ||
+      data.roles?.some(role => role.resource_scopes.networks.includes(net.id));
+    const delegated = data.delegations?.some(grant => !grant.revoked && grant.expires > Date.now() && grant.scopes.includes(net.id));
+    const dependencies = [
+      counts.has(net.id) ? t("devices") + " · " + counts.get(net.id) : "",
+      rules.length ? t("accessRules") + " · " + rules.map(rule => rule.id).join(", ") : "",
+      resources.length ? t("resources") + " · " + resources.map(item => item.name).join(", ") : "",
+      groups.length ? t("groups") + " · " + groups.map(group => group.name).join(", ") : "",
+      credentials?.length ? t("enrollmentKeys") + " · " + credentials.length : "",
+      scoped ? t("rbac") : "", delegated ? t("supportGrants") : "",
+    ].filter(Boolean);
+    if (dependencies.length) blockers.set(net.id, dependencies);
   }
   return <>
     <div className="page-title">
@@ -246,9 +298,9 @@ export function Networks() {
         <Plus />{t("newNetwork")}</Button>}
     </div>
     <ListTable items={data.networks} searchLabel={t("findNetworks")} empty={t("noNetworks")}
-      batch={can("networks:admin", true) && {
+      batch={batch && {
         label: net => net.name,
-        selectable: net => !counts.has(net.id) && !data.resources.some(resource => resource.network === net.id),
+        selectable: net => !blockers.has(net.id),
         toolbar: (rows, clear) => <BatchActions entity="networks" rows={rows} clear={clear} actions={["delete"]} />,
       }}
       search={net => [net.name, net.id, ...net.pools.flatMap(pool => [pool.cidr, pool.group])].join(" ")}
@@ -268,6 +320,6 @@ export function Networks() {
         <td><Button size="sm" variant="outline">{t("addressPools")}</Button></td>
       </tr>}
     </ListTable>
-    {selected && <NetworkPanel network={data.networks.find(item => item.id === selected)} close={() => select("")} />}
+    {selected && <NetworkPanel blockers={blockers.get(selected)} network={data.networks.find(item => item.id === selected)} close={() => select("")} />}
   </>;
 }

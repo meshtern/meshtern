@@ -45,6 +45,10 @@
     <string name="my_devices">我的设备</string>
     <string name="other_devices">其他设备</string>
     <string name="subnet_routes">子网路由</string>
+    <string name="search_targets">搜索设备、子网路由或端口</string>
+    <string name="no_matches">没有匹配的设备或子网路由</string>
+    <string name="all_services">全部服务</string>
+    <string name="hide_services">收起</string>
     <string name="copy_ip">复制 IP 或网段</string>
     <string name="copy_domain">复制内网域名</string>
     <string name="copy_diagnostics">复制诊断信息</string>

@@ -315,6 +315,74 @@ test("only authorized devices and subnet routes appear in their own groups", asy
   app.dispose();
 });
 
+test("one target retains every grant when searching by port, range or alias", async () => {
+  const device = devices[0];
+  const services: Service[] = [
+    { ...device, services: [{ protocol: "tcp", port: 22, last: null }] },
+    { ...device, names: ["files.mesh"], services: [
+      { protocol: "tcp", port: 443, last: null }, { protocol: "udp", port: 53, last: null },
+    ] },
+    { ...device, services: [{ protocol: "tcp", port: 8080, last: 8085 }] },
+  ];
+  const app = await open("./Client.tsx", {
+    ...screen, storage: { language: "en", theme: "light" },
+    network: { [endpoint]: { body: { ...active, services } } },
+  });
+  await app.waitFor(device.name);
+  expect(app.count("label:" + device.name)).toBe(1);
+  for (const query of ["22", "TCP 443", "udp 53", "files.mesh", "8082"]) {
+    await app.clear("id:search");
+    await app.type("id:search", query);
+    expect(app.texts()).toContain("TCP 22, 443 · UDP 53 +1");
+    expect(app.count("label:" + device.name)).toBe(1);
+  }
+  await app.press(device.name);
+  await app.waitFor("Allowed services");
+  for (const label of ["TCP 22", "TCP 443", "UDP 53", "TCP 8080–8085"]) expect(app.texts()).toContain(label);
+  app.dispose();
+});
+
+test("ICMP type zero and the complete range have separate details and one resource diagnostic", async () => {
+  const device = devices[2];
+  const services = [null, 255].map(last => ({ ...device, services: [{ protocol: "icmp", port: 0, last }] }));
+  const app = await open("./Client.tsx", {
+    ...screen, storage: { language: "en", theme: "dark" },
+    network: { [endpoint](request) {
+      const command: Command = JSON.parse(request.body!);
+      if (command.action === "diagnose") {
+        expect(command.resource).toBe(device.id);
+        return { body: { status: "path_ready", connected: true, control_online: true, denied: 0 } };
+      }
+      return { body: { ...active, services } };
+    } },
+  });
+  await app.waitFor("ICMP 0, 0–255");
+  expect(app.count("label:" + device.name)).toBe(1);
+  await app.press(device.name);
+  await app.waitFor("Allowed services");
+  expect(app.texts()).toContain("ICMP 0");
+  expect(app.texts()).toContain("ICMP 0–255");
+  await app.press("Run diagnostics");
+  await app.waitFor("Path ready, application untested");
+  app.dispose();
+});
+
+test("equal display names and addresses stay separate across resources and groups", async () => {
+  const device = devices[0];
+  const services: Service[] = [
+    device, { ...device, id: "second" }, { ...device, same_owner: false }, { ...device, kind: "subnet" },
+  ];
+  const app = await open("./Client.tsx", {
+    ...screen, storage: { language: "en" },
+    network: { [endpoint]: { body: { ...active, services } } },
+  });
+  await app.waitFor("My devices");
+  expect(app.count("label:" + device.name)).toBe(4);
+  expect(app.texts()).toContain("Other devices");
+  expect(app.texts()).toContain("Subnet routes");
+  app.dispose();
+});
+
 test("network selection is hidden for managed devices and disabled offline", async () => {
   for (const locked of [true, false]) {
     const app = await open("./Client.tsx", {

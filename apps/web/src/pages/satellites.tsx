@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import { enrollmentUrls, protocols, type DeployPlan, type Device, type Satellite } from "@/lib/api";
 import { NodeServices } from "./resources";
-import { DeviceActions, IdentityTags } from "@/components/shared/device-actions";
+import { DeviceActions, IdentityTags, VirtualAddresses } from "@/components/shared/device-actions";
 import { CopyValue } from "@/components/shared/auth";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -110,7 +110,7 @@ export function DeploySatellite({ node, close }: { node?: Satellite; close: () =
 }
 
 export function EdgePanel({ node, close }: { node: Satellite; close: () => void }) {
-  const { request, refresh, can, canDeploy } = useBoard();
+  const { request, refresh, can, canDeploy, notify } = useBoard();
   const t = useText();
   const [region, setRegion] = useState(node.region);
   const [note, setNote] = useState(node.note);
@@ -149,7 +149,8 @@ export function EdgePanel({ node, close }: { node: Satellite; close: () => void 
     disabled={!writable} cancel={close} run={async () => {
       await request(path, { method: "PUT", body: { region, note, compliant, ...options, ...bandwidth.limits } });
       await refresh();
-      close();
+      bandwidth.reset();
+      notify(t("deviceUpdated"));
     }}>{content}</ActionForm>;
   return <Sheet title={node.name} close={close}>
     <div className="row"><Online node={node} />{node.region}<code translate="no">{node.endpoint || "—"}</code></div>
@@ -157,7 +158,7 @@ export function EdgePanel({ node, close }: { node: Satellite; close: () => void 
       { id: "overview", label: t("overview"), content: edit(overview) },
       { id: "options", label: t("capabilitiesProtocols"), content: edit(features) },
       { id: "routes", label: t("routes"), content: <div className="fields">
-        <IdentityTags device={node} close={close} />
+        <IdentityTags device={node} />
         <NodeServices node={node} />
       </div> },
       { id: "ops", label: t("operations"), content: operations },
@@ -213,9 +214,10 @@ export function EdgeNodes() {
           .map(key => <Badge key={key}>{t(key)}</Badge>)}</div></td>
         <td translate="no"><code>{protocols.filter(item => node.transports.includes(item)).join(" · ").toUpperCase() || "—"}</code></td>
         <td><code translate="no">{node.endpoint || "—"}</code></td>
-        <td translate="no">{node.memberships.length ? node.memberships.map(m => <code className="block" key={m.id}>{m.address}</code>) : "—"}</td>
+        <td translate="no"><VirtualAddresses device={node} /></td>
         <td><Online node={node} /></td>
-        <td><Button variant="ghost" size="icon" aria-label={t("nodeDetails", { name: node.name })}><Ellipsis /></Button></td>
+        <td><Button variant="ghost" size="icon" onClick={event => { event.stopPropagation(); select(node.id); }}
+          aria-label={t("nodeDetails", { name: node.name })}><Ellipsis /></Button></td>
       </tr>}
     </ListTable>
     {current && <EdgePanel node={current} close={() => select("")} />}

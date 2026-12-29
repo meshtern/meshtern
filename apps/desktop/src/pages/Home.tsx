@@ -2,7 +2,7 @@ import { computed, List, Text, View, windowSize } from "nsh";
 import { Button, Input, Select } from "nsh/base";
 import { t } from "../lib/language";
 import type { Model } from "../lib/model";
-import { address, host, serviceKey, serviceLabels, type Active, type Service } from "../lib/service";
+import { address, host, matchesTarget, sections, serviceSummary, targets, type Active, type Service } from "../lib/service";
 import { Action, compact, interactive } from "../ui/Controls";
 import { Icon, type SymbolName } from "../ui/Icon";
 
@@ -196,30 +196,19 @@ function Overview(props: Props) {
   );
 }
 
-const sections = ["myDevices", "otherDevices", "subnetRoutes"] as const;
-
 export function Home(props: Props) {
   const model = props.model;
+  const destinations = computed(() => targets(props.account.services));
   const rows = computed(() => {
     const query = model.search().trim().toLowerCase();
-    const groups: Record<typeof sections[number], Service[]> = {
-      myDevices: [], otherDevices: [], subnetRoutes: [],
-    };
-    for (const entry of props.account.services) {
-      if (entry.kind !== "device" && entry.kind !== "subnet") continue;
-      if (query && ![entry.name, entry.address, serviceLabels(entry), ...entry.names]
-        .join(" ").toLowerCase().includes(query)) continue;
-      const group = entry.kind === "subnet" ? "subnetRoutes" : entry.same_owner === true ? "myDevices" : "otherDevices";
-      groups[group].push(entry);
-    }
-    return sections.flatMap(group => groups[group].map((entry, index) => ({
-      ...entry, group, first: index === 0, last: index === groups[group].length - 1,
-    })));
+    return sections.flatMap(group => destinations()
+      .filter(item => item.group === group && matchesTarget(item, query))
+      .map((item, index, items) => ({ ...item, first: index === 0, last: index === items.length - 1 })));
   });
 
-  function open(item: Service) {
+  function open(key: string) {
     model.diagnostic.set(undefined);
-    model.selected.set(serviceKey(item));
+    model.selected.set(key);
     model.page.set("resource");
   }
 
@@ -236,7 +225,7 @@ export function Home(props: Props) {
         </If>
         <If when={props.account.error !== "device_revoked"}>
           <If when={!compact()}><Overview model={model} account={props.account} /></If>
-          <List class="flex-1" testID="targets" each={rows()} estimatedItemSize={80} keyExtractor={serviceKey}
+          <List class="flex-1" testID="targets" each={rows()} estimatedItemSize={80} keyExtractor={item => item.key}
             header={() => <If when={compact()}><Overview model={model} account={props.account} /></If>}
             empty={() => (
               <View class="py-10 items-center gap-2">
@@ -261,7 +250,7 @@ export function Home(props: Props) {
                       (item().last ? "rounded-b-(--radius)" : "rounded-b-none")}>
                     <View class="flex-row items-center">
                       <Button class={interactive + " flex-1 justify-start hover:bg-muted active:bg-accent"}
-                        onPress={() => open(item())}
+                        onPress={() => open(item().key)}
                         accessibilityLabel={item().name}
                       >
                         <If when={!compact()}>
@@ -286,6 +275,11 @@ export function Home(props: Props) {
                         <Action label={t("copyDomain")} variant="icon" icon="globe" onPress={() => model.copy(item().names[0])} />
                       </If>
                     </View>
+                    <If when={item().services.length}>
+                      <Text class={"text-sm text-muted-foreground font-mono truncate" + (compact() ? "" : " pl-[60px]")}>
+                        {serviceSummary(item().services)}
+                      </Text>
+                    </If>
                     <If when={compact()}>
                       <View class="flex-row items-center gap-2">
                         <Text class="flex-1 text-muted-foreground text-sm truncate">{path()}</Text>

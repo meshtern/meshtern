@@ -129,16 +129,56 @@ export async function post(command: Command, endpoint: { port: number; token: st
   return (await response.json()) as Reply;
 }
 
-export function serviceLabels(item: Service) {
-  return item.services.map(({ protocol, port, last }) => {
-    const kind = protocol.toUpperCase();
-    if (!port) return kind;
-    return kind + " " + port + (last && last !== port ? "–" + last : "");
-  }).join(", ");
+export const sections = ["myDevices", "otherDevices", "subnetRoutes"] as const;
+type Group = typeof sections[number];
+type Port = Service["services"][number];
+
+function portRange({ port, last }: Port) {
+  return last != null && last !== port ? port + "–" + last : String(port);
 }
 
-export function serviceKey(item: Service) {
-  return JSON.stringify([item.id, item.address, serviceLabels(item)]);
+export function serviceLabel(port: Port) {
+  return port.protocol.toUpperCase() + " " + portRange(port);
+}
+
+export function serviceSummary(ports: Port[]) {
+  const protocols = new Map<string, string[]>();
+  for (const port of ports.slice(0, 3)) {
+    const protocol = port.protocol.toUpperCase();
+    const ranges = protocols.get(protocol) ?? [];
+    ranges.push(portRange(port));
+    protocols.set(protocol, ranges);
+  }
+  const summary = Array.from(protocols, ([protocol, ranges]) => protocol + " " + ranges.join(", ")).join(" · ");
+  return ports.length > 3 ? summary + " +" + (ports.length - 3) : summary;
+}
+
+export function targets(services: Service[]) {
+  const groups = new Map<string, { group: Group; grants: Service[] }>();
+  for (const service of services) {
+    if (service.kind !== "device" && service.kind !== "subnet") continue;
+    const group = service.kind === "subnet" ? "subnetRoutes" : service.same_owner ? "myDevices" : "otherDevices";
+    const key = JSON.stringify([group, service.id, service.address, service.name]);
+    const target = groups.get(key);
+    if (!target) {
+      groups.set(key, { group, grants: [service] });
+      continue;
+    }
+    target.grants.push(service);
+  }
+  return Array.from(groups, ([key, { group, grants }]) => ({
+    ...(grants.find(grant => grant.reachable) ?? grants[0]),
+    key, group, grants,
+    names: [...new Set(grants.flatMap(grant => grant.names))],
+    services: grants.flatMap(grant => grant.services),
+  }));
+}
+
+export function matchesTarget(item: Service, query: string) {
+  if (!query || [item.name, item.address, ...item.names].some(value => value.toLowerCase().includes(query))) return true;
+  const number = Number(query);
+  return item.services.some(port => serviceLabel(port).toLowerCase().includes(query) ||
+    (Number.isInteger(number) && port.port <= number && number <= (port.last ?? port.port)));
 }
 
 export function host(item: Service) {

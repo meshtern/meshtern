@@ -11,7 +11,8 @@ test("device onboarding copies an offline connection link and downloads only the
   await center.signIn(page);
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.getByRole("navigation").getByText("设备", { exact: true }).click();
-  await page.getByRole("button", { name: "客户端扫码接入" }).click();
+  await page.getByRole("button", { name: "添加设备" }).click();
+  await page.getByRole("menuitem", { name: "客户端扫码接入" }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByRole("img", { name: /扫码/ })).toBeVisible();
   for (const [name, expected] of [["复制服务器地址", server],
@@ -114,6 +115,7 @@ test("organization settings persist, OIDC maps groups, and CA and live backup fi
   const save = async () => {
     await page.getByRole("button", { name: "保存更改" }).click();
     await expect(page.getByText("设置已保存")).toBeVisible();
+    await page.getByText("设置已保存").locator("..").getByRole("button", { name: "关闭通知" }).click();
   };
   const settings = () => center.scoped<Settings>("GET", "/settings");
   await expect(page.getByRole("tab")).toHaveText(["常规", "安全与登录", "网络默认", "身份认证（OIDC / SSO）", "证书与运维"]);
@@ -217,7 +219,8 @@ test("organization settings persist, OIDC maps groups, and CA and live backup fi
   await expect(modal.getByLabel("时区")).toHaveValue("Asia/Shanghai");
   await page.keyboard.press("Escape");
   await nav.getByText("设备", { exact: true }).click();
-  await page.getByRole("button", { name: "部署边缘节点" }).click();
+  await page.getByRole("button", { name: "添加设备" }).click();
+  await page.getByRole("menuitem", { name: "部署边缘节点" }).click();
   await expect(modal.getByText(/一次性边缘节点入网密钥，有效期为 300 秒/)).toBeVisible();
 });
 
@@ -260,6 +263,7 @@ test("a Windows or Linux subnet router can publish a subnet and appear in DNS", 
   const row = page.getByRole("row").filter({ hasText: "笔记本" });
   await row.getByText("详情").click();
   const dialog = page.getByRole("dialog");
+  await dialog.getByRole("tab", { name: "配置与限速" }).click();
   const toggle = dialog.getByRole("switch", { name: "子网代理" });
   await expect(toggle).not.toBeChecked();
   await toggle.click();
@@ -280,6 +284,7 @@ test("a Windows or Linux subnet router can publish a subnet and appear in DNS", 
   await page.keyboard.press("Escape");
   await nav.getByText("设备").click();
   await row.getByText("详情").click();
+  await dialog.getByRole("tab", { name: "配置与限速" }).click();
   await dialog.getByRole("button", { name: "子网路由" }).click();
   const editor = page.getByRole("dialog", { name: "新建网络服务" });
   await editor.getByLabel("服务名称").fill("办公子网");
@@ -294,12 +299,11 @@ test("a Windows or Linux subnet router can publish a subnet and appear in DNS", 
   await dialog.getByRole("button", { name: "确认提交" }).click();
   await expect.poll(async () => (await center.inventory()).resources.find(r => r.name === "办公子网"))
     .toMatchObject({ executors: [laptop.id], kind: "subnet" });
-  await expect(page.getByRole("dialog", { name: "下发结果" })).toBeVisible();
-  await page.keyboard.press("Escape");
+  await expect(dialog.getByText("网络服务已更新")).toBeVisible();
   await expect(dialog).toContainText("办公子网");
   await toggle.click();
   await expect(page.getByRole("alert")).toContainText("正在代理子网");
-  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(1);
   await expect(toggle).toBeChecked();
 });
 
