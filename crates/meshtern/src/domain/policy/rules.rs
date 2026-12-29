@@ -1,6 +1,6 @@
-use super::{Balance, Grade, Kind, Member, Protocol, Service};
+use super::{Balance, Grade, Kind, Member, Policy, Protocol, Service};
 use crate::{
-    auth::{Actor, Role, label},
+    auth::{Actor, label},
     error::{DENIED, Result, invalid},
 };
 use chrono::{DateTime, Datelike, Timelike};
@@ -34,7 +34,7 @@ pub struct Resource {
     pub mandatory: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
     pub zone: Tz,
@@ -55,7 +55,7 @@ impl Schedule {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Selector {
     pub users: BTreeSet<String>,
@@ -68,7 +68,7 @@ pub struct Selector {
     pub compliant: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Via {
     pub hops: Vec<String>,
@@ -79,14 +79,44 @@ pub struct Via {
     pub required: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RuleTarget {
+    #[serde(rename = "self")]
+    Personal,
+    Mesh,
+    Tag {
+        tag: String,
+    },
+    Device {
+        device_id: String,
+        network: String,
+        name: Option<String>,
+        #[serde(default)]
+        names: Vec<String>,
+        mapped: Option<IpNet>,
+    },
+    Subnet {
+        id: String,
+    },
+    Exit {
+        id: String,
+    },
+    Dns {
+        id: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
     pub id: String,
     #[serde(default)]
     pub disabled: bool,
     pub network: String,
-    pub resource: String,
+    pub target: RuleTarget,
+    #[serde(default)]
+    pub bidirectional: bool,
     pub host: Option<IpAddr>,
     pub subjects: Selector,
     pub services: BTreeSet<Service>,
@@ -101,28 +131,69 @@ pub struct Rule {
     pub via: Option<Via>,
 }
 
+impl RuleTarget {
+    pub(crate) fn service(&self) -> Option<(&str, Kind)> {
+        match self {
+            Self::Subnet { id } => Some((id, Kind::Subnet)),
+            Self::Dns { id } => Some((id, Kind::Dns)),
+            Self::Exit { id } => Some((id, Kind::Exit)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn references(&self, resource: &str) -> bool {
+        self.service().is_some_and(|(id, _)| id == resource)
+    }
+
+    pub(crate) fn mapped(&self) -> Option<IpNet> {
+        match self {
+            Self::Device { mapped, .. } => *mapped,
+            _ => None,
+        }
+    }
+}
+
 impl Actor {
-    pub(crate) fn visible_resource(&self, r: &Resource) -> bool {
+    pub(crate) fn visible_resource(&self, r: &Resource, hidden: &BTreeSet<String>) -> bool {
         self.can_network(&r.network)
+            && r.executors.iter().all(|id| !hidden.contains(id))
             && (self.resource_scopes.satellites.is_empty()
                 || r.executors.iter().all(|d| self.can_satellite(d)))
     }
 
-    pub(crate) fn visible_rule(&self, rule: &Rule, r: &Resource) -> bool {
+    pub(crate) fn visible_rule(&self, rule: &Rule, p: &Policy, hidden: &BTreeSet<String>) -> bool {
         let s = &rule.subjects;
+        let visible = match &rule.target {
+            RuleTarget::Device {
+                network, device_id, ..
+            } => {
+                self.can_network(network)
+                    && !hidden.contains(device_id)
+                    && (self.resource_scopes.satellites.is_empty() || self.can_satellite(device_id))
+            }
+            RuleTarget::Personal | RuleTarget::Mesh | RuleTarget::Tag { .. } => {
+                !self.group_scoped() && self.resource_scopes.satellites.is_empty()
+            }
+            target => target.service().is_some_and(|(id, _)| {
+                p.resources
+                    .get(id)
+                    .is_some_and(|r| self.visible_resource(r, hidden))
+            }),
+        };
         self.can_network(&rule.network)
-            && self.visible_resource(r)
-            && (self.role == Role::GroupAdmin
-                || s.all_groups.union(&s.any_groups).all(|g| self.can_group(g)))
-            && (self.resource_scopes.groups.is_empty()
+            && visible
+            && s.all_groups.union(&s.any_groups).all(|g| self.can_group(g))
+            && (!self.group_scoped()
                 || (!s.all_groups.is_empty() || !s.any_groups.is_empty())
                     && s.users.is_empty()
                     && s.devices.is_empty())
-            && (self.resource_scopes.satellites.is_empty()
-                || s.devices
-                    .iter()
-                    .chain(rule.via.iter().flat_map(|v| &v.hops))
-                    .all(|d| self.can_satellite(d)))
+            && s.devices
+                .iter()
+                .chain(rule.via.iter().flat_map(|v| &v.hops))
+                .all(|id| {
+                    !hidden.contains(id)
+                        && (self.resource_scopes.satellites.is_empty() || self.can_satellite(id))
+                })
     }
 }
 
@@ -137,30 +208,42 @@ impl Rule {
                 .is_none_or(|window| window.active(at))
     }
 
-    pub(crate) fn check_scope(&self, actor: &Actor, r: &Resource) -> Result<()> {
-        if !actor.visible_rule(self, r) {
+    pub(crate) fn check_scope(
+        &self,
+        actor: &Actor,
+        p: &Policy,
+        hidden: &BTreeSet<String>,
+    ) -> Result<()> {
+        if !actor.visible_rule(self, p, hidden)
+            || (self.bidirectional
+                || matches!(
+                    self.target,
+                    RuleTarget::Personal | RuleTarget::Mesh | RuleTarget::Tag { .. }
+                ))
+                && (actor.delegated() || !actor.resource_scopes.unrestricted())
+            || !actor.resource_scopes.satellites.is_empty() && self.subjects.devices.is_empty()
+        {
             return Err(DENIED);
         }
         if !actor.group_scoped() {
             return Ok(());
         }
-        let s = &self.subjects;
-        if s.all_groups.is_empty() && s.any_groups.is_empty()
-            || !s.users.is_empty()
-            || !s.devices.is_empty()
-            || self.via.is_some()
+        if self.via.is_some()
+            || self
+                .subjects
+                .all_groups
+                .union(&self.subjects.any_groups)
+                .any(|group| actor.groups.contains(group))
         {
             return Err(DENIED);
-        }
-        for group in s.all_groups.union(&s.any_groups) {
-            if !actor.can_group(group) || actor.groups.contains(group) {
-                return Err(DENIED);
-            }
         }
         Ok(())
     }
 
     pub fn check_target(&self, r: &Resource) -> Result<()> {
+        if self.target.service() != Some((&r.id, r.kind)) || self.bidirectional {
+            return Err(invalid("INVALID_RULE"));
+        }
         if let Some(host) = self.host
             && (r.kind != Kind::Subnet || !r.backend.is_some_and(|net| net.contains(&host)))
         {
@@ -180,6 +263,31 @@ impl Rule {
 
     pub fn validate(&self) -> Result<()> {
         label(&self.id)?;
+        if self.target.service().is_none() && self.host.is_some() {
+            return Err(invalid("HOST_OUTSIDE_SUBNET"));
+        }
+        if let RuleTarget::Tag { tag } = &self.target
+            && !super::identity_tag(tag)
+        {
+            return Err(invalid("INVALID_TAG"));
+        }
+        if let RuleTarget::Device {
+            name,
+            names,
+            mapped,
+            ..
+        } = &self.target
+        {
+            if let Some(name) = name {
+                label(name)?;
+            }
+            if names.iter().any(|name| !super::valid_domain(name)) {
+                return Err(invalid("INVALID_RESOURCE"));
+            }
+            if mapped.is_some_and(|net| net.prefix_len() != net.max_prefix_len()) {
+                return Err(invalid("INVALID_PREFIX"));
+            }
+        }
         if self.services.is_empty()
             || self.grace_seconds > 2
             || self
@@ -223,7 +331,10 @@ impl Rule {
     pub(super) fn matches(&self, d: &Member) -> bool {
         let s = &self.subjects;
         self.network == d.peer.network
-            && (s.users.is_empty() || s.users.contains(&d.owner))
+            && (s.users.is_empty()
+                || d.owner
+                    .as_ref()
+                    .is_some_and(|owner| s.users.contains(owner)))
             && (s.devices.is_empty() || s.devices.contains(&d.peer.device))
             && s.all_groups.is_subset(&d.groups)
             && (s.any_groups.is_empty() || !s.any_groups.is_disjoint(&d.groups))

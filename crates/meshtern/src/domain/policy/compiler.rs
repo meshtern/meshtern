@@ -1,7 +1,7 @@
 use super::{
     Access, Assistant, Balance, BandwidthLimit, Compiled, DnsMapping, Grant, Inbound, Kind, Limit,
-    Outbound, Peer, Policy, RelayPath, Resource, Restrictions, Rule, Target, Transit, Transport,
-    Via, View, check_capability,
+    Outbound, Peer, Policy, RelayPath, Resource, Restrictions, Rule, RuleTarget, Target, Transit,
+    Transport, Via, View, check_capability,
 };
 use crate::{
     auth::ExitControl,
@@ -153,45 +153,95 @@ impl Policy {
             if let Some(end) = end {
                 out.wake(end)
             }
-            let r = self
-                .resources
-                .get(&rule.resource)
-                .ok_or(invalid("RESOURCE_IN_USE"))?;
+            let service = rule
+                .target
+                .service()
+                .map(|(id, _)| self.resources.get(id).ok_or(invalid("RESOURCE_IN_USE")))
+                .transpose()?;
+            let targets = match &rule.target {
+                RuleTarget::Device {
+                    device_id, network, ..
+                } => vec![(device_id.clone(), network.clone())],
+                RuleTarget::Personal | RuleTarget::Mesh | RuleTarget::Tag { .. } => self
+                    .members
+                    .iter()
+                    .filter(|(key, m)| {
+                        key.1 == rule.network
+                            && match &rule.target {
+                                RuleTarget::Personal => m.owner.is_some(),
+                                RuleTarget::Tag { tag } => m.tags.contains(tag),
+                                _ => true,
+                            }
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect(),
+                _ => {
+                    let r = service.unwrap();
+                    r.executors
+                        .iter()
+                        .map(|id| (id.clone(), r.network.clone()))
+                        .collect()
+                }
+            };
+            let mut reverse_path = rule.via.clone();
+            if let Some(v) = &mut reverse_path {
+                v.hops.reverse();
+            }
+            let mut directed = BTreeSet::new();
+            let mut issue = |out: &mut Compiled, src: &Target, dst: &Target, reverse: bool| {
+                if rule.bidirectional
+                    && !directed.insert((
+                        &self.members[src].peer.membership,
+                        &self.members[dst].peer.membership,
+                    ))
+                {
+                    return Ok(());
+                }
+                let explicit = match reverse {
+                    true => reverse_path.as_ref(),
+                    false => rule.via.as_ref(),
+                };
+                let path = explicit.or_else(|| {
+                    relays
+                        .get(src.1.as_str())?
+                        .values()
+                        .find(|v| v.hops[0] != src.0 && v.hops[0] != dst.0)
+                });
+                self.grant(out, rule, service, (src, dst), end, path)
+            };
             for (src, d) in &self.members {
                 if !out.views.contains_key(src) || !rule.matches(d) {
                     continue;
                 }
-                if r.kind == Kind::Exit && r.executors.contains(&src.0) {
-                    continue;
-                }
-                let source = out.views.get_mut(src).unwrap();
-                if let Some(net) = r.mapped {
+                if let Some(r) = service {
+                    if r.kind == Kind::Exit && r.executors.contains(&src.0) {
+                        continue;
+                    }
+                    let source = out.views.get_mut(src).unwrap();
                     if r.kind != Kind::Exit {
-                        source.internal.insert(net);
+                        source.internal.extend(r.mapped);
                     }
                     if r.mandatory {
-                        source.enforced.insert(net);
+                        source.enforced.extend(r.mapped);
                     }
                 }
-                for executor in &r.executors {
-                    if &src.0 == executor {
+                for dst in &targets {
+                    if src.0 == dst.0
+                        || !out.views.contains_key(dst)
+                        || matches!(rule.target, RuleTarget::Personal)
+                            && d.owner != self.members[dst].owner
+                    {
                         continue;
                     }
-                    let dst = (executor.clone(), r.network.clone());
-                    if !out.views.contains_key(&dst) {
-                        continue;
+                    issue(&mut out, src, dst, false)?;
+                    if rule.bidirectional {
+                        issue(&mut out, dst, src, true)?;
                     }
-                    let path = rule.via.as_ref().or_else(|| {
-                        relays
-                            .get(rule.network.as_str())?
-                            .values()
-                            .find(|v| v.hops[0] != src.0 && v.hops[0] != dst.0)
-                    });
-                    self.grant(&mut out, rule, r, (src, &dst), end, path)?;
                 }
             }
         }
         let mut reserved = self.reserved.clone();
+        reserved.extend(self.rules.values().filter_map(|r| r.target.mapped()));
         reserved.extend(
             self.resources
                 .values()
@@ -199,6 +249,7 @@ impl Policy {
                 .flat_map(|r| r.mapped.into_iter().chain(r.backend)),
         );
         out.isolate_conflicts();
+        self.short_names(&mut out);
         self.map_dns(&mut out);
         let mut internal = BTreeMap::<String, BTreeSet<IpNet>>::new();
         let mut enforced = BTreeMap::<String, BTreeSet<IpNet>>::new();
@@ -263,6 +314,51 @@ impl Policy {
             }
         }
         Ok(out)
+    }
+
+    // Only names visible to this client participate in short-name collisions.
+    fn short_names(&self, out: &mut Compiled) {
+        let short_name = |peer: &Peer| {
+            let label = self.members[&(peer.device.clone(), peer.network.clone())]
+                .name
+                .to_ascii_lowercase();
+            (!label.contains('.') && super::valid_domain(&label)).then(|| format!("{label}.mesh"))
+        };
+        let mut names = BTreeMap::new();
+        for view in out.views.values() {
+            for o in &view.outgoing {
+                let mut record = |name: String| {
+                    let entry = names
+                        .entry((view.local.device.clone(), name))
+                        .or_insert(o.alias);
+                    if *entry != o.alias {
+                        *entry = None;
+                    }
+                };
+                for name in &o.names {
+                    record(name.clone());
+                }
+                if o.grant.kind == Kind::Device
+                    && let Some(name) = short_name(&o.grant.peer)
+                {
+                    record(name);
+                }
+            }
+        }
+        for view in out.views.values_mut() {
+            for o in view
+                .outgoing
+                .iter_mut()
+                .filter(|o| o.grant.kind == Kind::Device)
+            {
+                if let Some(name) = short_name(&o.grant.peer)
+                    && names.get(&(view.local.device.clone(), name.clone())) == Some(&o.alias)
+                    && !o.names.contains(&name)
+                {
+                    o.names.push(name);
+                }
+            }
+        }
     }
 
     fn map_dns(&self, out: &mut Compiled) {
@@ -336,17 +432,29 @@ impl Policy {
         &self,
         out: &mut Compiled,
         rule: &Rule,
-        r: &Resource,
+        service: Option<&Resource>,
         (src, dst): (&Target, &Target),
         end: Option<i64>,
         path: Option<&Via>,
     ) -> Result<()> {
         let m = &self.members[dst];
-        if check_capability(m, r.kind).is_err() {
+        let kind = service.map_or(Kind::Device, |r| r.kind);
+        if check_capability(m, kind).is_err() {
             return Ok(());
         }
         let source = &self.members[src].peer;
         let target = &m.peer;
+        let generation = &self.generations[&rule.id];
+        let generation = match kind {
+            Kind::Device => digest(serde_json::to_vec(&(
+                generation,
+                &source.membership,
+                source.binding,
+                &target.membership,
+                target.binding,
+            ))?),
+            _ => generation.clone(),
+        };
         let end = [end, self.members[src].expires, m.expires]
             .into_iter()
             .flatten()
@@ -362,10 +470,14 @@ impl Policy {
         };
         let mut via = None;
         if let Some(v) = path {
+            let network = match rule.via {
+                Some(_) => &rule.network,
+                None => &src.1,
+            };
             let hops: Vec<_> = v
                 .hops
                 .iter()
-                .filter_map(|hop| self.members.get(&(hop.clone(), rule.network.clone())))
+                .filter_map(|hop| self.members.get(&(hop.clone(), network.clone())))
                 .filter(|m| {
                     m.tags.contains("relay")
                         && m.peer.device != src.0
@@ -408,9 +520,28 @@ impl Policy {
                 return Ok(());
             }
         }
-        let range = r
-            .mapped
-            .unwrap_or_else(|| IpNet::from(IpAddr::V4(target.address)));
+        let (resource, name, mut names, mapped) = match service {
+            Some(r) => (r.id.clone(), r.name.clone(), r.names.clone(), r.mapped),
+            None => {
+                let id = format!("device:{}:{}", target.network, target.device);
+                match &rule.target {
+                    RuleTarget::Device {
+                        device_id,
+                        name,
+                        names,
+                        mapped,
+                        ..
+                    } if device_id == &target.device => (
+                        id,
+                        name.as_ref().unwrap_or(&m.name).clone(),
+                        names.clone(),
+                        *mapped,
+                    ),
+                    _ => (id, m.name.clone(), Vec::new(), None),
+                }
+            }
+        };
+        let range = mapped.unwrap_or_else(|| IpNet::from(IpAddr::V4(target.address)));
         let destination = match rule.host {
             Some(addr) => IpNet::from(crate::mapping::translate(addr, range).unwrap()),
             None => range,
@@ -425,9 +556,9 @@ impl Policy {
                 required: *required,
             });
             Grant {
-                generation: self.generations[&rule.id].clone(),
-                resource: r.id.clone(),
-                kind: r.kind,
+                generation: generation.clone(),
+                resource: resource.clone(),
+                kind,
                 destination,
                 excluded: BTreeSet::new(),
                 services: rule.services.clone(),
@@ -436,52 +567,61 @@ impl Policy {
                 limit: limit.clone(),
             }
         };
-        let mut names = r.names.clone();
-        if r.kind == Kind::Device {
+        if kind == Kind::Device {
             names.push(format!("{}.{}.mesh", target.device, target.network));
         }
-        let alias = match r.kind {
+        let alias = match kind {
             Kind::Device => Some(destination.addr()),
             Kind::Subnet => {
+                let r = service.unwrap();
                 crate::mapping::translate(r.alias_host.unwrap_or(r.backend.unwrap().addr()), range)
                     .filter(|addr| destination.contains(addr))
             }
             _ => None,
         };
-        if r.kind == Kind::Subnet && alias.is_none() {
+        if kind == Kind::Subnet && alias.is_none() {
             names.clear();
         }
         let outgoing = out.views.get_mut(src).unwrap();
-        if r.kind == Kind::Device {
+        if kind == Kind::Device {
             outgoing.internal.insert(range);
         }
         outgoing.outgoing.push(Outbound {
             grant: grant(target, true),
-            name: r.name.clone(),
+            name,
+            same_owner: kind == Kind::Device
+                && m.owner.is_some()
+                && self.members[src].owner == m.owner,
+            relay_name: via.as_ref().map(|(_, hops, _)| {
+                self.members[&(hops[0].device.clone(), hops[0].network.clone())]
+                    .name
+                    .clone()
+            }),
             names,
             alias,
-            dns_priority: (r.kind == Kind::Dns).then_some(r.dns_priority),
+            dns_priority: service
+                .filter(|r| r.kind == Kind::Dns)
+                .map(|r| r.dns_priority),
             dns_subnets: BTreeSet::new(),
-            balance: match r.kind {
-                Kind::Subnet => r.balance,
-                _ => Balance::Primary,
-            },
-            mandatory: r.mandatory,
+            balance: service
+                .filter(|r| r.kind == Kind::Subnet)
+                .map_or(Balance::Primary, |r| r.balance),
+            mandatory: service.is_some_and(|r| r.mandatory),
         });
         out.views.get_mut(dst).unwrap().incoming.push(Inbound {
             grant: grant(source, false),
-            backend: r.backend,
+            backend: service.and_then(|r| r.backend),
             dns_mappings: Vec::new(),
-            zones: match r.kind {
-                Kind::Dns => r.names.clone(),
-                _ => Vec::new(),
-            },
+            zones: service
+                .filter(|r| r.kind == Kind::Dns)
+                .map(|r| r.names.clone())
+                .unwrap_or_default(),
         });
         for &service in &rule.services {
             let access = Access {
                 source: src.0.clone(),
                 network: src.1.clone(),
-                resource: r.id.clone(),
+                resource: resource.clone(),
                 service,
                 destination,
             };

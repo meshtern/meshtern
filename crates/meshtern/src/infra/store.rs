@@ -218,6 +218,9 @@ impl Store {
                  PRAGMA user_version=8;",
             )?;
         }
+        if version < 9 {
+            tx.execute_batch(include_str!("policy_v9.sql"))?;
+        }
         tx.commit()?;
         Ok(Self {
             inner: Arc::new(Mutex::new(Inner { db, fence })),

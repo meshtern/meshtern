@@ -3,9 +3,9 @@ use crate::{
     auth::{Actor, Role, account, group_policies, label},
     changes, enroll,
     error::{DENIED, Fault, MISSING, Result, conflict, invalid},
-    policy::{Compiled, Policy, ensure_router_unused},
+    policy::{Compiled, Policy, Protocol, Rule, RuleTarget, Service, ensure_router_unused},
     satellites,
-    store::{advance, audit, id, now},
+    store::{advance, audit, audit_event, audit_source_ip, id, now},
 };
 use ipnet::Ipv4Net;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -66,7 +66,7 @@ pub(crate) fn employee_device(db: &Connection, cert: &str) -> Result<EmployeeDev
     }
     let (info, _) = satellites::device(db, &tenant, &device)?;
     let mut members = memberships(db, &tenant, &device)?;
-    if info.satellite || members.len() > 1 {
+    if info.satellite || info.tags.iter().any(|t| t.starts_with("tag:")) || members.len() > 1 {
         return Err(DENIED);
     }
     Ok(EmployeeDevice {
@@ -133,22 +133,106 @@ pub struct PoolInput {
     pub expand: Option<Ipv4Net>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitialPolicy {
+    #[default]
+    Deny,
+    #[serde(rename = "self")]
+    Personal,
+    Mesh,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkInput {
     pub name: String,
     pub pool: PoolInput,
+    #[serde(default)]
+    pub initial_policy: InitialPolicy,
 }
 
 pub fn create(db: &Connection, actor: &Actor, input: NetworkInput) -> Result<String> {
     actor.require_global("networks:write")?;
+    let target = match input.initial_policy {
+        InitialPolicy::Deny => None,
+        InitialPolicy::Personal => Some(RuleTarget::Personal),
+        InitialPolicy::Mesh => Some(RuleTarget::Mesh),
+    };
+    if target.is_some() {
+        actor.require_global("policies:write")?;
+        actor.require("policies:deploy")?;
+    }
     label(&input.name)?;
     let network = id();
     db.execute(
         "INSERT INTO network VALUES(?,?,?)",
         params![actor.tenant, network, input.name],
     )?;
-    store_pool(db, actor, &network, input.pool)?;
+    store_pool(db, actor, &network, &input.pool)?;
+    let source = audit_source_ip();
+    audit_event(
+        db,
+        &actor.tenant,
+        &actor.id,
+        "network.created",
+        &network,
+        "ok",
+        &source,
+        &serde_json::json!({"before":null,"after":{"id":network,"name":input.name,"pool":input.pool}}),
+    )?;
+    if let Some(target) = target {
+        let rule = Rule {
+            id: id(),
+            network: network.clone(),
+            target,
+            subjects: Default::default(),
+            services: [
+                Protocol::Tcp,
+                Protocol::Udp,
+                Protocol::Icmp,
+                Protocol::Icmpv6,
+            ]
+            .into_iter()
+            .map(|protocol| {
+                let (port, last) = match protocol {
+                    Protocol::Tcp | Protocol::Udp => (1, u16::MAX),
+                    Protocol::Icmp | Protocol::Icmpv6 => (0, 255),
+                };
+                Service {
+                    protocol,
+                    port,
+                    last: Some(last),
+                }
+            })
+            .collect(),
+            disabled: false,
+            bidirectional: false,
+            host: None,
+            starts: None,
+            expires: None,
+            schedule: None,
+            grade: Default::default(),
+            lease_seconds: None,
+            grace_seconds: 0,
+            via: None,
+        };
+        db.execute(
+            "INSERT INTO rule VALUES(?,?,?,?)",
+            params![actor.tenant, rule.id, serde_json::to_string(&rule)?, id()],
+        )?;
+        audit_event(
+            db,
+            &actor.tenant,
+            &actor.id,
+            "policy.changed",
+            &rule.id,
+            "ok",
+            &source,
+            &serde_json::json!({"before":{"rules":{&rule.id:null},"resources":{}},
+                "after":{"rules":{&rule.id:&rule},"resources":{}}}),
+        )?;
+    }
     Ok(network)
 }
 
@@ -157,10 +241,10 @@ pub fn pool(db: &Connection, actor: &Actor, network: &str, p: PoolInput) -> Resu
     if !actor.can_network(network) || !p.group.is_empty() && !actor.can_group(&p.group) {
         return Err(DENIED);
     }
-    store_pool(db, actor, network, p)
+    store_pool(db, actor, network, &p)
 }
 
-fn store_pool(db: &Connection, actor: &Actor, network: &str, p: PoolInput) -> Result<()> {
+fn store_pool(db: &Connection, actor: &Actor, network: &str, p: &PoolInput) -> Result<()> {
     let t = &actor.tenant;
     if !p.group.is_empty() {
         db.query_row(
@@ -177,8 +261,9 @@ fn store_pool(db: &Connection, actor: &Actor, network: &str, p: PoolInput) -> Re
     }
     let mappings = db
         .prepare_cached(
-            "SELECT json_extract(spec,'$.mapped') FROM resource WHERE tenant=?
-        AND json_extract(spec,'$.kind')!='exit' AND json_extract(spec,'$.mapped') IS NOT NULL",
+            "SELECT json_extract(spec,'$.mapped') FROM resource WHERE tenant=?1
+        AND json_extract(spec,'$.kind')!='exit' AND json_extract(spec,'$.mapped') IS NOT NULL
+        UNION ALL SELECT spec->>'$.target.mapped' FROM rule WHERE tenant=?1 AND spec->>'$.target.mapped' IS NOT NULL",
         )?
         .query_map([t], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -252,12 +337,15 @@ pub fn join(
     d: &str,
     requested: Option<Ipv4Addr>,
 ) -> Result<Membership> {
-    let owner: String = db.query_row(
-        "SELECT owner FROM device WHERE tenant=? AND id=? AND status='active'",
+    let owner: Option<String> = db.query_row(
+        &format!("SELECT CASE WHEN NOT {} THEN owner END FROM device d WHERE tenant=? AND id=? AND status='active'", satellites::INFRASTRUCTURE),
         params![t, d],
         |r| r.get(0),
     )?;
-    let actor = account(db, t, &owner)?;
+    let groups = match owner {
+        Some(id) => account(db, t, &id)?.groups,
+        None => Vec::new(),
+    };
     let existing = memberships(db, t, d)?;
     if let Some(current) = existing.iter().find(|m| m.network == n) {
         if requested.is_some_and(|ip| ip != current.address) {
@@ -274,7 +362,7 @@ pub fn join(
         .collect::<rusqlite::Result<BTreeSet<_>>>()?;
     let mut selected = None;
     for pool in pools(db, t, n)? {
-        if !pool.group.is_empty() && !actor.groups.contains(&pool.group) {
+        if !pool.group.is_empty() && !groups.contains(&pool.group) {
             continue;
         }
         let mut hosts = pool.cidr.hosts();

@@ -69,6 +69,100 @@ impl Console {
 }
 
 #[tokio::test]
+async fn network_templates_create_audited_editable_rules_and_explain_concrete_access() -> Result<()>
+{
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let key = lab.key(2, "setup")?;
+    let first = lab
+        .profile(&api.remote, &key, "phone")?
+        .registration
+        .device
+        .unwrap();
+    let second = lab
+        .profile(&api.remote, &key, "desktop")?
+        .registration
+        .device
+        .unwrap();
+    let create =
+        |name: &str, cidr: &str| json!({"name":name,"pool":{"cidr":cidr},"initial_policy":name});
+    for permission in ["policies:write", "policies:deploy"] {
+        let mut limited = lab.admin.clone();
+        limited.permissions.retain(|perm| perm != permission);
+        let denied = serde_json::from_value(create("mesh", "10.2.0.0/24"))?;
+        assert_eq!(
+            lab.store
+                .change(|db| meshtern::network::create(db, &limited, denied))
+                .unwrap_err()
+                .1,
+            "DENIED"
+        );
+    }
+    api.post("networks", create("deny", "10.0.0.0/24")).await?;
+    assert_eq!(api.get("inventory").await?["rules"], json!([]));
+    for (mode, cidr) in [("self", "10.1.0.0/24"), ("mesh", "10.2.0.0/24")] {
+        let network = api.post("networks", create(mode, cidr)).await?["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for device in [&first, &second] {
+            api.request(Method::PUT, &format!("networks/{network}/members/{device}"))
+                .json(&json!({}))
+                .send()
+                .await?
+                .error_for_status()?;
+        }
+        let inventory = api.get("inventory").await?;
+        assert_eq!(inventory["resources"], json!([]));
+        let rules = inventory["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1);
+        let rule = &rules[0];
+        let rule_id = rule["id"].as_str().unwrap();
+        assert_eq!(rule["target"], json!({"kind":mode}));
+        assert_eq!(
+            rule["services"],
+            json!([
+                {"protocol":"tcp","port":1,"last":65535},{"protocol":"udp","port":1,"last":65535},
+                {"protocol":"icmp","port":0,"last":255},{"protocol":"icmpv6","port":0,"last":255}
+            ])
+        );
+        let audit = api.get("audit?action=policy.changed").await?;
+        assert_eq!(audit[0]["detail"]["after"]["rules"][rule_id], *rule);
+        assert!(audit[0]["detail"]["before"]["rules"][rule_id].is_null());
+        assert_eq!(audit[0]["actor"], lab.admin.id);
+        assert!(!audit[0]["source_ip"].as_str().unwrap().is_empty());
+        let resource = format!("device:{network}:{second}");
+        let path = format!(
+            "access/explain?device={first}&network={network}&resource={resource}&protocol=tcp&port=65535"
+        );
+        let explain = api.get(&path).await?;
+        assert_eq!(explain["allowed"], true);
+        assert_eq!(explain["sources"], json!({(rule_id):null}));
+        assert_eq!(explain["rev"], inventory["policy_rev"]);
+        let remove = json!({"changes":[{"action":"remove_rule","rule_id":rule_id}]});
+        let preview = api.post("policy/preview", remove.clone()).await?;
+        assert_eq!(preview["required_executors"], 2);
+        assert_eq!(preview["lost"].as_array().unwrap().len(), 8);
+        assert!(
+            preview["lost"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|k| k["source"] == first && k["resource"] == resource)
+        );
+        api.request(Method::POST, "policy/changes")
+            .header("if-match", preview["base_policy_rev"].to_string())
+            .header("idempotency-key", id())
+            .json(&remove)
+            .send()
+            .await?
+            .error_for_status()?;
+        assert_eq!(api.get(&path).await?["allowed"], false);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn trusted_proxy_attributes_management_and_oidc_events_to_the_client() -> Result<()> {
     let lab = Lab::new("100.64.0.0/24")?;
     meshtern::control::configure_tls();
@@ -403,10 +497,16 @@ async fn role_and_policy_snapshots_match_committed_state_and_skip_replays() -> R
         .registration
         .device
         .unwrap();
+    api.request(Method::PUT, &format!("devices/{server}/posture"))
+        .json(&json!({"subnet_router":true}))
+        .send()
+        .await?
+        .error_for_status()?;
     for (port, name) in [(443, "Files"), (8443, "Archive")] {
         let batch = json!({"changes":[
-            {"action":"put_resource","resource":{"id":"files","name":name,"network":lab.network,"executors":[server]}},
-            {"action":"put_rule","rule":{"id":"read","network":lab.network,"resource":"files",
+            {"action":"put_resource","resource":{"id":"site","name":name,"network":lab.network,
+                "kind":"subnet","backend":"10.50.0.0/24","executors":[server]}},
+            {"action":"put_rule","rule":{"id":"read","network":lab.network,"target":{"kind":"device","device_id":server,"network":lab.network,"name":name},
                 "subjects":{},"services":[{"protocol":"tcp","port":port}]}}
         ]});
         let preview = api.post("policy/preview", batch.clone()).await?;
@@ -423,8 +523,13 @@ async fn role_and_policy_snapshots_match_committed_state_and_skip_replays() -> R
     let events = api.get("audit?action=policy.changed").await?;
     assert_eq!(events.as_array().unwrap().len(), 2);
     let detail = &events[0]["detail"];
-    assert_eq!(detail["before"]["resources"]["files"]["name"], "Files");
-    assert_eq!(detail["after"]["resources"]["files"]["name"], "Archive");
+    assert_eq!(detail["before"]["resources"]["site"]["name"], "Files");
+    assert_eq!(detail["after"]["resources"]["site"]["name"], "Archive");
+    assert_eq!(detail["before"]["rules"]["read"]["target"]["name"], "Files");
+    assert_eq!(
+        detail["after"]["rules"]["read"]["target"]["name"],
+        "Archive"
+    );
     assert_eq!(
         detail["before"]["rules"]["read"]["services"][0]["port"],
         443

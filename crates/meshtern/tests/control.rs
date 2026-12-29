@@ -358,9 +358,7 @@ async fn online_p2p_satellite_and_peer_candidates_reach_signed_views() -> Result
         advance(db, &lab.admin.tenant)
     })?;
     let batch: Batch = serde_json::from_value(json!({"changes":[
-        {"action":"put_resource","resource":{"id":"nas","name":"NAS","network":network,
-            "executors":[target.registration.device]}},
-        {"action":"put_rule","rule":{"id":"read","network":network,"resource":"nas",
+        {"action":"put_rule","rule":{"id":"read","network":network,"target":{"kind":"device","device_id":target.registration.device,"network":network,"name":"NAS"},
             "subjects":{"devices":[source.registration.device]},"services":[{"protocol":"tcp","port":443}]}}
     ]}))?;
     let preview = lab
@@ -529,9 +527,7 @@ async fn automatic_relay_tracks_live_sessions_without_blocking_delivery() -> Res
     let base = format!("{}/api/v1/tenants/{}", remote.https, lab.admin.tenant);
     let network = &lab.network;
     let changes = json!({"changes":[
-        {"action":"put_resource","resource":{"id":"nas","name":"NAS","network":network,
-            "executors":[target.registration.device]}},
-        {"action":"put_rule","rule":{"id":"read","network":network,"resource":"nas",
+        {"action":"put_rule","rule":{"id":"read","network":network,"target":{"kind":"device","device_id":target.registration.device,"network":network,"name":"NAS"},
             "subjects":{"devices":[source.registration.device]},"services":[{"protocol":"tcp","port":443}]}}
     ]});
     let post = |path: &str| {
@@ -822,6 +818,189 @@ async fn repeated_announcement_preserves_policy_revision_and_fence() -> Result<(
         })
         .await?;
     assert_eq!(updated.into_inner().policy_rev, revision + 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tag_identity_survives_owner_disable_until_removed_and_revokes_both_directions()
+-> Result<()> {
+    let (lab, profile, other, _) = employee_fixture().await?;
+    let remote = &profile.remote;
+    let source = lab.profile(remote, &lab.key(1, "setup")?, "laptop")?;
+    let network = &lab.network;
+    let server = profile.registration.device.as_ref().unwrap();
+    let client = source.registration.device.as_ref().unwrap();
+    let owner: String = lab.store.read(|db| {
+        Ok(
+            db.query_row("SELECT owner FROM device WHERE id=?", [server], |row| {
+                row.get(0)
+            })?,
+        )
+    })?;
+    let token = lab
+        .store
+        .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?
+        .token;
+    let base = format!("{}/api/v1/tenants/{}", remote.https, lab.admin.tenant);
+    let http = remote.http()?;
+    let update = |path: &str, body: Value| {
+        http.put(format!("{base}/{path}"))
+            .bearer_auth(&token)
+            .json(&body)
+    };
+    let posture = format!("devices/{server}/posture");
+    for invalid in [
+        "tag:",
+        "tag:UPPER",
+        "tag:-nas",
+        "tag:abc-",
+        "tag:n.as",
+        "nas",
+    ] {
+        assert_eq!(
+            update(&posture, json!({"tags":[invalid]}))
+                .send()
+                .await?
+                .status(),
+            400
+        );
+    }
+    let batch: Batch = serde_json::from_value(json!({"changes":[
+        {"action":"put_rule","rule":{"id":"nas","network":network,"subjects":{"devices":[client]},
+            "target":{"kind":"tag","tag":"tag:nas"},"bidirectional":true,
+            "services":[{"protocol":"tcp","port":443}],"grade":"critical","grace_seconds":2}},
+        {"action":"put_rule","rule":{"id":"personal","network":network,"subjects":{"users":[owner],"all_groups":["staff"]},
+            "target":{"kind":"device","network":network,"device_id":client},
+            "services":[{"protocol":"tcp","port":22}]}}
+    ]}))?;
+    let preview = lab
+        .store
+        .read(|db| changes::preview(db, &lab.admin, &batch))?;
+    assert_eq!(preview.gained.len(), 1);
+    assert_eq!(preview.gained[0].service.port, 22);
+    changes::submit(
+        &lab.store,
+        &lab.admin,
+        &id(),
+        Mutation::Policy(batch, preview.base_policy_rev),
+        now(),
+    )?;
+    update(&posture, json!({"tags":["tag:nas"]}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert!(profile.list_networks().await.is_err());
+    assert!(profile.switch_network(&other).await.is_err());
+    update(
+        &format!("accounts/{owner}"),
+        json!({"active":false,"expires":1,"groups":[]}),
+    )
+    .send()
+    .await?
+    .error_for_status()?;
+    let mut rpc = profile.channel().await?;
+    rpc.announce(meshtern::wire::Endpoint {
+        socket: "192.0.2.42:30001".into(),
+    })
+    .await?;
+    let home = tempfile::tempdir()?;
+    assert_eq!(
+        profile.rotate(home.path()).await?.binding,
+        profile.registration.binding + 1
+    );
+    let rotated = Profile::load(home.path())?;
+    let mut infra = Stream::connect(&rotated).await?;
+    let mut laptop = Stream::connect(&source).await?;
+    for (stream, identity, peer) in [
+        (&mut infra, &rotated, client),
+        (&mut laptop, &source, server),
+    ] {
+        let views = stream.get(&BTreeMap::new()).await?;
+        let scope = Scope {
+            network_id: network.clone(),
+            ..stream.scope.clone()
+        };
+        let snapshot = meshtern::control::Snapshot::verify(
+            &views[network],
+            &scope,
+            &identity.registration.verify_key,
+        )?;
+        let v = snapshot.view;
+        assert_eq!((v.incoming.len(), v.outgoing.len()), (1, 1));
+        assert!(!v.outgoing[0].same_owner);
+        let g = &v.outgoing[0].grant;
+        assert_eq!(g.resource, format!("device:{network}:{peer}"));
+        assert_eq!(g.services.first().unwrap().port, 443);
+        assert_eq!(
+            (g.limit.grade, g.limit.seconds, g.limit.grace),
+            (Grade::Critical, 10, 2)
+        );
+        assert_ne!(g.generation, v.incoming[0].grant.generation);
+        for op in snapshot.operations {
+            stream.applied(network, &views[network], &op).await?;
+        }
+    }
+    let result: Value = update(&posture, json!({"tags":[]}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(result["required_executors"], 2);
+    let frame = timeout(Duration::from_secs(5), laptop.rx.message())
+        .await??
+        .context("missing withdrawal")?;
+    let Some(Received::Update(update)) = frame.event else {
+        anyhow::bail!("expected withdrawal")
+    };
+    let snapshot = meshtern::control::Snapshot::verify(
+        &update,
+        &frame.scope.unwrap(),
+        &source.registration.verify_key,
+    )?;
+    assert!(snapshot.view.incoming.is_empty() && snapshot.view.outgoing.is_empty());
+    let operation = result["operation_id"].as_str().unwrap();
+    assert!(snapshot.operations.iter().any(|op| op == operation));
+    laptop.applied(network, &update, operation).await?;
+    let frame = timeout(Duration::from_secs(5), infra.rx.message())
+        .await??
+        .context("missing final infrastructure withdrawal")?;
+    let Some(Received::Welcome(welcome)) = frame.event else {
+        anyhow::bail!("expected removed membership")
+    };
+    assert!(welcome.networks.is_empty());
+    assert_eq!(welcome.withdrawals.len(), 1);
+    let withdrawal = &welcome.withdrawals[0];
+    assert_eq!(withdrawal.network_id, *network);
+    assert!(withdrawal.operation_ids.iter().any(|op| op == operation));
+    assert!(Stream::connect(&rotated).await.is_err());
+    for op in &withdrawal.operation_ids {
+        infra
+            .event(
+                network,
+                Event::Applied(Applied {
+                    view_seq: withdrawal.view_seq,
+                    operation_id: op.clone(),
+                    result: Outcome::Applied.into(),
+                    ..Default::default()
+                }),
+            )
+            .await?;
+    }
+    let closed = timeout(Duration::from_secs(3), infra.rx.message())
+        .await?
+        .unwrap_err();
+    assert_eq!(closed.code(), tonic::Code::PermissionDenied);
+    let progress = lab
+        .store
+        .read(|db| changes::status(db, &lab.admin, operation))?;
+    assert_eq!(progress.applied_executors, 2);
+    assert!(
+        progress
+            .targets
+            .iter()
+            .all(|target| target.applied_at.unwrap() - progress.accepted_at < 5000)
+    );
     Ok(())
 }
 
@@ -1143,9 +1322,7 @@ async fn source_changes_use_reserved_sequences_and_keep_executor_receipts() -> R
     ));
 
     let batch: Batch = serde_json::from_value(json!({"changes":[
-        {"action":"put_resource","resource":{"id":"nas","name":"NAS","network":network,
-            "executors":[target.registration.device]}},
-        {"action":"put_rule","rule":{"id":"read","network":network,"resource":"nas",
+        {"action":"put_rule","rule":{"id":"read","network":network,"target":{"kind":"device","device_id":target.registration.device,"network":network,"name":"NAS"},
             "subjects":{"devices":[source.registration.device]},"services":[{"protocol":"tcp","port":443}]}}
     ]}))?;
     let preview = lab
@@ -1425,9 +1602,7 @@ async fn direct_status_upgrades_tcp_to_udp_without_disconnect() -> Result<()> {
     };
     set_transports(r#"["tcp"]"#)?;
     let batch: Batch = serde_json::from_value(json!({"changes":[
-        {"action":"put_resource","resource":{"id":"files","name":"Files","network":lab.network,
-            "executors":[target.registration.device]}},
-        {"action":"put_rule","rule":{"id":"read","network":lab.network,"resource":"files",
+        {"action":"put_rule","rule":{"id":"read","network":lab.network,"target":{"kind":"device","device_id":target.registration.device,"network":lab.network,"name":"Files"},
             "subjects":{"devices":[source.registration.device]},"services":[{"protocol":"tcp","port":443}]}}
     ]}))?;
     let preview = lab

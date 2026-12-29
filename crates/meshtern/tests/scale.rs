@@ -112,9 +112,8 @@ async fn steady_sessions() -> Result<()> {
     let mut actions = Vec::new();
     for i in 0..5 {
         let name = format!("peer-{i}");
-        actions.push(json!({"action":"put_resource","resource":{"id":name,"name":name,"network":network,"executors":[device(i)]}}));
         actions.push(
-            json!({"action":"put_rule","rule":{"id":name,"network":network,"resource":name,
+            json!({"action":"put_rule","rule":{"id":name,"network":network,"target":{"kind":"device","network":network,"device_id":device(i),"name":name},
             "subjects":{"devices":[device(5)]},"services":[{"protocol":"tcp","port":18443}]}}),
         );
     }
@@ -301,7 +300,7 @@ async fn steady_sessions() -> Result<()> {
         json!({"event":"reconnect","count":reconnect,"resume_ms":resume})
     );
     let (dense, change) = submit(vec![
-        json!({"action":"put_rule","rule":{"id":"peer-0","network":network,"resource":"peer-0",
+        json!({"action":"put_rule","rule":{"id":"peer-0","network":network,"target":{"kind":"device","network":network,"device_id":device(0),"name":"peer-0"},
         "subjects":{},"services":[{"protocol":"tcp","port":18443}]}}),
     ])?;
     let fanout = Instant::now();

@@ -8,7 +8,7 @@ use crate::{
     network::{self, NetworkInput, PoolInput},
     policy::{BandwidthLimit, Transport, ensure_router_unused},
     satellites,
-    store::{advance, audit, changed, digest, now},
+    store::{advance, audit, audit_event, audit_source_ip, changed, digest, now},
 };
 use axum::{
     Json,
@@ -199,7 +199,7 @@ pub(super) async fn posture(
     State(c): State<Center>,
     Tenant(a): Tenant,
     Path((t, d)): Path<(String, String)>,
-    Json(input): Json<Posture>,
+    Json(mut input): Json<Posture>,
 ) -> Reply {
     let progress = satellites::track_device(&c, &a, &d, |db| {
         a.require("devices:write")?;
@@ -213,6 +213,33 @@ pub(super) async fn posture(
             && (!matches!(target.os.as_str(), "linux" | "windows") || target.status != "active")
         {
             return Err(invalid("ACTIVE_LINUX_DEVICE_REQUIRED"));
+        }
+        if let Some(tags) = &mut input.tags {
+            if tags.iter().any(|tag| {
+                !matches!(tag.as_str(), "relay" | "p2p" | "gateway" | "exit")
+                    && !crate::policy::identity_tag(tag)
+            }) {
+                return Err(invalid("INVALID_TAG"));
+            }
+            let old: BTreeSet<_> = target
+                .tags
+                .iter()
+                .filter(|v| v.starts_with("tag:"))
+                .collect();
+            let new: BTreeSet<_> = tags.iter().filter(|v| v.starts_with("tag:")).collect();
+            if old != new {
+                a.require_global("devices:admin")?;
+                if satellites::Capabilities::from_tags(tags) == satellites::Capabilities::default()
+                {
+                    tags.extend(
+                        target
+                            .tags
+                            .iter()
+                            .filter(|v| matches!(v.as_str(), "relay" | "p2p" | "gateway" | "exit"))
+                            .cloned(),
+                    );
+                }
+            }
         }
         let caps = satellites::Capabilities::from_tags(input.tags.as_ref().unwrap_or(&target.tags));
         let edits_posture = input.tags.is_some()
@@ -258,7 +285,16 @@ pub(super) async fn posture(
                     d
                 ],
         )?)?;
-        audit(db, &t, &a.id, "device.posture", &d)?;
+        audit_event(
+            db,
+            &t,
+            &a.id,
+            "device.posture",
+            &d,
+            "ok",
+            &audit_source_ip(),
+            &json!({"before":target,"after":satellites::device(db, &t, &d)?.0}),
+        )?;
         advance(db, &t)?;
         Ok(bandwidth != target.bandwidth)
     })?;

@@ -384,9 +384,7 @@ async fn network_references_block_deletion_and_preserve_account_and_role_edits()
         .await?;
     let server = lab.profile(&remote, &lab.key(1, "setup")?, "server")?;
     let batch = serde_json::from_value(json!({"changes":[
-        {"action":"put_resource","resource":{"id":"app","name":"app","network":lab.network,
-            "executors":[server.registration.device]}},
-        {"action":"put_rule","rule":{"id":"access","resource":"app","network":rule_net,
+        {"action":"put_rule","rule":{"id":"access","target":{"kind":"device","device_id":server.registration.device,"network":lab.network,"name":"app"},"network":rule_net,
             "subjects":{},"services":[{"protocol":"tcp","port":443}]}}
     ]}))?;
     let preview = lab
@@ -464,13 +462,20 @@ async fn referenced_resources_block_the_whole_batch() -> Result<()> {
             .registration
             .device
             .unwrap();
+        lab.store.change(|db| {
+            db.execute(
+                "UPDATE device SET subnet_router=1 WHERE tenant=? AND id=?",
+                params![lab.admin.tenant, device],
+            )?;
+            Ok(())
+        })?;
         Ok(
-            json!({"action":"put_resource","resource":{"id":name,"name":name,"kind":"device",
+            json!({"action":"put_resource","resource":{"id":name,"name":name,"kind":"subnet","backend":"192.168.12.0/24",
             "network":lab.network,"executors":[device]}}),
         )
     };
     let batch = serde_json::from_value(json!({"changes":[resource("free")?,resource("used")?,
-        {"action":"put_rule","rule":{"id":"allow","resource":"used","network":lab.network,
+        {"action":"put_rule","rule":{"id":"allow","target":{"kind":"subnet","id":"used"},"network":lab.network,
         "subjects":{"users":[lab.admin.id]},"services":[{"protocol":"tcp","port":443}]}}]}))?;
     let preview = lab
         .store
@@ -503,9 +508,24 @@ async fn referenced_resources_block_the_whole_batch() -> Result<()> {
         )
         .await?;
     assert_eq!(denied["code"], "RESOURCE_IN_USE");
+    let before = admin.get("inventory").await?;
+    let free = before["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "free")
+        .unwrap();
     admin
         .batch("resources", json!({"action":"delete","ids":["free"]}), 200)
         .await?;
+    let events = admin.get("audit?action=resources.batch").await?;
+    assert_eq!(events.as_array().unwrap().len(), 1);
+    assert_eq!(events[0]["detail"]["before"]["resources"]["free"], *free);
+    assert_eq!(
+        events[0]["detail"]["after"]["resources"],
+        json!({"free":null})
+    );
+    assert_eq!(events[0]["detail"]["ids"], json!(["free"]));
     let inventory = admin.get("inventory").await?;
     assert_eq!(inventory["resources"].as_array().unwrap().len(), 1);
     assert_eq!(inventory["resources"][0]["id"], "used");

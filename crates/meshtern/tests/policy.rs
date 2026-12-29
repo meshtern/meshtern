@@ -314,7 +314,7 @@ fn lin_and_zhou_only_receive_permitted_cross_network_services() -> Result<()> {
     };
     let permit = |id: &str, target: &str, groups: &[&str], port: u16| {
         json!({"action":"put_rule","rule":{
-            "id":id,"network":lab.network,"resource":target,
+            "id":id,"network":lab.network,"target":{"kind":"subnet","id":target},
             "subjects":{"all_groups":groups,"compliant":true,"minimum_version":env!("CARGO_PKG_VERSION"),"systems":["linux"]},
             "services":[{"protocol":"tcp","port":port}],"expires":at+6_000
         }})
@@ -418,7 +418,7 @@ fn mapped_ipv6_prefix_cannot_cover_the_local_virtual_address() -> Result<()> {
             "executors":[gateway.device],"mapped":"fd77:4d54::/96","backend":"2001:db8::/96"
         }},
         {"action":"put_rule","rule":{
-            "id":"access","network":lab.network,"resource":"site","subjects":{"devices":[source.device]},
+            "id":"access","network":lab.network,"target":{"kind":"subnet","id":"site"},"subjects":{"devices":[source.device]},
             "services":[{"protocol":"tcp","port":443}]
         }}
     ]}))?;
@@ -454,9 +454,7 @@ fn rules_without_via_prefer_an_addressable_relay_and_keep_direct_access() -> Res
     relays.sort();
     let [first, second] = relays;
     let batch = serde_json::from_value(json!({"changes":[
-        {"action":"put_resource","resource":{"id":"service","name":"service",
-            "network":lab.network,"executors":[target]}},
-        {"action":"put_rule","rule":{"id":"allow","network":lab.network,"resource":"service",
+        {"action":"put_rule","rule":{"id":"allow","network":lab.network,"target":{"kind":"device","device_id":target,"network":lab.network,"name":"service"},
             "subjects":{"devices":[source]},"services":[{"protocol":"tcp","port":443}]}}
     ]}))?;
     let rev = lab.store.change(|db| {
@@ -561,14 +559,9 @@ fn scheduled_conflicts_withdraw_only_ambiguous_grants_and_can_be_repaired() -> R
         db.execute("UPDATE device SET tags='[\"relay\"]' WHERE id=?", [&relay])?;
         Ok(Policy::load(db, t)?.rev)
     })?;
-    let resource = |id: &str, device: &str, mapped: &str| {
-        json!({"action":"put_resource","resource":{
-            "id":id,"name":id,"network":lab.network,"executors":[device],"mapped":mapped
-        }})
-    };
-    let permit = |id: &str, start: i64| {
+    let permit = |id: &str, device: &str, mapped: &str, start: i64| {
         json!({"action":"put_rule","rule":{
-            "id":id,"network":lab.network,"resource":id,"starts":start,"subjects":{"devices":[source]},
+            "id":id,"network":lab.network,"target":{"kind":"device","network":lab.network,"device_id":device,"mapped":mapped},"starts":start,"subjects":{"devices":[source]},
             "services":[{"protocol":"tcp","port":443}],
             "via":{"hops":[relay],"max_hops":1,"bytes_per_second":1000,"quota_bytes":3000}
         }})
@@ -576,9 +569,8 @@ fn scheduled_conflicts_withdraw_only_ambiguous_grants_and_can_be_repaired() -> R
     let at = now();
     let batch = |start| -> Batch {
         serde_json::from_value(json!({"changes":[
-            resource("first",&target,"10.220.0.1/32"), resource("second",&second,"10.220.0.1/32"),
-            resource("third",&third,"10.220.0.2/32"), permit("first",at-100),
-            permit("second",start), permit("third",at-100)
+            permit("first",&target,"10.220.0.1/32",at-100), permit("second",&second,"10.220.0.1/32",start),
+            permit("third",&third,"10.220.0.2/32",at-100)
         ]}))
         .unwrap()
     };
@@ -605,7 +597,7 @@ fn scheduled_conflicts_withdraw_only_ambiguous_grants_and_can_be_repaired() -> R
         during.views[&(source, lab.network.clone())].outgoing[0]
             .grant
             .resource,
-        "third"
+        format!("device:{}:{third}", lab.network)
     );
     assert!(
         during.views[&(target, lab.network.clone())]
@@ -685,7 +677,7 @@ fn exit_only_discloses_authorized_ranges_and_rejects_duplicate_cross_network_sou
     })?;
     let permit = |net: &str, id: &str| {
         json!({"action":"put_rule","rule":{
-            "id":id,"network":net,"resource":"internet","subjects":{"devices":[id]},
+            "id":id,"network":net,"target":{"kind":"exit","id":"internet"},"subjects":{"devices":[id]},
             "services":[{"protocol":"tcp","port":443}]
         }})
     };
@@ -779,6 +771,166 @@ fn exit_only_discloses_authorized_ranges_and_rejects_duplicate_cross_network_sou
 }
 
 #[test]
+fn dynamic_targets_deduplicate_pairs_and_keep_short_names_unambiguous() -> Result<()> {
+    let lab = Lab::new("10.8.0.0/24")?;
+    let key = lab.key(4, "setup")?;
+    let register = |name: &str| -> Result<String> {
+        Ok(lab
+            .register(&key, &Keys::generate()?, name)?
+            .device
+            .unwrap())
+    };
+    let phone = register("phone")?;
+    let desktop = register("desktop")?;
+    let nas = register("NAS")?;
+    let (_, other) = member(&lab, "other", &[])?;
+    let tenant = &lab.admin.tenant;
+    let net = &lab.network;
+    let base = lab.store.change(|db| {
+        db.execute("UPDATE device SET tags='[\"tag:nas\"]' WHERE id=?", [&nas])?;
+        Ok(Policy::load(db, tenant)?.rev)
+    })?;
+    let batch = serde_json::from_value(json!({"changes":[{"action":"put_rule","rule":{
+        "id":"personal","network":net,"subjects":{},"target":{"kind":"self"},"bidirectional":true,
+        "services":[{"protocol":"udp","port":443}],"grade":"sensitive"
+    }}]}))?;
+    changes::submit(
+        &lab.store,
+        &lab.admin,
+        &id(),
+        Mutation::Policy(batch, base),
+        now(),
+    )?;
+    let view = |d: &str| (d.to_owned(), net.clone());
+    let initial = lab
+        .store
+        .read(|db| Policy::load(db, tenant)?.compile(now()))?;
+    assert_eq!(initial.reasons.len(), 2);
+    for d in [&other, &nas] {
+        let v = &initial.views[&view(d)];
+        assert!(v.incoming.is_empty() && v.outgoing.is_empty());
+    }
+    let first = &initial.views[&view(&phone)].outgoing;
+    assert_eq!(first.len(), 1);
+    assert!(first[0].same_owner);
+    assert!(first[0].names.contains(&"desktop.mesh".into()));
+    assert_eq!(first[0].grant.limit.seconds, 30);
+    assert_eq!(
+        first[0].grant.generation,
+        initial.views[&view(&desktop)].incoming[0].grant.generation
+    );
+    let replacement = register("replacement")?;
+    let mut policy = lab.store.change(|db| {
+        db.execute(
+            "UPDATE device SET name='Desktop' WHERE id=?",
+            [&replacement],
+        )?;
+        Policy::load(db, tenant)
+    })?;
+    let pairs = policy.compile(now())?;
+    assert_eq!(pairs.reasons.len(), 6);
+    let outgoing = &pairs.views[&view(&phone)].outgoing;
+    assert_eq!(outgoing.len(), 2);
+    assert_ne!(outgoing[0].grant.generation, outgoing[1].grant.generation);
+    assert!(
+        outgoing
+            .iter()
+            .all(|o| o.names == [format!("{}.{net}.mesh", o.grant.peer.device)])
+    );
+    policy.rules.get_mut("personal").unwrap().target = meshtern::policy::RuleTarget::Mesh;
+    let mesh = policy.compile(now())?;
+    assert_eq!(mesh.reasons.len(), 20);
+    for v in mesh.views.values() {
+        assert_eq!((v.outgoing.len(), v.incoming.len()), (4, 4));
+        assert!(
+            v.outgoing
+                .iter()
+                .all(|o| o.grant.peer.device != v.local.device)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cross_network_bidirectional_paths_reverse_hops_and_keep_mapping_on_the_target() -> Result<()> {
+    let lab = Lab::new("10.8.0.0/24")?;
+    let key = lab.key(5, "setup")?;
+    let register = |name: &str| -> Result<String> {
+        Ok(lab
+            .register(&key, &Keys::generate()?, name)?
+            .device
+            .unwrap())
+    };
+    let source = register("phone")?;
+    let server = register("nas")?;
+    let first = register("first")?;
+    let last = register("last")?;
+    let other = register("other")?;
+    let tenant = &lab.admin.tenant;
+    let net = &lab.network;
+    let remote = lab.store.change(|db| {
+        let network = network::create(
+            db,
+            &lab.admin,
+            serde_json::from_value(json!({"name":"site","pool":{"cidr":"10.9.0.0/24"}}))?,
+        )?;
+        network::leave(db, tenant, net, &server)?;
+        network::join(db, tenant, &network, &server, None)?;
+        db.execute(
+            "UPDATE device SET tags='[\"relay\"]' WHERE id IN (?,?)",
+            [&first, &last],
+        )?;
+        Ok(network)
+    })?;
+    let batch = serde_json::from_value(json!({"changes":[{"action":"put_rule","rule":{
+        "id":"share","network":net,"subjects":{"devices":[source]},
+        "target":{"kind":"device","network":remote,"device_id":server,"mapped":"10.200.0.1/32","name":"Files","names":["files.example"]},
+        "via":{"hops":[first,last],"max_hops":2,"bytes_per_second":1024,"quota_bytes":2048,"required":true},
+        "bidirectional":true,"services":[{"protocol":"tcp","port":445}],"lease_seconds":60
+    }}]}))?;
+    let preview = lab
+        .store
+        .read(|db| changes::preview(db, &lab.admin, &batch))?;
+    assert_eq!((preview.gained.len(), preview.required_executors), (2, 4));
+    changes::submit(
+        &lab.store,
+        &lab.admin,
+        &id(),
+        Mutation::Policy(batch, preview.base_policy_rev),
+        now(),
+    )?;
+    let compiled = lab
+        .store
+        .read(|db| Policy::load(db, tenant)?.compile(now()))?;
+    let client = &compiled.views[&(source.clone(), net.clone())];
+    let forward = &client.outgoing[0];
+    let reverse = &compiled.views[&(server.clone(), remote.clone())].outgoing[0];
+    assert_eq!(forward.name, "Files");
+    assert!(forward.names.contains(&"files.example".into()));
+    assert_eq!(forward.grant.destination, "10.200.0.1/32".parse()?);
+    assert_eq!(reverse.name, "phone");
+    assert_eq!(reverse.grant.destination.addr(), client.local.ip(false));
+    assert_eq!(reverse.grant.resource, format!("device:{net}:{source}"));
+    assert_eq!(reverse.grant.limit.seconds, 60);
+    assert_eq!(forward.relay_name.as_deref(), Some("first"));
+    assert_eq!(reverse.relay_name.as_deref(), Some("last"));
+    assert_ne!(
+        forward.grant.path.as_ref().unwrap().route,
+        reverse.grant.path.as_ref().unwrap().route
+    );
+    for relay in [first, last] {
+        assert_eq!(compiled.views[&(relay, net.clone())].transit.len(), 2);
+    }
+    let bystander = &compiled.views[&(other, net.clone())];
+    assert!(
+        bystander.incoming.is_empty()
+            && bystander.outgoing.is_empty()
+            && bystander.transit.is_empty()
+    );
+    Ok(())
+}
+
+#[test]
 fn delegated_edits_check_both_old_and_new_scope() -> Result<()> {
     let lab = Lab::new("100.64.0.0/24")?;
     let key = lab.key(2, "setup")?;
@@ -786,20 +938,22 @@ fn delegated_edits_check_both_old_and_new_scope() -> Result<()> {
         .register(&key, &Keys::generate()?, "private")?
         .device
         .unwrap();
-    let base = lab.store.read(|db| {
+    lab.store.change(|db| {
         db.execute(
             "INSERT INTO group_policy VALUES(?,'developers','{}')",
             [&lab.admin.tenant],
         )?;
-        Ok(Policy::load(db, &lab.admin.tenant)?.rev)
+        Ok(())
     })?;
-    let resource = json!({"action":"put_resource","resource":{"id":"db","name":"db","network":lab.network,"executors":[target]}});
+    let (_, managed) = member(&lab, "managed", &["developers"])?;
+    let base = lab
+        .store
+        .read(|db| Ok(Policy::load(db, &lab.admin.tenant)?.rev))?;
     let permit = |name: &str, subjects: Value| {
-        json!({"action":"put_rule","rule":{"id":name,"network":lab.network,"resource":"db",
+        json!({"action":"put_rule","rule":{"id":name,"network":lab.network,"target":{"kind":"device","network":lab.network,"device_id":managed},
         "subjects":subjects,"services":[{"protocol":"tcp","port":5432}]}})
     };
-    let init: Batch =
-        serde_json::from_value(json!({"changes":[resource,permit("private",json!({}))]}))?;
+    let init: Batch = serde_json::from_value(json!({"changes":[permit("private",json!({}))]}))?;
     changes::submit(
         &lab.store,
         &lab.admin,
@@ -822,6 +976,31 @@ fn delegated_edits_check_both_old_and_new_scope() -> Result<()> {
     };
     assert!(check(&actor, "new").is_ok());
     assert!(check(&actor, "private").is_err());
+    let denied = |target: Value, bidirectional: bool| -> Result<()> {
+        let mut change = permit("forbidden", json!({"all_groups":["developers"]}));
+        change["rule"]["target"] = target;
+        change["rule"]["bidirectional"] = json!(bidirectional);
+        let batch = serde_json::from_value(json!({"changes":[change]}))?;
+        assert_eq!(
+            lab.store
+                .read(|db| changes::preview(db, &actor, &batch))
+                .err()
+                .unwrap()
+                .1,
+            "DENIED"
+        );
+        Ok(())
+    };
+    denied(
+        json!({"kind":"device","network":lab.network,"device_id":target}),
+        false,
+    )?;
+    denied(
+        json!({"kind":"device","network":lab.network,"device_id":managed}),
+        true,
+    )?;
+    denied(json!({"kind":"mesh"}), false)?;
+    denied(json!({"kind":"tag","tag":"tag:db"}), false)?;
     actor.groups.push("developers".into());
     assert!(check(&actor, "new").is_err());
     actor.role = Role::Auditor;
@@ -833,7 +1012,7 @@ fn delegated_edits_check_both_old_and_new_scope() -> Result<()> {
 fn weekly_windows_follow_local_weekdays_and_repeated_hours() -> Result<()> {
     let window = |zone: &str, day: u8, start: u16, end: u16| -> Result<Rule> {
         let rule: Rule = serde_json::from_value(json!({
-            "id":"hours","network":"staff","resource":"files","subjects":{},
+            "id":"hours","network":"staff","target":{"kind":"mesh"},"subjects":{},
             "services":[{"protocol":"tcp","port":443}],
             "schedule":{"zone":zone,"days":[day],"start_minute":start,"end_minute":end}
         }))?;
@@ -860,7 +1039,7 @@ fn weekly_windows_follow_local_weekdays_and_repeated_hours() -> Result<()> {
 
 #[test]
 fn leases_and_paths_must_stay_within_the_issued_bounds() -> Result<()> {
-    let mut value = json!({"id":"a","network":"net","resource":"b","subjects":{},"grade":"critical","grace_seconds":3,
+    let mut value = json!({"id":"a","network":"net","target":{"kind":"mesh"},"subjects":{},"grade":"critical","grace_seconds":3,
         "services":[{"protocol":"udp","port":53}]});
     let valid = |v: &Value| {
         serde_json::from_value::<Rule>(v.clone())

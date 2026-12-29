@@ -569,8 +569,7 @@ async fn joining_and_transferring_an_address_track_the_affected_executor() -> Re
         Ok(())
     })?;
     let batch = serde_json::from_value(json!({"changes":[
-        {"action":"put_resource","resource":{"id":"files","name":"files","network":lab.network,"executors":[server]}},
-        {"action":"put_rule","rule":{"id":"read","network":lab.network,"resource":"files",
+        {"action":"put_rule","rule":{"id":"read","network":lab.network,"target":{"kind":"device","device_id":server,"network":lab.network,"name":"files"},
             "subjects":{},"services":[{"protocol":"tcp","port":443}]}}
     ]}))?;
     let preview = lab
@@ -772,9 +771,7 @@ async fn oidc_binds_pkce_nonce_issuer_subject_and_trusted_groups() -> Result<()>
     lab.register(&member_key, &Keys::generate()?, "source")?;
     let target = lab.register(&lab.key(1, "setup")?, &Keys::generate()?, "target")?;
     let batch = serde_json::from_value(json!({"changes":[
-        {"action":"put_resource","resource":{"id":"files","name":"files","network":lab.network,
-         "executors":[target.device]}},
-        {"action":"put_rule","rule":{"id":"read","network":lab.network,"resource":"files",
+        {"action":"put_rule","rule":{"id":"read","network":lab.network,"target":{"kind":"device","device_id":target.device,"network":lab.network,"name":"files"},
          "subjects":{"any_groups":["managed"]},"services":[{"protocol":"tcp","port":443}]}}
     ]}))?;
     let preview = lab

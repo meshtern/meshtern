@@ -30,6 +30,7 @@ pub fn assign<'a>(
     tenant: &str,
     resource: &mut Resource,
     resources: impl Iterator<Item = &'a Resource>,
+    device_addresses: impl Iterator<Item = IpNet>,
 ) -> Result<()> {
     use ipnet::{Ipv4Net, Ipv6Net};
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -42,6 +43,7 @@ pub fn assign<'a>(
                 .map_err(|_| rusqlite::Error::InvalidQuery)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    used.extend(device_addresses);
     let mut previous = None;
     for r in resources.filter(|r| r.kind != Kind::Exit) {
         if r.id == resource.id {

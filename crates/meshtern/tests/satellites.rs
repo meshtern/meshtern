@@ -117,9 +117,31 @@ async fn check_subnet_router(platform: &str) -> Result<()> {
     assert_eq!(current["devices"][0]["subnet_router"], true);
     assert_eq!(current["devices"][0]["tags"], initial["devices"][0]["tags"]);
     assert_eq!(current["devices"][0]["satellite"], false);
+    for (kind, id) in [("device", "shell"), ("subnet", "device:reserved")] {
+        let mut invalid = resources[0].clone();
+        invalid["resource"]["kind"] = json!(kind);
+        invalid["resource"]["id"] = json!(id);
+        assert!(
+            submit(&lab, json!([invalid]))
+                .unwrap_err()
+                .to_string()
+                .contains("INVALID_RESOURCE")
+        );
+    }
     submit(&lab, resources)?;
-    let rule = json!({"id":"allow","network":lab.network,"resource":"site","subjects":{"devices":[client]},
+    let rule = json!({"id":"allow","network":lab.network,"target":{"kind":"subnet","id":"site"},"subjects":{"devices":[client]},
         "services":[{"protocol":"tcp","port":443}]});
+    for (kind, bidirectional) in [("exit", false), ("subnet", true)] {
+        let mut rejected = rule.clone();
+        rejected["target"]["kind"] = json!(kind);
+        rejected["bidirectional"] = json!(bidirectional);
+        assert!(
+            submit(&lab, json!([{"action":"put_rule","rule":rejected}]))
+                .unwrap_err()
+                .to_string()
+                .contains("INVALID_RULE")
+        );
+    }
     submit(&lab, json!([{"action":"put_rule","rule":rule}]))?;
     http.put(format!("{base}/settings"))
         .bearer_auth(&token)
@@ -210,8 +232,8 @@ async fn legacy_tags_and_promotion_drive_policy_and_block_referenced_demotion() 
     let satellites = format!("{base}/satellites");
     let inventory = || http.get(format!("{base}/inventory")).bearer_auth(&admin);
     for (id, tags) in [
-        (&relay, json!(["relay", "rack2"])),
-        (&gateway, json!(["custom"])),
+        (&relay, json!(["relay", "tag:rack2"])),
+        (&gateway, json!(["tag:custom"])),
     ] {
         http.put(format!("{base}/devices/{id}/posture"))
             .bearer_auth(&admin)
@@ -252,7 +274,7 @@ async fn legacy_tags_and_promotion_drive_policy_and_block_referenced_demotion() 
         json!({"total":2,"online":0,"relay":1,"gateway":1,"p2p":0,"exit":1})
     );
     let sat = &list["satellites"][0];
-    assert_eq!(sat["tags"], json!(["custom", "gateway", "exit"]));
+    assert_eq!(sat["tags"], json!(["tag:custom", "gateway", "exit"]));
     assert_eq!(sat["transports"], json!(["tcp", "wss"]));
     assert_eq!(sat["compliant"], true);
     assert_eq!(sat["region"], "SG");
@@ -272,7 +294,7 @@ async fn legacy_tags_and_promotion_drive_policy_and_block_referenced_demotion() 
         &lab,
         json!([
             {"action":"put_resource","resource":{"id":"site","name":"site","network":lab.network,"kind":"subnet","backend":"10.50.0.0/24","executors":[gateway]}},
-            {"action":"put_rule","rule":{"id":"via","network":lab.network,"resource":"site","subjects":{"devices":[client]},
+            {"action":"put_rule","rule":{"id":"via","network":lab.network,"target":{"kind":"subnet","id":"site"},"subjects":{"devices":[client]},
               "services":[{"protocol":"tcp","port":443}],"via":{"hops":[relay],"max_hops":1,"bytes_per_second":10000,"quota_bytes":100000,"required":true}}}
         ]),
     )?;
@@ -311,8 +333,8 @@ async fn legacy_tags_and_promotion_drive_policy_and_block_referenced_demotion() 
         .json::<Value>()
         .await?;
     assert_eq!(final_state["satellites"], json!([]));
-    assert_eq!(final_state["devices"][0]["tags"], json!(["custom"]));
-    assert_eq!(final_state["devices"][2]["tags"], json!(["rack2"]));
+    assert_eq!(final_state["devices"][0]["tags"], json!(["tag:custom"]));
+    assert_eq!(final_state["devices"][2]["tags"], json!(["tag:rack2"]));
     Ok(())
 }
 
@@ -406,7 +428,7 @@ async fn satellite_ops_deploys_a_single_linux_node_without_account_or_policy_acc
             .status(),
         403
     );
-    let policy = json!({"changes":[{"action":"put_resource","resource":{"id":"r","name":"service","network":lab.network,"executors":[edge]}}]});
+    let policy = json!({"changes":[{"action":"put_resource","resource":{"id":"r","name":"service","kind":"subnet","backend":"192.168.1.0/24","network":lab.network,"executors":[edge]}}]});
     assert_eq!(
         post("policy/preview").json(&policy).send().await?.status(),
         403

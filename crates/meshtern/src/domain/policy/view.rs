@@ -234,6 +234,10 @@ pub struct RelayPath {
 pub struct Outbound {
     pub grant: Grant,
     pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub same_owner: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_name: Option<String>,
     pub names: Vec<String>,
     pub alias: Option<IpAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,4 +1,4 @@
-use super::{Catalog, Center, Subscription, check};
+use super::{Catalog, Center, Subscription, session_revision};
 use crate::{
     error::{Result, UNAVAILABLE, invalid},
     identity::Issuer,
@@ -84,7 +84,7 @@ impl Center {
             true => (sub.seq + 1, Vec::new()),
             false => {
                 let (seq, operations) = self.store.write(|db| {
-                    if check(db, s)? != catalog.rev {
+                    if session_revision(db, s)? != Some(catalog.rev) {
                         return Err(invalid("STALE_COMPILE"));
                     }
                     Self::reserve(db, s)
@@ -109,7 +109,7 @@ impl Center {
 
     pub(super) fn applied(&self, s: &Scope, ack: &Applied) -> Result<()> {
         self.store.write(|db|{
-            check(db,s)?;
+            session_revision(db,s)?;
             if ack.result()!=Outcome::Applied {
                 db.execute("UPDATE delivery SET reason=? WHERE tenant=? AND device=? AND network=?
                     AND session=? AND seq=? AND applied IS NULL",

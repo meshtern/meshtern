@@ -273,4 +273,4 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TRIGGER IF NOT EXISTS tenant_settings AFTER INSERT ON tenant BEGIN
     INSERT INTO settings(tenant,updated_at) VALUES(NEW.id,0);
 END;
-PRAGMA user_version = 8;
+PRAGMA user_version = 9;

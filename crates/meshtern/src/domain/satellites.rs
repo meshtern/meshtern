@@ -7,7 +7,7 @@ use crate::{
     error::{DENIED, MISSING, Result, conflict, invalid},
     network,
     policy::{BandwidthLimit, Policy, Transport, ensure_router_unused},
-    store::{advance, audit, digest, json_column, now},
+    store::{advance, audit, audit_event, audit_source_ip, digest, json_column, now},
 };
 use axum::{
     Json,
@@ -18,6 +18,11 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, net::SocketAddr};
+
+// Queries using this predicate alias the device as d. Its owner is retained for audit.
+pub(crate) const INFRASTRUCTURE: &str = "(EXISTS(
+    SELECT 1 FROM json_each(d.tags) WHERE value GLOB 'tag:*' OR value IN ('relay','p2p','gateway','exit'))
+    OR EXISTS(SELECT 1 FROM satellite_meta s WHERE s.tenant=d.tenant AND s.device=d.id))";
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -73,14 +78,24 @@ impl Inventory {
     }
 }
 
-fn visible(a: &Actor, id: &str, satellite: bool, groups: &[String]) -> bool {
-    (!satellite || a.resource_scopes.satellites.is_empty() || a.can_satellite(id))
-        && (a.resource_scopes.groups.is_empty() || groups.iter().any(|g| a.can_group(g)))
+fn visible(a: &Actor, id: &str, satellite: bool, groups: &[String], tags: &[String]) -> bool {
+    if satellite && !a.resource_scopes.satellites.is_empty() && !a.can_satellite(id) {
+        return false;
+    }
+    if !a.resource_scopes.groups.is_empty() || a.role == crate::auth::Role::GroupAdmin {
+        return !satellite
+            && !tags.iter().any(|tag| tag.starts_with("tag:"))
+            && groups.iter().any(|g| a.can_group(g));
+    }
+    true
 }
 
 pub(crate) fn hidden_devices(db: &Connection, a: &Actor) -> Result<BTreeSet<String>> {
     let mut hidden = BTreeSet::new();
-    if a.resource_scopes.satellites.is_empty() && a.resource_scopes.groups.is_empty() {
+    if a.resource_scopes.satellites.is_empty()
+        && a.resource_scopes.groups.is_empty()
+        && a.role != crate::auth::Role::GroupAdmin
+    {
         return Ok(hidden);
     }
     let mut query = db.prepare_cached(
@@ -91,10 +106,16 @@ pub(crate) fn hidden_devices(db: &Connection, a: &Actor) -> Result<BTreeSet<Stri
     let mut rows = query.query([&a.tenant])?;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
-        let satellite = row.get::<_, bool>(2)?
-            || Capabilities::from_tags(&json_column::<Vec<String>>(row, 1)?)
-                != Capabilities::default();
-        if !visible(a, &id, satellite, &json_column::<Vec<String>>(row, 3)?) {
+        let tags: Vec<String> = json_column(row, 1)?;
+        let satellite =
+            row.get::<_, bool>(2)? || Capabilities::from_tags(&tags) != Capabilities::default();
+        if !visible(
+            a,
+            &id,
+            satellite,
+            &json_column::<Vec<String>>(row, 3)?,
+            &tags,
+        ) {
             hidden.insert(id);
         }
     }
@@ -124,10 +145,10 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
             d.as_object_mut().unwrap().remove("groups").unwrap(),
         )?;
         let id = d["id"].as_str().unwrap();
-        let caps =
-            Capabilities::from_tags(&serde_json::from_value::<Vec<String>>(d["tags"].clone())?);
+        let tags = serde_json::from_value::<Vec<String>>(d["tags"].clone())?;
+        let caps = Capabilities::from_tags(&tags);
         let satellite = !d["region"].is_null() || caps != Capabilities::default();
-        if !visible(a, id, satellite, &groups) {
+        if !visible(a, id, satellite, &groups, &tags) {
             continue;
         }
         let mut members = network::memberships(db, t, id)?;
@@ -188,6 +209,7 @@ pub(crate) async fn list(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
     })
 }
 
+#[derive(Serialize)]
 pub(crate) struct Device {
     pub bandwidth: BandwidthLimit,
     pub tags: Vec<String>,
@@ -237,7 +259,8 @@ pub(crate) fn device(db: &Connection, tenant: &str, id: &str) -> Result<(Device,
 
 pub(crate) fn target(db: &Connection, a: &Actor, id: &str) -> Result<Device> {
     let (device, groups) = device(db, &a.tenant, id)?;
-    if device.satellite && !a.can_satellite(id)
+    if !visible(a, id, device.satellite, &groups, &device.tags)
+        || device.satellite && !a.can_satellite(id)
         || a.group_scoped() && (groups.is_empty() || groups.iter().any(|g| !a.can_group(g)))
     {
         return Err(DENIED);
@@ -376,7 +399,8 @@ fn apply(
         tx_bps: input.tx_bps.unwrap_or(device.bandwidth.tx_bps),
     }
     .validate()?;
-    if initial == caps
+    if matches!(action, Action::Update)
+        && initial == caps
         && compliant == device.compliant
         && transports == &device.transports
         && bandwidth == device.bandwidth
@@ -411,18 +435,32 @@ fn edit(c: &Center, a: Actor, id: String, input: Update, action: Action) -> Repl
     if !a.can_satellite(&id) {
         return Err(DENIED);
     }
-    let edits_bandwidth = input.rx_bps.is_some() || input.tx_bps.is_some();
+    let tracked = input.rx_bps.is_some()
+        || input.tx_bps.is_some()
+        || !matches!(action, Action::Update)
+        || input.capabilities.is_some();
     let change = |db: &Connection| {
         let device = target(db, &a, &id)?;
         let bandwidth_changed = input.rx_bps.is_some_and(|rx| rx != device.bandwidth.rx_bps)
             || input.tx_bps.is_some_and(|tx| tx != device.bandwidth.tx_bps);
+        let before = json!(device);
         if apply(db, &a.tenant, &id, device, input, action)? {
             advance(db, &a.tenant)?;
         }
-        audit(db, &a.tenant, &a.id, event, &id)?;
+        let (after, _) = self::device(db, &a.tenant, &id)?;
+        audit_event(
+            db,
+            &a.tenant,
+            &a.id,
+            event,
+            &id,
+            "ok",
+            &audit_source_ip(),
+            &json!({"before":before,"after":after}),
+        )?;
         Ok(bandwidth_changed)
     };
-    if edits_bandwidth {
+    if tracked {
         let progress = track_device(c, &a, &id, change)?;
         return Ok(Json(json!({"id":id,"operation_id":progress.operation_id})));
     }
