@@ -227,7 +227,7 @@ For an OpenWrt router, use a matching musl target such as `--target aarch64-unkn
 
 For the Android ARM64 CLI, use the Android NDK toolchain and `--target aarch64-linux-android`. Enrollment and key rotation run from a shell with a writable device home. Running the tunnel directly requires network administration privileges, access to `/dev/tun`, iproute2 and nftables. A regular Android app needs a separate `VpnService` integration.
 
-## Upgrading to v0.0.1-rc.1
+## Upgrading to v0.0.1-rc.2
 
 Back up the center before upgrading. On first start, the center upgrades SQLite v8 to v9 in a transaction. Rules now bind directly to the destination device and network. Existing IP mappings, aliases and logical subnet, DNS and exit services remain in place. A failed migration leaves the v8 transaction uncommitted. Do not run an older center against the upgraded database.
 
