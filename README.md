@@ -3,7 +3,7 @@
   <h1>MeshTern</h1>
   <p>A self-hosted Zero Trust mesh VPN with per-service access enforced at the destination.</p>
   <p>
-    <a href="https://github.com/meshtern/meshtern/releases"><img src="https://img.shields.io/badge/development-v0.0.1--beta.1-18181b" alt="Development v0.0.1-beta.1" /></a>
+    <a href="https://github.com/meshtern/meshtern/releases"><img src="https://img.shields.io/badge/release_candidate-v0.0.1--rc.1-18181b" alt="Release candidate v0.0.1-rc.1" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0_%2F_LGPL--3.0-526471" alt="License AGPL-3.0 / LGPL-3.0" /></a>
     <a href="#start-a-local-center"><img src="https://img.shields.io/badge/built_with-Rust_%2B_TypeScript-2672a5" alt="Built with Rust + TypeScript" /></a>
     <a href="#container-deployment"><img src="https://img.shields.io/badge/Docker-amd64_%2F_arm64-167891" alt="Docker amd64 / arm64" /></a>
@@ -21,7 +21,7 @@
   </p>
 </div>
 
-**Developing `v0.0.1-beta.1`** · Start in Devices. Grant access to a specific device, your own devices, network members or tagged nodes. Review the [policy model](docs/beta1-policy.md) and preview changes before applying them. New networks deny access by default.
+**Release candidate `v0.0.1-rc.1`** · Start in Devices. Grant access to a specific device, your own devices, network members or tagged nodes. Review the [policy model](docs/beta1-policy.md), edit visually or in JSON, and preview destructive changes before applying them. New networks deny access by default.
 
 ## Screenshots
 
@@ -91,13 +91,13 @@ Device gRPC trusts only the deployment CA. Application traffic flows directly or
 
 <a name="verification"></a>
 
-`v0.0.1-beta.1` is in development. The [P1–P4 validation report](docs/p1-p4-validation.md) covers development tests and [remaining qualification](docs/p1-p4-validation.md#remaining-qualification).
+`v0.0.1-rc.1` is the current release candidate. The [P1–P4 validation report](docs/p1-p4-validation.md) covers development tests and [remaining qualification](docs/p1-p4-validation.md#remaining-qualification).
 
 | Platform | Components | Verification |
 | --- | --- | --- |
 | Linux amd64 | Center, CLI, agent and Edge Nodes | Lifecycle and network namespace tests on WSL2 |
 | Linux arm64 | Center, CLI, agent and Edge Nodes | Lifecycle tested under QEMU. Physical hardware pending |
-| [OpenWrt 23.05 / 24.10](apps/openwrt/README.md) | `meshtern-agent` under procd with optional LuCI settings and status pages | The `v0.0.1-beta.1` release workflow builds `.ipk` packages for `x86_64` and `aarch64` (`aarch64_generic`) and an architecture-independent LuCI package |
+| [OpenWrt 23.05 / 24.10](apps/openwrt/README.md) | `meshtern-agent` under procd with optional LuCI settings and status pages | The `v0.0.1-rc.1` release workflow builds `.ipk` packages for `x86_64` and `aarch64` (`aarch64_generic`) and an architecture-independent LuCI package |
 | [Android 8.0+](apps/android/README.md) | Kotlin and Jetpack Compose. A foreground `VpnService` passes the TUN file descriptor to Rust through JNI | Release builds require the same signing certificate for in-place upgrades |
 | Windows x64 | Center, CLI, NSH app and service | UI and foreground service tested without a tunnel. Wintun traffic, WFP enforcement and SCM installation await bare-metal testing |
 | Docker | Center with embedded Web Console v3 | Local amd64 and emulated arm64 builds passed HTTPS, proxy-mode HTTP and first-run checks |
@@ -110,7 +110,7 @@ For an ARM64 source build, set `OPENWRT_ARM_ARCH` to the architecture reported b
 
 ### Releases
 
-Check [GitHub Releases](https://github.com/meshtern/meshtern/releases) for `v0.0.1-beta.1`. Download the Linux amd64, Linux arm64 or Windows x64 bundle and `SHA256SUMS.txt` from the same release. If the bundles are not yet available, [build from source](#start-a-local-center).
+Check [GitHub Releases](https://github.com/meshtern/meshtern/releases) for `v0.0.1-rc.1`. Download the Linux amd64, Linux arm64 or Windows x64 bundle and `SHA256SUMS.txt` from the same release. If the bundles are not yet available, [build from source](#start-a-local-center).
 
 The Linux bundles include a static musl executable with the embedded console, a Dockerfile for Alpine 3.21 and a Compose file. The [Windows installer and ZIP](apps/desktop/README.md#install-on-a-new-machine) include the desktop app, service and Wintun. Both platforms ship license notices. Download the source archive for documentation and build tools.
 
@@ -119,7 +119,7 @@ On Linux, verify and extract the bundle in a new directory. Use `arch=arm64` for
 ```sh
 arch=amd64
 sha256sum -c --ignore-missing SHA256SUMS.txt &&
-  tar -xzf "MeshTern-v0.0.1-beta.1-Linux-$arch.tar.gz"
+  tar -xzf "MeshTern-v0.0.1-rc.1-Linux-$arch.tar.gz"
 ```
 
 To start a local center, run the binary below or skip to [Docker Compose](#container-deployment). Initialize each home or volume **once**. To [connect remote devices](docs/deployment.md#remote-access), configure the bind address and include the server's public name in `--hosts` before initialization.
@@ -138,7 +138,7 @@ Trust `ca.pem` from the center home and open [https://localhost:3001/](https://l
 
 <a name="build-locally"></a>
 
-The [Compose file](deploy/compose.yaml) uses [`ghcr.io/meshtern/meshtern:0.0.1-beta.1`](https://github.com/orgs/meshtern/packages/container/package/meshtern) for `linux/amd64` and `linux/arm64`. [Sign in to GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry) with `read:packages` access to pull this private image.
+The [Compose file](deploy/compose.yaml) uses [`ghcr.io/meshtern/meshtern:0.0.1-rc.1`](https://github.com/orgs/meshtern/packages/container/package/meshtern) for `linux/amd64` and `linux/arm64`. [Sign in to GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry) with `read:packages` access to pull this private image.
 
 Run these commands from the repository root or the extracted Linux bundle. Compose binds to loopback by default. For remote access, set `MESHTERN_LISTEN` and adjust `--hosts` before initialization.
 
@@ -160,7 +160,7 @@ To pin an image, use the published manifest digest for this version in `MESHTERN
 
 ### Start a local center
 
-On Linux x86-64 or WSL2, install stable Rust, C/C++ build tools, pkg-config, CMake, curl, Git and Node.js 22.12+. Grant Git read access to both private repositories, MeshTern and [meshtern/easytier](https://github.com/meshtern/easytier/tree/5676650b199793ac74c8e1e2cad790686d5cd778).
+On Linux x86-64 or WSL2, install stable Rust, C/C++ build tools, pkg-config, CMake, curl, Git and Node.js 22.12+. Grant Git read access to both private repositories, MeshTern and [meshtern/easytier](https://github.com/meshtern/easytier/tree/061c97cda8d963b2fa295630e665214b3071bf4c).
 
 Run from the repository root. The [build wrapper](tools/cargo.sh) verifies the pinned Cargo and protobuf compiler.
 

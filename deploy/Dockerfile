@@ -1,6 +1,6 @@
 FROM alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
 ARG TARGETARCH
-ARG VERSION=0.0.1-beta.1
+ARG VERSION=0.0.1-rc.1
 LABEL org.opencontainers.image.source="https://github.com/meshtern/meshtern" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.licenses="AGPL-3.0-only AND LGPL-3.0-only"

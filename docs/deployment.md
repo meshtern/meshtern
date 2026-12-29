@@ -68,7 +68,7 @@ location / {
 
 Rate limits use the TCP peer unless it matches a trusted IP or CIDR (for example `127.0.0.1,::1,10.0.0.0/8`). For trusted peers the center reads `X-Forwarded-For` from right to left, using the first valid untrusted IP or the leftmost valid IP if all are trusted. If none are valid, it uses a valid `X-Real-IP` or the peer. Configure the public edge to overwrite incoming client headers as shown above.
 
-The console uses same-origin API paths and Bearer tokens without cookies. The API does not compare `Origin` or `Referer` with the upstream `Host`. Register the public HTTPS URL ending in `/oidc/callback` for OIDC.
+The console uses same-origin API paths with `HttpOnly`, `SameSite=Strict` session cookies (while CLI and automation clients use Bearer tokens). The API does not compare `Origin` or `Referer` with the upstream `Host`. Register the public HTTPS URL ending in `/oidc/callback` for OIDC.
 
 Clients default to `https://localhost:3001` and `https://localhost:28444`. Set `MESHTERN_URL` or `--server` (`--url`) and `MESHTERN_GRPC` or `--grpc` for other URLs. Only local `meshtern api` calls support HTTP. With `MESHTERN_PLAIN_HTTP=true`, `meshtern api GET health` defaults to `http://127.0.0.1:3000` unless a URL is supplied.
 
@@ -227,7 +227,7 @@ For an OpenWrt router, use a matching musl target such as `--target aarch64-unkn
 
 For the Android ARM64 CLI, use the Android NDK toolchain and `--target aarch64-linux-android`. Enrollment and key rotation run from a shell with a writable device home. Running the tunnel directly requires network administration privileges, access to `/dev/tun`, iproute2 and nftables. A regular Android app needs a separate `VpnService` integration.
 
-## Upgrading to beta.1
+## Upgrading to v0.0.1-rc.1
 
 Back up the center before upgrading. On first start, the center upgrades SQLite v8 to v9 in a transaction. Rules now bind directly to the destination device and network. Existing IP mappings, aliases and logical subnet, DNS and exit services remain in place. A failed migration leaves the v8 transaction uncommitted. Do not run an older center against the upgraded database.
 
@@ -262,7 +262,7 @@ Start the center with its original listener settings. Review the restored config
 
 ## Release reference
 
-Run `./meshtern --version` on Linux or `.\service\meshtern.exe --version` on Windows. Keep `desktop\MeshTern.exe` with its `nsh` directory and `service\meshtern.exe` with `service\wintun.dll`. The Windows ZIP includes `deploy\install-service.ps1`. Both platforms include `LICENSE`, `NOTICE` and `third-party/`. The [release](https://github.com/meshtern/meshtern/releases) includes matching EasyTier source as `MeshTern-EasyTier-5676650b1997.tar.gz`. See [NOTICE](../NOTICE) for rebuild instructions.
+Run `./meshtern --version` on Linux or `.\service\meshtern.exe --version` on Windows. Keep `desktop\MeshTern.exe` with its `nsh` directory and `service\meshtern.exe` with `service\wintun.dll`. The Windows ZIP includes `deploy\install-service.ps1`. Both platforms include `LICENSE`, `NOTICE` and `third-party/`. The [release](https://github.com/meshtern/meshtern/releases) includes matching EasyTier source as `MeshTern-EasyTier-061c97cda8d9.tar.gz`. See [NOTICE](../NOTICE) for rebuild instructions.
 
 The center, agent, console and desktop app share a version. Releases progress through four maturity stages: early preview builds use `-alpha.N`, public beta builds use `-beta.N`, feature-frozen release candidates use `-rc.N` (each starting at 1), and production releases drop the prerelease suffix (`vX.Y.Z`). During 0.x, compatible fixes increment the patch number. New capabilities or breaking changes increment the minor number. Release notes document migrations. Published tags and binaries are immutable.
 

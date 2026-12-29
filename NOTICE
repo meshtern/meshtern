@@ -43,10 +43,11 @@ update Cargo.lock and follow the build instructions in README.md.
 
 Other components
 
-The embedded Web console includes React, React DOM and Scheduler (MIT),
-and Lucide React (ISC, with MIT terms for icons derived from Feather).
-See apps/web/package-lock.json for versions and third-party/web/ in the binary
-packages for the original notices.
+The embedded Web console includes React, React DOM, Scheduler, Radix UI
+primitives, cmdk, clsx and tailwind-merge (MIT), class-variance-authority
+(Apache License 2.0), and Lucide React (ISC, with MIT terms for icons derived
+from Feather). See apps/web/package-lock.json for versions and
+third-party/web/ in the binary packages for the original notices.
 
 The Windows desktop app uses the Native Shell (NSH) 0.10.0 runtime from
 Longbridge (Apache License 2.0). See third-party/NSH/LICENSE-APACHE in the
