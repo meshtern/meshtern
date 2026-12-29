@@ -57,9 +57,9 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           ## MeshTern $TAG
 
-          本发布候选合入了动态零信任目标（指定设备、本人设备、同网设备、标签与双向互访）、可视化与 JSON 策略双向编辑、精简控制台交互与纯 Tailwind CSS v4 界面、Windows/Android 多端口目标聚合，以及深度精简并保留 WireGuard 能力的 `meshtern/easytier` 核心引擎（`061c97cd`）。首次更换 Android 签名时，旧调试包无法直接覆盖安装。
+          本发布候选合入了动态零信任目标（指定设备、本人设备、同网设备、标签与双向互访）、可视化与 JSON 策略双向编辑、精简控制台交互与纯 Tailwind CSS v4 界面、Windows/Android 多端口目标聚合，以及深度精简并保留 WireGuard 能力的 \`meshtern/easytier\` 核心引擎（\`061c97cd\`）。首次更换 Android 签名时，旧调试包无法直接覆盖安装。
 
-          This release candidate consolidates direct zero-trust targets (devices, personal peers, network members, tags and bidirectional rules), visual & JSON policy editing with silent safe-save and confirmation for destructive changes, streamlined console UX on pure Tailwind CSS v4, grouped multi-port targets on Windows and Android, and the deeply slimmed `meshtern/easytier` core (`061c97cd`) with WireGuard support preserved. Android builds signed with a different debug key cannot be upgraded in place.
+          This release candidate consolidates direct zero-trust targets (devices, personal peers, network members, tags and bidirectional rules), visual & JSON policy editing with silent safe-save and confirmation for destructive changes, streamlined console UX on pure Tailwind CSS v4, grouped multi-port targets on Windows and Android, and the deeply slimmed \`meshtern/easytier\` core (\`061c97cd\`) with WireGuard support preserved. Android builds signed with a different debug key cannot be upgraded in place.
 
           - [安装与升级 / Setup and migration](https://github.com/$GH_REPO/blob/$TAG/docs/deployment.md) · [OpenWrt](https://github.com/$GH_REPO/blob/$TAG/apps/openwrt/README.md) · [Android](https://github.com/$GH_REPO/blob/$TAG/apps/android/README.md)
           - 升级前请备份数据。 / Back up your data before upgrading.
