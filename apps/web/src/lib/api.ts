@@ -294,6 +294,11 @@ export interface Inventory {
   }[];
 }
 
+export function deviceLabel(device: Pick<Device, "name" | "memberships">, network?: string) {
+  return [device.name, ...device.memberships.filter(member => !network || member.network === network)
+    .map(member => member.address)].join(" · ");
+}
+
 export function deviceTargets(data: Inventory) {
   const networks = new Map(data.networks.map(net => [net.id, net.name]));
   return data.devices.filter(device => device.status === "active").flatMap(device =>

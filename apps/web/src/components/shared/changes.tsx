@@ -1,20 +1,22 @@
+import { Sheet } from "@/components/ui/sheet";
 import { Button } from "@/components/ui/button";
 import { receiptReason, statusText } from "@/i18n";
 import { useEffect, useState } from "react";
 import { CircleCheck, Clock3, RefreshCcw } from "lucide-react";
-import { deviceTargets, Failure, type Change, type Preview, type Progress, type Request, serviceText } from "@/lib/api";
+import { deviceLabel, deviceTargets, type Change, type Preview, type Progress, type Request, serviceText } from "@/lib/api";
 import { Action, ActionForm, Alert, dateTime, Empty, errorText, Modal, Query, useBoard, useText } from "./ui";
 
 export interface Review {
   changes: Change[];
   title: string;
   inspect: boolean;
+  stale?: boolean;
   result: Preview;
   key: string;
   applied?: () => void;
 }
 
-function submitReview(request: Request, review: Review) {
+export function submitReview(request: Request, review: Review) {
   const revision = review.result.base_policy_rev;
   return request<Progress>("/policy/changes", {
     key: review.key, revision, body: { base_policy_rev: revision, changes: review.changes },
@@ -22,14 +24,13 @@ function submitReview(request: Request, review: Review) {
 }
 
 export function ReviewDialog({ review, close }: { review: Review; close: () => void }) {
-  const { data, request, preview, track } = useBoard();
+  const { data, submit, preview } = useBoard();
   const t = useText();
   const { result, inspect, changes } = review;
-  const [stale, setStale] = useState(false);
-  const outdated = stale || result.base_policy_rev !== data.policy_rev;
+  const outdated = review.stale || result.base_policy_rev !== data.policy_rev;
   const [tab, setTab] = useState<"lost" | "gained" | "retained">(result.lost.length ? "lost" : "gained");
   const [query, setQuery] = useState("");
-  const devices = new Map(data.devices.map(device => [device.id, device.name]));
+  const devices = new Map(data.devices.map(device => [device.id, deviceLabel(device)]));
   const resources = new Map(data.resources.map(resource => [resource.id, resource.name]));
   const networks = new Map(data.networks.map(item => [item.id, item.name]));
   for (const target of deviceTargets(data)) resources.set(target.id, target.name);
@@ -42,16 +43,6 @@ export function ReviewDialog({ review, close }: { review: Review; close: () => v
   const categories = {
     gained: t("granted"), lost: t("removed"), retained: t("retained"),
   };
-  async function submit() {
-    try {
-      const operation = await submitReview(request, review);
-      review.applied?.();
-      track(operation);
-    } catch (error) {
-      if (!(error instanceof Failure) || error.message !== "STALE_PREVIEW") throw error;
-      setStale(true);
-    }
-  }
   return <Modal title={review.title} close={close} wide>
     <p>{changes.map(change => {
       switch (change.action) {
@@ -84,7 +75,7 @@ export function ReviewDialog({ review, close }: { review: Review; close: () => v
     <div className="form-foot">
       <Action run={() => preview(changes, review.title, inspect ? "inspect" : undefined, review.applied)}><RefreshCcw />{t("refreshPreview")}</Action>
       {inspect ? <Button variant="outline" onClick={close}>{t("close")}</Button>
-        : <ActionForm run={submit} disabled={outdated}
+        : <ActionForm run={() => submit(review)} disabled={outdated}
           danger={changes.some(item => item.action.startsWith("remove_"))}
           label={t("confirmChanges")} />}
     </div>
@@ -113,15 +104,14 @@ export function Operation({ initial, close }: { initial: Progress; close: () => 
     const name = data.devices.find(item => item.id === target.device_id)?.name;
     return `${name} ${target.device_id}`.toLowerCase().includes(query.toLowerCase());
   });
-  return <Modal title={t("deliveryResults")} close={close} wide>
+  return <Sheet title={t("syncStatus")} close={close}>
     <div className="row">
       {done ? <CircleCheck className="success" /> : <Clock3 />}
-      <strong>{done ? t("complete") : t("awaitingDevices")}</strong>
-      <span>{result.applied_executors} / {result.required_executors}</span>
-      <small className="push">{t("revision")}{result.policy_rev}</small>
+      <strong className="tabular-nums">{done ? t("syncComplete") : t("syncProgress", {
+        count: result.applied_executors, total: result.required_executors,
+      })}</strong>
     </div>
-    <code>{result.operation_id}</code>
-    <Query value={query} change={setQuery} label={t("findADeviceByNameOrId")} />
+    {!!result.targets.length && <Query value={query} change={setQuery} label={t("findADeviceByNameOrId")} />}
     <Alert message={error} />
     <div className="records compact">
       {targets.map(item => <article key={item.network_id + item.device_id}>
@@ -132,7 +122,6 @@ export function Operation({ initial, close }: { initial: Progress; close: () => 
         <div>
           <strong>{statusText(t, item.state)}</strong>
           {item.reason && <small>{receiptReason(t, item.reason)}</small>}
-          <small>{t("lastConfirmedView")} {item.last_applied_seq || "—"}</small>
           {item.applied_at && <small>{dateTime(item.applied_at)}</small>}
           {!item.applied_at && item.lease_not_after && <small>
             {t("priorAccessExpiresBy")} {dateTime(item.lease_not_after)}
@@ -143,5 +132,13 @@ export function Operation({ initial, close }: { initial: Progress; close: () => 
         ? t("noMatchingDevices")
         : t("noEnforcementAcknowledgmentsRequired")} />}
     </div>
-  </Modal>;
+    <details className="tabular-nums">
+      <summary>{t("troubleshooting")}</summary>
+      <p>{t("revision")}{result.policy_rev}</p>
+      <code>{result.operation_id}</code>
+      {result.targets.map(item => <small key={item.network_id + item.device_id}>
+        {item.device_id} · {t("lastConfirmedView")} {item.last_applied_seq || "—"} / {item.view_seq ?? "—"}
+      </small>)}
+    </details>
+  </Sheet>;
 }

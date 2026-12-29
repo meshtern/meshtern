@@ -5,6 +5,8 @@ import {
 import { ArrowDown, ArrowUp, LoaderCircle, Moon, Search, Sun, Trash2 } from "lucide-react";
 import { protocols, type Bandwidth, type Change, type Device, type Inventory, type Request, type Progress } from "@/lib/api";
 
+import type { Review } from "./changes";
+import { useNotify } from "@/components/ui/toast";
 import { useText, errorText } from "@/i18n";
 import { Dialog as Modal } from "@/components/ui/dialog";
 import { Alert } from "@/components/ui/alert";
@@ -34,8 +36,12 @@ interface Board {
   newPolicy: () => void;
   refresh: () => Promise<void>;
   show: (page: Destination) => void;
-  preview: (changes: Change[], title: string, mode?: "inspect", applied?: () => void) => Promise<void>;
-  track: (result: Progress) => void;
+  notify: ReturnType<typeof useNotify>;
+  submit: (review: Review) => Promise<void>;
+  showSync: (result: Progress) => void;
+  setDraftDirty: (dirty: boolean) => void;
+  preview: (changes: Change[], title: string, mode?: "inspect" | "apply", applied?: () => void) => Promise<void>;
+  track: (result: Progress, message?: string) => Promise<void>;
 }
 
 export const Workspace = createContext<Board>(null!);
@@ -63,19 +69,20 @@ export function ThemeButton() {
     }}>{dark ? <Sun /> : <Moon />}</Button>;
 }
 
-export function ActionForm({ run, children, label, cancel, danger = false, disabled = false, status }: {
+export function ActionForm({ run, children, label, cancel, danger = false, disabled = false, previewLabel }: {
   run: (values: FormData) => Promise<void>; children?: ReactNode; label: string;
-  cancel?: () => void; danger?: boolean; disabled?: boolean; status?: ReactNode;
+  cancel?: () => void; danger?: boolean; disabled?: boolean; previewLabel?: string;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const t = useText();
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy) return;
     setBusy(true);
     setError("");
     try {
-      await run(new FormData(event.currentTarget));
+      await run(new FormData(event.currentTarget, (event.nativeEvent as SubmitEvent).submitter));
     } catch (failure) {
       setError(errorText(t, failure));
     } finally {
@@ -87,7 +94,7 @@ export function ActionForm({ run, children, label, cancel, danger = false, disab
       <fieldset disabled={busy} className="fields">{children}</fieldset>
       <Alert message={error} focusOnError />
       <div className="form-foot">
-        {status}
+        {previewLabel && <Button variant="ghost" type="submit" name="preview" disabled={busy || disabled}>{previewLabel}</Button>}
         {cancel && <Button variant="outline" onClick={cancel}>{t("cancel")}</Button>}
         <Button type="submit" variant={danger ? "destructive" : "default"} aria-busy={busy} disabled={busy || disabled}>
           {busy && <LoaderCircle className="spin" />}{label}
@@ -101,24 +108,19 @@ export function Action({ run, children, ...attributes }: ButtonProps & {
   run: () => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const notify = useNotify();
   const t = useText();
-  return <>
-    <Button variant="outline" {...attributes} aria-busy={busy} disabled={busy || attributes.disabled} onClick={async () => {
-      setError("");
-      setBusy(true);
-      try {
-        await run();
-      } catch (failure) {
-        setError(errorText(t, failure));
-      } finally {
-        setBusy(false);
-      }
-    }}>{busy && <LoaderCircle className="spin" />}{children}</Button>
-    {error && <Modal title={t("actionFailed")} close={() => setError("")}>
-      <Alert message={error} />
-    </Modal>}
-  </>;
+  return <Button variant="outline" {...attributes} aria-busy={busy} disabled={busy || attributes.disabled} onClick={async event => {
+    attributes.onClick?.(event);
+    setBusy(true);
+    try {
+      await run();
+    } catch (failure) {
+      notify(errorText(t, failure), { kind: "error" });
+    } finally {
+      setBusy(false);
+    }
+  }}>{busy && <LoaderCircle className="spin" />}{children}</Button>;
 }
 
 export function ActionSwitch({ label, checked, disabled, run }: {
@@ -126,21 +128,18 @@ export function ActionSwitch({ label, checked, disabled, run }: {
 }) {
   const t = useText();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  return <>
-    <Switch aria-label={label} aria-busy={busy} disabled={busy || disabled} checked={checked}
-      onCheckedChange={async next => {
-        setBusy(true);
-        try {
-          await run(next);
-        } catch (failure) {
-          setError(errorText(t, failure));
-        } finally {
-          setBusy(false);
-        }
-      }} />
-    {error && <Modal title={t("actionFailed")} close={() => setError("")}><Alert message={error} /></Modal>}
-  </>;
+  const notify = useNotify();
+  return <Switch aria-label={label} aria-busy={busy} disabled={busy || disabled} checked={checked}
+    onCheckedChange={async next => {
+      setBusy(true);
+      try {
+        await run(next);
+      } catch (failure) {
+        notify(errorText(t, failure), { kind: "error" });
+      } finally {
+        setBusy(false);
+      }
+    }} />;
 }
 
 export function Query({ value, change, label }: {
@@ -199,7 +198,7 @@ export function number(form: FormData, key: string) {
 }
 
 // The engine meters bytes per second. One decimal Mbps is 125,000 bytes per second.
-const bytesPerMbps = 125_000;
+export const bytesPerMbps = 125_000;
 
 export function useBandwidth(initial: Partial<Bandwidth>, readOnly: boolean, group = false) {
   const t = useText();
@@ -226,6 +225,7 @@ export function useBandwidth(initial: Partial<Bandwidth>, readOnly: boolean, gro
     </div>,
     limits: { rx_bps: limit("rx_bps"), tx_bps: limit("tx_bps") },
     edited: Object.keys(draft).length > 0,
+    reset: () => setDraft({}),
   };
 }
 

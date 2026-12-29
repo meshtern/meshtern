@@ -45,6 +45,10 @@
     <string name="my_devices">My devices</string>
     <string name="other_devices">Other devices</string>
     <string name="subnet_routes">Subnet routes</string>
+    <string name="search_targets">Search devices, routes or ports</string>
+    <string name="no_matches">No matching devices or subnet routes</string>
+    <string name="all_services">All services</string>
+    <string name="hide_services">Collapse</string>
     <string name="copy_ip">Copy IP or subnet</string>
     <string name="copy_domain">Copy internal domain</string>
     <string name="copy_diagnostics">Copy diagnostics</string>

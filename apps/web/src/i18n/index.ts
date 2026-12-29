@@ -48,6 +48,7 @@ const errors: Record<string, MessageKey> = {
   SELECT_GROUP: "errorSelectGroup",
   PASSWORD_LENGTH: "errorPasswordLength",
   INVALID_SERVICE: "errorInvalidService",
+  DUPLICATE_RULE: "policyAlreadyExists",
   INVALID_RULE: "errorInvalidRule",
   MISSING_EXECUTOR_CAPABILITY: "errorMissingExecutorCapability",
   UNSUPPORTED_EXECUTOR_PLATFORM: "errorUnsupportedExecutorPlatform",

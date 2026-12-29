@@ -18,6 +18,7 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.json.JSONObject
 
@@ -108,7 +109,7 @@ private fun Reasons(online: Boolean, error: String?, denied: Long) {
 }
 
 @Composable
-private fun Target(service: Service) {
+private fun pathLabel(service: Service): String {
     val path = when (service.path) {
         "direct" -> stringResource(when (service.directKind) {
             "lan" -> R.string.lan_direct
@@ -119,23 +120,54 @@ private fun Target(service: Service) {
             ?: stringResource(R.string.relay)
         else -> stringResource(R.string.unavailable)
     }
+    return listOfNotNull(path, service.transport?.uppercase()).joinToString(" · ")
+}
+
+@Composable
+private fun Target(target: Destination) {
+    val service = target.primary
+    var expanded by remember { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(service.name, fontWeight = FontWeight.Medium)
-        service.names.firstOrNull()?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        target.names.firstOrNull()?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         Text(service.address, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val transport = service.transport?.uppercase()
-            Text(listOfNotNull(path, transport).joinToString(" · "), Modifier.weight(1f),
-                style = MaterialTheme.typography.bodyMedium)
+            Text(pathLabel(service), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
             service.latency?.let {
                 Text(stringResource(R.string.latency, it), fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
+        if (target.ports.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth()) {
+                val showAll = expanded && target.ports.size > 1
+                if (!showAll) {
+                    Text(target.summary, Modifier.weight(1f).align(Alignment.CenterVertically),
+                        fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                if (showAll) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        target.grants.forEach { grant ->
+                            Text(grant.ports.joinToString("\n") { it.label }, fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.bodySmall)
+                            if (pathLabel(grant) != pathLabel(service)) {
+                                Text(pathLabel(grant), style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                }
+                if (target.ports.size > 1) {
+                    TextButton(onClick = { expanded = !expanded }) {
+                        Text(stringResource(if (expanded) R.string.hide_services else R.string.all_services))
+                    }
+                }
+            }
+        }
         Row {
             Copy(R.string.copy_ip, service.address.removeSuffix("/32").removeSuffix("/128"))
-            service.names.firstOrNull()?.let { Copy(R.string.copy_domain, it) }
+            target.names.firstOrNull()?.let { Copy(R.string.copy_domain, it) }
         }
     }
 }
@@ -220,6 +252,8 @@ fun Home(status: Status, model: MeshViewModel, toggle: () -> Unit) {
     }
     if (status.running) {
         Panel {
+            var search by remember(status.networkId, status.login) { mutableStateOf("") }
+            val groups = status.matchingTargets(search)
             if (status.targetGroups.isEmpty()) {
                 Text(stringResource(if (status.online) R.string.no_targets else R.string.wait_control),
                     color = colors.onSurfaceVariant)
@@ -227,18 +261,24 @@ fun Home(status: Status, model: MeshViewModel, toggle: () -> Unit) {
                     Text(stringResource(R.string.refresh))
                 }
             }
-            status.targetGroups.forEach { (group, services) ->
+            if (status.targetGroups.isNotEmpty()) {
+                OutlinedTextField(value = search, onValueChange = { search = it },
+                    label = { Text(stringResource(R.string.search_targets)) },
+                    singleLine = true, modifier = Modifier.fillMaxWidth(), shape = corners)
+                if (groups.isEmpty()) Text(stringResource(R.string.no_matches), color = colors.onSurfaceVariant)
+            }
+            groups.forEach { (group, targets) ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(stringResource(group.title), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-                    if (group == status.targetGroups.firstKey()) {
+                    if (group == groups.keys.first()) {
                         TextButton(onClick = model::refresh, enabled = !model.busy) {
                             Text(stringResource(R.string.refresh_latency))
                         }
                     }
                 }
-                services.forEachIndexed { index, service ->
+                targets.forEachIndexed { index, target ->
                     if (index > 0) HorizontalDivider()
-                    Target(service)
+                    key(status.networkId, group, target.primary.identity) { Target(target) }
                 }
             }
         }

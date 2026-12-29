@@ -112,6 +112,58 @@ class StatusTest {
         assertNull(status.services[3].relayName)
     }
 
+    @Test fun aggregatesAllPortsBeforeFilteringByAliasProtocolOrRange() {
+        val status = Status.from(decodeReply("""{
+            "state":"active","services":[
+                {"id":"a","kind":"device","name":"Lab","address":"10.2.0.1/32","active":true,"mandatory":false,
+                 "same_owner":true,"path":"unavailable","names":["lab.mesh"],
+                 "services":[{"protocol":"tcp","port":22,"last":null}]},
+                {"id":"a","kind":"device","name":"Lab","address":"10.2.0.1/32","active":true,"mandatory":false,
+                 "same_owner":true,"path":"relay","relay_name":"Seoul","transport":"wss","latency_ms":24,
+                 "names":["lab.mesh","files.mesh"],"services":[{"protocol":"tcp","port":443},
+                 {"protocol":"udp","port":53},{"protocol":"tcp","port":8080,"last":8085}]},
+                {"id":"b","kind":"device","name":"PC","address":"10.2.0.2","active":true,"mandatory":false,
+                 "path":"direct","services":[{"protocol":"tcp","port":80}]}
+            ]
+        }"""))
+        val target = status.targetGroups.getValue(TargetGroup.MY_DEVICES).single()
+        assertEquals(listOf("lab.mesh", "files.mesh"), target.names)
+        assertEquals("Seoul", target.primary.relayName)
+        assertEquals(24L, target.primary.latency)
+        assertEquals("TCP 22, 443 · UDP 53 +1", target.summary)
+        assertEquals(listOf("TCP 22", "TCP 443", "UDP 53", "TCP 8080–8085"), target.ports.map { it.label })
+        for (query in listOf("LAB", " files.mesh ", "10.2.0.1", "22", "tcp 443", "UDP", "53", "8082")) {
+            assertEquals(mapOf(TargetGroup.MY_DEVICES to listOf(target)), status.matchingTargets(query))
+        }
+        assertTrue(status.matchingTargets("8086").isEmpty())
+        assertEquals(status.targetGroups, status.matchingTargets(" "))
+    }
+
+    @Test fun retainsIcmpZeroAndRangesAcrossDistinctGroupsResourcesAddressesAndNames() {
+        val status = Status.from(decodeReply("""{
+            "state":"active","services":[
+                {"id":"a","kind":"subnet","name":"Lab","address":"10.0.0.0/8","active":true,"mandatory":false,
+                 "path":"direct","services":[{"protocol":"icmp","port":0,"last":null}]},
+                {"id":"a","kind":"subnet","name":"Lab","address":"10.0.0.0/8","active":true,"mandatory":false,
+                 "path":"direct","services":[{"protocol":"icmp","port":0,"last":255}]}
+            ]
+        }"""))
+        val subnet = status.services.first()
+        val device = subnet.copy(kind = "device")
+        val groups = status.copy(services = status.services + listOf(
+            subnet.copy(id = "b"), subnet.copy(address = "10.0.0.0/16"), subnet.copy(name = "Office"),
+            device, device.copy(sameOwner = true)
+        )).targetGroups
+        assertEquals(listOf(TargetGroup.MY_DEVICES, TargetGroup.OTHER_DEVICES, TargetGroup.SUBNET_ROUTES),
+            groups.keys.toList())
+        assertEquals(listOf(1, 1, 4), groups.values.map { it.size })
+        val target = groups.getValue(TargetGroup.SUBNET_ROUTES).first()
+        assertEquals(listOf("ICMP 0", "ICMP 0–255"), target.ports.map { it.label })
+        assertEquals("ICMP 0, 0–255", target.summary)
+        assertTrue(target.matches("icmp 0–255"))
+        assertTrue(target.matches("128"))
+    }
+
     @Test fun preservesProtectedRoutesAndDeduplicatesExitChoices() {
         val status = Status.from(decodeReply("""{
             "state":"active","sign_out_locked":true,"running":true,"connected":true,

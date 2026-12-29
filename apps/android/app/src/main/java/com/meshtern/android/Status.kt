@@ -26,6 +26,11 @@ enum class TargetGroup(val title: Int) {
     SUBNET_ROUTES(R.string.subnet_routes)
 }
 
+data class ServicePort(val protocol: String, val port: Int, val last: Int?) {
+    val range = if (last != null && last != port) "$port–$last" else port.toString()
+    val label = "$protocol $range"
+}
+
 data class Service(
     val id: String,
     val name: String,
@@ -39,8 +44,29 @@ data class Service(
     val transport: String?,
     val latency: Long?,
     val active: Boolean,
-    val mandatory: Boolean
-)
+    val mandatory: Boolean,
+    val ports: List<ServicePort>
+) {
+    val identity get() = Triple(id, address, name)
+}
+
+class Destination(val grants: List<Service>) {
+    val primary = grants.firstOrNull { it.path != "unavailable" } ?: grants.first()
+    val id get() = primary.id
+    val names = grants.flatMap { it.names }.distinct()
+    val ports = grants.flatMap { it.ports }
+    val summary = ports.take(3).groupBy { it.protocol }.entries.joinToString(" · ") { (protocol, entries) ->
+        protocol + " " + entries.joinToString(", ") { it.range }
+    } + if (ports.size > 3) " +${ports.size - 3}" else ""
+
+    fun matches(query: String): Boolean {
+        if (primary.name.contains(query, ignoreCase = true) || primary.address.contains(query, ignoreCase = true) ||
+            names.any { it.contains(query, ignoreCase = true) }) return true
+        val number = query.toIntOrNull()
+        return ports.any { it.label.contains(query, ignoreCase = true) ||
+            (number != null && number in it.port..(it.last ?: it.port)) }
+    }
+}
 
 private fun JSONArray.strings() = List(length()) { getString(it) }
 private fun JSONObject.objects(key: String): List<JSONObject> {
@@ -82,7 +108,17 @@ data class Status(
                 it.sameOwner -> TargetGroup.MY_DEVICES
                 else -> TargetGroup.OTHER_DEVICES
             }
+        }.mapValues { (_, group) ->
+            group.groupBy { it.identity }.values.map(::Destination)
         }.toSortedMap()
+
+    fun matchingTargets(search: String): Map<TargetGroup, List<Destination>> {
+        val query = search.trim()
+        if (query.isEmpty()) return targetGroups
+        return targetGroups.mapValues { (_, targets) -> targets.filter { it.matches(query) } }
+            .filterValues { it.isNotEmpty() }
+    }
+
     val exits get() = services.filter { it.kind == "exit" && !it.mandatory }.distinctBy { it.id }
     val canSwitchNetwork get() = availableNetworks.size > 1 && !locked
     val canSelectExit get() = exitControl == "choose" && (exits.isNotEmpty() || selectedExit != null)
@@ -124,7 +160,11 @@ data class Status(
                         service.optString("direct_kind").takeUnless { service.isNull("direct_kind") },
                         service.optString("transport").takeUnless { service.isNull("transport") },
                         service.optLong("latency_ms").takeUnless { service.isNull("latency_ms") },
-                        service.getBoolean("active"), service.getBoolean("mandatory")
+                        service.getBoolean("active"), service.getBoolean("mandatory"),
+                        service.objects("services").map { port ->
+                            ServicePort(port.getString("protocol").uppercase(), port.getInt("port"),
+                                port.optInt("last").takeUnless { port.isNull("last") })
+                        }
                     )
                 },
                 exitControl = optString("exit_control", "hidden"),

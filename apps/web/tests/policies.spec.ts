@@ -112,8 +112,9 @@ test("T33 group administrators can preview and submit only delegated batches", a
   await expect(page.getByRole("dialog")).toContainText("北京 NAS");
   expect((await center.inventory()).rules.every(rule => !rule.disabled)).toBe(true);
   await page.getByRole("button", { name: "确认提交" }).click();
-  await expect(page.getByRole("dialog")).toContainText("下发结果");
-  await expect(page.getByRole("dialog")).toContainText("等待设备确认");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.getByRole("button", { name: "查看同步" }).click();
+  await expect(page.getByRole("dialog", { name: "同步状态" })).toContainText("同步中");
   await page.getByRole("dialog").getByRole("searchbox").fill("GitLab");
   await expect(page.getByRole("dialog").getByRole("article")).toHaveCount(1);
   await page.keyboard.press("Escape");
@@ -139,7 +140,7 @@ test("T33 auditor sees policy details and audit events without edit actions", as
   await page.getByRole("navigation").getByText("访问控制").click();
   await expect(page.getByRole("button", { name: /编辑策略|批量管理|新建策略/ })).toHaveCount(0);
   await page.getByRole("button", { name: "更多操作 研发文件共享" }).click();
-  await page.getByRole("button", { name: "查看详情" }).click();
+  await page.getByRole("menuitem", { name: "查看详情" }).click();
   await expect(page.getByLabel("策略名称")).toBeDisabled();
   await page.keyboard.press("Escape");
   await page.getByRole("navigation").getByRole("button", { name: "审计" }).click();
@@ -157,6 +158,19 @@ test("visual and JSON drafts share one preview and commit exactly the reviewed b
   await center.signIn(page);
   await page.getByRole("navigation").getByText("访问控制").click();
   await expect(page.getByRole("tab")).toHaveText(["可视化规则", "JSON 策略", "连通性测试"]);
+  await page.getByRole("tab", { name: "JSON 策略" }).click();
+  const json = page.getByRole("textbox", { name: "JSON 策略" });
+  const initial: { rules: Rule[] } = JSON.parse(await json.inputValue());
+  for (const rule of initial.rules) {
+    if (rule.target.kind !== "device") continue;
+    delete rule.target.name;
+    delete rule.target.mapped;
+  }
+  await json.fill(JSON.stringify(initial));
+  await expect(page.getByRole("button", { name: "预览影响" })).toBeDisabled();
+  initial.rules[0].disabled = true;
+  await json.fill(JSON.stringify(initial));
+  await page.getByRole("tab", { name: "可视化规则" }).click();
   await page.getByRole("button", { name: "新建策略" }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("策略名称").fill("存储访问");
@@ -167,7 +181,6 @@ test("visual and JSON drafts share one preview and commit exactly the reviewed b
   await dialog.getByRole("button", { name: "保存到草稿" }).click();
   await expect(page.locator(".expanded")).toContainText("tag:nas");
   await page.getByRole("tab", { name: "JSON 策略" }).click();
-  const json = page.getByRole("textbox", { name: "JSON 策略" });
   const document: { rules: Rule[] } = JSON.parse(await json.inputValue());
   expect(document.rules[0]).toMatchObject({ id: "存储访问", target: { kind: "tag", tag: "tag:nas" }, bidirectional: true });
   const download = page.waitForEvent("download");
@@ -208,7 +221,8 @@ test("visual and JSON drafts share one preview and commit exactly the reviewed b
   expect(request.postDataJSON().changes).toEqual(batch);
   expect(request.headers()["if-match"]).toBe(`"${request.postDataJSON().base_policy_rev}"`);
   expect(request.headers()["idempotency-key"]).toBeTruthy();
-  await expect(dialog).toContainText("下发结果");
+  await expect(page.getByText("规则已生效")).toBeVisible();
+  await expect(dialog).toHaveCount(0);
   const after = await center.inventory();
   expect(after.rules.find(rule => rule.id === "存储访问")).toMatchObject({ ...document.rules[0] });
   expect(after.rules.find(rule => rule.id === document.rules[1].id)?.disabled).toBe(true);
@@ -221,7 +235,8 @@ test("connectivity test queries a concrete device target and the applied revisio
   await center.signIn(page);
   await page.getByRole("navigation").getByText("访问控制").click();
   await page.getByRole("tab", { name: "连通性测试" }).click();
-  await chooseOption(page, "来源设备", "笔记本");
+  await page.getByRole("combobox", { name: "来源设备" }).click();
+  await page.getByRole("option", { name: /笔记本 · 100\./ }).click();
   await page.getByRole("combobox", { name: "访问目标" }).click();
   await page.getByRole("option", { name: /GitLab · 研发网络/ }).click();
   const explain = page.waitForRequest(req => req.url().includes("/access/explain?"));
@@ -237,4 +252,154 @@ test("connectivity test queries a concrete device target and the applied revisio
   await expect(result).toHaveCount(0);
   await page.getByRole("button", { name: "查询" }).click();
   await expect(result).toContainText("未授权");
+});
+
+test("safe visual edits submit exactly the silent preview, deletion needs confirmation", async ({ center, page }) => {
+  await center.seed();
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("访问控制").click();
+  const dialog = page.getByRole("dialog");
+  const apply = async () => {
+    const preview = page.waitForRequest(req => req.url().endsWith("/policy/preview"));
+    const submit = page.waitForRequest(req => req.url().endsWith("/policy/changes"));
+    await dialog.getByRole("button", { name: "保存并生效" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByText("规则已生效")).toBeVisible();
+    const request = await submit;
+    expect(request.postDataJSON().changes).toEqual((await preview).postDataJSON().changes);
+    expect(request.headers()["if-match"]).toBe(`"${request.postDataJSON().base_policy_rev}"`);
+    expect(request.headers()["idempotency-key"]).toBeTruthy();
+    await page.getByRole("button", { name: "关闭通知" }).click();
+  };
+  await page.getByRole("button", { name: "新建策略" }).click();
+  await expect(dialog.getByLabel("不限成员组")).toBeChecked();
+  await chooseOption(dialog, "访问目标", "按标签");
+  const name = await dialog.getByLabel("策略名称").inputValue();
+  expect(name).toContain("TCP 443");
+  await dialog.getByLabel("身份标签").fill("tag:storage");
+  await apply();
+  const row = page.locator(".policy").filter({ hasText: name });
+  await row.getByRole("button", { name: /更多操作/ }).click();
+  await expect(page.getByRole("menuitem", { name: "编辑策略" })).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(page.getByRole("menuitem", { name: "预览影响" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(row.getByRole("button", { name: /更多操作/ })).toBeFocused();
+  await row.getByRole("button", { name: /更多操作/ }).click();
+  await page.getByRole("menuitem", { name: "编辑策略" }).click();
+  await dialog.getByLabel("端口或类型").fill("8443");
+  await apply();
+  await expect(row).toContainText("TCP 8443");
+  await row.getByRole("button", { name: /更多操作/ }).click();
+  await page.getByRole("menuitem", { name: "删除策略" }).click();
+  await expect(dialog).toContainText("预览删除影响");
+  expect((await center.inventory()).rules.some(rule => rule.id === name)).toBe(true);
+  await dialog.getByRole("button", { name: "确认提交" }).click();
+  await expect(page.getByText("规则已生效")).toBeVisible();
+  await expect(dialog).toHaveCount(0);
+  await expect(row).toHaveCount(0);
+});
+
+test("leaving Policies asks before discarding invalid or modified JSON", async ({ center, page }) => {
+  await center.seed();
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("访问控制").click();
+  await page.getByRole("tab", { name: "JSON 策略" }).click();
+  const json = page.getByRole("textbox", { name: "JSON 策略" });
+  const original = await json.inputValue();
+  await json.fill("{");
+  const devices = page.getByRole("navigation").getByText("设备");
+  page.once("dialog", prompt => prompt.dismiss());
+  await devices.click();
+  await expect(json).toHaveValue("{");
+  await expect(page).toHaveURL(/#\/policies$/);
+  const draft: { rules: Rule[] } = JSON.parse(original);
+  draft.rules.pop();
+  await json.fill(JSON.stringify(draft));
+  page.once("dialog", prompt => prompt.dismiss());
+  await page.goBack();
+  await expect(page).toHaveURL(/#\/policies$/);
+  await expect(json).toHaveValue(JSON.stringify(draft));
+  page.once("dialog", prompt => prompt.accept());
+  await page.goBack();
+  await expect(page).toHaveURL(/#\/devices$/);
+  await page.goForward();
+  await page.getByRole("tab", { name: "JSON 策略" }).click();
+  await expect(json).toHaveValue(original);
+});
+
+test("a writer without deploy permission can inspect but cannot submit a safe change", async ({ center, page }) => {
+  await center.seed();
+  const role = await center.scoped<{ id: string }>("POST", "/roles", {
+    name: "策略编辑", permissions: ["devices:read", "networks:read", "policies:read", "policies:write"],
+  });
+  await center.scoped("POST", "/accounts", { login: "编辑员", password: center.password, role_id: role.id });
+  await center.signIn(page, "编辑员");
+  await page.getByRole("navigation").getByText("访问控制").click();
+  await page.getByRole("button", { name: "新建策略" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("button", { name: "保存并生效" })).toHaveCount(0);
+  await chooseOption(dialog, "访问目标", "按标签");
+  await dialog.getByLabel("身份标签").fill("tag:storage");
+  const rev = (await center.inventory()).policy_rev;
+  await dialog.getByRole("button", { name: "预览影响" }).click();
+  await expect(dialog).toContainText("预览策略变更");
+  await expect(dialog.getByRole("button", { name: "确认提交" })).toHaveCount(0);
+  expect((await center.inventory()).policy_rev).toBe(rev);
+});
+
+test("explicit preview keeps relay limits in Mbps and GiB through apply and reopen", async ({ center, page }) => {
+  await center.seed();
+  const relay = await center.enroll(center.principal, "专用中继");
+  await center.scoped("PUT", `/devices/${relay.device}/posture`, { tags: ["relay"] });
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("访问控制").click();
+  await page.getByRole("button", { name: "新建策略" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("策略名称").fill("中继测试");
+  await chooseOption(dialog, "访问目标", "按标签");
+  await dialog.getByLabel("身份标签").fill("tag:storage");
+  await dialog.getByText("租约、时间和中继").click();
+  await dialog.getByLabel("指定中继路径").check();
+  await dialog.getByRole("combobox", { name: "添加中转边缘节点" }).click();
+  await dialog.getByRole("option", { name: /专用中继 · 100\./ }).click();
+  await dialog.getByLabel("中继速率 (Mbps)").fill("2.5");
+  await dialog.getByLabel("流量配额 (GiB)").fill("1.25");
+  await dialog.getByRole("button", { name: "预览影响" }).click();
+  await expect(dialog).toContainText("预览策略变更");
+  expect((await center.inventory()).rules.some(rule => rule.id === "中继测试")).toBe(false);
+  await dialog.getByRole("button", { name: "确认提交" }).click();
+  await expect(page.getByText("规则已生效")).toBeVisible();
+  expect((await center.inventory()).rules.find(rule => rule.id === "中继测试")?.via)
+    .toMatchObject({ bytes_per_second: 312500, quota_bytes: 1342177280 });
+  await page.getByRole("button", { name: "更多操作 中继测试" }).click();
+  await page.getByRole("menuitem", { name: "编辑策略" }).click();
+  await expect(dialog.getByLabel("中继速率 (Mbps)")).toHaveValue("2.5");
+  await expect(dialog.getByLabel("流量配额 (GiB)")).toHaveValue("1.25");
+});
+
+test("a stale silent preview stops and requires fresh consent", async ({ center, page }) => {
+  await center.seed();
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("访问控制").click();
+  await page.getByRole("button", { name: "新建策略" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("策略名称").fill("并发修改");
+  await chooseOption(dialog, "访问目标", "按标签");
+  await dialog.getByLabel("身份标签").fill("tag:storage");
+  await page.route("**/policy/changes", async route => {
+    await center.change([{ action: "remove_rule", rule_id: "设计素材" }]);
+    await route.continue();
+  }, { times: 1 });
+  await dialog.getByRole("button", { name: "保存并生效" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("重新预览");
+  const confirm = dialog.getByRole("button", { name: "确认提交" });
+  await expect(confirm).toBeDisabled();
+  await dialog.getByRole("button", { name: "重新预览" }).click();
+  await expect(confirm).toBeEnabled();
+  expect((await center.inventory()).rules.some(rule => rule.id === "并发修改")).toBe(false);
+  await confirm.click();
+  await expect(page.getByText("规则已生效")).toBeVisible();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator(".policy").filter({ hasText: "并发修改" })).toHaveCount(1);
 });

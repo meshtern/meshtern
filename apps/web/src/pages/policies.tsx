@@ -1,3 +1,4 @@
+import { DropdownMenu } from "@/components/ui/dropdown";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
@@ -5,14 +6,14 @@ import { Select } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Tabs } from "@/components/ui/tabs";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AppWindow, ArrowLeftRight, ArrowRight, ChevronDown, ChevronRight, Ellipsis, FileCode2, Filter,
   Globe2, Layers3, Pause, Play, Plus, Router, Server, SquareTerminal, Trash2, UsersRound,
 } from "lucide-react";
-import { deviceTargets, downloadBlob, lifetimes, serviceText, type Device, type Inventory, type Rule, type Target } from "@/lib/api";
+import { deviceLabel, deviceTargets, downloadBlob, lifetimes, serviceText, type Device, type Inventory, type Rule, type Target } from "@/lib/api";
 import { parseRules, ruleChanges } from "@/lib/rules";
-import { Action, ActionForm, Alert, dateTime, Empty, value, Modal, Query, useBoard, useText, type Text } from "@/components/shared/ui";
+import { Action, ActionForm, Alert, dateTime, Empty, value, Query, useBoard, useText, type Text } from "@/components/shared/ui";
 import { AccessPath } from "@/components/shared/illustration";
 import { RuleEditor } from "@/components/shared/rule-editor";
 
@@ -22,7 +23,10 @@ function sourceText(rule: Rule, data: Inventory, t: Text) {
     match.all_groups.join(" + "),
     match.any_groups.join(t("or")),
     match.users.map(id => data.accounts.find(user => user.id === id)?.login ?? id).join(", "),
-    match.devices.map(id => data.devices.find(device => device.id === id)?.name ?? id).join(", "),
+    match.devices.map(id => {
+      const device = data.devices.find(item => item.id === id);
+      return device ? deviceLabel(device, rule.network) : id;
+    }).join(", "),
     match.tags.join(" + "), match.systems.join(", "),
     match.minimum_version ? "≥ " + match.minimum_version : "",
     match.compliant ? t("compliant") : "",
@@ -35,7 +39,7 @@ function describeTarget(target: Target, data: Inventory, t: Text) {
   if ("id" in target) return { kind, id: kind + ":" + target.id, name: data.resources.find(r => r.id === target.id)?.name ?? target.id };
   if (target.kind === "device") {
     const device = data.devices.find(item => item.id === target.device_id);
-    const name = target.name || device?.name || target.device_id;
+    const name = device ? deviceLabel({ ...device, name: target.name || device.name }, target.network) : target.name || target.device_id;
     return { kind, id: `device:${target.network}:${target.device_id}`, name };
   }
   if (target.kind === "tag") return { kind, id: target.tag, name: target.tag };
@@ -137,7 +141,7 @@ export function Explain({ source }: { source?: Device }) {
     }}>
       <div className="split" onChange={() => setResult(undefined)}>
         {!source && <Label>{t("sourceDevice")}
-          <Select name="device" value={id} options={devices} onValueChange={select} />
+          <Select name="device" value={id} options={devices.map(item => ({ id: item.id, name: deviceLabel(item) }))} onValueChange={select} />
         </Label>}
         <Label>{t("sourceNetwork")}<Select key={id} required name="network" options={(device?.memberships ?? []).map(member => ({
           id: member.network, name: data.networks.find(net => net.id === member.network)?.name ?? member.network,
@@ -157,8 +161,8 @@ export function Explain({ source }: { source?: Device }) {
   </div>;
 }
 
-export function Policies() {
-  const { data, can, delegated, preview } = useBoard();
+export function Policies({ target }: { target?: { id: string; sequence: number } }) {
+  const { data, can, delegated, preview, setDraftDirty } = useBoard();
   const t = useText();
   const [draft, setDraft] = useState<{ text: string; base: Rule[]; rev: number }>();
   const [previewing, setPreviewing] = useState(false);
@@ -166,6 +170,17 @@ export function Policies() {
   const text = draft?.text ?? JSON.stringify({ rules: data.rules }, null, 2);
   const rules = useMemo(() => draft ? parseRules(draft.text) : data.rules, [draft, data.rules]);
   const changes = useMemo(() => draft && rules ? ruleChanges(draft.base, rules) : [], [draft, rules]);
+  const dirty = !rules || changes.length > 0;
+  useEffect(() => {
+    if (!dirty) return;
+    setDraftDirty(true);
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => {
+      setDraftDirty(false);
+      window.removeEventListener("beforeunload", warn);
+    };
+  }, [dirty, setDraftDirty]);
   const modified = new Set(changes.flatMap(change => change.action === "put_rule" ? [change.rule.id] : []));
   const deletes = changes.filter(change => change.action === "remove_rule").length;
   const canSubmit = writable && (!deletes || delegated || can("policies:admin"));
@@ -207,10 +222,11 @@ export function Policies() {
   </>;
   return <>
     <h1 className="mb-3">{t("policies")}</h1>
-    <fieldset disabled={previewing}><Tabs label={t("policies")} items={[
+    <fieldset disabled={previewing}><Tabs key={target?.sequence} label={t("policies")}
+      initialTab={rules ? "visual" : "json"} items={[
       { id: "visual", label: t("visualRules"), content: <>
         {actions}
-        {rules && <VisualRules rules={rules} save={save} drafting={!!draft} modified={modified} />}
+        {rules && <VisualRules initialRule={target?.id} rules={rules} save={save} drafting={!!draft} modified={modified} />}
       </> },
       { id: "json", label: t("jsonPolicy"), content: json },
       { id: "explain", label: t("connectivity"), content: <Explain key={data.policy_rev} /> },
@@ -218,12 +234,15 @@ export function Policies() {
   </>;
 }
 
-function VisualRules({ rules, save, drafting, modified }: {
+function VisualRules({ rules, save, drafting, modified, initialRule }: {
+  initialRule?: string;
   rules: Rule[]; save: (rules: Rule[]) => void; drafting: boolean; modified: Set<string>;
 }) {
   const { data, preview, show, delegated, can } = useBoard();
   const t = useText();
-  const [expanded, expand] = useState<string | null>(null);
+  const [expanded, expand] = useState<string | null>(initialRule || null);
+  const match = useRef<HTMLElement>(null);
+  useEffect(() => { match.current?.scrollIntoView({ block: "center" }); }, [initialRule]);
   const [query, search] = useState("");
   const [filter, filters] = useState(false);
   const [network, setNetwork] = useState("");
@@ -232,7 +251,6 @@ function VisualRules({ rules, save, drafting, modified }: {
   const [batch, setBatch] = useState(false);
   const [checked, check] = useState<string[]>([]);
   const [editing, edit] = useState<Rule | "new">();
-  const [menu, open] = useState<string>();
   const { actor } = data;
   const writable = delegated || can("policies:write");
   const removable = delegated || can("policies:admin");
@@ -259,7 +277,6 @@ function VisualRules({ rules, save, drafting, modified }: {
   const expandedId = expanded ?? rows[0]?.rule.id;
   const editable = rows.filter(row => row.allowed);
   const selected = editable.filter(row => checked.includes(row.rule.id));
-  const current = rows.find(row => row.rule.id === menu);
 
   function select(enabled: boolean) {
     setBatch(enabled);
@@ -272,7 +289,6 @@ function VisualRules({ rules, save, drafting, modified }: {
       : rules.map(rule => ids.has(rule.id) ? { ...rule, disabled: action === "pause" } : rule);
     if (drafting && !inspect) {
       save(next);
-      open(undefined);
       return;
     }
     const title = {
@@ -280,8 +296,7 @@ function VisualRules({ rules, save, drafting, modified }: {
       resume: t("previewEnablingPolicies"),
       delete: t("previewDeletion"),
     }[action];
-    await preview(ruleChanges(rules, next), title, inspect ? "inspect" : undefined);
-    open(undefined);
+    await preview(ruleChanges(rules, next), title, inspect ? "inspect" : "apply");
   }
   function active(row: Row) {
     if (modified.has(row.rule.id)) return row.rule.disabled ? t("draftDisabled") : t("draft");
@@ -343,7 +358,7 @@ function VisualRules({ rules, save, drafting, modified }: {
         const seconds = Math.min(rule.lease_seconds ?? lifetimes[rule.grade], data.settings.max_lease_secs);
         const opened = rule.id === expandedId && !batch;
         const networkName = data.networks.find(item => item.id === rule.network)?.name;
-        return <article className={opened ? "policy expanded" : "policy"} key={rule.id}>
+        return <article ref={initialRule === rule.id ? match : undefined} className={opened ? "policy expanded" : "policy"} key={rule.id}>
           <header>
             {batch && <Checkbox checked={checked.includes(rule.id)} disabled={!allowed} aria-label={rule.id}
               onCheckedChange={on => check(on
@@ -374,8 +389,20 @@ function VisualRules({ rules, save, drafting, modified }: {
                 {t("previewImpact")}</Action>}
               <Button variant="link" size="sm" onClick={() => edit(rule)}>{t("editPolicy")}</Button>
             </div>}
-            {!batch && <Button variant="ghost" size="icon" className="more" aria-label={t("moreActions") + rule.id}
-              onClick={() => open(rule.id)}><Ellipsis /></Button>}
+            {!batch && <DropdownMenu size="icon" label={t("moreActions") + rule.id} trigger={<Ellipsis />}>
+              <Button role="menuitem" tabIndex={-1} variant="ghost" onClick={() => edit(rule)}>
+                {allowed ? t("editPolicy") : t("viewDetails")}
+              </Button>
+              {allowed && !drafting && <Action role="menuitem" tabIndex={-1} variant="ghost"
+                run={() => change([row], rule.disabled ? "resume" : "pause", true)}>{t("previewImpact")}</Action>}
+              {allowed && <Action role="menuitem" tabIndex={-1} variant="ghost"
+                run={() => change([row], rule.disabled ? "resume" : "pause")}>
+                {rule.disabled ? <Play /> : <Pause />}
+                {rule.disabled ? t("enablePolicy") : t("disablePolicy")}
+              </Action>}
+              {row.removable && <Action role="menuitem" tabIndex={-1} variant="ghost" className="text-danger hover:text-danger"
+                run={() => change([row], "delete")}><Trash2 />{t("deletePolicy")}</Action>}
+            </DropdownMenu>}
           </header>
           {opened && <div className="policy-body">
             <AccessPath source={source} target={target.name} bidirectional={rule.bidirectional} />
@@ -396,27 +423,10 @@ function VisualRules({ rules, save, drafting, modified }: {
         </article>;
       })}
     </div>}
-    {current && <Modal close={() => open(undefined)} title={current.rule.id}>
-      <p>{current.source} {current.rule.bidirectional ? "↔" : "→"} {current.target.name} · {current.service}</p>
-      <p>{active(current)}</p>
-      <div className="records">
-        <Button variant="ghost" onClick={() => { edit(current.rule); open(undefined); }}>
-          {current.allowed ? t("editPolicy") : t("viewDetails")}</Button>
-        {current.allowed && <>
-          {!drafting && <Action variant="ghost" run={() => change([current], current.rule.disabled ? "resume" : "pause", true)}>
-            {t("previewImpact")}</Action>}
-          <Action variant="ghost" run={() => change([current], current.rule.disabled ? "resume" : "pause")}>
-            {current.rule.disabled ? <Play /> : <Pause />}
-            {current.rule.disabled ? t("enablePolicy") : t("disablePolicy")}</Action>
-        </>}
-        {current.removable && <Action variant="ghost" className="text-danger hover:text-danger" run={() => change([current], "delete")}>
-          <Trash2 />{t("deletePolicy")}</Action>}
-      </div>
-    </Modal>}
-    {editing && <RuleEditor rules={rules} saveDraft={rule => {
+    {editing && <RuleEditor rules={rules} saveDraft={drafting ? rule => {
       save(editing === "new" ? [rule, ...rules] : rules.map(item => item.id === rule.id ? rule : item));
       expand(rule.id);
-    }} existing={editing === "new" ? undefined : editing}
+    } : undefined} existing={editing === "new" ? undefined : editing}
       readOnly={editing !== "new" && !rows.find(row => row.rule.id === editing.id)?.allowed}
       close={() => edit(undefined)} />}
   </>;

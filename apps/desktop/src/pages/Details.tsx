@@ -3,7 +3,7 @@ import { computed, Scroll, signal, Storage, Text, View } from "nsh";
 import { Application } from "nsh/desktop";
 import { changeLanguage, changeTheme, t, theme } from "../lib/language";
 import { pathName, Reasons } from "./Home";
-import { address, report, serviceKey, serviceLabels, type Active, type Diagnostic } from "../lib/service";
+import { address, report, serviceLabel, targets, type Active } from "../lib/service";
 import type { Model } from "../lib/model";
 import { Action, compact, Pair, Title, Toggle } from "../ui/Controls";
 
@@ -11,7 +11,12 @@ type Props = { model: Model; account: Active };
 
 export function Details(props: Props) {
   const model = props.model;
-  const target = computed(() => props.account.services.find(item => serviceKey(item) === model.selected()));
+  const target = computed(() => model.selected()
+    ? targets(props.account.services).find(item => item.key === model.selected()) : undefined);
+  const mixedPaths = computed(() => {
+    const item = target();
+    return props.account.connected && item?.grants.some(grant => pathName(grant) !== pathName(item));
+  });
   const preference = "details/" + [props.account.tenant, props.account.owner, props.account.device].join("/");
   const details = signal(false);
   Storage.getItem(preference).then(value => details.set(value === "show"));
@@ -34,8 +39,26 @@ export function Details(props: Props) {
             <If when={item().names.length}>
               <Pair label="DNS" value={item().names.join(", ")} />
             </If>
-            <Pair label={t("allowedServices")} value={serviceLabels(item())} />
-            <Pair label={t("path")} value={props.account.connected ? pathName(item()) : t("notConnected")} />
+            <If when={item().services.length}><View class="gap-1 border-b border-border py-2">
+              <Text class="text-sm text-muted-foreground">{t("allowedServices")}</Text>
+              <Each of={item().grants} key="index">
+                {grant => (
+                  <View class={compact() ? "gap-1" : "flex-row items-center gap-2"}>
+                    <View class={compact() ? "" : "flex-1"}>
+                      <Each of={grant().services} key="index">
+                        {port => <Text class="text-sm font-mono text-foreground">{serviceLabel(port())}</Text>}
+                      </Each>
+                    </View>
+                    <If when={mixedPaths()}>
+                      <Text class="text-sm text-muted-foreground shrink">{pathName(grant())}</Text>
+                    </If>
+                  </View>
+                )}
+              </Each>
+            </View></If>
+            <If when={!mixedPaths()}>
+              <Pair label={t("path")} value={props.account.connected ? pathName(item()) : t("notConnected")} />
+            </If>
             <Action label={t("copyIp")} variant="quiet" icon="copy" onPress={() => model.copy(address(item()))} />
             <Each of={item().names} key={name => name}>
               {name => <Action label={name()} variant="quiet" icon="copy" onPress={() => model.copy(name())} />}

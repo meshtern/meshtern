@@ -54,6 +54,7 @@ export function parseRules(text: string): Rule[] | undefined {
     const rule: Rule = {
       disabled: false, bidirectional: false, host: null, grade: "ordinary", lease_seconds: null, grace_seconds: 0,
       starts: null, expires: null, schedule: null, ...input,
+      target: input.target?.kind === "device" ? { name: null, mapped: null, ...input.target } : input.target,
       subjects: {
         users: [], devices: [], tags: [], systems: [], all_groups: [], any_groups: [],
         minimum_version: null, compliant: false, ...input.subjects,

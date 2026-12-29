@@ -53,17 +53,18 @@ test("device summary, quick search, edge node capabilities and scoped deployment
   await center.signIn(page);
   await expect(page.locator("nav button")).toHaveText(["总览", "设备", "网络", "DNS", "访问控制", "成员", "审计日志", "设置"]);
   await expect(page.getByRole("tab")).toHaveText(["全部", "边缘节点", "待审批 · 3"]);
-  await expect(page.getByText(/在线设备/)).toContainText("0 / 1");
-  await expect(page.getByText(/在线边缘节点/)).toContainText("0 / 5");
-  await page.getByRole("button", { name: "最近下发" }).click();
+  await page.getByRole("button", { name: "同步状态" }).click();
   await expect(page.getByRole("dialog")).toContainText("策略版本");
   await page.keyboard.press("Escape");
-  const chart = page.getByRole("img", { name: "连接趋势" });
-  await expect(chart).toHaveCount(0);
-  await page.getByRole("button", { name: "中转吞吐量" }).click();
-  await expect(chart.locator("circle")).toHaveCount(2);
-  await expect(page.getByText(/P2P 直连率/)).toContainText("0%");
   if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "devices-light.png") });
+  await page.getByRole("navigation").getByText("总览").click();
+  await expect(page.getByRole("heading", { name: "总览" })).toBeVisible();
+  const metrics = page.locator("main .card").filter({ hasText: /在线设备|在线边缘节点|访问规则|P2P 直连率/ });
+  await expect(metrics.locator("svg")).toHaveCount(4);
+  await expect(metrics.locator("strong")).toHaveText(["0", "0", String((await center.inventory()).summary.rules_total), "0%"]);
+  const chart = page.getByRole("img", { name: "连接趋势" });
+  await expect(chart.locator("circle")).toHaveCount(2);
+  await expect(page.getByRole("img", { name: "中转吞吐量" })).toBeInViewport();
   for (const range of ["7d", "30d", "24h"]) {
     const response = page.waitForResponse(res => res.url().endsWith("/telemetry?range=" + range));
     await page.getByRole("button", { name: range, exact: true }).click();
@@ -72,13 +73,6 @@ test("device summary, quick search, edge node capabilities and scoped deployment
   }
   await chart.hover();
   await expect(chart.getByRole("tooltip")).toContainText("边缘节点中继");
-  await page.getByRole("navigation").getByText("总览").click();
-  await expect(page.getByRole("heading", { name: "总览" })).toBeVisible();
-  const metrics = page.locator("main .card").filter({ hasText: /在线设备|在线边缘节点|访问规则|P2P 直连率/ });
-  await expect(metrics.locator("svg")).toHaveCount(4);
-  await expect(metrics.locator("strong")).toHaveText(["0", "0", String((await center.inventory()).summary.rules_total), "0%"]);
-  await expect(chart.locator("circle")).toHaveCount(2);
-  await expect(page.getByRole("img", { name: "中转吞吐量" })).toBeInViewport();
   await expect(page.getByRole("main").getByRole("button", { name: /策略版本/ }).first()).toBeVisible();
   await page.mouse.move(0, 0);
   if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "dashboard-light.png") });
@@ -149,6 +143,8 @@ test("device summary, quick search, edge node capabilities and scoped deployment
   await expect(row).not.toContainText("中转");
   await expect(row).not.toContainText("UDP");
   expect((await center.inventory()).satellites.find(node => node.id === satellite.id)?.tx_bps).toBe(1562500);
+  await expect(dialog.getByText("设备已更新")).toBeVisible();
+  await page.keyboard.press("Escape");
   await page.getByRole("row").filter({ hasText: gateway.name }).click();
   await dialog.getByRole("tab", { name: "部署与运维" }).click();
   await dialog.getByRole("button", { name: "降级为设备" }).click();
@@ -157,7 +153,8 @@ test("device summary, quick search, edge node capabilities and scoped deployment
     ? "请先为引用此边缘节点的网络服务更换执行节点" : "请先从生效的中转路径移除此边缘节点");
   await page.keyboard.press("Escape");
   await page.keyboard.press("Escape");
-  await page.getByRole("button", { name: "部署边缘节点" }).click();
+  await page.getByRole("button", { name: "添加设备" }).click();
+  await page.getByRole("menuitem", { name: "部署边缘节点" }).click();
   await expect(dialog.getByRole("checkbox", { name: "WSS" })).toHaveCount(0);
   await expect(dialog.getByRole("checkbox")).toHaveCount(2);
   await expect(dialog.getByText(/仅限此网络和节点的一次性边缘节点入网密钥，有效期为 1 小时/)).toBeVisible();
@@ -199,7 +196,8 @@ test("device summary, quick search, edge node capabilities and scoped deployment
   await expect(page.getByText("功能权限矩阵")).toBeVisible();
   await page.reload();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
-  await expect(page.getByRole("heading", { name: "设备", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "成员", exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/#\/members$/);
   await expect(page.getByRole("button", { name: "登录", exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "浅色模式" }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
@@ -252,7 +250,7 @@ test("role matrix, scoped member reassignment, session invalidation and token pr
   const relay = await center.enroll(center.principal, "只读中继");
   await center.scoped("PUT", `/devices/${relay.device}/posture`, { compliant: true, tags: ["relay"] });
   await page.getByRole("button", { name: "林晨", exact: true }).click();
-  await page.getByRole("button", { name: "退出账号" }).click();
+  await page.getByRole("menuitem", { name: "退出账号" }).click();
   await expect(page.getByRole("heading", { name: "星云科技" })).toBeVisible();
   await center.signIn(page, "测试员工");
   await expect(page.getByRole("navigation").getByText("成员")).toHaveCount(0);
@@ -326,20 +324,18 @@ test("edge node sheet manages networks, status and identity", async ({ center, p
   await page.getByRole("dialog", { name: "移出网络" }).getByRole("button", { name: "确认" }).click();
   await expect(membership).toHaveCount(0);
   await expect(sheet.getByRole("article")).toHaveCount(1);
-  await confirm("停用边缘节点");
-  const receipt = page.getByRole("dialog", { name: "下发结果" });
-  await expect(receipt).toContainText("报销系统");
-  await receipt.getByRole("button", { name: "关闭" }).click();
-  await expect(row).toContainText("已停用");
-  await openOperations();
-  await confirm("启用边缘节点");
-  await expect(receipt).toContainText("报销系统");
-  await receipt.getByRole("button", { name: "关闭" }).click();
-  await expect(row).toContainText("离线");
-  await openOperations();
+  for (const action of ["停用边缘节点", "启用边缘节点"]) {
+    await confirm(action);
+    await expect(row).toContainText(action === "停用边缘节点" ? "已停用" : "离线");
+    await sheet.getByRole("button", { name: "查看同步" }).last().click();
+    const receipt = page.getByRole("dialog", { name: "同步状态" });
+    await expect(receipt).toContainText("报销系统");
+    await receipt.getByRole("button", { name: "关闭", exact: true }).click();
+    await expect(sheet).toBeVisible();
+  }
   await confirm("吊销身份");
-  await expect(receipt).toBeVisible();
-  await page.keyboard.press("Escape");
+  await expect(page.getByText("设备身份已吊销")).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(row).toContainText("已吊销");
   await openOperations();
   await expect(sheet.getByRole("button", { name: "启用边缘节点" })).toHaveCount(0);
@@ -371,10 +367,54 @@ test("delivery receipts localize protocol failure reasons", async ({ center, pag
     await route.fulfill({ response, json: operation });
   });
   await center.signIn(page);
-  await page.getByRole("button", { name: "最近下发" }).click();
+  await page.getByRole("button", { name: "同步状态" }).click();
   await page.getByRole("dialog").getByRole("button", { name: /策略版本/ }).first().click();
-  const receipt = page.getByRole("dialog", { name: "下发结果" });
+  const receipt = page.getByRole("dialog", { name: "同步状态" });
   for (const reason of ["设备未能应用配置", "设备需要重新同步配置", "等待设备确认超时", "设备拒绝了配置"]) {
     await expect(receipt).toContainText(reason);
   }
+});
+
+test("address copy, hash navigation, dashboard shortcuts and global search open the right detail", async ({ center, page }) => {
+  await center.seed();
+  const laptop = (await center.inventory()).devices.find(item => item.name === "笔记本")!;
+  const address = laptop.memberships[0].address;
+  await center.signIn(page);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.getByRole("button", { name: address, exact: true }).click();
+  await expect(page.getByText("已复制")).toBeVisible();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(address);
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toHaveCount(0);
+  await page.getByRole("navigation").getByText("总览").click();
+  await page.getByRole("button", { name: /在线边缘节点/ }).click();
+  await expect(page).toHaveURL(/#\/devices\?tab=edges$/);
+  await page.reload();
+  await expect(page.getByRole("tab", { name: "边缘节点" })).toHaveAttribute("aria-selected", "true");
+  await page.goBack();
+  await expect(page.getByRole("heading", { name: "总览" })).toBeVisible();
+  await page.goForward();
+  await expect(page.getByRole("tab", { name: "边缘节点" })).toHaveAttribute("aria-selected", "true");
+  const search = async (term: string) => {
+    await page.keyboard.press("Meta+k");
+    await dialog.getByRole("combobox").fill(term);
+    await page.keyboard.press("Enter");
+  };
+  for (const term of [address, laptop.name]) {
+    await search(term);
+    await expect(page).toHaveURL(/#\/devices$/);
+    await expect(dialog).toContainText(laptop.id);
+    await page.keyboard.press("Escape");
+  }
+  await search("研发网络");
+  await expect(page).toHaveURL(/#\/networks$/);
+  await expect(dialog).toContainText("删除网络前");
+  await expect(dialog).toContainText("代码托管");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("row").filter({ hasText: "研发网络" }).getByRole("checkbox")).toBeDisabled();
+  await search("代码托管");
+  await expect(page).toHaveURL(/#\/policies$/);
+  await expect(page.locator(".expanded")).toContainText("代码托管");
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "访问控制" })).toBeVisible();
 });
