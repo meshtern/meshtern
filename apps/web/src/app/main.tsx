@@ -2,54 +2,50 @@ import { Button } from "@/components/ui/button";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  Bell, ChevronDown, CircleHelp, Globe2, KeyRound, Laptop, Layers3, LayoutDashboard, LogOut,
-  Network, PanelLeft, RefreshCw, Satellite, ScrollText, Search, Settings, ShieldCheck,
-  UsersRound, UserRoundCog,
+  Bell, ChevronDown, CircleHelp, Globe2, Laptop, LayoutDashboard, Server, LogOut,
+  Network, PanelLeft, RefreshCw, ScrollText, Search, Settings, ShieldCheck,
+  UsersRound,
 } from "lucide-react";
-import { client, Failure, type Delivery, type Inventory, type Progress, type Request } from "@/lib/api";
-import { Action, Alert, applyTheme, Brand, dateTime, Empty, errorText, Language, Modal, ThemeButton, useText, Workspace, type Page } from "@/components/shared/ui";
+import { client, Failure, type Inventory, type Progress, type Request } from "@/lib/api";
+import { Action, Alert, applyTheme, Brand, errorText, Language, Modal, ThemeButton, useText, Workspace, type Destination, type Page } from "@/components/shared/ui";
 import { translator } from "@/i18n";
 import { cn } from "@/components/ui/cn";
 import { Command } from "@/components/ui/command";
 import { SignIn } from "@/components/shared/auth";
-import { ReviewDialog, Operation, submitReview, type Review } from "@/components/shared/changes";
+import { ReviewDialog, Operation, type Review } from "@/components/shared/changes";
 import { Policies } from "@/pages/policies";
 import { RuleEditor } from "@/components/shared/rule-editor";
-import { Resources } from "@/pages/resources";
+import { Dns } from "@/pages/resources";
+import { Dashboard, RecentDeliveries } from "@/pages/dashboard";
 import { Devices, Networks } from "@/pages/devices";
-import { Groups } from "@/pages/groups";
-import { Admission, IssueKey } from "@/pages/people";
+import { IssueKey } from "@/pages/people";
 import { AuditLog, OrganizationSettings } from "@/pages/settings";
-import { Dashboard } from "@/pages/dashboard";
-import { Satellites, DeploySatellite } from "@/pages/satellites";
+import { DeploySatellite } from "@/pages/satellites";
 import { Rbac } from "@/pages/rbac";
 import "./style.css";
 
 const pages = {
   dashboard: [LayoutDashboard, Dashboard],
-  satellites: [Satellite, Satellites],
   devices: [Laptop, Devices],
   networks: [Network, Networks],
-  resources: [Layers3, Resources],
+  dns: [Server, Dns],
   policies: [ShieldCheck, Policies],
-  rbac: [UserRoundCog, Rbac],
-  groups: [UsersRound, Groups],
-  admission: [KeyRound, Admission],
+  members: [UsersRound, Rbac],
   audit: [ScrollText, AuditLog],
   settings: [Settings, OrganizationSettings],
 } as const;
 
 const groups = [
   ["overview", ["dashboard"]],
-  ["network", ["satellites", "devices", "networks", "resources"]],
-  ["security", ["policies", "rbac", "groups", "admission"]],
+  ["network", ["devices", "networks", "dns"]],
+  ["security", ["policies", "members"]],
   ["system", ["audit", "settings"]],
 ] as const;
 
 function Console({ data, request, refresh, language, signOut }: {
   data: Inventory; request: Request; refresh: () => Promise<void>; language: () => void; signOut: () => Promise<void>;
 }) {
-  const [page, setPage] = useState<Page>("dashboard");
+  const [selected, setPage] = useState<Destination>("devices");
   const [collapsed, collapse] = useState(() => window.innerWidth < 960);
   useEffect(() => {
     const compact = matchMedia("(max-width: 960px)");
@@ -60,7 +56,6 @@ function Console({ data, request, refresh, language, signOut }: {
   const [panel, open] = useState("");
   const [review, setReview] = useState<Review>();
   const [progress, setProgress] = useState<Progress>();
-  const [history, setHistory] = useState<Delivery[]>([]);
   const t = useText();
   const actor = data.actor;
   const delegated = actor.role === "support" || actor.role === "group_admin";
@@ -75,16 +70,19 @@ function Console({ data, request, refresh, language, signOut }: {
   const canDeploy = can("satellites:deploy") && !scopes.satellites.length &&
     (!scopes.groups.length || !!actor.groups.length && actor.groups.every(group => scopes.groups.includes(group)));
   const visible = {
-    dashboard: true, satellites: can("satellites:read"), devices: can("devices:read"),
-    networks: can("networks:read"), resources: can("resources:read"), policies: can("policies:read"),
-    rbac: !!data.roles || can("settings:read"),
-    groups: can("members:read") || data.groups.length > 0,
-    admission: canEnroll || !!data.credentials || data.pending.length > 0,
+    dashboard: can("devices:read") || can("satellites:read") || can("policies:read"),
+    devices: can("devices:read") || can("satellites:read") || canDeploy,
+    networks: can("networks:read"), dns: can("resources:read") || can("policies:read"),
+    policies: can("policies:read"),
+    members: !!data.roles || can("settings:read") || data.groups.length > 0 || canEnroll || !!data.credentials,
     audit: can("audit:read", true), settings: can("settings:read", true),
   };
+  const available = (Object.keys(pages) as Page[]).filter(key => visible[key]);
+  const requested = selected === "edges" || selected === "pending" ? "devices" : selected;
+  const page = visible[requested] ? requested : available[0] ?? "devices";
   const Content = pages[page][1];
   const close = () => open("");
-  function show(next: Page) {
+  function show(next: Destination) {
     close();
     setPage(next);
     document.querySelector(".inset")?.scrollTo(0, 0);
@@ -112,17 +110,13 @@ function Console({ data, request, refresh, language, signOut }: {
   return <Workspace.Provider value={{
     data, request, refresh, show, track, can, delegated, canDeploy, canEnroll,
     deploy: () => open("deploy"), enroll: () => open("enroll"), newPolicy: () => open("policy"),
-    preview: async (changes, title, mode) => {
+    preview: async (changes, title, mode, applied) => {
       const result = await request<Review["result"]>("/policy/preview", { body: { changes } });
       const outdated = result.base_policy_rev !== data.policy_rev;
       if (outdated) await refresh();
       const publish = delegated || changes.every(change =>
         can(change.action.endsWith("rule") ? "policies:deploy" : "resources:deploy"));
-      const review = { result, changes, title, inspect: mode === "inspect" || !publish, key: crypto.randomUUID() };
-      if (mode === "apply" && publish && !outdated && !result.lost.length) {
-        track(await submitReview(request, review));
-        return;
-      }
+      const review = { result, changes, title, applied, inspect: mode === "inspect" || !publish, key: crypto.randomUUID() };
       setReview(review);
     },
   }}>
@@ -132,7 +126,7 @@ function Console({ data, request, refresh, language, signOut }: {
         <Brand />
         <nav aria-label={t("management")}>
           {groups.map(([title, keys]) => keys.some(key => visible[key]) && <section key={title}>
-            <small>{t(title)}</small>
+            {title !== "overview" && <small>{t(title)}</small>}
             {keys.map(key => {
               if (!visible[key]) return null;
               const Icon = pages[key][0];
@@ -158,10 +152,7 @@ function Console({ data, request, refresh, language, signOut }: {
           <Button variant="ghost" className="language has-[>svg]:px-2" onClick={language} aria-label={t("language")}>
             <Globe2 /><span>{t("languageShort")}</span>
           </Button>
-          <Action variant="ghost" size="icon" aria-label={t("recentDeliveries")} run={async () => {
-            setHistory(await request<Delivery[]>("/operations"));
-            open("history");
-          }}><Bell /></Action>
+          <Button variant="ghost" size="icon" aria-label={t("recentDeliveries")} onClick={() => open("history")}><Bell /></Button>
           <Button variant="ghost" className="account has-[>svg]:px-1.5" onClick={() => open("account")} aria-label={actor.login}>
             <span className="avatar">{actor.login.slice(0, 1).toUpperCase()}</span><ChevronDown />
           </Button>
@@ -171,11 +162,11 @@ function Console({ data, request, refresh, language, signOut }: {
             {t("delegatedSupport")} · {data.organization}
             <Action variant="link" size="sm" run={signOut}>{t("endSession")}</Action>
           </div>}
-          <Content />
+          {page === "devices" ? <Devices key={selected} initialTab={selected} /> : <Content />}
         </main>
       </section>
     </div>
-    {panel === "search" && <Command close={close} items={(Object.keys(pages) as Page[]).filter(key => visible[key])
+    {panel === "search" && <Command close={close} items={available
       .map(key => ({ label: t(key), icon: pages[key][0], run: () => show(key) }))} />}
     {panel === "account" && <Modal title={actor.login} close={close}>
       <div className="records">
@@ -194,12 +185,7 @@ function Console({ data, request, refresh, language, signOut }: {
       <p>{t("graphHint")}</p>
     </Modal>}
     {panel === "history" && <Modal title={t("recentDeliveries")} close={close}>
-      <div className="records">
-        {history.map(item => <Action run={async () => track(await request<Progress>(`/operations/${item.id}`))}
-          key={item.id} variant="ghost">
-          {t("revision")}{item.rev}<small>{dateTime(item.accepted)}</small></Action>)}
-        {!history.length && <Empty title={t("noDeliveries")} />}
-      </div>
+      <RecentDeliveries />
     </Modal>}
     {panel === "deploy" && <DeploySatellite close={close} />}
     {panel === "enroll" && <IssueKey close={close} />}

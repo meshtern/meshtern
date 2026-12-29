@@ -4,14 +4,14 @@ import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useState, type ReactNode } from "react";
 import {
-  ArrowLeftRight, Ellipsis, Globe, Plus, Router, Waypoints,
+  ArrowLeftRight, Ellipsis, Globe, Router, Waypoints,
 } from "lucide-react";
 import { enrollmentUrls, protocols, type DeployPlan, type Device, type Satellite } from "@/lib/api";
-import { DeviceActions } from "@/components/shared/device-actions";
+import { NodeServices } from "./resources";
+import { DeviceActions, IdentityTags } from "@/components/shared/device-actions";
 import { CopyValue } from "@/components/shared/auth";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Sheet } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
@@ -109,7 +109,7 @@ export function DeploySatellite({ node, close }: { node?: Satellite; close: () =
   </Modal>;
 }
 
-function Details({ node, close }: { node: Satellite; close: () => void }) {
+export function EdgePanel({ node, close }: { node: Satellite; close: () => void }) {
   const { request, refresh, can, canDeploy } = useBoard();
   const t = useText();
   const [region, setRegion] = useState(node.region);
@@ -156,6 +156,10 @@ function Details({ node, close }: { node: Satellite; close: () => void }) {
     <Tabs label={node.name} items={[
       { id: "overview", label: t("overview"), content: edit(overview) },
       { id: "options", label: t("capabilitiesProtocols"), content: edit(features) },
+      { id: "routes", label: t("routes"), content: <div className="fields">
+        <IdentityTags device={node} close={close} />
+        <NodeServices node={node} />
+      </div> },
       { id: "ops", label: t("operations"), content: operations },
     ]} />
     {panel === "deploy" && <DeploySatellite node={node} close={() => open("")} />}
@@ -171,8 +175,8 @@ function Details({ node, close }: { node: Satellite; close: () => void }) {
   </Sheet>;
 }
 
-export function Satellites() {
-  const { data, canDeploy, deploy } = useBoard();
+export function EdgeNodes() {
+  const { data } = useBoard();
   const t = useText();
   const [selected, select] = useState("");
   const nodes = data.satellites;
@@ -184,13 +188,9 @@ export function Satellites() {
     [t("gatewaysExits"), nodes.filter(n => n.capabilities.gateway || n.capabilities.exit).length],
   ] as const;
   return <>
-    <div className="page-title">
-      <h1>{t("satellites")}</h1><Badge>{nodes.length}</Badge>
-      {canDeploy && <Button className="ml-auto" onClick={deploy}><Plus />{t("deploySatellite")}</Button>}
+    <div className="mb-4 flex flex-wrap gap-x-5 gap-y-1 text-sm text-secondary-foreground tabular-nums">
+      {counters.map(([label, count]) => <span key={label}>{label} <strong>{count}</strong></span>)}
     </div>
-    <Card className="strip mb-5 grid grid-cols-2 gap-y-3 px-0 py-4 min-[761px]:grid-cols-4 max-sm:px-0">
-      {counters.map(([label, count]) => <div key={label}><small>{label}</small><strong>{count}</strong></div>)}
-    </Card>
     <ListTable items={nodes} empty={t("addSatelliteHint")} searchLabel={t("searchNodesRegionsOrAddresses")}
       search={node => [node.name, node.region, node.endpoint, ...node.memberships.map(m => m.address)].join(" ")}
       headers={[t("nodeRegion"), t("capabilities"), t("protocol"), t("publicEndpoint"),
@@ -218,6 +218,6 @@ export function Satellites() {
         <td><Button variant="ghost" size="icon" aria-label={t("nodeDetails", { name: node.name })}><Ellipsis /></Button></td>
       </tr>}
     </ListTable>
-    {current && <Details node={current} close={() => select("")} />}
+    {current && <EdgePanel node={current} close={() => select("")} />}
   </>;
 }

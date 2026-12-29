@@ -43,6 +43,7 @@ const errors: Record<string, MessageKey> = {
   RESOURCE_IN_USE: "errorResourceInUse",
   INVALID_FORCED_EXIT: "errorInvalidForcedExit",
   RATE_LIMITED: "errorRateLimited",
+  INVALID_TAG: "errorInvalidTag",
   INVALID_NAME: "errorInvalidName",
   SELECT_GROUP: "errorSelectGroup",
   PASSWORD_LENGTH: "errorPasswordLength",

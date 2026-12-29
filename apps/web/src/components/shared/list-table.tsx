@@ -6,7 +6,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { Table } from "@/components/ui/table";
-import { ActionForm, Alert, Checks, Empty, Modal, Query, useBoard, useText, value } from "./ui";
+import { Action, ActionForm, Alert, Checks, Empty, Modal, Query, useBoard, useText, value } from "./ui";
 
 interface ListProps<T> {
   items: T[];
@@ -112,7 +112,7 @@ export function BatchActions({ entity, rows, actions, clear, join, leave }: {
   leave?: Network[];
 }) {
   const t = useText();
-  const { request, data, refresh, track } = useBoard();
+  const { request, data, refresh, track, preview } = useBoard();
   const [action, choose] = useState<BatchAction>();
   const [conflict, setConflict] = useState(false);
   const labels = {
@@ -146,8 +146,15 @@ export function BatchActions({ entity, rows, actions, clear, join, leave }: {
 
   return <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border bg-muted px-3 py-2 text-sm tabular-nums">
     <span role="status" className="mr-2 font-medium">{t("batch.selected", { count: rows.length })}</span>
-    {available.map(key => <Button key={key} size="sm" variant="outline" className={danger(key) ? "text-danger" : ""}
-      onClick={() => { setConflict(false); choose(key); }}>{labels[key]}</Button>)}
+    {available.map(key => {
+      if (entity === "resources" && key === "delete") {
+        return <Action key={key} size="sm" className="text-danger" run={() =>
+          preview(rows.map(row => ({ action: "remove_resource", resource_id: row.id })),
+            t("previewDeletion"), undefined, clear)}>{labels[key]}</Action>;
+      }
+      return <Button key={key} size="sm" variant="outline" className={danger(key) ? "text-danger" : ""}
+        onClick={() => { setConflict(false); choose(key); }}>{labels[key]}</Button>;
+    })}
     {!available.length && <span>{t("batch.noActions")}</span>}
     <Button className="ml-auto" variant="ghost" size="sm" onClick={clear}>{t("batch.clear")}</Button>
     {action && available.includes(action) && <Modal title={t("batch.confirm", { action: labels[action], count: rows.length })} close={close}>

@@ -19,7 +19,8 @@ export { Modal, Alert, useText, errorText };
 export { Language, type Text } from "@/i18n";
 export { Empty } from "@/components/ui/empty";
 
-export type Page = "devices" | "dashboard" | "satellites" | "rbac" | "networks" | "resources" | "policies" | "groups" | "admission" | "audit" | "settings";
+export type Page = "dashboard" | "devices" | "networks" | "dns" | "policies" | "members" | "audit" | "settings";
+export type Destination = Page | "edges" | "pending";
 
 interface Board {
   data: Inventory;
@@ -32,8 +33,8 @@ interface Board {
   enroll: () => void;
   newPolicy: () => void;
   refresh: () => Promise<void>;
-  show: (page: Page) => void;
-  preview: (changes: Change[], title: string, mode?: "inspect" | "apply") => Promise<void>;
+  show: (page: Destination) => void;
+  preview: (changes: Change[], title: string, mode?: "inspect", applied?: () => void) => Promise<void>;
   track: (result: Progress) => void;
 }
 
@@ -173,10 +174,10 @@ export function dateTime(timestamp: number | null) {
   return timestamp ? new Date(timestamp).toLocaleString() : "—";
 }
 
-export function localDate(timestamp?: number | null) {
-  if (!timestamp) return "";
+export function localDate(timestamp?: number | null, precision: "minute" | "millisecond" = "minute") {
+  if (timestamp == null) return "";
   const date = new Date(timestamp);
-  return new Date(timestamp - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  return new Date(timestamp - date.getTimezoneOffset() * 60000).toISOString().slice(0, precision === "minute" ? 16 : 23);
 }
 
 export function value(form: FormData, key: string) {
@@ -228,8 +229,13 @@ export function useBandwidth(initial: Partial<Bandwidth>, readOnly: boolean, gro
   };
 }
 
-export function time(form: FormData, key: string) {
-  return value(form, key) ? new Date(value(form, key)).valueOf() : null;
+export function time(form: FormData, key: string, original?: number | null) {
+  const input = value(form, key);
+  if (!input) return null;
+  const timestamp = new Date(input).valueOf();
+  // During a DST overlap two distinct instants share the same local time.
+  if (original != null && localDate(original, "millisecond") === localDate(timestamp, "millisecond")) return original;
+  return timestamp;
 }
 
 export function OrderedDevices({ selected, select, title, placeholder, members }: {

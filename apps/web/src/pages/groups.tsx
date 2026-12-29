@@ -101,7 +101,6 @@ export function Groups() {
   const networks = new Map(data.networks.map(net => [net.id, net.name]));
   return <>
     <div className="page-title">
-      <h1>{t("groups")}</h1><Badge>{data.groups.length}</Badge>
       {admin && <Button className="ml-auto" onClick={() => edit("new")}><Plus />{t("newGroup")}</Button>}
     </div>
     <Table>

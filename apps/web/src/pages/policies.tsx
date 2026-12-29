@@ -2,13 +2,17 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
-import { useState } from "react";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Tabs } from "@/components/ui/tabs";
+import { useMemo, useState } from "react";
 import {
-  AppWindow, ArrowRight, ChevronDown, ChevronRight, Ellipsis, FileCode2, Filter,
+  AppWindow, ArrowLeftRight, ArrowRight, ChevronDown, ChevronRight, Ellipsis, FileCode2, Filter,
   Globe2, Layers3, Pause, Play, Plus, Router, Server, SquareTerminal, Trash2, UsersRound,
 } from "lucide-react";
-import { lifetimes, serviceText, type Change, type Inventory, type Resource, type Rule } from "@/lib/api";
-import { Action, Empty, Modal, Query, useBoard, useText, type Text } from "@/components/shared/ui";
+import { deviceTargets, downloadBlob, lifetimes, serviceText, type Device, type Inventory, type Rule, type Target } from "@/lib/api";
+import { parseRules, ruleChanges } from "@/lib/rules";
+import { Action, ActionForm, Alert, dateTime, Empty, value, Modal, Query, useBoard, useText, type Text } from "@/components/shared/ui";
 import { AccessPath } from "@/components/shared/illustration";
 import { RuleEditor } from "@/components/shared/rule-editor";
 
@@ -26,7 +30,19 @@ function sourceText(rule: Rule, data: Inventory, t: Text) {
   return expressions.join(" · ") || t("allMembers");
 }
 
-function TargetIcon({ target, rule }: { target: Pick<Resource, "id" | "name" | "kind">; rule: Rule }) {
+function describeTarget(target: Target, data: Inventory, t: Text) {
+  const kind = target.kind;
+  if ("id" in target) return { kind, id: kind + ":" + target.id, name: data.resources.find(r => r.id === target.id)?.name ?? target.id };
+  if (target.kind === "device") {
+    const device = data.devices.find(item => item.id === target.device_id);
+    const name = target.name || device?.name || target.device_id;
+    return { kind, id: `device:${target.network}:${target.device_id}`, name };
+  }
+  if (target.kind === "tag") return { kind, id: target.tag, name: target.tag };
+  return { kind, id: kind, name: t(target.kind) };
+}
+
+function TargetIcon({ target, rule }: { target: ReturnType<typeof describeTarget>; rule: Rule }) {
   if (target.kind === "exit" || target.kind === "dns") return <Globe2 />;
   if (rule.services.some(item => item.port === 22)) return <SquareTerminal />;
   if (rule.services.some(item => item.port === 445)) return <Server />;
@@ -38,7 +54,7 @@ function TargetIcon({ target, rule }: { target: Pick<Resource, "id" | "name" | "
 interface Row {
   rule: Rule;
   source: string;
-  target: Pick<Resource, "id" | "name" | "kind">;
+  target: ReturnType<typeof describeTarget>;
   service: string;
   active: boolean;
   allowed: boolean;
@@ -70,14 +86,14 @@ function Graph({ rows, inspect }: { rows: Row[]; inspect: (row: Row) => void }) 
   return <div className="graph" role="region" aria-label={t("accessGraph")}>
     <svg viewBox={`0 0 1000 ${height}`} width="1000" height={height}>
       <defs>
-        <marker id="tip" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+        <marker id="tip" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse">
           <path d="M0 0L8 4L0 8Z" fill="var(--brand-primary)" />
         </marker>
       </defs>
       {rows.map((row, index) => <g key={row.rule.id}
         opacity={related(row) ? 1 : .18} className={row.active ? "edge" : "edge inactive"}>
-        <path d={`M250 ${sourceY(row)} C310 ${sourceY(row)} 316 ${y(index, rows.length)} 386 ${y(index, rows.length)}`} />
-        <path d={`M613 ${y(index, rows.length)} C685 ${y(index, rows.length)} 687 ${targetY(row)} 748 ${targetY(row)}`} />
+        <path markerStart={row.rule.bidirectional ? "url(#tip)" : undefined} d={`M250 ${sourceY(row)} C310 ${sourceY(row)} 316 ${y(index, rows.length)} 386 ${y(index, rows.length)}`} />
+        <path markerStart={row.rule.bidirectional ? "url(#tip)" : undefined} d={`M613 ${y(index, rows.length)} C685 ${y(index, rows.length)} 687 ${targetY(row)} 748 ${targetY(row)}`} />
         {node(row.rule.id, row.rule.id, 387, y(index, rows.length), () => inspect(row), row.service)}
       </g>)}
       <g>{from.map((source, i) => node(source, source, 24, y(i, from.length),
@@ -88,7 +104,7 @@ function Graph({ rows, inspect }: { rows: Row[]; inspect: (row: Row) => void }) 
     <div className="graph-links">
       {rows.map(row => <article key={row.rule.id} className={related(row) ? "" : "dim"}>
         <Button variant="outline" className="h-auto min-h-9 whitespace-normal" aria-pressed={focus === row.source} onClick={() => toggle(row.source)}>{row.source}</Button>
-        <ArrowRight aria-hidden="true" />
+        {row.rule.bidirectional ? <ArrowLeftRight /> : <ArrowRight />}
         <Button variant="outline" className="h-auto min-h-9 whitespace-normal" aria-pressed={focus === row.target.id} onClick={() => toggle(row.target.id)}>{row.target.name}</Button>
         <Button variant="secondary" className="edge h-auto min-h-9 whitespace-normal" onClick={() => inspect(row)}>
           {row.rule.id}<small>{row.service}</small>
@@ -98,7 +114,113 @@ function Graph({ rows, inspect }: { rows: Row[]; inspect: (row: Row) => void }) 
   </div>;
 }
 
+export function Explain({ source }: { source?: Device }) {
+  const { data, request } = useBoard();
+  const t = useText();
+  const devices = data.devices.filter(device => device.status === "active" && device.memberships.length);
+  const [id, select] = useState(source?.id ?? devices[0]?.id);
+  const device = source ?? devices.find(item => item.id === id);
+  const [result, setResult] = useState<{ allowed: boolean; sources: Record<string, number | null>; rev: number }>();
+  const options = [
+    ...deviceTargets(data).filter(item => item.target.device_id !== device?.id),
+    ...data.resources.map(item => ({
+      id: item.id, name: item.name + " · " + (data.networks.find(net => net.id === item.network)?.name ?? item.network),
+    })),
+  ];
+  if (!devices.length || !options.length) return <Empty title={t("noPolicyTargets")} />;
+  return <div className="max-w-2xl">
+    <ActionForm label={t("check")} disabled={!device} run={async form => {
+      setResult(undefined);
+      const query = new URLSearchParams({ device: id, network: value(form, "network"),
+        resource: value(form, "destination"), protocol: value(form, "protocol"), port: value(form, "port") });
+      setResult(await request<NonNullable<typeof result>>(`/access/explain?${query}`));
+    }}>
+      <div className="split" onChange={() => setResult(undefined)}>
+        {!source && <Label>{t("sourceDevice")}
+          <Select name="device" value={id} options={devices} onValueChange={select} />
+        </Label>}
+        <Label>{t("sourceNetwork")}<Select key={id} required name="network" options={(device?.memberships ?? []).map(member => ({
+          id: member.network, name: data.networks.find(net => net.id === member.network)?.name ?? member.network,
+        }))} /></Label>
+        <Label>{t("destination")}<Select key={"target-" + id} required name="destination" options={options} /></Label>
+        <Label>{t("protocol")}<Select name="protocol"
+          options={["tcp", "udp", "icmp", "icmpv6"].map(id => ({ id, name: id.toUpperCase() }))} /></Label>
+        <Label>{t("portOrType")}<Input type="number" name="port" min={0} max={65535} defaultValue={443} required /></Label>
+      </div>
+    </ActionForm>
+    {result && <div role="status" className="mt-4 rounded-md border p-4 tabular-nums">
+      <strong>{result.allowed ? t("allowed") : t("denied")}</strong> · {t("revision")}{result.rev}
+      {Object.entries(result.sources).map(([rule, expires]) => <div key={rule}>
+        {rule} · {expires === null ? t("noExpiry") : t("expires") + " " + dateTime(expires)}
+      </div>)}
+    </div>}
+  </div>;
+}
+
 export function Policies() {
+  const { data, can, delegated, preview } = useBoard();
+  const t = useText();
+  const [draft, setDraft] = useState<{ text: string; base: Rule[]; rev: number }>();
+  const [previewing, setPreviewing] = useState(false);
+  const writable = delegated || can("policies:write");
+  const text = draft?.text ?? JSON.stringify({ rules: data.rules }, null, 2);
+  const rules = useMemo(() => draft ? parseRules(draft.text) : data.rules, [draft, data.rules]);
+  const changes = useMemo(() => draft && rules ? ruleChanges(draft.base, rules) : [], [draft, rules]);
+  const modified = new Set(changes.flatMap(change => change.action === "put_rule" ? [change.rule.id] : []));
+  const deletes = changes.filter(change => change.action === "remove_rule").length;
+  const canSubmit = writable && (!deletes || delegated || can("policies:admin"));
+  function edit(text: string) {
+    setDraft({ text, base: draft?.base ?? data.rules, rev: draft?.rev ?? data.policy_rev });
+  }
+  function save(rules: Rule[]) {
+    edit(JSON.stringify({ rules }, null, 2));
+  }
+  const actions = draft && <div className="row mb-4">
+    {rules ? <span className="grow">{t("draftSummary", { writes: changes.length - deletes, deletes })}</span>
+      : <Alert message={t("invalidJson")} />}
+    <Button variant="outline" onClick={() => setDraft(undefined)}>{t("discardDraft")}</Button>
+    {canSubmit && <Action disabled={!changes.length} run={() => {
+      setPreviewing(true);
+      return preview(changes, t("previewPolicyChanges"), undefined, () => setDraft(undefined))
+        .finally(() => setPreviewing(false));
+    }}>
+      {t("previewImpact")}
+    </Action>}
+    {!canSubmit && <Alert message={t("errorDenied")} />}
+    {draft.rev !== data.policy_rev && <Alert message={t("draftOutdated")} />}
+  </div>;
+  const json = <>
+    <div className="toolbar">
+      {writable && <Label className="min-w-0">{t("importJson")}
+        <Input type="file" accept=".json,application/json" onChange={async event => {
+          const file = event.target.files?.[0];
+          if (file) edit(await file.text());
+        }} />
+      </Label>}
+      <Button variant="outline" className="ml-auto" disabled={!rules} onClick={() => {
+        downloadBlob(new Blob([text], { type: "application/json" }), "meshtern-policy.json");
+      }}>{t("exportJson")}</Button>
+    </div>
+    {actions}
+    <Textarea className="min-h-[50dvh] font-mono text-sm" value={text} readOnly={!writable}
+      aria-label={t("jsonPolicy")} onChange={event => edit(event.target.value)} />
+  </>;
+  return <>
+    <h1 className="mb-3">{t("policies")}</h1>
+    <fieldset disabled={previewing}><Tabs label={t("policies")} items={[
+      { id: "visual", label: t("visualRules"), content: <>
+        {actions}
+        {rules && <VisualRules rules={rules} save={save} drafting={!!draft} modified={modified} />}
+      </> },
+      { id: "json", label: t("jsonPolicy"), content: json },
+      { id: "explain", label: t("connectivity"), content: <Explain key={data.policy_rev} /> },
+    ]} /></fieldset>
+  </>;
+}
+
+function VisualRules({ rules, save, drafting, modified }: {
+  rules: Rule[]; save: (rules: Rule[]) => void; drafting: boolean; modified: Set<string>;
+}) {
   const { data, preview, show, delegated, can } = useBoard();
   const t = useText();
   const [expanded, expand] = useState<string | null>(null);
@@ -115,20 +237,21 @@ export function Policies() {
   const writable = delegated || can("policies:write");
   const removable = delegated || can("policies:admin");
   const scoped = delegated || !!actor.resource_scopes.groups.length;
-  const targets = new Map(data.resources.map(target => [target.id, target]));
   const scheduled = new Set(data.scheduled_rules);
-  const rows = data.rules.map(rule => {
+  const rows = rules.map(rule => {
     const groups = [...rule.subjects.any_groups, ...rule.subjects.all_groups];
-    const inScope = !scoped || groups.length > 0 &&
+    const dynamic = !("id" in rule.target) && rule.target.kind !== "device";
+    const inScope = (can("policies:write", true) || !dynamic && !rule.bidirectional) && (!scoped || groups.length > 0 &&
       groups.every(group => data.groups.some(item => item.name === group) && !actor.groups.includes(group)) &&
-      !rule.subjects.users.length && !rule.subjects.devices.length && !rule.via;
+      !rule.subjects.users.length && !rule.subjects.devices.length && !rule.via);
     return {
       rule, allowed: writable && inScope, removable: removable && inScope,
-      source: sourceText(rule, data, t), target: targets.get(rule.resource) ?? { id: rule.resource, name: rule.resource, kind: "device" as const },
-      service: rule.services.map(serviceText).join(", "), active: scheduled.has(rule.id),
+      source: sourceText(rule, data, t), target: describeTarget(rule.target, data, t),
+      service: rule.services.map(serviceText).join(", "), active: !modified.has(rule.id) && scheduled.has(rule.id),
     };
   }).filter(row => {
     if (network && row.rule.network !== network) return false;
+    if (state && modified.has(row.rule.id)) return false;
     if (state && state !== (row.active ? "active" : row.rule.disabled ? "paused" : "outside")) return false;
     return [row.rule.id, row.source, row.target.name, row.rule.host, row.service]
       .join(" ").toLowerCase().includes(query.trim().toLowerCase());
@@ -144,22 +267,28 @@ export function Policies() {
     check([]);
   }
   async function change(targets: Row[], action: "pause" | "resume" | "delete", inspect = false) {
-    const changes = targets.map<Change>(({ rule }) => action === "delete"
-      ? { action: "remove_rule", rule_id: rule.id }
-      : { action: "put_rule", rule: { ...rule, disabled: action === "pause" } });
+    const ids = new Set(targets.map(row => row.rule.id));
+    const next = action === "delete" ? rules.filter(rule => !ids.has(rule.id))
+      : rules.map(rule => ids.has(rule.id) ? { ...rule, disabled: action === "pause" } : rule);
+    if (drafting && !inspect) {
+      save(next);
+      open(undefined);
+      return;
+    }
     const title = {
       pause: t("previewDisablingPolicies"),
       resume: t("previewEnablingPolicies"),
       delete: t("previewDeletion"),
     }[action];
-    await preview(changes, title, inspect ? "inspect" : undefined);
+    await preview(ruleChanges(rules, next), title, inspect ? "inspect" : undefined);
     open(undefined);
   }
-  const active = (row: Row) => row.active ? t("active")
-    : row.rule.disabled ? t("disabled") : t("outsideSchedule");
+  function active(row: Row) {
+    if (modified.has(row.rule.id)) return row.rule.disabled ? t("draftDisabled") : t("draft");
+    return row.active ? t("active") : row.rule.disabled ? t("disabled") : t("outsideSchedule");
+  }
   return <>
     <div className="page-title">
-      <h1>{t("policies")}</h1>
       <div className="tabs">
         <Button variant="ghost" size="sm" aria-pressed={!graph} onClick={() => setGraph(false)}>{t("list")}</Button>
         <Button variant="ghost" size="sm" aria-pressed={graph} onClick={() => { select(false); setGraph(true); }}>
@@ -199,13 +328,10 @@ export function Policies() {
         run={() => change(selected.filter(row => !row.rule.disabled), "pause")}><Pause />{t("disable")}</Action>
       {removable && <Action disabled={!selected.length} run={() => change(selected, "delete")}><Trash2 />{t("delete")}</Action>}
     </div>}
-    {!rows.length && <Empty title={data.rules.length ? t("noMatchingPolicies")
+    {!rows.length && <Empty title={rules.length ? t("noMatchingPolicies")
       : t("noPoliciesYet")}>
       {!data.networks.length && can("networks:read") && can("networks:write", true) &&
         <Button variant="outline" onClick={() => show("networks")}>{t("createANetwork")}</Button>}
-      {!!data.networks.length && !data.resources.length && !data.devices.some(device => device.status === "active") &&
-        can("resources:read") && can("resources:write") &&
-        <Button variant="outline" onClick={() => show("resources")}>{t("addAResource")}</Button>}
     </Empty>}
     {graph && rows.length > 0 && <Graph rows={rows} inspect={row => {
       expand(row.rule.id);
@@ -236,7 +362,7 @@ export function Policies() {
               <strong title={rule.id}>{rule.id}</strong>
               {!opened && <span className="route">
                 <span className="peer" title={source}><UsersRound /><span>{source}</span></span>
-                <ArrowRight />
+                {rule.bidirectional ? <ArrowLeftRight /> : <ArrowRight />}
                 <span className="destination" title={target.name}><TargetIcon target={target} rule={rule} />
                   <span>{target.name}</span></span>
               </span>}
@@ -244,18 +370,22 @@ export function Policies() {
               {!row.active && <span className="muted">{active(row)}</span>}
             </Button>
             {opened && allowed && <div className="policy-actions">
-              <Action variant="link" size="sm" run={() => change([row], rule.disabled ? "resume" : "pause", true)}>
-                {t("previewImpact")}</Action>
+              {!drafting && <Action variant="link" size="sm" run={() => change([row], rule.disabled ? "resume" : "pause", true)}>
+                {t("previewImpact")}</Action>}
               <Button variant="link" size="sm" onClick={() => edit(rule)}>{t("editPolicy")}</Button>
             </div>}
             {!batch && <Button variant="ghost" size="icon" className="more" aria-label={t("moreActions") + rule.id}
               onClick={() => open(rule.id)}><Ellipsis /></Button>}
           </header>
           {opened && <div className="policy-body">
-            <AccessPath source={source} target={target.name} />
+            <AccessPath source={source} target={target.name} bidirectional={rule.bidirectional} />
             <dl>
               <dt>{t("policyNetwork")}</dt><dd>{networkName}</dd>
-              <dt>{t("direction")}</dt><dd>{t("oneWay")}</dd>
+              {rule.target.kind === "device" && rule.target.network !== rule.network && <>
+                <dt>{t("targetNetwork")}</dt>
+                <dd>{data.networks.find(item => rule.target.kind === "device" && item.id === rule.target.network)?.name ?? rule.target.network}</dd>
+              </>}
+              <dt>{t("direction")}</dt><dd>{rule.bidirectional ? t("bidirectional") : t("oneWay")}</dd>
               <dt>{t("lease")}</dt><dd>{seconds % 60 === 0
                 ? seconds / 60 + t("min") : seconds + t("s")}</dd>
               {rule.host && <><dt>{t("host")}</dt><dd>{rule.host}</dd></>}
@@ -267,14 +397,14 @@ export function Policies() {
       })}
     </div>}
     {current && <Modal close={() => open(undefined)} title={current.rule.id}>
-      <p>{current.source} → {current.target.name} · {current.service}</p>
+      <p>{current.source} {current.rule.bidirectional ? "↔" : "→"} {current.target.name} · {current.service}</p>
       <p>{active(current)}</p>
       <div className="records">
         <Button variant="ghost" onClick={() => { edit(current.rule); open(undefined); }}>
           {current.allowed ? t("editPolicy") : t("viewDetails")}</Button>
         {current.allowed && <>
-          <Action variant="ghost" run={() => change([current], current.rule.disabled ? "resume" : "pause", true)}>
-            {t("previewImpact")}</Action>
+          {!drafting && <Action variant="ghost" run={() => change([current], current.rule.disabled ? "resume" : "pause", true)}>
+            {t("previewImpact")}</Action>}
           <Action variant="ghost" run={() => change([current], current.rule.disabled ? "resume" : "pause")}>
             {current.rule.disabled ? <Play /> : <Pause />}
             {current.rule.disabled ? t("enablePolicy") : t("disablePolicy")}</Action>
@@ -283,7 +413,10 @@ export function Policies() {
           <Trash2 />{t("deletePolicy")}</Action>}
       </div>
     </Modal>}
-    {editing && <RuleEditor existing={editing === "new" ? undefined : editing}
+    {editing && <RuleEditor rules={rules} saveDraft={rule => {
+      save(editing === "new" ? [rule, ...rules] : rules.map(item => item.id === rule.id ? rule : item));
+      expand(rule.id);
+    }} existing={editing === "new" ? undefined : editing}
       readOnly={editing !== "new" && !rows.find(row => row.rule.id === editing.id)?.allowed}
       close={() => edit(undefined)} />}
   </>;

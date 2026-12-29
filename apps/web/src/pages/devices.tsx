@@ -5,13 +5,17 @@ import { Select } from "@/components/ui/select";
 import { BatchActions, ListTable } from "@/components/shared/list-table";
 import { Badge } from "@/components/ui/badge";
 import { Sheet } from "@/components/ui/sheet";
-import { Online } from "./satellites";
+import { DeviceSummary } from "./dashboard";
+import { NodeServices } from "./resources";
+import { Explain } from "./policies";
+import { Tabs } from "@/components/ui/tabs";
+import { EdgeNodes, EdgePanel, Online } from "./satellites";
 import { statusText } from "@/i18n";
 import { useState } from "react";
-import { Check, Download, Laptop, Network as NetworkIcon, Plus, QrCode, X } from "lucide-react";
-import { enrollmentUrls, protocols, type Device, type Network, type Progress } from "@/lib/api";
+import { Download, Laptop, Server, Network as NetworkIcon, Plus, QrCode } from "lucide-react";
+import { enrollmentUrls, protocols, type Device, type Network, type Progress, type Satellite } from "@/lib/api";
 import { Action, ActionForm, ActionSwitch, dateTime, Modal, useBandwidth, useBoard, useText, value } from "@/components/shared/ui";
-import { DeviceActions } from "@/components/shared/device-actions";
+import { DeviceActions, IdentityTags, Pending } from "@/components/shared/device-actions";
 import { CopyValue } from "@/components/shared/auth";
 import { Qr } from "@/components/shared/qr";
 
@@ -40,12 +44,11 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
   const t = useText();
   const writable = can("devices:write") && device.status === "active";
   const bandwidth = useBandwidth(device, !writable);
-  const [result, setResult] = useState<{ allowed: boolean; sources: Record<string, number | null> }>();
   const account = (id: string | null) => data.accounts.find(user => user.id === id)?.login ?? id ?? "—";
   return <Sheet title={device.name} close={close}>
     <CopyValue text={device.id} />
     <dl className="properties">
-      <dt>{t("account")}</dt><dd>{account(device.owner)}</dd>
+      <dt>{device.tags.some(tag => tag.startsWith("tag:")) ? t("registrant") : t("account")}</dt><dd>{account(device.owner)}</dd>
       <dt>{t("os")}</dt><dd>{device.os}</dd>
       <dt>{t("client")}</dt><dd>{device.version}</dd>
       <dt>{t("keyVersion")}</dt><dd>{device.binding}</dd>
@@ -71,98 +74,64 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
           await refresh();
         }} />
     </label>}
+    <IdentityTags device={device} close={close} />
+    <NodeServices node={device} />
     <DeviceActions device={device} close={close} />
-    {can("policies:read") && !!device.memberships.length && data.resources.length > 0 && <details>
+    {can("policies:read") && !!device.memberships.length && <details>
       <summary>{t("checkAccess")}</summary>
-      <ActionForm label={t("check")} run={async form => {
-        setResult(undefined);
-        const query = new URLSearchParams({ device: device.id, network: value(form, "network"),
-          resource: value(form, "resource"), protocol: value(form, "protocol"), port: value(form, "port") });
-        setResult(await request<NonNullable<typeof result>>(`/access/explain?${query}`));
-      }}>
-        <div className="split" onChange={() => setResult(undefined)}>
-          <Label>{t("sourceNetwork")}<Select name="network" options={device.memberships.map(member => ({
-            id: member.network, name: data.networks.find(net => net.id === member.network)?.name ?? member.network,
-          }))} /></Label>
-          <Label>{t("destination")}<Select name="resource" options={data.resources} /></Label>
-          <Label>{t("protocol")}<Select name="protocol"
-            options={["tcp", "udp", "icmp", "icmpv6"].map(id => ({ id, name: id.toUpperCase() }))} /></Label>
-          <Label>{t("portOrType")}<Input type="number" name="port" min={0} max={65535} defaultValue={443} required /></Label>
-        </div>
-      </ActionForm>
-      {result && <div role="status">
-        {result.allowed ? t("allowed") : t("denied")}
-        {Object.entries(result.sources).map(([rule, expires]) => <div key={rule}>
-          {rule} · {expires === null ? t("noExpiry") : t("expires") + " " + dateTime(expires)}
-        </div>)}
-      </div>}
+      <Explain source={device} />
     </details>}
   </Sheet>;
 }
 
-export function Pending({ compact = false }: { compact?: boolean }) {
-  const { data, request, refresh, can } = useBoard();
+export function Devices({ initialTab }: { initialTab?: string }) {
+  const { data, can, canEnroll, enroll, canDeploy, deploy } = useBoard();
+  const [connecting, setConnecting] = useState(false);
   const t = useText();
-  return <div className="records">
-    {data.pending.map(item => {
-      const owner = data.accounts.find(user => user.id === item.owner);
-      const networks = item.networks.map(id => data.networks.find(net => net.id === id)?.name).join(", ");
-      return <article key={item.id}>
-        <div className="grow">
-          <strong>{item.name}</strong>
-          <small>{item.os} · {statusText(t, item.kind)}</small>
-          {!compact && <small>SHA-256 · {item.fingerprint}</small>}
-        </div>
-        <div className="grow">{owner?.login}<small>{networks}</small></div>
-        <div className="flex items-center gap-1">
-          {owner?.can_enroll && <Action size="sm" run={async () => {
-            await request(`/enrollments/${encodeURIComponent(item.id)}/approve`, { method: "POST" });
-            await refresh();
-          }}><Check />{t("approve")}</Action>}
-          {can("devices:admin", true) && <Action size="sm" variant="ghost" className="hover:text-danger" run={async () => {
-            await request(`/enrollments/${encodeURIComponent(item.id)}`, { method: "DELETE" });
-            await refresh();
-          }}><X />{t("reject")}</Action>}
-        </div>
-      </article>;
-    })}
-  </div>;
+  const filters = [{ id: "all", label: t("allDevices"), content: <DeviceTable /> }];
+  if (can("satellites:read")) filters.push({ id: "edges", label: t("satellites"), content: <EdgeNodes /> });
+  if (can("devices:read")) filters.push({
+    id: "pending", label: t("pendingDevices") + " · " + data.pending.length, content: <Pending />,
+  });
+  return <>
+    <div className="page-title">
+      <h1>{t("devices")}</h1><Badge>{data.summary.devices_total + data.summary.satellites_total}</Badge>
+      <div className="row ml-auto">
+        <Button variant="outline" onClick={() => setConnecting(true)}><QrCode />{t("connectClient")}</Button>
+        {canEnroll && <Button variant="outline" onClick={enroll}><Plus />{t("enrollDevices")}</Button>}
+        {canDeploy && <Button onClick={deploy}><Plus />{t("deploySatellite")}</Button>}
+      </div>
+    </div>
+    {connecting && <ConnectClient close={() => setConnecting(false)} />}
+    <DeviceSummary />
+    <Tabs items={filters} label={t("devices")} initialTab={initialTab} />
+  </>;
 }
 
-export function Devices() {
-  const { data, can, canEnroll, enroll } = useBoard();
-  const [connecting, setConnecting] = useState(false);
+function DeviceTable() {
+  const { data, can } = useBoard();
   const t = useText();
   const [selected, select] = useState("");
   const manage = can("devices:admin");
   const membership = can("networks:write") && data.networks.length > 0;
-  const devices = data.devices.filter(device => !device.satellite);
+  const devices = [...data.devices.filter(device => !device.satellite), ...data.satellites];
   const current = devices.find(device => device.id === selected);
   const owners = new Map(data.accounts.map(account => [account.id, account.login]));
   return <>
-    <div className="page-title">
-      <h1>{t("devices")}</h1><Badge>{devices.length}</Badge>
-      <Button variant="outline" className="ml-auto" onClick={() => setConnecting(true)}>
-        <QrCode />{t("connectClient")}
-      </Button>
-      {canEnroll && <Button onClick={enroll}><Plus />{t("enrollDevices")}</Button>}
-    </div>
-    {connecting && <ConnectClient close={() => setConnecting(false)} />}
-    {data.pending.length > 0 && <><h2>{t("pendingRequests")}</h2><Pending /></>}
     <ListTable items={devices} empty={t("emptyDeviceSearch")} searchLabel={t("findADeviceMemberOrAddress")}
       batch={can("devices:write") && (manage || membership) && {
         label: device => device.name,
-        selectable: device => device.status !== "revoked",
+        selectable: device => !("capabilities" in device) && device.status !== "revoked",
         toolbar: (rows, clear) => {
           const networks = membership ? data.networks : [];
-          const member = (device: Device, network: Network) => device.memberships.some(m => m.network === network.id);
+          const member = (device: Device | Satellite, network: Network) => device.memberships.some(m => m.network === network.id);
           const join = networks.filter(net => rows.every(device => device.status === "active" && !member(device, net)));
           const leave = networks.filter(net => rows.every(device => member(device, net)));
           return <BatchActions entity="devices" rows={rows} clear={clear} join={join} leave={leave}
             actions={manage ? ["enable", "disable", "revoke"] : []} />;
         },
       }}
-      search={device => [device.name, device.os, device.id, owners.get(device.owner), ...device.tags,
+      search={device => [device.name, device.os, device.id, "owner" in device ? owners.get(device.owner) : device.region, ...device.tags,
         ...device.memberships.map(member => member.address)].join(" ")}
       headers={[t("device"), t("account"), t("virtualAddress"), t("protocol"), t("status"), t("actions")]}
       filters={[
@@ -181,18 +150,23 @@ export function Devices() {
       {(device, checkbox, checked) => <tr key={device.id} aria-selected={checked || selected === device.id} onClick={() => select(device.id)}>
         {checkbox}
         <td><div className="flex items-center gap-2">
-          <Laptop className="text-muted-foreground" />
+          {"capabilities" in device ? <Server aria-label={t("satellites")} /> : <Laptop className="text-muted-foreground" />}
           <div className="min-w-0" translate="no"><strong>{device.name}</strong><small className="mt-0.5">{device.os} · {device.version}</small></div>
           {device.subnet_router && <Badge>{t("subnetRouter")}</Badge>}
         </div></td>
-        <td>{owners.get(device.owner) ?? "—"}<small>{device.tags.join(", ")}</small></td>
+        <td>{"owner" in device
+          ? device.tags.some(tag => tag.startsWith("tag:")) ? t("infrastructure") : owners.get(device.owner) ?? "—"
+          : t("satellites")}
+          <small>{device.tags.filter(tag => "owner" in device || tag.startsWith("tag:")).join(", ")}</small></td>
         <td translate="no">{device.memberships.length ? device.memberships.map(m => <code className="block" key={m.id}>{m.address}</code>) : "—"}</td>
         <td translate="no"><code>{protocols.filter(p => device.transports.includes(p)).join(" · ").toUpperCase() || "—"}</code></td>
         <td><Online node={device} /></td>
         <td><Button variant="outline" size="sm">{t("details")}</Button></td>
       </tr>}
     </ListTable>
-    {current && <DevicePanel key={current.id} device={current} close={() => select("")} />}
+    {current && ("capabilities" in current
+      ? <EdgePanel key={current.id} node={current} close={() => select("")} />
+      : <DevicePanel key={current.id} device={current} close={() => select("")} />)}
   </>;
 }
 
@@ -206,7 +180,7 @@ function NetworkPanel({ network, close }: { network?: Network; close: () => void
   async function save(form: FormData) {
     const pool = { cidr: value(form, "cidr"), group: old?.group ?? group, expand: previous || null };
     if (network) await request(`/networks/${network.id}/pools`, { body: pool });
-    if (!network) await request("/networks", { body: { name: value(form, "name"), pool } });
+    if (!network) await request("/networks", { body: { name: value(form, "name"), pool, initial_policy: value(form, "initial_policy") || "deny" } });
     await refresh();
     close();
   }
@@ -223,6 +197,11 @@ function NetworkPanel({ network, close }: { network?: Network; close: () => void
     {admin && <ActionForm run={save} cancel={close} key={previous}
       label={!network ? t("createNetwork") : previous ? t("expand") : t("addPool")}>
       {!network && <Label>{t("networkName")}<Input required name="name" /></Label>}
+      {!network && <Label>{t("initialPolicy")}
+        <Select name="initial_policy" disabled={!can("policies:write", true) || !can("policies:deploy")} options={[
+          { id: "deny", name: t("defaultDeny") }, { id: "self", name: t("self") }, { id: "mesh", name: t("mesh") },
+        ]} />
+      </Label>}
       <Label>{previous ? t("newPrefixMustContain") + previous : t("ipv4Pool")}
         <Input name="cidr" required placeholder="100.78.0.0/24" /></Label>
       {!previous && <Label>{t("allocateTo")}

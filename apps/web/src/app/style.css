@@ -143,15 +143,6 @@
   .toolbar, .filter-bar { margin-bottom: 16px }
   :is(.toolbar,.filter-bar) [data-slot=select-trigger] { width: auto; max-width: min(100%,16rem) }
   .graph, .policy, main > .records { @apply min-w-0 rounded-lg border bg-card shadow-xs; }
-  .metrics, .operations { display: grid; gap: 16px; margin-bottom: 16px }
-  .metrics { grid-template-columns: repeat(auto-fit,minmax(min(100%,185px),1fr)) }
-  .metrics .row { @apply mb-3 text-[13px] font-medium text-secondary-foreground; }
-  .metrics strong, .strip strong { @apply tracking-tight tabular-nums; }
-  .operations { grid-template-columns: repeat(auto-fit,minmax(min(100%,420px),1fr)) }
-  .operations h2, .recent h2 { @apply mb-1 flex min-h-8 flex-wrap items-center gap-2 border-b pb-3; }
-  .strip > div { padding: 0 20px }
-  .strip > div + div { border-left: 1px solid var(--line) }
-  .strip strong { @apply mt-1 block text-2xl leading-tight; }
   td code { white-space: nowrap }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--status-offline); flex: none }
   .dot.live { background: var(--status-ok) }
@@ -248,7 +239,6 @@
     .role-layout { grid-template-columns: 210px minmax(0,1fr) }
     .palette { width: auto; margin-right: 0 }
     .palette span { display: none }
-    .metrics { grid-template-columns: repeat(2,minmax(0,1fr)) }
   }
   @media (max-width: 960px) {
     .graph > svg { display: none }
@@ -280,12 +270,7 @@
     .mast { padding-inline: 6px; gap: 2px }
     .crumb, .palette kbd, .language span, .account > svg { display: none }
     .palette { padding-inline: 8px; background: transparent; border: 0 }
-    .strip > div { padding-inline: 14px }
-    .strip > div:nth-child(3) { border: 0 }
-    .strip strong, h1 { font-size: 21px }
-    .metrics, .operations { gap: 10px; margin-bottom: 12px }
-    .metrics strong { font-size: 25px }
-    .metrics .row { font-size: 13px }
+    h1 { font-size: 21px }
     .toolbar .search { flex-basis: 100% }
     .split { grid-template-columns: 100% }
     .service-line { grid-template-columns: repeat(2,minmax(0,1fr)) }
@@ -297,9 +282,6 @@
     .policy .route { width: 100%; grid-column: 1 / -1; font-size: .85em }
     .policy-actions { order: 2; flex-basis: 100%; justify-content: space-around; flex-wrap: wrap; gap: 4px }
     .caption { font-size: 12px }
-  }
-  @media (max-width: 490px) {
-    .metrics svg { display: none }
   }
 }
 

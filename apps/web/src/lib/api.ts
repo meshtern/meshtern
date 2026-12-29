@@ -152,7 +152,7 @@ export interface Resource {
   name: string;
   network: string;
   executors: string[];
-  kind: "device" | "subnet" | "dns" | "exit";
+  kind: "subnet" | "dns" | "exit";
   mapped: string | null;
   backend: string | null;
   alias_host: string | null;
@@ -169,12 +169,19 @@ export interface Service {
   last: number | null;
 }
 
+export type Target =
+  | { kind: "self" | "mesh" }
+  | { kind: "tag"; tag: string }
+  | { kind: "device"; device_id: string; network: string; name?: string | null; names?: string[]; mapped?: string | null }
+  | { kind: Resource["kind"]; id: string };
+
 export interface Rule {
   id: string;
   disabled: boolean;
   host: string | null;
   network: string;
-  resource: string;
+  target: Target;
+  bidirectional: boolean;
   subjects: {
     users: string[];
     devices: string[];
@@ -287,6 +294,16 @@ export interface Inventory {
   }[];
 }
 
+export function deviceTargets(data: Inventory) {
+  const networks = new Map(data.networks.map(net => [net.id, net.name]));
+  return data.devices.filter(device => device.status === "active").flatMap(device =>
+    device.memberships.map(member => ({
+      id: `device:${member.network}:${device.id}`,
+      name: `${device.name} · ${networks.get(member.network) ?? member.network} · ${member.address}`,
+      target: { kind: "device" as const, network: member.network, device_id: device.id },
+    })));
+}
+
 export function enrollmentUrls(endpoints: Inventory["endpoints"]) {
   return {
     server: endpoints.public_url ?? (location.protocol === "https:" ? location.origin : `https://${location.hostname}:3001`),
@@ -302,12 +319,10 @@ export interface Audit {
   object: string;
 }
 
-type DeviceResource = Pick<Resource, "id" | "name" | "network" | "executors"> & { kind: "device" };
-
 export type Change =
   | { action: "put_rule"; rule: Rule }
   | { action: "remove_rule"; rule_id: string }
-  | { action: "put_resource"; resource: Resource | DeviceResource }
+  | { action: "put_resource"; resource: Resource }
   | { action: "remove_resource"; resource_id: string };
 
 interface Access {
@@ -363,6 +378,15 @@ interface Options {
   download?: string;
 }
 
+export function downloadBlob(blob: Blob, filename: string) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = filename;
+  link.click();
+  // Keep the URL alive while the browser starts the download.
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
 export function client(auth?: { token?: string; actor?: Pick<Actor, "tenant"> }) {
   const prefix = auth?.actor ? `/tenants/${encodeURIComponent(auth.actor.tenant)}` : "";
   return async function request<T = void>(path: string, options: Options = {}): Promise<T> {
@@ -386,11 +410,7 @@ export function client(auth?: { token?: string; actor?: Pick<Actor, "tenant"> })
       throw new Failure(response.status, body.code);
     }
     if (options.download) {
-      const link = document.createElement("a");
-      link.href = URL.createObjectURL(await response.blob());
-      link.download = options.download;
-      link.click();
-      URL.revokeObjectURL(link.href);
+      downloadBlob(await response.blob(), options.download);
       return undefined as T;
     }
     const operation = response.headers.get("x-operation-id");

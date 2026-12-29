@@ -7,7 +7,6 @@ import { statusText } from "@/i18n";
 import { useState } from "react";
 import { KeyRound } from "lucide-react";
 import { enrollmentUrls } from "@/lib/api";
-import { Pending } from "./devices";
 import { CopyValue } from "@/components/shared/auth";
 import {
   Action, ActionForm, Checks, dateTime, Empty, localDate, Modal, number,
@@ -63,16 +62,10 @@ export function Admission() {
   const networkNames = (ids: string[]) => ids.map(id => data.networks.find(net => net.id === id)?.name ?? id).join(", ");
   return <>
     <div className="page-title">
-      <h1>{t("admission")}</h1>
       {canEnroll && <Button className="ml-auto" onClick={() => issue(true)}>
         <KeyRound />{t("issueEnrollmentKey")}</Button>}
     </div>
-    {can("devices:read") && <>
-      <h2>{t("pendingEnrollments")}</h2>
-      {data.pending.length ? <Pending /> : <Empty title={t("noDevicesAwaitingApproval")} />}
-    </>}
     {data.credentials && <>
-      <h2>{t("enrollmentKeys")}</h2>
       <div className="records">
         {data.credentials.map(item => {
           const usable = !item.disabled && item.remaining > 0 && item.expires > Date.now();
