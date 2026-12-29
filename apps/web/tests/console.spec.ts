@@ -42,13 +42,13 @@ test("device summary, quick search, edge node capabilities and scoped deployment
   await page.goto(center.url);
   await expect(page.getByRole("heading", { name: "星云科技" })).toBeVisible();
   await expect(page.getByText("登录 MeshTern 控制中心")).toBeVisible();
-  const card = await page.locator("main .card").boundingBox();
+  const card = await page.locator("main [data-slot=card]").boundingBox();
   expect(card?.width).toBe(400);
   expect(card!.x + card!.width / 2).toBeCloseTo(720);
   expect(card!.y + card!.height / 2).toBeCloseTo(450);
   await expect(page.locator("main input")).toHaveCount(2);
   await expect(page.locator("img[alt=MeshTern]")).toHaveCount(1);
-  await expect(page.locator("main .card img[alt=MeshTern]")).toBeVisible();
+  await expect(page.locator("main [data-slot=card] img[alt=MeshTern]")).toBeVisible();
   if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "login-light.png") });
   await center.signIn(page);
   await expect(page.locator("nav button")).toHaveText(["总览", "设备", "网络", "DNS", "访问控制", "成员", "审计日志", "设置"]);
@@ -59,7 +59,7 @@ test("device summary, quick search, edge node capabilities and scoped deployment
   if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "devices-light.png") });
   await page.getByRole("navigation").getByText("总览").click();
   await expect(page.getByRole("heading", { name: "总览" })).toBeVisible();
-  const metrics = page.locator("main .card").filter({ hasText: /在线设备|在线边缘节点|访问规则|P2P 直连率/ });
+  const metrics = page.locator("main [data-slot=card]").filter({ hasText: /在线设备|在线边缘节点|访问规则|P2P 直连率/ });
   await expect(metrics.locator("svg")).toHaveCount(4);
   await expect(metrics.locator("strong")).toHaveText(["0", "0", String((await center.inventory()).summary.rules_total), "0%"]);
   const chart = page.getByRole("img", { name: "连接趋势" });
@@ -83,14 +83,14 @@ test("device summary, quick search, edge node capabilities and scoped deployment
   for (const width of [390, 320]) {
     await page.setViewportSize({ width, height: 844 });
     await expect(page.getByRole("navigation").getByRole("button", { name: "Dashboard" })).toHaveAttribute("aria-current", "page");
-    expect(await page.locator(".inset").evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+    expect(await page.locator("[data-slot=inset]").evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
   }
   await page.getByRole("button", { name: "中文" }).click();
   await page.getByRole("button", { name: "浅色模式" }).click();
   await page.setViewportSize({ width: 390, height: 844 });
   if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "dashboard-mobile.png") });
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.locator(".card").filter({ hasText: "待审批入网" }).getByRole("button", { name: "查看全部" }).click();
+  await page.locator("[data-slot=card]").filter({ hasText: "待审批入网" }).getByRole("button", { name: "查看全部" }).click();
   await expect(page.getByRole("tab", { name: /待审批/ })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByText("研发工作站")).toBeVisible();
   await page.getByRole("article").filter({ hasText: "研发工作站" })
@@ -176,7 +176,7 @@ test("device summary, quick search, edge node capabilities and scoped deployment
   await expect(dialog.locator("code").first()).toContainText("32000:32000/tcp");
   await expect(dialog.locator("code").first()).toContainText("32000:32000/udp");
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
-  for (const snippet of await dialog.locator(".copy").all()) {
+  for (const snippet of await dialog.locator("[data-slot=copy]").all()) {
     await snippet.getByRole("button", { name: "复制", exact: true }).click();
     await expect(snippet.getByRole("button")).toHaveText("已复制");
     const clipboard = await page.evaluate(() => navigator.clipboard.readText());
@@ -217,7 +217,7 @@ test("role matrix, scoped member reassignment, session invalidation and token pr
   await page.getByRole("checkbox", { name: "网络 · 查看" }).click();
   await page.getByRole("checkbox", { name: "研发网络" }).check();
   await page.getByRole("button", { name: "保存并生效" }).click();
-  await expect(page.locator(".directory")).toContainText("边缘节点观察员");
+  await expect(page.locator("[data-slot=directory]")).toContainText("边缘节点观察员");
   await page.getByRole("tab", { name: "成员", exact: true }).click();
   const member = page.getByRole("row").filter({ hasText: "测试员工" });
   await member.getByRole("button", { name: "编辑" }).click();
@@ -414,7 +414,7 @@ test("address copy, hash navigation, dashboard shortcuts and global search open 
   await expect(page.getByRole("row").filter({ hasText: "研发网络" }).getByRole("checkbox")).toBeDisabled();
   await search("代码托管");
   await expect(page).toHaveURL(/#\/policies$/);
-  await expect(page.locator(".expanded")).toContainText("代码托管");
+  await expect(page.locator("[data-slot=policy][data-state=expanded]")).toContainText("代码托管");
   await page.reload();
   await expect(page.getByRole("heading", { name: "访问控制" })).toBeVisible();
 });

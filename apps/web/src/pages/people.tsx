@@ -1,3 +1,4 @@
+import * as layout from "@/components/shared/layout";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -50,7 +51,7 @@ export function IssueKey({ close }: { close: () => void }) {
       {kind === "setup" && <Label>{t("uses")}<Input name="uses" type="number" required min={1} defaultValue={1} /></Label>}
       <Label>{t("expiration")}<Input name="expires" type="datetime-local" required
         defaultValue={localDate(issuedAt + Math.min(limit, 3600) * 1000)} max={localDate(issuedAt + limit * 1000)} /></Label>
-      <Label className="check"><Checkbox name="manual" />{t("alsoRequireManualApproval")}</Label>
+      <Label className="min-h-7.5"><Checkbox name="manual" />{t("alsoRequireManualApproval")}</Label>
     </ActionForm>}
   </Modal>;
 }
@@ -61,19 +62,19 @@ export function Admission() {
   const [issuing, issue] = useState(false);
   const networkNames = (ids: string[]) => ids.map(id => data.networks.find(net => net.id === id)?.name ?? id).join(", ");
   return <>
-    <div className="page-title">
+    <div className={layout.pageTitle}>
       {canEnroll && <Button className="ml-auto" onClick={() => issue(true)}>
         <KeyRound />{t("issueEnrollmentKey")}</Button>}
     </div>
     {data.credentials && <>
-      <div className="records">
+      <div className={layout.records}>
         {data.credentials.map(item => {
           const usable = !item.disabled && item.remaining > 0 && item.expires > Date.now();
-          return <article key={item.id}>
-            <KeyRound /><div className="grow">{data.accounts.find(user => user.id === item.owner)?.login}
+          return <article className={layout.record} key={item.id}>
+            <KeyRound /><div className={layout.grow}>{data.accounts.find(user => user.id === item.owner)?.login}
               <small>{statusText(t, item.kind)} · {item.id.slice(0, 10)}</small></div>
-            <span className="grow">{networkNames(item.networks)}</span>
-            <div className="grow">{usable ? t("remainingUses") + item.remaining : t("inactive")}
+            <span className={layout.grow}>{networkNames(item.networks)}</span>
+            <div className={layout.grow}>{usable ? t("remainingUses") + item.remaining : t("inactive")}
               <small>{dateTime(item.expires)}</small></div>
             {usable && can("devices:admin", true) && <Action run={async () => {
               await request(`/enrollment-keys/${item.id}`, { method: "DELETE" });

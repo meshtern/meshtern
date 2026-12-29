@@ -1,3 +1,4 @@
+import * as layout from "@/components/shared/layout";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -42,13 +43,13 @@ function Provider({ close, reload }: { close: () => void; reload: () => Promise<
         <Input type="url" name={name} required placeholder="https://"
           defaultValue={name === "redirect_uri" ? location.origin + "/oidc/callback" : ""} />
       </Label>)}
-      <div className="split">
+      <div className={layout.split}>
         <Label>{t("clientId")}<Input name="client" required /></Label>
         <Label>{t("clientSecret")}<Input name="secret" type="password" autoComplete="off" /></Label>
       </div>
       <Label>{t("customCaOptional")}<Textarea name="ca" placeholder="PEM" /></Label>
-      {data.groups.length > 0 && <details>
-        <summary>{t("externalGroupMappings")}</summary>
+      {data.groups.length > 0 && <details className={layout.details}>
+        <summary className={layout.summary}>{t("externalGroupMappings")}</summary>
         {data.groups.map((group, index) => <Label key={group.name}>{group.name}
           <Input name={"claim" + index} placeholder={t("groupNameAtProvider")} />
         </Label>)}
@@ -67,22 +68,22 @@ function SupportGrants() {
   const admin = can("settings:admin", true);
   return <>
     {data.delegations && <>
-      <div className="section-title">
-        <h2>{t("supportGrants")}</h2>
+      <div className={layout.row + " mt-6 mb-4"}>
+        <h2 className="m-0">{t("supportGrants")}</h2>
         {admin && <Button className="ml-auto" onClick={() => open("delegate")}>
           <Plus />{t("grantAccess")}</Button>}
       </div>
-      {created && <div className="notice">{t("delegationId")}<CopyValue text={created} /></div>}
-      <div className="records">
+      {created && <div data-slot="notice" className={layout.notice}>{t("delegationId")}<CopyValue text={created} /></div>}
+      <div className={layout.records}>
         {data.delegations.map(item => {
           const active = !item.revoked && item.expires > Date.now();
-          return <article key={item.id}>
+          return <article className={layout.record} key={item.id}>
             <Clock3 />
-            <div className="grow"><strong>{item.scopes.map(id =>
+            <div className={layout.grow}><strong>{item.scopes.map(id =>
               data.networks.find(net => net.id === id)?.name ?? id).join(", ")}</strong>
               <small>{item.id}</small>
             </div>
-            <div className="grow">{t("operator")}{item.operator.slice(0, 12)}…
+            <div className={layout.grow}>{t("operator")}{item.operator.slice(0, 12)}…
               <small>{dateTime(item.expires)}</small>
             </div>
             {active && admin && <Action run={async () => {
@@ -122,34 +123,43 @@ function SettingsForm({ title, description, children, run }: {
   const { can } = useBoard();
   const t = useText();
   const writable = can("settings:write", true);
-  return <Card className="settings-card overflow-hidden p-0 max-sm:p-0">
+  return <Card className="overflow-hidden p-0 max-sm:p-0
+    [&_form>[role=alert]]:mx-4 [&_form>[role=alert]]:mt-0 sm:[&_form>[role=alert]]:mx-6">
     <header className="space-y-1 border-b px-4 py-5 sm:px-6">
-      <h2>{title}</h2>
+      <h2 className="m-0">{title}</h2>
       <p className="text-sm text-secondary-foreground">{description}</p>
     </header>
     <ActionForm disabled={!writable} label={writable ? t("saveChanges") : t("readOnly")}
-      run={run}>
-      <fieldset disabled={!writable} className="settings-fields">
+      footerClassName="mt-0 border-t bg-muted/50 px-4 py-3.5 sm:px-6" run={run}>
+      <fieldset disabled={!writable} className="divide-y px-4 sm:px-6
+        [&_[data-slot=select-trigger]]:w-52 [&_[data-slot=select-trigger]]:max-w-full [&_input[type=number]]:w-28
+        min-[761px]:[&_input:not([type=number])]:max-w-sm min-[761px]:[&_textarea]:max-w-sm">
         {children}
       </fieldset>
     </ActionForm>
   </Card>;
 }
 
+function Setting({ children }: { children: ReactNode }) {
+  return <Label className="flex-row flex-wrap items-center justify-between gap-x-6 gap-y-2 py-3
+    has-[textarea]:items-start has-[textarea]:py-4 has-[[role=switch]]:flex-nowrap has-[[role=switch]]:py-4
+    [&_small]:mt-1 [&_small]:font-normal">{children}</Label>;
+}
+
 function CaptchaPolicy({ config }: { config: Settings }) {
   const t = useText();
   const [mode, setMode] = useState<string>(config.captcha_mode);
   return <>
-    <Label>{t("captchaPolicy")}
+    <Setting>{t("captchaPolicy")}
       <Select name="captcha_mode" value={mode} onValueChange={setMode}
         options={[
           { id: "off", name: t("captchaOff") }, { id: "on_failure", name: t("captchaOnFailure") },
           { id: "always", name: t("captchaAlways") },
         ]} />
-    </Label>
-    {mode === "on_failure" && <Label>{t("captchaThreshold")}
+    </Setting>
+    {mode === "on_failure" && <Setting>{t("captchaThreshold")}
       <Input type="number" name="captcha_threshold" min={1} max={20} required defaultValue={config.captcha_threshold} />
-    </Label>}
+    </Setting>}
   </>;
 }
 
@@ -164,16 +174,16 @@ function Maintenance({ version }: { version: string }) {
         <span className="text-secondary-foreground">{t("revision")}<strong className="ml-2 text-foreground">{data.policy_rev}</strong></span>
       </div>
       <CopyValue text={data.actor.tenant} />
-      <div className="row border-t pt-5">
+      <div className={layout.row + " border-t pt-5"}>
         <FileKey2 className="text-muted-foreground" />
-        <div className="grow"><strong>{t("caCertificate")}</strong><small>meshtern-ca.pem</small></div>
+        <div className={layout.grow}><strong>{t("caCertificate")}</strong><small>meshtern-ca.pem</small></div>
         <Action run={() => request("/settings/ca.pem", { download: "meshtern-ca.pem" })}>
           <Download />{t("downloadCa")}
         </Action>
       </div>
-      {admin && <div className="row border-t pt-5">
+      {admin && <div className={layout.row + " border-t pt-5"}>
         <DatabaseBackup className="text-muted-foreground" />
-        <div className="grow"><strong>{t("onlineBackup")}</strong><small>meshtern-backup.db</small></div>
+        <div className={layout.grow}><strong>{t("onlineBackup")}</strong><small>meshtern-backup.db</small></div>
         <Action run={() => request("/settings/backup", { method: "POST", download: "meshtern-backup.db" })}>
           <Download />{t("downloadBackup")}
         </Action>
@@ -196,7 +206,7 @@ export function OrganizationSettings() {
     return () => controller.abort();
   }, [request, t]);
 
-  const heading = <div className="page-title"><h1>{t("settings")}</h1></div>;
+  const heading = <div className={layout.pageTitle}><h1>{t("settings")}</h1></div>;
   if (!config) return <div className="mx-auto max-w-3xl">
     {heading}{error ? <Alert message={error} /> : <p role="status">{t("connecting")}</p>}
   </div>;
@@ -215,24 +225,24 @@ export function OrganizationSettings() {
     default_language: value(form, "default_language") as Settings["default_language"],
     default_timezone: value(form, "default_timezone"),
   })}>
-    <Label>{t("organizationName")}
+    <Setting>{t("organizationName")}
       <Input name="organization" required defaultValue={config.organization} />
-    </Label>
-    <Label>{t("publicUrl")}
+    </Setting>
+    <Setting>{t("publicUrl")}
       <Input type="url" name="public_url" defaultValue={config.public_url ?? ""} placeholder="https://console.example.com" />
-    </Label>
-    <Label>{t("publicGrpc")}
+    </Setting>
+    <Setting>{t("publicGrpc")}
       <Input type="url" name="public_grpc" defaultValue={config.public_grpc ?? ""} placeholder="https://control.example.com:3002" />
-    </Label>
-    <Label>{t("defaultLanguage")}
+    </Setting>
+    <Setting>{t("defaultLanguage")}
       <Select name="default_language" defaultValue={config.default_language} options={[
         { id: "zh-CN", name: "简体中文" }, { id: "en-US", name: "English" },
       ]} />
-    </Label>
-    <Label>{t("defaultTimezone")}
+    </Setting>
+    <Setting>{t("defaultTimezone")}
       <Input name="default_timezone" required defaultValue={config.default_timezone}
         list="timezones" placeholder="Asia/Shanghai" />
-    </Label>
+    </Setting>
     <datalist id="timezones">
       <option value="UTC" />
       {Intl.supportedValuesOf("timeZone").map(zone => <option key={zone} value={zone} />)}
@@ -250,28 +260,28 @@ export function OrganizationSettings() {
     trusted_proxies: list(form, "trusted_proxies").join(","),
   })}>
     <CaptchaPolicy config={config} />
-    <Label>{t("loginRatePerMin")}
+    <Setting>{t("loginRatePerMin")}
       <Input type="number" name="login_rate_per_min" min={5} max={300} required defaultValue={config.login_rate_per_min} />
-    </Label>
-    <Label>
+    </Setting>
+    <Setting>
       <span>{t("enforceAdminMfa")}<small id="mfa-hint">{t("adminMfaHint")}</small></span>
       <Switch name="require_admin_mfa" aria-label={t("enforceAdminMfa")} aria-describedby="mfa-hint" defaultChecked={config.require_admin_mfa} />
-    </Label>
-    <Label>{t("passwordMinimum")}
+    </Setting>
+    <Setting>{t("passwordMinimum")}
       <Input type="number" name="min_password_len" min={8} max={128} required defaultValue={config.min_password_len} />
-    </Label>
-    <Label>{t("sessionHours")}
+    </Setting>
+    <Setting>{t("sessionHours")}
       <Input type="number" name="session_ttl_hours" min={1} max={720} required defaultValue={config.session_ttl_hours} />
-    </Label>
-    <Label>
+    </Setting>
+    <Setting>
       <span>{t("auditV2.retention")}<small id="retention-hint">{t("auditV2.retentionHint")}</small></span>
       <Input type="number" name="audit_retention_days" min={7} max={3650} required
         aria-describedby="retention-hint" defaultValue={config.audit_retention_days} />
-    </Label>
-    <Label>{t("trustedProxies")}
+    </Setting>
+    <Setting>{t("trustedProxies")}
       <Textarea name="trusted_proxies" defaultValue={config.trusted_proxies.split(",").join("\n")}
         placeholder={"192.0.2.10\n198.51.100.0/24"} className="font-mono text-[13px]" />
-    </Label>
+    </Setting>
   </SettingsForm>;
 
   const network = <SettingsForm title={t("networkAccess")} description={t("networkDefaultsHint")} run={form => save({
@@ -287,22 +297,22 @@ export function OrganizationSettings() {
         {protocol.toUpperCase()}
       </Label>)}</div>
     </fieldset>
-    <Label>{t("defaultApproval")}
+    <Setting>{t("defaultApproval")}
       <Select name="approval" defaultValue={config.default_approval} options={approvalOptions(t)} />
-    </Label>
-    <Label>{t("maxLeaseSeconds")}
+    </Setting>
+    <Setting>{t("maxLeaseSeconds")}
       <Input type="number" name="max_lease_secs" min={1} max={2592000} required defaultValue={config.max_lease_secs} />
-    </Label>
-    <Label>{t("maxEnrollmentKeySeconds")}
+    </Setting>
+    <Setting>{t("maxEnrollmentKeySeconds")}
       <Input type="number" name="max_enrollment_key_ttl_secs" min={300} max={2592000} required
         defaultValue={config.max_enrollment_key_ttl_secs} />
-    </Label>
+    </Setting>
   </SettingsForm>;
 
   const enabled = config.oidc_configured && config.oidc_enabled;
   const identity = <Card className="overflow-hidden p-0 max-sm:p-0">
-    <div className="row p-4 sm:p-6">
-      <h2>{t("useSingleSignOn")}</h2>
+    <div className={layout.row + " p-4 sm:p-6"}>
+      <h2 className="m-0">{t("useSingleSignOn")}</h2>
       <Badge>{!config.oidc_configured ? t("notConfigured") : enabled ? t("enabled") : t("disabled")}</Badge>
       <div className="ml-auto">
         <ActionSwitch label={t("enableOidc")} checked={enabled}
@@ -310,8 +320,8 @@ export function OrganizationSettings() {
           run={oidc_enabled => save({ oidc_enabled })} />
       </div>
     </div>
-    {can("settings:admin", true) && <div className="row border-t bg-muted/50 px-4 py-3.5 sm:px-6">
-      <span className="grow">{t("providerAndMappings")}</span>
+    {can("settings:admin", true) && <div className={layout.row + " border-t bg-muted/50 px-4 py-3.5 sm:px-6"}>
+      <span className={layout.grow}>{t("providerAndMappings")}</span>
       <Button onClick={() => configure(true)}>{t("configureSso")}</Button>
     </div>}
     {provider && <Provider close={() => configure(false)} reload={async () => {

@@ -1,3 +1,4 @@
+import * as layout from "@/components/shared/layout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -31,8 +32,8 @@ function ConnectClient({ close }: { close: () => void }) {
       <CopyValue text={server} label={t("copyServerUrl")} />
       <CopyValue text={link} label={t("copyClientLink")} />
     </div>
-    {data.actor.role !== "support" && <div className="row border-t pt-4">
-      <small className="grow">{t("selfSignedCa")}</small>
+    {data.actor.role !== "support" && <div className={layout.row + " border-t pt-4"}>
+      <small className={layout.grow}>{t("selfSignedCa")}</small>
       <Action run={() => request("/settings/ca.pem", { download: "ca.pem" })}>
         <Download />{t("downloadCa")}
       </Action>
@@ -46,9 +47,9 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
   const writable = can("devices:write") && device.status === "active";
   const bandwidth = useBandwidth(device, !writable);
   const account = (id: string | null) => data.accounts.find(user => user.id === id)?.login ?? id ?? "—";
-  const overview = <div className="fields">
+  const overview = <div className={layout.fields}>
     <CopyValue text={device.id} />
-    <dl className="properties">
+    <dl className={layout.properties}>
       <dt>{device.tags.some(tag => tag.startsWith("tag:")) ? t("registrant") : t("account")}</dt><dd>{account(device.owner)}</dd>
       <dt>{t("os")}</dt><dd>{device.os}</dd>
       <dt>{t("client")}</dt><dd>{device.version}</dd>
@@ -60,14 +61,14 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
     </dl>
     <DeviceActions device={device} close={close} showPosture={false} showIdentity={false} />
   </div>;
-  const config = <div className="fields">
+  const config = <div className={layout.fields}>
     {writable ? <ActionForm label={t("saveLimits")} disabled={!bandwidth.edited} run={async () => {
       const result = await request<Progress>(`/devices/${device.id}/posture`, { method: "PUT", body: bandwidth.limits });
       await track(result, t("limitsSaved"));
       bandwidth.reset();
     }}>{bandwidth.fields}</ActionForm> : bandwidth.fields}
-    {(device.os === "linux" || device.os === "windows") && <label className="feature border-t">
-      <span className="grow">
+    {(device.os === "linux" || device.os === "windows") && <label className={layout.feature + " border-t"}>
+      <span className={layout.grow}>
         <strong>{t("subnetRouter")}</strong>
         <small className="mt-1">{t("subnetRouterHint")}</small>
       </span>
@@ -90,7 +91,7 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
     tabs.push({ id: "diagnostics", label: t("diagnostics"), content: <Explain key={data.policy_rev} source={device} /> });
   }
   return <Sheet title={device.name} close={close}>
-    <div className="row">
+    <div className={layout.row}>
       <Online node={device} />
       <span className="text-sm text-secondary-foreground" translate="no">{device.os} · {device.version}</span>
       {device.memberships[0] && <code className="ml-auto" translate="no">{device.memberships[0].address}</code>}
@@ -114,9 +115,9 @@ export function Devices({ initialTab, initialId }: { initialTab?: string; initia
     ...(canDeploy ? [{ id: "deploy", icon: Server, label: t("deploySatellite"), run: deploy }] : []),
   ];
   return <>
-    <div className="page-title">
+    <div className={layout.pageTitle}>
       <h1>{t("devices")}</h1><Badge>{data.summary.devices_total + data.summary.satellites_total}</Badge>
-      <div className="row ml-auto">
+      <div className={layout.row + " ml-auto"}>
         {addItems.length === 1
           ? <Button onClick={addItems[0].run}><QrCode />{addItems[0].label}</Button>
           : <DropdownMenu variant="default" className="group" label={t("addDevice")}
@@ -217,9 +218,9 @@ function NetworkPanel({ network, blockers, close }: { network?: Network; blocker
         <strong>{t("networkBlocked")}</strong>
         {blockers.map(item => <small key={item}>{item}</small>)}
       </div>}
-      <div className="records">
-        {network.pools.map(pool => <article key={pool.cidr}>
-          <code className="grow">{pool.cidr}</code><span>{pool.group || t("default")}</span>
+      <div className={layout.records}>
+        {network.pools.map(pool => <article className={layout.record} key={pool.cidr}>
+          <code className={layout.grow}>{pool.cidr}</code><span>{pool.group || t("default")}</span>
           {admin && <Button variant="outline" size="sm" onClick={() => changePool(pool.cidr)}>{t("expand")}</Button>}
         </article>)}
       </div>
@@ -241,8 +242,8 @@ function NetworkPanel({ network, blockers, close }: { network?: Network; blocker
       {previous && <Button variant="link" size="sm" onClick={() => changePool("")}>
         {t("addASeparatePool")}</Button>}
     </ActionForm>}
-    {can("networks:admin") && network && <details>
-      <summary>{t("approveAddressTransfer")}</summary>
+    {can("networks:admin") && network && <details className={layout.details}>
+      <summary className={layout.summary}>{t("approveAddressTransfer")}</summary>
       <ActionForm run={async form => {
         const result = await request<Progress>(`/networks/${network.id}/migrate`, {
           body: { address: value(form, "address"), previous: value(form, "old"), replacement: value(form, "new") },
@@ -292,7 +293,7 @@ export function Networks({ initialId = "" }: { initialId?: string }) {
     if (dependencies.length) blockers.set(net.id, dependencies);
   }
   return <>
-    <div className="page-title">
+    <div className={layout.pageTitle}>
       <h1>{t("networks")}</h1><Badge>{data.networks.length}</Badge>
       {can("networks:write", true) && <Button className="ml-auto" onClick={() => select("new")}>
         <Plus />{t("newNetwork")}</Button>}

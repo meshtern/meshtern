@@ -1,3 +1,4 @@
+import * as layout from "@/components/shared/layout";
 import { Button } from "@/components/ui/button";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -121,8 +122,8 @@ function Console({ data, request, refresh, language, signOut }: {
     setProgress(undefined);
     setPage(next);
     setTarget(previous => ({ id, sequence: previous.sequence + 1 }));
-    document.querySelector(".inset")?.scrollTo(0, 0);
-    if (innerWidth < 760) collapse(true);
+    document.querySelector("[data-slot=inset]")?.scrollTo(0, 0);
+    if (innerWidth <= 760) collapse(true);
   }, [canLeave, current]);
   useEffect(() => {
     history.replaceState({ position: position.current }, "", route(current));
@@ -189,16 +190,23 @@ function Console({ data, request, refresh, language, signOut }: {
       setReview(review);
     },
   }}>
-    <a className="skip" href="#main" onClick={event => {
+    <a className="fixed -top-[8em] left-[1em] z-4 bg-card p-3 focus:top-[1em]" href="#main" onClick={event => {
       event.preventDefault();
       document.getElementById("main")?.focus();
     }}>{t("skipToContent")}</a>
-    <div className={collapsed ? "shell collapsed" : "shell"}>
-      <aside>
-        <Brand />
+    <div className={cn(
+      "grid h-dvh grid-cols-[48px_minmax(0,1fr)] py-2.5 pr-2.5 min-[1480px]:[body:has([data-slot=sheet])_&]:pr-[430px]",
+      "max-[761px]:pt-[max(4px,env(safe-area-inset-top))] max-[761px]:pr-1 max-[761px]:pb-[max(4px,env(safe-area-inset-bottom))]",
+      collapsed ? "min-[761px]:grid-cols-[64px_minmax(0,1fr)]" : "min-[761px]:grid-cols-[224px_minmax(0,1fr)]",
+    )}>
+      <aside className={cn(
+        "flex flex-col overflow-y-auto overscroll-contain px-1 min-[761px]:px-3",
+        !collapsed && "max-[761px]:fixed max-[761px]:inset-y-0 max-[761px]:left-0 max-[761px]:z-3 max-[761px]:w-56 max-[761px]:border-r max-[761px]:bg-shell",
+      )}>
+        <Brand collapsed={collapsed} />
         <nav aria-label={t("management")}>
-          {groups.map(([title, keys]) => keys.some(key => visible[key]) && <section key={title}>
-            {title !== "overview" && <small>{t(title)}</small>}
+          {groups.map(([title, keys]) => keys.some(key => visible[key]) && <section key={title} className="my-4.5">
+            {!collapsed && title !== "overview" && <small className="px-[11px] pb-1.5 text-[12px] font-medium">{t(title)}</small>}
             {keys.map(key => {
               if (!visible[key]) return null;
               const Icon = pages[key][0];
@@ -206,35 +214,48 @@ function Console({ data, request, refresh, language, signOut }: {
                 className={cn("mb-0.5 h-10 w-full justify-start gap-3 border border-transparent hover:bg-muted aria-[current=page]:border-border aria-[current=page]:bg-sidebar-active aria-[current=page]:text-foreground aria-[current=page]:shadow-xs",
                   collapsed && "justify-center px-0 has-[>svg]:px-0")}
                 title={t(key)} aria-label={t(key)} aria-current={key === page ? "page" : undefined}
-                onClick={() => show(key)}><Icon /><span>{t(key)}</span></Button>;
+                onClick={() => show(key)}><Icon />{!collapsed && <span>{t(key)}</span>}</Button>;
             })}
           </section>)}
         </nav>
-        <small className="edition">{t("communityEdition")}</small>
+        {!collapsed && <small className="mt-auto px-[11px] pb-1.5 text-[12px] font-medium">{t("communityEdition")}</small>}
       </aside>
-      <section className="inset">
-        <header className="mast">
+      <section data-slot="inset" className="col-start-2 min-w-0 overflow-auto overscroll-contain scroll-pt-16 rounded-xl border bg-background">
+        <header className={cn(
+          "sticky top-0 z-2 flex h-13 items-center gap-0.5 border-b bg-background px-1.5 min-[761px]:gap-1.5 min-[761px]:px-4",
+          !collapsed && "max-[761px]:pointer-events-none max-[761px]:z-4 max-[761px]:bg-transparent max-[761px]:[&>:not(:first-child)]:invisible",
+        )}>
           <Button variant="ghost" size="icon" aria-label={t("toggleSidebar")} aria-expanded={!collapsed}
+            className={cn(!collapsed && "max-[761px]:pointer-events-auto max-[761px]:fixed max-[761px]:top-2 max-[761px]:left-[180px]")}
             onClick={() => collapse(!collapsed)}><PanelLeft /></Button>
-          <div className="crumb"><span className="truncate">{data.organization}</span> / <strong>{t(page)}</strong></div>
-          <Button variant="outline" size="sm" className="palette ml-auto bg-muted text-secondary-foreground min-[1161px]:mr-2 min-[1161px]:w-64 min-[1161px]:justify-start max-[760px]:size-9 max-[760px]:border-none max-[760px]:bg-transparent max-[760px]:shadow-none" onClick={() => open("search")} aria-label={t("quickSearch")}>
-            <Search /><span>{t("quickSearch")}</span><kbd aria-hidden="true" className="ml-auto rounded border bg-card px-1 text-xs text-muted-foreground">⌘&nbsp;K</kbd>
+          <div className="ml-1 hidden min-w-0 items-center gap-2.5 border-l pl-3.5 text-secondary-foreground min-[761px]:flex">
+            <span className="truncate">{data.organization}</span> / <strong className="whitespace-nowrap text-foreground">{t(page)}</strong>
+          </div>
+          <Button variant="outline" size="sm" onClick={() => open("search")} aria-label={t("quickSearch")}
+            className="ml-auto bg-muted text-secondary-foreground min-[1161px]:mr-2 min-[1161px]:w-64 min-[1161px]:justify-start
+              max-[761px]:size-9 max-[761px]:border-none max-[761px]:bg-transparent max-[761px]:shadow-none">
+            <Search /><span className="max-[1161px]:hidden">{t("quickSearch")}</span>
+            <kbd aria-hidden="true" className="ml-auto rounded border bg-card px-1 text-xs text-muted-foreground max-[761px]:hidden">⌘&nbsp;K</kbd>
           </Button>
           <ThemeButton />
-          <Button variant="ghost" className="language has-[>svg]:px-2" onClick={language} aria-label={t("language")}>
-            <Globe2 /><span>{t("languageShort")}</span>
+          <Button variant="ghost" className="has-[>svg]:px-2" onClick={language} aria-label={t("language")}>
+            <Globe2 /><span className="max-[761px]:hidden">{t("languageShort")}</span>
           </Button>
           <Button variant="ghost" size="icon" aria-label={t("syncStatus")} onClick={() => open("history")}><Bell /></Button>
-          <DropdownMenu className="account group has-[>svg]:px-1.5" label={actor.login}
-            trigger={<><span className="avatar">{actor.login.slice(0, 1).toUpperCase()}</span><ChevronDown className="motion-safe:transition-transform motion-safe:duration-150 group-aria-expanded:rotate-180" /></>}>
+          <DropdownMenu className="group has-[>svg]:px-1.5" label={actor.login}
+            trigger={<>
+              <span className="grid size-7 place-items-center rounded-full bg-foreground text-card">{actor.login.slice(0, 1).toUpperCase()}</span>
+              <ChevronDown className="max-[761px]:hidden motion-safe:transition-transform motion-safe:duration-150 group-aria-expanded:rotate-180" />
+            </>}>
             <small className="max-w-60 border-b px-3 py-2">{actor.login}</small>
             <Action role="menuitem" tabIndex={-1} variant="ghost" run={refresh}><RefreshCw />{t("refreshData")}</Action>
             <Button role="menuitem" tabIndex={-1} variant="ghost" onClick={() => open("help")}><CircleHelp />{t("help")}</Button>
             <Action role="menuitem" tabIndex={-1} variant="ghost" run={logout}><LogOut />{t("signOut")}</Action>
           </DropdownMenu>
         </header>
-        <main id="main" tabIndex={-1}>
-          {actor.role === "support" && <div className="notice">
+        <main id="main" tabIndex={-1}
+          className="m-auto max-w-[1680px] p-3 focus-visible:-outline-offset-3 min-[761px]:p-[clamp(18px,2vw,36px)] max-[761px]:[&_h1]:text-[21px]">
+          {actor.role === "support" && <div data-slot="notice" className={layout.notice}>
             {t("delegatedSupport")} · {data.organization}
             <Action variant="link" size="sm" run={logout}>{t("endSession")}</Action>
           </div>}

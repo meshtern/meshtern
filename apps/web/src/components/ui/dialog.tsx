@@ -19,7 +19,9 @@ function onBackdrop(event: MouseEvent<HTMLDialogElement>) {
     event.clientY < bounds.top || event.clientY >= bounds.bottom;
 }
 
-export function Dialog({ title, close, children, wide, className }: DialogProps & { className?: string }) {
+export function Dialog({ title, close, children, wide, className, slot = "dialog" }: DialogProps & {
+  className?: string; slot?: "dialog" | "sheet";
+}) {
   const t = useText();
   const ref = useRef<HTMLDialogElement>(null);
   const pressedOutside = useRef(false);
@@ -46,7 +48,7 @@ export function Dialog({ title, close, children, wide, className }: DialogProps 
     return () => dialog.close();
   }, []);
   return createPortal(
-    <dialog ref={ref} aria-labelledby={heading} className={cn(
+    <dialog data-slot={slot} ref={ref} aria-labelledby={heading} className={cn(
       "fixed inset-0 m-auto max-h-[92dvh] w-[min(510px,96vw)] max-w-full overflow-y-auto overscroll-contain scroll-pt-20 rounded-xl border bg-card p-0 text-foreground shadow-lg backdrop:bg-overlay",
       wide && "w-[min(740px,96vw)]", className,
     )}
@@ -65,7 +67,9 @@ export function Dialog({ title, close, children, wide, className }: DialogProps 
         <h2 id={heading} title={title} className="m-0 min-w-0 truncate text-base font-semibold tracking-tight">{title}</h2>
         <Button variant="ghost" size="icon" className="size-8" aria-label={t("close")} onClick={close}><X /></Button>
       </header>
-      <div className="modal-body grid grid-cols-1 gap-5 p-5 max-sm:p-4">{children}</div>
+      <div data-slot="modal-body" className="grid grid-cols-1 gap-5 p-5 max-sm:p-4
+        [&>[data-slot=form-foot]]:border-t [&>[data-slot=form-foot]]:pt-4
+        [&>form>[data-slot=form-foot]]:border-t [&>form>[data-slot=form-foot]]:pt-4">{children}</div>
     </dialog>,
     document.body,
   );

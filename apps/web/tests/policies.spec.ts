@@ -8,26 +8,26 @@ test("policy overview, graph and responsive keyboard controls", async ({ center,
   await center.seed();
   await center.signIn(page);
   await page.getByRole("navigation").getByText("访问控制").click();
-  await expect(page.locator(".policy")).toHaveCount(5);
-  await expect(page.locator(".expanded")).toContainText("研发文件共享");
-  await expect(page.locator(".expanded")).toContainText("5 分钟");
-  await expect(page.locator(".scene")).toContainText("研发组");
+  await expect(page.locator("[data-slot=policy]")).toHaveCount(5);
+  await expect(page.locator("[data-slot=policy][data-state=expanded]")).toContainText("研发文件共享");
+  await expect(page.locator("[data-slot=policy][data-state=expanded]")).toContainText("5 分钟");
+  await expect(page.locator("[data-slot=scene]")).toContainText("研发组");
   await page.screenshot({ path: join(screenshots, "MeshTern-Policies.png"), fullPage: true });
   await page.getByRole("button", { name: "关系图", exact: true }).click();
   await page.screenshot({ path: join(screenshots, "MeshTern-Graph.png"), fullPage: true });
   await page.getByRole("button", { name: "设计组", exact: true }).press("Enter");
-  await expect(page.locator(".edge[opacity='1']")).toHaveCount(1);
+  await expect(page.locator("[data-slot=edge][opacity='1']")).toHaveCount(1);
   await page.getByRole("button", { name: "设计素材", exact: true }).press("Enter");
-  await expect(page.locator(".expanded")).toContainText("上海 NAS");
+  await expect(page.locator("[data-slot=policy][data-state=expanded]")).toContainText("上海 NAS");
   await page.getByRole("searchbox").fill("GitLab");
-  await expect(page.locator(".policy")).toHaveCount(1);
+  await expect(page.locator("[data-slot=policy]")).toHaveCount(1);
   await page.getByRole("searchbox").clear();
   await page.getByRole("button", { name: "筛选" }).click();
   await chooseOption(page, "状态", "已停用");
-  await expect(page.locator(".policy")).toHaveCount(0);
+  await expect(page.locator("[data-slot=policy]")).toHaveCount(0);
   await page.getByRole("button", { name: "重置" }).click();
   await page.getByRole("button", { name: "筛选" }).click();
-  await page.locator(".summary").filter({ hasText: "研发文件共享" }).click();
+  await page.locator("[data-slot=summary]").filter({ hasText: "研发文件共享" }).click();
   for (const width of [1280, 820, 390, 320]) {
     await page.setViewportSize({ width, height: 840 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
@@ -58,14 +58,14 @@ test("zoom keeps English and Chinese navigation, paths and policy actions distin
       await browser.send("Emulation.setDeviceMetricsOverride", {
         width, height: Math.round(768 / scale), deviceScaleFactor: scale, mobile: false,
       });
-      await expect(page.locator(".expanded")).toContainText("研发文件共享");
+      await expect(page.locator("[data-slot=policy][data-state=expanded]")).toContainText("研发文件共享");
       expect(await page.evaluate(() => [innerWidth, devicePixelRatio])).toEqual([width, scale]);
       const issues = await page.evaluate(() => {
         const errors: string[] = [];
-        if (document.querySelector(".expanded header")!.getBoundingClientRect().bottom > innerHeight)
+        if (document.querySelector("[data-slot=policy][data-state=expanded] header")!.getBoundingClientRect().bottom > innerHeight)
           errors.push("first policy below fold");
         if (document.documentElement.scrollWidth > window.innerWidth) errors.push("page overflow");
-        for (const selector of ["nav button", ".toolbar > *", ".expanded header button", ".caption"]) {
+        for (const selector of ["nav button", "[data-slot=toolbar] > *", "[data-slot=policy][data-state=expanded] header button", "[data-slot=caption]"]) {
           const items = Array.from(document.querySelectorAll<HTMLElement>(selector));
           const boxes = items.map(item => item.getBoundingClientRect());
           for (const [i, box] of boxes.entries()) {
@@ -87,12 +87,12 @@ test("zoom keeps English and Chinese navigation, paths and policy actions distin
     await browser.send("Emulation.clearDeviceMetricsOverride");
     await page.setViewportSize({ width: 390, height: 840 });
     await page.getByRole("button", { name: language === "zh" ? "关系图" : "Graph", exact: true }).click();
-    await expect(page.locator(".graph-links")).toBeVisible();
+    await expect(page.locator("[data-slot=graph-links]")).toBeVisible();
     await page.getByRole("button", { name: "设计组", exact: true }).click();
-    await expect(page.locator(".graph-links article:not(.dim)")).toHaveCount(1);
+    await expect(page.locator("[data-slot=graph-links] article:not([data-dimmed=true])")).toHaveCount(1);
     await page.getByRole("button", { name: /设计素材/ }).click();
-    await expect(page.locator(".expanded")).toContainText("上海 NAS");
-    await page.locator(".summary").filter({ hasText: "研发文件共享" }).click();
+    await expect(page.locator("[data-slot=policy][data-state=expanded]")).toContainText("上海 NAS");
+    await page.locator("[data-slot=summary]").filter({ hasText: "研发文件共享" }).click();
   }
 });
 
@@ -106,7 +106,7 @@ test("T33 group administrators can preview and submit only delegated batches", a
   await page.getByRole("button", { name: "批量管理" }).click();
   await expect(page.getByText("设计素材")).toHaveCount(0);
   await page.getByRole("checkbox", { name: "全选" }).check();
-  await expect(page.locator(".policy [role=checkbox][aria-checked=true]")).toHaveCount(2);
+  await expect(page.locator("[data-slot=policy] [role=checkbox][aria-checked=true]")).toHaveCount(2);
   await page.getByRole("button", { name: "停用", exact: true }).click();
   await expect(page.getByRole("dialog")).toContainText("收回 4");
   await expect(page.getByRole("dialog")).toContainText("北京 NAS");
@@ -179,7 +179,7 @@ test("visual and JSON drafts share one preview and commit exactly the reviewed b
   await dialog.getByLabel("双向互访").check();
   await dialog.getByLabel("不限成员组").check();
   await dialog.getByRole("button", { name: "保存到草稿" }).click();
-  await expect(page.locator(".expanded")).toContainText("tag:nas");
+  await expect(page.locator("[data-slot=policy][data-state=expanded]")).toContainText("tag:nas");
   await page.getByRole("tab", { name: "JSON 策略" }).click();
   const document: { rules: Rule[] } = JSON.parse(await json.inputValue());
   expect(document.rules[0]).toMatchObject({ id: "存储访问", target: { kind: "tag", tag: "tag:nas" }, bidirectional: true });
@@ -201,9 +201,9 @@ test("visual and JSON drafts share one preview and commit exactly the reviewed b
   });
   await expect(json).toHaveValue(JSON.stringify(document));
   await page.getByRole("tab", { name: "可视化规则" }).click();
-  await expect(page.locator(".expanded")).toContainText("TCP 8443");
-  await expect(page.locator(".expanded")).toContainText("双向互访");
-  await page.locator(".expanded").getByRole("button", { name: "编辑策略" }).click();
+  await expect(page.locator("[data-slot=policy][data-state=expanded]")).toContainText("TCP 8443");
+  await expect(page.locator("[data-slot=policy][data-state=expanded]")).toContainText("双向互访");
+  await page.locator("[data-slot=policy][data-state=expanded]").getByRole("button", { name: "编辑策略" }).click();
   await dialog.getByLabel("端口或类型", { exact: true }).fill("9443");
   await dialog.getByRole("button", { name: "保存到草稿" }).click();
   document.rules[0].services[0].port = 9443;
@@ -278,7 +278,7 @@ test("safe visual edits submit exactly the silent preview, deletion needs confir
   expect(name).toContain("TCP 443");
   await dialog.getByLabel("身份标签").fill("tag:storage");
   await apply();
-  const row = page.locator(".policy").filter({ hasText: name });
+  const row = page.locator("[data-slot=policy]").filter({ hasText: name });
   await row.getByRole("button", { name: /更多操作/ }).click();
   await expect(page.getByRole("menuitem", { name: "编辑策略" })).toBeFocused();
   await page.keyboard.press("ArrowDown");
@@ -401,5 +401,5 @@ test("a stale silent preview stops and requires fresh consent", async ({ center,
   await confirm.click();
   await expect(page.getByText("规则已生效")).toBeVisible();
   await expect(dialog).toHaveCount(0);
-  await expect(page.locator(".policy").filter({ hasText: "并发修改" })).toHaveCount(1);
+  await expect(page.locator("[data-slot=policy]").filter({ hasText: "并发修改" })).toHaveCount(1);
 });

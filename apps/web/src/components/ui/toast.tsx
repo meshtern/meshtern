@@ -75,7 +75,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, [host]);
   return <Notifications.Provider value={notify}>
     {children}
-    {createPortal(<div aria-live="polite" className="pointer-events-none fixed right-4 bottom-4 z-50 grid w-[min(22rem,calc(100vw-2rem))] gap-2 tabular-nums motion-safe:transition-[right] motion-safe:duration-150 min-[820px]:in-[.sheet]:right-[436px]">
+    {createPortal(<div aria-live="polite" className="pointer-events-none fixed right-4 bottom-4 z-50 grid w-[min(22rem,calc(100vw-2rem))] gap-2 tabular-nums motion-safe:transition-[right] motion-safe:duration-150 min-[820px]:in-[[data-slot=sheet]]:right-[436px]">
       {notices.map(notice => <Toast key={notice.id} notice={notice} dismiss={dismiss} />)}
     </div>, host)}
   </Notifications.Provider>;

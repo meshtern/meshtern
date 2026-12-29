@@ -1,3 +1,4 @@
+import * as layout from "@/components/shared/layout";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -90,7 +91,7 @@ function ServiceEditor({ item, kind, node, close }: {
       {kind === "subnet" && <Label>{t("lanAddressForAliases")}
         <Input name="alias_host" defaultValue={item?.alias_host ?? ""} placeholder="192.168.1.10" />
       </Label>}
-      {kind === "exit" && <Label className="check">
+      {kind === "exit" && <Label className="min-h-7.5">
         <Checkbox name="mandatory" defaultChecked={item?.mandatory} />
         {t("requireThisExit")}
       </Label>}
@@ -115,17 +116,17 @@ export function NodeServices({ node }: { node: Device | Satellite }) {
   return <div className="grid min-w-0 gap-3">
     <h3>{t("routes")}</h3>
     {batch && selected.length > 0 && <BatchActions entity="resources" rows={selected} actions={["delete"]} clear={() => check([])} />}
-    {items.map(item => <div key={item.id} className="row">
+    {items.map(item => <div key={item.id} className={layout.row}>
       {batch && <Checkbox aria-label={t("batch.select", { name: item.name })} checked={checked.includes(item.id)}
         onCheckedChange={on => check(on ? [...checked, item.id] : checked.filter(id => id !== item.id))} />}
-      <div className="grow">{item.name}<small>{item.kind === "exit" ? t("internetExit") : t("subnetRoute")} · {item.mapped}{item.backend && " → " + item.backend}</small></div>
+      <div className={layout.grow}>{item.name}<small>{item.kind === "exit" ? t("internetExit") : t("subnetRoute")} · {item.mapped}{item.backend && " → " + item.backend}</small></div>
       {writable && <Button size="sm" variant="outline" onClick={() => edit(item)}>{t("write")}</Button>}
       {can("resources:admin") && <Action variant="ghost" size="icon" aria-label={t("deletePrefix") + item.name}
         run={() => preview([{ action: "remove_resource", resource_id: item.id }], t("previewDeletion"))}>
         <Trash2 />
       </Action>}
     </div>)}
-    <div className="row">
+    <div className={layout.row}>
       {subnet && <Button variant="outline" onClick={() => edit("subnet")}><Plus />{t("subnetRoute")}</Button>}
       {exit && <Button variant="outline" onClick={() => edit("exit")}><Plus />{t("internetExit")}</Button>}
     </div>
@@ -151,14 +152,14 @@ export function Dns() {
     }];
   });
   return <>
-    <div className="page-title">
+    <div className={layout.pageTitle}>
       <h1>{t("dns")}</h1>
       {(writable || (!data.networks.length && can("networks:write", true) && can("networks:read"))) &&
         <Button className="ml-auto" onClick={() => data.networks.length ? edit("new") : show("networks")}>
           <Plus />{data.networks.length ? t("addDns") : t("createANetwork")}</Button>}
     </div>
-    {can("policies:read") && <details className="mb-5">
-      <summary>MagicDNS · .mesh</summary>
+    {can("policies:read") && <details className={layout.details + " mb-5"}>
+      <summary className={layout.summary}>MagicDNS · .mesh</summary>
       <p className="mb-4">{t("magicHint")}</p>
       <ListTable items={aliases} empty={t("noAliases")} searchLabel={t("findAlias")}
         search={item => [item.name, item.id, ...item.names].join(" ")}

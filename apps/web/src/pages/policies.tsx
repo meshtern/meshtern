@@ -1,3 +1,5 @@
+import * as layout from "@/components/shared/layout";
+import { cn } from "@/components/ui/cn";
 import { DropdownMenu } from "@/components/ui/dropdown";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -51,7 +53,7 @@ function TargetIcon({ target, rule }: { target: ReturnType<typeof describeTarget
   if (rule.services.some(item => item.port === 22)) return <SquareTerminal />;
   if (rule.services.some(item => item.port === 445)) return <Server />;
   if (target.kind === "subnet") return <Router />;
-  if (target.name.toLowerCase().includes("git")) return <FileCode2 className="code-icon" />;
+  if (target.name.toLowerCase().includes("git")) return <FileCode2 />;
   return <AppWindow />;
 }
 
@@ -63,6 +65,9 @@ interface Row {
   active: boolean;
   allowed: boolean;
 }
+
+const graphButton = "h-auto min-h-9 wrap-anywhere whitespace-normal";
+const policyCard = "min-w-0 rounded-lg border bg-card shadow-xs";
 
 function Graph({ rows, inspect }: { rows: Row[]; inspect: (row: Row) => void }) {
   const t = useText();
@@ -76,26 +81,33 @@ function Graph({ rows, inspect }: { rows: Row[]; inspect: (row: Row) => void }) 
   const related = (row: Row) => !focus || [row.target.id, row.source].includes(focus);
   const toggle = (id: string) => setFocus(id === focus ? "" : id);
   function node(id: string, name: string, x: number, middle: number, click: () => void, subtitle?: string) {
-    return <g key={id} className="node" transform={`translate(${x} ${middle})`} role="button"
+    return <g key={id} className="group cursor-pointer font-semibold [text-anchor:middle]" transform={`translate(${x} ${middle})`} role="button"
       aria-label={name} tabIndex={0} onClick={click}
       onKeyDown={event => {
         if (event.key === "Enter" || event.key === " ") { event.preventDefault(); click(); }
       }}>
       <title>{name}</title>
-      <rect width="226" height="54" y="-27" rx="10" className={focus === id ? "highlight" : ""} />
-      <text x="113" y={subtitle ? -2 : 5}>{name.length > 15 ? name.slice(0, 14) + "…" : name}</text>
-      {subtitle && <text className="sub" x="113" y="16">{subtitle.slice(0, 25)}</text>}
+      <rect width="226" height="54" y="-27" rx="10" className={cn(
+        "stroke-[1.2] group-hover:stroke-primary group-hover:stroke-2 group-focus-visible:stroke-primary group-focus-visible:stroke-2",
+        subtitle !== undefined ? "fill-brand-soft stroke-primary" : "fill-muted stroke-border",
+        focus === id && "stroke-primary stroke-2",
+      )} />
+      <text className="fill-foreground text-[15px]" x="113" y={subtitle ? -2 : 5}>{name.length > 15 ? name.slice(0, 14) + "…" : name}</text>
+      {subtitle && <text className="fill-secondary-foreground text-[12px]" x="113" y="16">{subtitle.slice(0, 25)}</text>}
     </g>;
   }
-  return <div className="graph" role="region" aria-label={t("accessGraph")}>
-    <svg viewBox={`0 0 1000 ${height}`} width="1000" height={height}>
+  return <div className={policyCard + " max-h-[67vh] overflow-auto overscroll-contain"} role="region" aria-label={t("accessGraph")}>
+    <svg className="mx-auto hidden h-auto w-[min(100%,70rem)] min-[961px]:block" viewBox={`0 0 1000 ${height}`} width="1000" height={height}>
       <defs>
         <marker id="tip" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse">
-          <path d="M0 0L8 4L0 8Z" fill="var(--brand-primary)" />
+          <path d="M0 0L8 4L0 8Z" className="fill-primary" />
         </marker>
       </defs>
       {rows.map((row, index) => <g key={row.rule.id}
-        opacity={related(row) ? 1 : .18} className={row.active ? "edge" : "edge inactive"}>
+        opacity={related(row) ? 1 : .18} data-slot="edge" className={cn(
+          "[&>path]:fill-none [&>path]:stroke-[1.8] [&>path]:[marker-end:url(#tip)]",
+          row.active ? "[&>path]:stroke-primary" : "[&>path]:stroke-muted-foreground [&>path]:[stroke-dasharray:5_4]",
+        )}>
         <path markerStart={row.rule.bidirectional ? "url(#tip)" : undefined} d={`M250 ${sourceY(row)} C310 ${sourceY(row)} 316 ${y(index, rows.length)} 386 ${y(index, rows.length)}`} />
         <path markerStart={row.rule.bidirectional ? "url(#tip)" : undefined} d={`M613 ${y(index, rows.length)} C685 ${y(index, rows.length)} 687 ${targetY(row)} 748 ${targetY(row)}`} />
         {node(row.rule.id, row.rule.id, 387, y(index, rows.length), () => inspect(row), row.service)}
@@ -105,12 +117,13 @@ function Graph({ rows, inspect }: { rows: Row[]; inspect: (row: Row) => void }) 
       <g>{to.map((id, i) => node(id, rows.find(row => row.target.id === id)!.target.name, 750, y(i, to.length),
         () => toggle(id)))}</g>
     </svg>
-    <div className="graph-links">
-      {rows.map(row => <article key={row.rule.id} className={related(row) ? "" : "dim"}>
-        <Button variant="outline" className="h-auto min-h-9 whitespace-normal" aria-pressed={focus === row.source} onClick={() => toggle(row.source)}>{row.source}</Button>
+    <div data-slot="graph-links" className="grid gap-[1em] p-[.8em] min-[961px]:hidden">
+      {rows.map(row => <article key={row.rule.id} data-dimmed={!related(row)}
+        className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-[.6em] data-[dimmed=true]:opacity-50">
+        <Button variant="outline" className={graphButton} aria-pressed={focus === row.source} onClick={() => toggle(row.source)}>{row.source}</Button>
         {row.rule.bidirectional ? <ArrowLeftRight /> : <ArrowRight />}
-        <Button variant="outline" className="h-auto min-h-9 whitespace-normal" aria-pressed={focus === row.target.id} onClick={() => toggle(row.target.id)}>{row.target.name}</Button>
-        <Button variant="secondary" className="edge h-auto min-h-9 whitespace-normal" onClick={() => inspect(row)}>
+        <Button variant="outline" className={graphButton} aria-pressed={focus === row.target.id} onClick={() => toggle(row.target.id)}>{row.target.name}</Button>
+        <Button variant="secondary" className={graphButton + " col-span-full flex-wrap"} onClick={() => inspect(row)}>
           {row.rule.id}<small>{row.service}</small>
         </Button>
       </article>)}
@@ -139,7 +152,7 @@ export function Explain({ source }: { source?: Device }) {
         resource: value(form, "destination"), protocol: value(form, "protocol"), port: value(form, "port") });
       setResult(await request<NonNullable<typeof result>>(`/access/explain?${query}`));
     }}>
-      <div className="split" onChange={() => setResult(undefined)}>
+      <div className={layout.split} onChange={() => setResult(undefined)}>
         {!source && <Label>{t("sourceDevice")}
           <Select name="device" value={id} options={devices.map(item => ({ id: item.id, name: deviceLabel(item) }))} onValueChange={select} />
         </Label>}
@@ -190,8 +203,8 @@ export function Policies({ target }: { target?: { id: string; sequence: number }
   function save(rules: Rule[]) {
     edit(JSON.stringify({ rules }, null, 2));
   }
-  const actions = draft && <div className="row mb-4">
-    {rules ? <span className="grow">{t("draftSummary", { writes: changes.length - deletes, deletes })}</span>
+  const actions = draft && <div className={layout.row + " mb-4"}>
+    {rules ? <span className={layout.grow}>{t("draftSummary", { writes: changes.length - deletes, deletes })}</span>
       : <Alert message={t("invalidJson")} />}
     <Button variant="outline" onClick={() => setDraft(undefined)}>{t("discardDraft")}</Button>
     {canSubmit && <Action disabled={!changes.length} run={() => {
@@ -205,7 +218,7 @@ export function Policies({ target }: { target?: { id: string; sequence: number }
     {draft.rev !== data.policy_rev && <Alert message={t("draftOutdated")} />}
   </div>;
   const json = <>
-    <div className="toolbar">
+    <div data-slot="toolbar" className={layout.toolbar}>
       {writable && <Label className="min-w-0">{t("importJson")}
         <Input type="file" accept=".json,application/json" onChange={async event => {
           const file = event.target.files?.[0];
@@ -303,8 +316,8 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
     return row.active ? t("active") : row.rule.disabled ? t("disabled") : t("outsideSchedule");
   }
   return <>
-    <div className="page-title">
-      <div className="tabs">
+    <div className={layout.pageTitle}>
+      <div className={layout.tabs}>
         <Button variant="ghost" size="sm" aria-pressed={!graph} onClick={() => setGraph(false)}>{t("list")}</Button>
         <Button variant="ghost" size="sm" aria-pressed={graph} onClick={() => { select(false); setGraph(true); }}>
           {t("graph")}
@@ -314,25 +327,25 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
         <Plus />{t("newPolicy")}
       </Button>}
     </div>
-    <div className="toolbar">
+    <div data-slot="toolbar" className={layout.toolbar}>
       <Query value={query} change={search} label={t("findPoliciesGroupsOrResources")} />
       <Button variant="outline" onClick={() => filters(!filter)} aria-expanded={filter} aria-pressed={!!(network || state)}>
         <Filter />{t("filter")}</Button>
       {writable && <Button variant="outline" onClick={() => select(!batch)} aria-pressed={batch}>
         <Layers3 />{batch ? t("done") : t("bulkActions")}</Button>}
     </div>
-    {filter && <div className="filter-bar">
-      <Select className="w-auto" aria-label={t("policyNetwork")} options={data.networks}
+    {filter && <div className={layout.filterBar}>
+      <Select className="w-auto max-w-[min(100%,16rem)]" aria-label={t("policyNetwork")} options={data.networks}
         value={network} clearLabel={t("allNetworks")} onValueChange={setNetwork} />
-      <Select className="w-auto" aria-label={t("status")} value={state} onValueChange={setState}
+      <Select className="w-auto max-w-[min(100%,16rem)]" aria-label={t("status")} value={state} onValueChange={setState}
         clearLabel={t("allStatuses")} options={[
           { id: "active", name: t("active") }, { id: "outside", name: t("outsideSchedule") },
           { id: "paused", name: t("disabled") },
         ]} />
       <Button variant="link" size="sm" onClick={() => { setNetwork(""); setState(""); search(""); }}>{t("reset")}</Button>
     </div>}
-    {batch && <div className="filter-bar">
-      <Label className="check"><Checkbox disabled={!editable.length}
+    {batch && <div className={layout.filterBar}>
+      <Label className="min-h-7.5"><Checkbox disabled={!editable.length}
         checked={!!selected.length && selected.length === editable.length}
         onCheckedChange={on => check(on ? editable.map(row => row.rule.id) : [])} />
         {t("selectAll")} · {selected.length}
@@ -352,18 +365,27 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
       expand(row.rule.id);
       setGraph(false);
     }} />}
-    {!graph && <div className="policies">
+    {!graph && <div className="grid grid-cols-[100%] gap-2.5">
       {rows.map(row => {
         const { rule, source, target, service, allowed } = row;
         const seconds = Math.min(rule.lease_seconds ?? lifetimes[rule.grade], data.settings.max_lease_secs);
         const opened = rule.id === expandedId && !batch;
         const networkName = data.networks.find(item => item.id === rule.network)?.name;
-        return <article ref={initialRule === rule.id ? match : undefined} className={opened ? "policy expanded" : "policy"} key={rule.id}>
-          <header>
+        return <article ref={initialRule === rule.id ? match : undefined} key={rule.id}
+          data-slot="policy" data-state={opened ? "expanded" : "collapsed"}
+          className={cn(policyCard,
+            "motion-safe:transition-[border-color,box-shadow] motion-safe:duration-150 motion-safe:ease-[ease] hover:border-border-hover",
+            "nth-[n+51]:not-has-[[role=menu]]:[content-visibility:auto] nth-[n+51]:not-has-[[role=menu]]:[contain-intrinsic-block-size:auto_64px]",
+          )}>
+          <header className={cn(
+            "flex items-center gap-1 p-[5px] min-[761px]:gap-2.5 min-[761px]:px-3.5 min-[761px]:py-2",
+            opened && "border-b max-[961px]:flex-wrap",
+          )}>
             {batch && <Checkbox checked={checked.includes(rule.id)} disabled={!allowed} aria-label={rule.id}
               onCheckedChange={on => check(on
                 ? [...checked, rule.id] : checked.filter(id => id !== rule.id))} />}
-            <Button variant="ghost" className="summary h-auto min-h-9 min-w-0 flex-1 justify-start gap-2 px-1 py-2 text-left whitespace-normal" aria-expanded={opened}
+            <Button variant="ghost" data-slot="summary"
+              className="h-auto min-h-9 min-w-0 flex-1 justify-start gap-2 px-1 py-2 text-left whitespace-normal" aria-expanded={opened}
               onClick={() => {
                 if (batch && !allowed) return;
                 if (batch) {
@@ -373,18 +395,20 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
                 expand(opened ? "" : rule.id);
               }}>
               {!batch && (opened ? <ChevronDown /> : <ChevronRight />)}
-              <span className={row.active ? "dot live" : "dot"} title={active(row)} role="img" aria-label={active(row)} />
-              <strong title={rule.id}>{rule.id}</strong>
-              {!opened && <span className="route">
-                <span className="peer" title={source}><UsersRound /><span>{source}</span></span>
+              <span className={layout.statusDot(row.active)} title={active(row)} role="img" aria-label={active(row)} />
+              <strong className={cn("truncate", !opened && "min-[761px]:w-[21%]")} title={rule.id}>{rule.id}</strong>
+              {!opened && <span className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] gap-3.5 text-secondary-foreground
+                max-[761px]:w-full max-[761px]:text-[.85em] min-[761px]:w-[42%]">
+                <span className="flex items-center gap-2.5 [&>span]:truncate" title={source}><UsersRound /><span>{source}</span></span>
                 {rule.bidirectional ? <ArrowLeftRight /> : <ArrowRight />}
-                <span className="destination" title={target.name}><TargetIcon target={target} rule={rule} />
+                <span className="flex items-center gap-2.5 [&>span]:truncate" title={target.name}><TargetIcon target={target} rule={rule} />
                   <span>{target.name}</span></span>
               </span>}
-              <span title={service} className="service">{service}</span>
-              {!row.active && <span className="muted">{active(row)}</span>}
+              <span title={service} className="truncate text-secondary-foreground max-[761px]:text-[.9em] min-[761px]:border-l min-[761px]:pl-3.5">{service}</span>
+              {!row.active && <span className="text-secondary-foreground max-[761px]:text-[.9em]">{active(row)}</span>}
             </Button>
-            {opened && allowed && <div className="policy-actions">
+            {opened && allowed && <div className="flex items-center gap-2.5 max-[761px]:order-2 max-[761px]:basis-full
+              max-[761px]:flex-wrap max-[761px]:justify-around max-[761px]:gap-1">
               {!drafting && <Action variant="link" size="sm" run={() => change([row], rule.disabled ? "resume" : "pause", true)}>
                 {t("previewImpact")}</Action>}
               <Button variant="link" size="sm" onClick={() => edit(rule)}>{t("editPolicy")}</Button>
@@ -404,9 +428,10 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
                 run={() => change([row], "delete")}><Trash2 />{t("deletePolicy")}</Action>}
             </DropdownMenu>}
           </header>
-          {opened && <div className="policy-body">
+          {opened && <div className="grid grid-cols-[100%] p-5 motion-safe:animate-[expand-in_.16s_cubic-bezier(.22,1,.36,1)]
+            min-[961px]:grid-cols-[minmax(0,1fr)_minmax(210px,30%)]">
             <AccessPath source={source} target={target.name} bidirectional={rule.bidirectional} />
-            <dl>
+            <dl className="grid grid-cols-[auto_1fr] gap-x-4.5 gap-y-1.5 max-[961px]:pt-3 min-[961px]:border-l min-[961px]:pl-6">
               <dt>{t("policyNetwork")}</dt><dd>{networkName}</dd>
               {rule.target.kind === "device" && rule.target.network !== rule.network && <>
                 <dt>{t("targetNetwork")}</dt>

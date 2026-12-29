@@ -6,5 +6,5 @@ export function Alert({ message, focusOnError }: { message: string; focusOnError
   useEffect(() => {
     if (message && focusOnError) alert.current!.focus();
   }, [message, focusOnError]);
-  return message ? <div ref={alert} role="alert" aria-live="polite" tabIndex={-1} className="error"><CircleAlert />{message}</div> : null;
+  return message ? <div ref={alert} role="alert" aria-live="polite" tabIndex={-1} className="my-3 flex items-center gap-2.5 rounded-md bg-muted p-3 wrap-anywhere text-danger-text"><CircleAlert />{message}</div> : null;
 }
