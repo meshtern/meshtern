@@ -122,6 +122,14 @@ test("T49 device protocol changes expose UDP and TCP while metadata edits preser
   await modal.getByRole("button", { name: "更新设备" }).click();
   await expect(modal.getByText("设备已更新")).toBeVisible();
   await expect.poll(laptop).toMatchObject({ transports: ["tcp"], tags: ["tag:office"] });
+  await modal.getByRole("checkbox", { name: "TCP" }).uncheck();
+  await modal.getByRole("button", { name: "更新设备" }).click();
+  const confirm = page.getByRole("dialog", { name: "清空隧道协议" });
+  await expect(confirm).toBeVisible();
+  expect((await laptop()).transports).toEqual(["tcp"]);
+  await confirm.getByRole("button", { name: "确认" }).click();
+  await expect(confirm).toHaveCount(0);
+  await expect.poll(laptop).toMatchObject({ transports: [] });
 });
 
 test("first visit sets up the organization and enters the console immediately", async ({ center, page }) => {

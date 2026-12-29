@@ -146,12 +146,20 @@ export function EdgePanel({ node, close }: { node: Satellite; close: () => void 
     <DeviceActions device={node} close={close} />
     {can("satellites:admin") && <Button variant="outline" className="text-danger" onClick={() => open("demote")}>{t("demoteToDevice")}</Button>}
   </div>;
+  async function saveNode() {
+    await request(path, { method: "PUT", body: { region, note, compliant, ...options, ...bandwidth.limits } });
+    await refresh();
+    bandwidth.reset();
+    open("");
+    notify(t("deviceUpdated"));
+  }
   const edit = (content: ReactNode) => <ActionForm label={writable ? t("saveChanges") : t("readOnly")}
     disabled={!writable} cancel={close} run={async () => {
-      await request(path, { method: "PUT", body: { region, note, compliant, ...options, ...bandwidth.limits } });
-      await refresh();
-      bandwidth.reset();
-      notify(t("deviceUpdated"));
+      if (node.transports.length > 0 && options.transports.length === 0) {
+        open("block-tunnels");
+        return;
+      }
+      await saveNode();
     }}>{content}</ActionForm>;
   return <Sheet title={node.name} close={close}>
     <div className={layout.row}><Online node={node} />{node.region}<code translate="no">{node.endpoint || "—"}</code></div>
@@ -165,6 +173,12 @@ export function EdgePanel({ node, close }: { node: Satellite; close: () => void 
       { id: "ops", label: t("operations"), content: operations },
     ]} />
     {panel === "deploy" && <DeploySatellite node={node} close={() => open("")} />}
+    {panel === "block-tunnels" && <Modal title={t("blockAllTunnels")} close={() => open("")}>
+      <ActionForm danger label={t("confirm")} cancel={() => open("")} run={saveNode}>
+        <p>{node.name}</p>
+        <p>{t("blockAllTunnelsConfirm")}</p>
+      </ActionForm>
+    </Modal>}
     {panel === "demote" && <Modal title={t("demoteToDevice")} close={() => open("")}>
       <ActionForm danger label={t("confirmDemotion")} run={async () => {
         await request(path + "/demote", { method: "DELETE" });

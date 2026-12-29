@@ -315,7 +315,22 @@ test("edge node sheet manages networks, status and identity", async ({ center, p
     await sheet.getByRole("button", { name: action }).click();
     await page.getByRole("dialog", { name: action }).getByRole("button", { name: "确认" }).click();
   }
-  await openOperations();
+  await row.click();
+  await sheet.getByRole("tab", { name: "能力与协议" }).click();
+  await sheet.getByRole("checkbox", { name: "UDP" }).uncheck();
+  await sheet.getByRole("checkbox", { name: "TCP" }).uncheck();
+  await sheet.getByRole("button", { name: "保存更改" }).click();
+  const blockDialog = page.getByRole("dialog", { name: "清空隧道协议" });
+  await expect(blockDialog).toBeVisible();
+  await blockDialog.getByRole("button", { name: "取消" }).click();
+  await expect(blockDialog).toHaveCount(0);
+  expect((await center.inventory()).satellites.find(item => item.id === node.device)?.transports).toEqual(["udp", "tcp"]);
+  await sheet.getByRole("button", { name: "保存更改" }).click();
+  await expect(blockDialog).toBeVisible();
+  await blockDialog.getByRole("button", { name: "确认" }).click();
+  await expect(blockDialog).toHaveCount(0);
+  await expect.poll(async () => (await center.inventory()).satellites.find(item => item.id === node.device)?.transports).toEqual([]);
+  await sheet.getByRole("tab", { name: "部署与运维" }).click();
   await sheet.getByText("加入其他网络").click();
   await sheet.getByRole("button", { name: "加入", exact: true }).click();
   const membership = sheet.getByRole("article").filter({ hasText: "运维网络" });

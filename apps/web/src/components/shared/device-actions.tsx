@@ -61,33 +61,46 @@ export function IdentityTags({ device }: { device: Device | Satellite }) {
 export function DevicePosture({ device }: { device: Device }) {
   const { request, track, can } = useBoard();
   const t = useText();
+  const [pending, setPending] = useState<{ compliant: boolean; transports: Device["transports"] } | null>(null);
   if (device.status !== "active" || !can("devices:write")) return null;
-  return <details className={layout.details}>
-    <summary className={layout.summary}>{t("tunnelProtocolsAndCompliance")}</summary>
-    <ActionForm label={t("updateDevice")} run={async form => {
-      const result = await request<Progress>(`/devices/${device.id}/posture`, {
-        method: "PUT",
-        body: {
-          compliant: form.has("compliant"),
-          transports: changedProtocols(form, device.transports),
-        },
-      });
-      await track(result, t("deviceUpdated"));
-    }}>
-      <fieldset>
-        <legend>{t("allowedTunnelProtocols")}</legend>
-        <div className={layout.row}>
-          {protocols.map(protocol => <Label key={protocol} className="min-h-7.5">
-            <Checkbox name="transports" value={protocol} defaultChecked={device.transports.includes(protocol)} />
-            {protocol.toUpperCase()}
-          </Label>)}
-        </div>
-        <small>{t("clearAllToBlockDataTunnelsOn")}</small>
-      </fieldset>
-      <Label className="min-h-7.5"><Checkbox name="compliant" defaultChecked={!!device.compliant} />
-        {t("compliantDevice")}</Label>
-    </ActionForm>
-  </details>;
+  async function commit(body: { compliant: boolean; transports?: Device["transports"] }) {
+    const result = await request<Progress>(`/devices/${device.id}/posture`, { method: "PUT", body });
+    setPending(null);
+    await track(result, t("deviceUpdated"));
+  }
+  return <>
+    <details className={layout.details}>
+      <summary className={layout.summary}>{t("tunnelProtocolsAndCompliance")}</summary>
+      <ActionForm label={t("updateDevice")} run={async form => {
+        const transports = changedProtocols(form, device.transports);
+        const body = { compliant: form.has("compliant"), transports };
+        if (device.transports.length > 0 && transports && transports.length === 0) {
+          setPending({ compliant: body.compliant, transports });
+          return;
+        }
+        await commit(body);
+      }}>
+        <fieldset>
+          <legend>{t("allowedTunnelProtocols")}</legend>
+          <div className={layout.row}>
+            {protocols.map(protocol => <Label key={protocol} className="min-h-7.5">
+              <Checkbox name="transports" value={protocol} defaultChecked={device.transports.includes(protocol)} />
+              {protocol.toUpperCase()}
+            </Label>)}
+          </div>
+          <small>{t("clearAllToBlockDataTunnelsOn")}</small>
+        </fieldset>
+        <Label className="min-h-7.5"><Checkbox name="compliant" defaultChecked={!!device.compliant} />
+          {t("compliantDevice")}</Label>
+      </ActionForm>
+    </details>
+    {pending && <Modal title={t("blockAllTunnels")} close={() => setPending(null)}>
+      <ActionForm danger label={t("confirm")} cancel={() => setPending(null)} run={() => commit(pending)}>
+        <p>{device.name}</p>
+        <p>{t("blockAllTunnelsConfirm")}</p>
+      </ActionForm>
+    </Modal>}
+  </>;
 }
 
 export function DeviceActions({ device, close, showPosture = true, showIdentity = true }: {

@@ -121,6 +121,8 @@ export const zh = {
   automaticIfLeftBlank: "留空自动分配",
   automaticallyApproveEligibleDevices: "符合条件自动批准",
   backToSignIn: "返回登录",
+  blockAllTunnels: "清空隧道协议",
+  blockAllTunnelsConfirm: "清空全部隧道协议后，该节点将无法建立数据隧道，直至重新启用协议。确认继续吗？",
   blockedTunnelsHint: "已阻止所有数据隧道，请选择协议以恢复连接。",
   builtInRoles: "内置角色",
   bulkActions: "批量管理",

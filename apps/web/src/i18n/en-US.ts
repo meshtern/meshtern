@@ -123,6 +123,8 @@ export const en: Record<MessageKey, string> = {
   automaticIfLeftBlank: "Automatic if left blank",
   automaticallyApproveEligibleDevices: "Automatically approve eligible devices",
   backToSignIn: "Back to sign-in",
+  blockAllTunnels: "Block all data tunnels",
+  blockAllTunnelsConfirm: "Clearing every tunnel protocol blocks all data tunnels on this node until a protocol is re-enabled. Continue?",
   blockedTunnelsHint: "All data tunnels are blocked. Choose a protocol to allow connections.",
   builtInRoles: "Built-in roles",
   bulkActions: "Bulk actions",
