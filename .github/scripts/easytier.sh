@@ -7,7 +7,15 @@ rev=$(awk -F'#' '/^source = "git\+.*\/easytier\.git/ {print substr($2, 1, 40); e
 tag=v$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/meshtern/Cargo.toml)
 name=MeshTern-EasyTier-${rev:0:12}
 archive=$RUNNER_TEMP/$name.tar
-gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$name.tar*" --dir "$RUNNER_TEMP"
+if ! gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$name.tar*" --dir "$RUNNER_TEMP"; then
+    if [[ ${1:-} == prepare ]]; then
+        exit 1
+    fi
+    fallback=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" \
+        --jq "[.[] | select((.assets // []) | any(.name == \"$name.tar.gz\" or .name == \"$name.tar\"))][0].tag_name // empty")
+    test -n "$fallback"
+    gh release download "$fallback" --repo "$GITHUB_REPOSITORY" --pattern "$name.tar*" --dir "$RUNNER_TEMP"
+fi
 if [[ -f $archive.gz ]]; then
     gzip -dc "$archive.gz" > "$archive"
 fi
