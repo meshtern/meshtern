@@ -107,7 +107,7 @@ pub(crate) fn switch(
         let (name, _) = authorize(&current)?;
         return Ok((name, member.address));
     }
-    let (_, result) = changes::track_in_transaction(db, actor, Some(online), |db, current| {
+    let (_, result) = changes::track_in_transaction(db, actor, Some(online), |db, current, _| {
         let (name, manual) = authorize(current)?;
         if manual {
             return Err(Fault(DENIED.0, "APPROVAL_REQUIRED"));

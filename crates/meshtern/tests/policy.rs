@@ -813,7 +813,10 @@ fn dynamic_targets_deduplicate_pairs_and_keep_short_names_unambiguous() -> Resul
     let first = &initial.views[&view(&phone)].outgoing;
     assert_eq!(first.len(), 1);
     assert!(first[0].same_owner);
-    assert!(first[0].names.contains(&"desktop.mesh".into()));
+    assert_eq!(
+        first[0].names,
+        ["desktop.mesh".to_owned(), format!("{desktop}.{net}.mesh")]
+    );
     assert_eq!(first[0].grant.limit.seconds, 30);
     assert_eq!(
         first[0].grant.generation,

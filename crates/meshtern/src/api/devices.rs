@@ -3,7 +3,7 @@ use crate::{
     changes::{self, Mutation},
     control::Center,
     enroll::{self, KeyInput},
-    error::{DENIED, Result, invalid},
+    error::{DENIED, MISSING, Result, invalid},
     identity::Proof,
     network::{self, NetworkInput, PoolInput},
     policy::{BandwidthLimit, Transport, ensure_router_unused},
@@ -22,6 +22,92 @@ use std::{collections::BTreeSet, net::Ipv4Addr};
 
 pub(super) async fn challenge(State(c): State<Center>) -> Reply {
     Ok(Json(json!(enroll::challenge(&c.store, &c.ca)?)))
+}
+
+pub(super) async fn diagnostics(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((t, d)): Path<(String, String)>,
+) -> Reply {
+    a.require("devices:read")?;
+    c.store.read(|db| {
+        let mut inventory = satellites::inventory(db,&c,&a)?;
+        let device = inventory.devices.iter().find(|v|v["id"]==d).ok_or(MISSING)?;
+        inventory.targets.retain(|target| target.id==d);
+        let (_,counters) = c.telemetry_snapshot(&t,&inventory.targets);
+        let qos = counters.get(&d).map_or(0,|v|v.qos_throttled);
+        let relays = inventory.devices.iter().filter(|v| {
+            v["id"]!=d && v["status"]=="active" && v["online"]==true &&
+                v["tags"].as_array().unwrap().iter().any(|tag|tag=="relay")
+        }).count();
+        let (rev,endpoint): (u64,Option<String>) = db.query_row(
+            "SELECT t.rev,d.endpoint FROM tenant t JOIN device d ON d.tenant=t.id WHERE t.id=? AND d.id=?",
+            params![t,d],|r|Ok((r.get(0)?,r.get(1)?)),
+        )?;
+        let mut query = db.prepare_cached(
+            "SELECT x.network,x.applied IS NOT NULL,x.reason,o.id,o.rev,o.accepted
+             FROM delivery x JOIN operation o ON o.tenant=x.tenant AND o.id=x.operation
+             WHERE x.tenant=? AND x.device=? ORDER BY o.accepted DESC,o.rev DESC,o.id,x.network",
+        )?;
+        let mut rows = query.query(params![t,d])?;
+        let mut target_rev = 0;
+        let mut applied = None;
+        let mut pending = 0usize;
+        let mut failed = Vec::new();
+        while let Some(r) = rows.next()? {
+            let network: String = r.get(0)?;
+            if !a.can_network(&network) {
+                continue;
+            }
+            let revision: u64 = r.get(4)?;
+            target_rev = target_rev.max(revision);
+            if r.get::<_,bool>(1)? {
+                applied = Some(revision.max(applied.unwrap_or(0)));
+                continue;
+            }
+            match r.get::<_,Option<String>>(2)? {
+                Some(reason) if failed.len() < 10 => failed.push(json!({"operation_id":r.get::<_,String>(3)?,
+                    "network_id":network,"rev":revision,"reason":reason,"at":r.get::<_,i64>(5)?})),
+                Some(_) => (),
+                None => pending+=1,
+            }
+        }
+        let lag = target_rev.saturating_sub(applied.unwrap_or(0));
+        let online = device["status"]=="active" && device["online"]==true;
+        let compliant = device["compliant"]==1;
+        let check = |id:&str,(status,code):(&str,&str)|json!({"id":id,"status":status,"code":code});
+        let checks = [
+            check("control",match device["status"].as_str() {
+                Some("disabled") => ("warn","disabled"),
+                Some("revoked") => ("fail","revoked"),
+                _ if online => ("ok","online"),
+                _ => ("fail","offline"),
+            }),
+            check("policy_sync",match () {
+                _ if !failed.is_empty() => ("fail","failed"),
+                _ if lag>0 || pending>0 => ("warn","behind"),
+                _ => ("ok","synced"),
+            }),
+            check("transports",match device["transports"].as_array().is_some_and(Vec::is_empty) {
+                true => ("fail","all_blocked"),
+                false => ("ok","ready"),
+            }),
+            check("relay_fallback",match relays {
+                0 => ("warn","none_online"),
+                _ => ("ok","available"),
+            }),
+            check("compliance",match compliant {
+                true => ("ok","compliant"),
+                false => ("warn","non_compliant"),
+            }),
+        ];
+        let last = device["last_seen"].as_i64();
+        Ok(Json(json!({"device_id":d,"name":device["name"],"status":device["status"],
+            "online":online,"last_seen":last,"last_seen_age_ms":last.map(|at|(now()-at).max(0)),
+            "policy_rev":rev,"target_rev":target_rev,"applied_rev":applied,"sync_lag":lag,"compliant":compliant,
+            "transports":device["transports"],"endpoint":endpoint,"qos_throttled":qos,
+            "online_relays":relays,"pending_deliveries":pending,"failed_deliveries":failed,"checks":checks})))
+    })
 }
 
 pub(super) async fn enroll(State(c): State<Center>, Json(proof): Json<Proof>) -> Reply {
@@ -89,7 +175,12 @@ pub(super) async fn network(
     Tenant(a): Tenant,
     Json(input): Json<NetworkInput>,
 ) -> Created {
-    let network = c.store.change(|db| network::create(db, &a, input))?;
+    let online = c.online(&a.tenant, now());
+    let (_, network) = c.store.change(|db| {
+        changes::track_in_transaction(db, &a, Some(&online), |db, _, _| {
+            network::create(db, &a, input)
+        })
+    })?;
     Ok((StatusCode::CREATED, Json(json!({"id":network}))))
 }
 
@@ -125,10 +216,19 @@ pub(super) async fn join(
     c.store.change(|db| {
         satellites::target(db, &a, &d)?;
         let online = c.online(&t, now());
-        let (op, member) = changes::track_in_transaction(db, &a, Some(&online), |db, _| {
+        let (op, member) = changes::track_in_transaction(db, &a, Some(&online), |db, _, _| {
             let member = network::join(db, &t, &n, &d, body.address)?;
             advance(db, &t)?;
-            audit(db, &t, &a.id, "member.joined", &member.id)?;
+            audit_event(
+                db,
+                &t,
+                &a.id,
+                "member.joined",
+                &member.id,
+                "ok",
+                &audit_source_ip(),
+                &json!({"network":n,"device":d}),
+            )?;
             Ok(member)
         })?;
         Ok(([("x-operation-id", op)], Json(member)))
@@ -175,7 +275,7 @@ pub(super) async fn migrate(
 ) -> MembershipReply {
     c.store.change(|db| {
         let online = c.online(&a.tenant, now());
-        let (op, member) = changes::track_in_transaction(db, &a, Some(&online), |db, _| {
+        let (op, member) = changes::track_in_transaction(db, &a, Some(&online), |db, _, _| {
             network::migrate(db, &a, &n, body.address, &body.previous, &body.replacement)
         })?;
         Ok(([("x-operation-id", op)], Json(member)))

@@ -271,7 +271,14 @@ pub fn label(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn password_hash(password: &str, minimum: usize) -> Result<String> {
+pub(crate) fn verify_password(hash: &str, password: &str) -> Result<()> {
+    let parsed = PasswordHash::new(hash).map_err(|_| UNAUTHENTICATED)?;
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .map_err(|_| UNAUTHENTICATED)
+}
+
+pub(crate) fn password_hash(password: &str, minimum: usize) -> Result<String> {
     if password.len() > 512 || password.chars().count() < minimum {
         return Err(invalid("PASSWORD_LENGTH"));
     }
@@ -332,6 +339,14 @@ pub fn check_scope(db: &Connection, tenant: &str, scopes: &[String]) -> Result<(
     Ok(())
 }
 
+pub(crate) fn totp_key(key: &str) -> Result<Vec<u8>> {
+    BASE32_NOPAD
+        .decode(key.as_bytes())
+        .ok()
+        .filter(|bytes| bytes.len() >= 20)
+        .ok_or(invalid("INVALID_TOTP_SECRET"))
+}
+
 pub fn create_account(
     db: &Connection,
     tenant: &str,
@@ -351,12 +366,8 @@ pub fn create_account(
     {
         return Err(invalid("INVALID_IDENTITY"));
     }
-    if let Some(key) = &input.totp
-        && BASE32_NOPAD
-            .decode(key.as_bytes())
-            .map_or(true, |b| b.len() < 20)
-    {
-        return Err(invalid("INVALID_TOTP_SECRET"));
+    if let Some(key) = &input.totp {
+        totp_key(key)?;
     }
     check_scope(db, tenant, &input.scope)?;
     let role = rbac::assignment(db, tenant, key, &input.resource_scopes, None)?;
@@ -529,14 +540,11 @@ pub fn recovery_admin(store: &Store, t: &str, login: &str, password: &str) -> Re
     })
 }
 
-fn verify_mfa(db: &Connection, actor: &Actor, key: &str, code: &str) -> Result<()> {
+pub(crate) fn totp_step(bytes: &[u8], code: &str) -> Result<i64> {
     let at = now();
     let current = at / 30_000;
-    let bytes = BASE32_NOPAD
-        .decode(key.as_bytes())
-        .map_err(|_| UNAUTHENTICATED)?;
-    let key = Hmac::<Sha1>::new_from_slice(&bytes).map_err(|_| UNAUTHENTICATED)?;
-    let step = [current, current - 1]
+    let key = Hmac::<Sha1>::new_from_slice(bytes).map_err(|_| UNAUTHENTICATED)?;
+    [current, current - 1]
         .into_iter()
         .find(|candidate| {
             if *candidate < current && at % 30_000 >= 5000 {
@@ -551,7 +559,14 @@ fn verify_mfa(db: &Connection, actor: &Actor, key: &str, code: &str) -> Result<(
             let expected = format!("{:06}", digits % 1_000_000);
             bool::from(expected.as_bytes().ct_eq(code.as_bytes()))
         })
-        .ok_or(UNAUTHENTICATED)?;
+        .ok_or(UNAUTHENTICATED)
+}
+
+pub(crate) fn verify_mfa(db: &Connection, actor: &Actor, key: &str, code: &str) -> Result<()> {
+    let bytes = BASE32_NOPAD
+        .decode(key.as_bytes())
+        .map_err(|_| UNAUTHENTICATED)?;
+    let step = totp_step(&bytes, code)?;
     if db.execute(
         "UPDATE account SET totp_step=? WHERE tenant=? AND id=? AND totp_step<?",
         params![step, actor.tenant, actor.id, step],
@@ -739,16 +754,20 @@ pub fn login_from(
         )?;
         return Err(UNAUTHENTICATED);
     };
-    let parsed = PasswordHash::new(&hash).map_err(|_| UNAUTHENTICATED)?;
-    if Argon2::default()
-        .verify_password(login.password.as_bytes(), &parsed)
-        .is_err()
-    {
+    if verify_password(&hash, &login.password).is_err() {
         record_failure(store, tenant, &owner, "login", source_ip, &UNAUTHENTICATED)?;
         return Err(UNAUTHENTICATED);
     }
     let code = login.code.as_deref().filter(|s| !s.is_empty());
     let result = store.write(|db| {
+        // A concurrent password change can finish while Argon2 is running.
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM account WHERE tenant=? AND id=? AND password=?)",
+            params![tenant, owner, hash],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(UNAUTHENTICATED);
+        }
         let actor = login_account(db, tenant, &owner)?;
         let key = login_factor(db, &actor, "local")?;
         if key.is_none() || code.is_some() {
@@ -831,6 +850,14 @@ pub(crate) fn authenticated_session(
     token: &str,
     tenant: Option<&str>,
 ) -> Result<(Actor, String, i64)> {
+    authenticated_digest(db, &digest(token), tenant)
+}
+
+pub(crate) fn authenticated_digest(
+    db: &Connection,
+    hash: &str,
+    tenant: Option<&str>,
+) -> Result<(Actor, String, i64)> {
     let (t, owner, method, mfa, organization, expires): (String, String, String, bool, String, i64) = db
         .query_row(
             "SELECT s.tenant,s.account,s.method,s.mfa,t.name,s.expires FROM session s JOIN tenant t ON t.id=s.tenant
@@ -839,7 +866,7 @@ pub(crate) fn authenticated_session(
              WHERE s.digest=? AND s.expires>? AND t.status='active'
              AND (s.method!='oidc' OR config.oidc_enabled)
              AND (a.role!='admin' OR NOT config.require_admin_mfa OR s.mfa)",
-            params![digest(token), now()],
+            params![hash, now()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?

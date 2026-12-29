@@ -3,11 +3,15 @@ use super::{
     node::{Node, live_views},
 };
 use crate::{
-    lease::{Networks, Time},
-    policy::{ExitControl, Kind, Protocol, Transport},
+    lease::{Live, Networks, Time},
+    policy::{ExitControl, Grant, Kind, Protocol, Transport},
     store::{secret, write_file},
 };
 use anyhow::{Context, Result, ensure};
+use hickory_proto::{
+    op::{Message, MessageType, Query, ResponseCode},
+    rr::{DNSClass, Name, RData, RecordType},
+};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -20,11 +24,16 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap, fs, net::SocketAddr, path::Path, sync::atomic::Ordering, time::Duration,
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    net::SocketAddr,
+    path::Path,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     task::JoinSet,
     time::timeout,
 };
@@ -171,6 +180,18 @@ fn exit_control(nets: &Networks) -> ExitControl {
         .unwrap_or(ExitControl::Hidden)
 }
 
+fn chosen_link<'a>(
+    node: &'a Node,
+    g: &Grant,
+    choice: &Option<Option<String>>,
+) -> Option<&'a super::transport::Link> {
+    let peer = match choice.as_ref()? {
+        None => &g.peer,
+        Some(_) => &g.path.as_ref()?.adjacent,
+    };
+    node.links.get(&peer.device)
+}
+
 fn status(node: &Node, nets: &Networks, at: Time) -> Value {
     let control = exit_control(nets);
     let mut services = BTreeMap::new();
@@ -201,14 +222,7 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
             {
                 continue;
             }
-            let link = match &choice {
-                Some(None) => node.links.get(&g.peer.device),
-                Some(Some(_)) => g
-                    .path
-                    .as_ref()
-                    .and_then(|p| node.links.get(&p.adjacent.device)),
-                None => None,
-            };
+            let link = chosen_link(node, g, &choice);
             let latency = link.map(|l| l.latency.load(Ordering::Relaxed));
             let transport = link.map(|l| l.protocol);
             let direct_kind = link
@@ -240,116 +254,370 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
         "dns_available":node.dns_available,"error":node.last_error})
 }
 
-fn diagnostics(
+fn unavailable(node: &Node, live: &Live, g: &Grant, at: Time) -> &'static str {
+    if node.conflicts.contains(&g.generation) {
+        return "address_conflict";
+    }
+    if node.path(g, at).is_some() {
+        return "subnet_unavailable";
+    }
+    let adjacent = g
+        .path
+        .as_ref()
+        .filter(|p| p.required)
+        .map_or(&g.peer, |p| &p.adjacent);
+    let local = &live.view.local.transports;
+    if local.is_disjoint(&adjacent.transports) {
+        return "no_common_transport";
+    }
+    if adjacent.transports.contains(&Transport::Udp)
+        && local.contains(&Transport::Udp)
+        && live
+            .observed_endpoints
+            .get(&adjacent.device)
+            .and_then(|endpoint| endpoint.udp())
+            .or(adjacent.endpoint)
+            .is_some_and(|ep| node.ambiguous.contains(&ep))
+    {
+        return "endpoint_conflict";
+    }
+    "path_unavailable"
+}
+
+fn target_probe(
     node: &Node,
     nets: &Networks,
-    resource: &Option<String>,
+    requested: &str,
     at: Time,
-) -> (Value, Option<SocketAddr>) {
-    let stats = &node.stats;
-    let mut transports = BTreeMap::new();
-    for link in node.links.values().filter(|l| l.available(at)) {
-        *transports.entry(link.protocol).or_insert(0u32) += 1;
-    }
-    let mut summary = json!({"control_online":live_views(nets).any(|v|v.online(at)),
-        "connected":node.connected,"transports":transports,"delivered":stats.delivered,"denied":stats.denied,
-        "retired":stats.retired,"relay_forwarded":stats.relayed,"relay_rejected":stats.rejected_hops,
-        "queue_drops":stats.queue_drops,"links":node.links.values().filter(|l|l.available(at)).count(),
-        "session_count":node.flows.outgoing.len()+node.flows.replies.len(),
-        "dns_available":node.dns_available,"error":node.last_error,"status":"no_target"});
-    #[cfg(all(feature = "lab", debug_assertions))]
-    {
-        summary["lab"] = node.local.observer.report(node.relay.len());
-    }
-    let Some(requested) = resource else {
-        return (summary, None);
-    };
+    summary: &mut Value,
+) -> Option<SocketAddr> {
     summary["status"] = json!("not_authorized");
+    let reason = match () {
+        _ if !node.connected => "disconnected",
+        _ if summary["control_online"] == false => "control_offline",
+        _ => "not_authorized",
+    };
+    summary["target_probe"] = json!({"name":"","address":"","path":"unavailable","direct_kind":null,
+        "relay_name":null,"transport":null,"tunnel_rtt_ms":null,"tcp_probe":null,
+        "local_transports":summary["netcheck"]["local_transports"],"peer_transports":[],"reason":reason});
     for live in live_views(nets) {
         for target in &live.view.outgoing {
             let g = &target.grant;
-            if g.resource != *requested
+            if g.resource != requested
                 || !live.valid(&g.limit, at)
                 || !node.exit_active(live, target)
                 || (g.kind == Kind::Exit && exit_control(nets) == ExitControl::Hidden)
             {
                 continue;
             }
-            if node.conflicts.contains(&g.generation) {
-                summary["status"] = json!("address_conflict");
-                continue;
-            }
-            if node.choose(g, at).is_none() {
-                let adjacent = g
-                    .path
-                    .as_ref()
-                    .filter(|p| p.required)
-                    .map_or(&g.peer, |p| &p.adjacent);
-                if live.view.local.transports.is_disjoint(&adjacent.transports) {
-                    summary["status"] = json!("no_common_transport");
-                    continue;
-                }
-                if adjacent.transports.contains(&Transport::Udp)
-                    && live.view.local.transports.contains(&Transport::Udp)
-                    && live
-                        .observed_endpoints
-                        .get(&adjacent.device)
-                        .and_then(|endpoint| endpoint.udp())
-                        .or(adjacent.endpoint)
-                        .is_some_and(|ep| node.ambiguous.contains(&ep))
-                {
-                    summary["status"] = json!("endpoint_conflict");
-                    continue;
-                }
-                if node.path(g, at).is_some() {
-                    summary["status"] = json!("subnet_unavailable");
-                }
-                if summary["status"] == "not_authorized" {
-                    summary["status"] = json!("path_unavailable");
-                }
-                continue;
-            }
-            summary["status"] = json!("path_ready");
             let addr = target
                 .alias
                 .map(ipnet::IpNet::from)
                 .unwrap_or(g.destination);
-            if g.kind == Kind::Exit
+            let choice = node.choose(g, at);
+            let link = chosen_link(node, g, &choice);
+            let (path, status) = match choice {
+                Some(None) => ("direct", "path_ready"),
+                Some(Some(_)) => ("relay", "path_ready"),
+                None => ("unavailable", unavailable(node, live, g, at)),
+            };
+            let reason = match () {
+                _ if choice.is_some() => "ok",
+                _ if !node.connected => "disconnected",
+                _ if !live.online(at) => "control_offline",
+                _ => status,
+            };
+            summary["status"] = json!(status);
+            summary["target_probe"] = json!({"name":target.name,"address":addr,"path":path,
+                "direct_kind":link.filter(|_|path=="direct").map(|l|l.direct_kind),
+                "relay_name":target.relay_name.as_deref().filter(|_|path=="relay"),
+                "transport":link.map(|l|l.protocol),"tunnel_rtt_ms":link.map(|l|l.latency.load(Ordering::Relaxed).max(0)),
+                "local_transports":live.view.local.transports,"peer_transports":g.peer.transports,
+                "tcp_probe":null,"reason":reason});
+            if choice.is_none() {
+                continue;
+            }
+            if !node.connected
+                || g.kind == Kind::Exit
                 || !matches!(
                     (addr.addr().is_ipv4(), addr.prefix_len()),
                     (true, 32) | (false, 128)
                 )
             {
-                return (summary, None);
+                return None;
             }
-            let service = g.services.iter().find(|s| s.protocol == Protocol::Tcp);
-            return (
-                summary,
-                service.map(|s| SocketAddr::new(addr.addr(), s.port)),
-            );
+            return g
+                .services
+                .iter()
+                .find(|s| {
+                    s.protocol == Protocol::Tcp && s.port > 0 && s.last.unwrap_or(s.port) == s.port
+                })
+                .map(|s| SocketAddr::new(addr.addr(), s.port));
         }
     }
-    (summary, None)
+    None
 }
 
-pub(super) async fn execute(shared: Shared, action: Action) -> LocalResult {
-    if let Action::Diagnose { resource } = action {
-        let (mut response, probe) = {
-            let nets = shared.state.read();
-            diagnostics(&shared.node.lock(), &nets, &resource, Time::sample())
+struct Diagnostics {
+    response: Value,
+    tcp: Option<SocketAddr>,
+    listen: String,
+    query: Option<String>,
+}
+
+fn diagnostics(node: &Node, nets: &Networks, resource: Option<&str>, at: Time) -> Diagnostics {
+    let stats = &node.stats;
+    let mut transports = BTreeMap::new();
+    for link in node.links.values().filter(|l| l.available(at)) {
+        *transports.entry(link.protocol).or_insert(0u32) += 1;
+    }
+    let mut addresses = BTreeSet::new();
+    let mut local_transports = BTreeSet::new();
+    let mut observed = None;
+    let mut relays = BTreeMap::new();
+    let mut query = None;
+    for live in live_views(nets) {
+        let local = &live.view.local;
+        addresses.insert(local.address);
+        local_transports.extend(local.transports.iter().copied());
+        observed = observed
+            .or_else(|| {
+                live.observed_endpoints
+                    .get(&local.device)
+                    .and_then(|ep| ep.udp())
+            })
+            .or_else(|| local.observed.and_then(|ep| ep.udp()))
+            .or_else(|| local.reflected_endpoints.first().copied());
+        for target in &live.view.outgoing {
+            let g = &target.grant;
+            if !live.valid(&g.limit, at) {
+                continue;
+            }
+            if query.is_none()
+                && target.alias.is_some_and(|ip| ip.is_ipv4())
+                && !node.conflicts.contains(&g.generation)
+            {
+                query = target
+                    .names
+                    .iter()
+                    .find(|n| {
+                        n.ends_with(".mesh")
+                            && !n
+                                .split('.')
+                                .any(|label| uuid::Uuid::try_parse(label).is_ok())
+                    })
+                    .cloned();
+            }
+            if let Some(path) = &g.path {
+                let id = &path.adjacent.device;
+                relays.entry(id).or_insert_with(|| {
+                    let link = node.links.get(id).filter(|l|l.available(at));
+                    json!({"id":id,"name":target.relay_name.as_deref().unwrap_or(id),"reachable":link.is_some(),
+                        "latency_ms":link.map(|l|l.latency.load(Ordering::Relaxed).max(0)),
+                        "transport":link.map(|l|l.protocol)})
+                });
+            }
+        }
+    }
+    let mut response = json!({"control_online":live_views(nets).any(|v|v.online(at)),
+        "connected":node.connected,"transports":transports,"delivered":stats.delivered,"denied":stats.denied,
+        "retired":stats.retired,"relay_forwarded":stats.relayed,"relay_rejected":stats.rejected_hops,
+        "queue_drops":stats.queue_drops,"links":transports.values().sum::<u32>(),
+        "session_count":node.flows.outgoing.len()+node.flows.replies.len(),
+        "dns_available":node.dns_available,"error":node.last_error,"status":"no_target",
+        "netcheck":{"addresses":addresses,"local_transports":local_transports,"observed_endpoint":observed,
+            "relays":relays.into_values().collect::<Vec<_>>()}});
+    #[cfg(all(feature = "lab", debug_assertions))]
+    {
+        response["lab"] = node.local.observer.report(node.relay.len());
+    }
+    let tcp = resource.and_then(|id| target_probe(node, nets, id, at, &mut response));
+    let listen = match node.tun.vpn_network {
+        Some(_) => SocketAddr::new(super::dns::vpn_server(&node.tun), 53).to_string(),
+        None => std::env::var("MESHTERN_DNS").unwrap_or_else(|_| "127.77.0.53:53".into()),
+    };
+    if !node.dns_available || node.tun.vpn_network.is_some() && node.tun.dev.borrow().is_none() {
+        query = None;
+    }
+    Diagnostics {
+        response,
+        tcp,
+        listen,
+        query,
+    }
+}
+
+async fn dns_lookup(listen: &str, name: &str) -> Result<Vec<String>> {
+    let address: SocketAddr = listen.parse()?;
+    let socket = UdpSocket::bind(match address.is_ipv4() {
+        true => "0.0.0.0:0",
+        false => "[::]:0",
+    })
+    .await?;
+    socket.connect(address).await?;
+    let id = rand::random();
+    let q = Query::query(Name::from_ascii(format!("{name}."))?, RecordType::A);
+    let packet = Message::new()
+        .set_id(id)
+        .set_recursion_desired(true)
+        .add_query(q.clone())
+        .to_vec()?;
+    socket.send(&packet).await?;
+    let mut buffer = [0; 4096];
+    let size = socket.recv(&mut buffer).await?;
+    let answer = Message::from_vec(&buffer[..size])?;
+    ensure!(
+        answer.id() == id
+            && answer.message_type() == MessageType::Response
+            && !answer.truncated()
+            && answer.queries() == std::slice::from_ref(&q)
+            && answer.response_code() == ResponseCode::NoError,
+        "Invalid local DNS reply"
+    );
+    Ok(answer
+        .answers()
+        .iter()
+        .filter(|r| r.name() == q.name() && r.dns_class() == DNSClass::IN)
+        .filter_map(|r| match r.data() {
+            RData::A(ip) => Some(ip.0.to_string()),
+            _ => None,
+        })
+        .collect())
+}
+
+impl Diagnostics {
+    async fn run(mut self) -> Value {
+        let response = &mut self.response;
+        let start = Instant::now();
+        let (resolved, latency) = match &self.query {
+            Some(name) => {
+                match timeout(Duration::from_millis(500), dns_lookup(&self.listen, name)).await {
+                    Ok(Ok(ips)) => (ips, Some(start.elapsed().as_millis() as u64)),
+                    _ => (vec![], None),
+                }
+            }
+            None => (vec![], None),
         };
-        if let Some(addr) = probe {
+        response["dns_probe"] = json!({"listen":self.listen,"query":self.query,"resolved":resolved,
+            "latency_ms":latency,"ok":!resolved.is_empty()});
+        if let Some(addr) = self.tcp {
+            let start = Instant::now();
             let reachable = matches!(
                 timeout(Duration::from_millis(1500), TcpStream::connect(addr)).await,
                 Ok(Ok(_))
             );
-            let code = match reachable {
-                true => "resource_reachable",
-                false => "resource_unavailable",
+            let elapsed = reachable.then(|| start.elapsed().as_millis() as u64);
+            response["target_probe"]["tcp_probe"] =
+                json!({"port":addr.port(),"reachable":reachable,"latency_ms":elapsed});
+            response["status"] = match reachable {
+                true => json!("resource_reachable"),
+                false => {
+                    response["target_probe"]["reason"] = json!("port_unreachable");
+                    json!("resource_unavailable")
+                }
             };
-            response["status"] = json!(code);
         }
-        return Ok(response);
+        let check = |id: &str, (status, code): (&str, &str), latency: Option<u64>| json!({"id":id,"status":status,"code":code,"latency_ms":latency});
+        let target = &response["target_probe"];
+        let rtt = target["tunnel_rtt_ms"].as_u64();
+        let checks = [
+            check(
+                "control",
+                match response["control_online"] == true {
+                    true => ("ok", "online"),
+                    false => ("fail", "control_offline"),
+                },
+                None,
+            ),
+            check(
+                "tunnel",
+                match () {
+                    _ if response["connected"] == false => ("fail", "disconnected"),
+                    _ if response["links"] == 0 => ("warn", "no_links"),
+                    _ => ("ok", "connected"),
+                },
+                rtt,
+            ),
+            check(
+                "dns",
+                match () {
+                    _ if response["dns_available"] == false => ("fail", "dns_unavailable"),
+                    _ if self.query.is_none() => ("warn", "no_query"),
+                    _ if resolved.is_empty() => ("fail", "lookup_failed"),
+                    _ => ("ok", "resolved"),
+                },
+                latency,
+            ),
+            check(
+                "target",
+                match target["reason"].as_str() {
+                    None => ("warn", "no_target"),
+                    Some("ok") => ("ok", "ok"),
+                    Some(reason) => ("fail", reason),
+                },
+                target["tcp_probe"]["latency_ms"].as_u64().or(rtt),
+            ),
+        ];
+        response["checks"] = json!(checks);
+        self.response
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn probes_local_dns_and_single_tcp_port() -> Result<()> {
+    use hickory_proto::rr::{Record, rdata::A};
+    let listener = UdpSocket::bind("127.0.0.1:0").await?;
+    let tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let plan = Diagnostics {
+        response: json!({"dns_available":true,"target_probe":{"reason":"ok"}}),
+        tcp: Some(tcp.local_addr()?),
+        listen: listener.local_addr()?.to_string(),
+        query: Some("plc110.mesh".into()),
+    };
+    let server = async {
+        let mut buf = [0; 512];
+        let (n, from) = listener.recv_from(&mut buf).await?;
+        let mut answer = Message::from_vec(&buf[..n])?;
+        let q = answer.queries()[0].clone();
+        assert_eq!(q.name().to_ascii(), "plc110.mesh.");
+        assert_eq!(q.query_type(), RecordType::A);
+        answer.set_message_type(MessageType::Response);
+        for host in [2, 3] {
+            answer.add_answer(Record::from_rdata(
+                q.name().clone(),
+                0,
+                RData::A(A::new(10, 0, 0, host)),
+            ));
+        }
+        listener.send_to(&answer.to_vec()?, from).await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (report, result) = tokio::join!(plan.run(), timeout(Duration::from_secs(2), server));
+    result??;
+    assert_eq!(report["dns_probe"]["ok"], true);
+    assert_eq!(
+        report["dns_probe"]["resolved"],
+        json!(["10.0.0.2", "10.0.0.3"])
+    );
+    assert!(report["dns_probe"]["latency_ms"].is_u64());
+    assert_eq!(report["target_probe"]["tcp_probe"]["reachable"], true);
+    assert_eq!(report["status"], "resource_reachable");
+    Ok(())
+}
+
+pub(super) async fn execute(shared: Shared, action: Action) -> LocalResult {
+    if let Action::Diagnose { resource } = action {
+        let plan = {
+            let nets = shared.state.read();
+            diagnostics(
+                &shared.node.lock(),
+                &nets,
+                resource.as_deref(),
+                Time::sample(),
+            )
+        };
+        return Ok(plan.run().await);
     }
     let nets = shared.state.read();
     let mut node = shared.node.lock();

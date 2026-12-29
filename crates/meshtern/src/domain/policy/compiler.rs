@@ -355,7 +355,7 @@ impl Policy {
                     && names.get(&(view.local.device.clone(), name.clone())) == Some(&o.alias)
                     && !o.names.contains(&name)
                 {
-                    o.names.push(name);
+                    o.names.insert(0, name);
                 }
             }
         }

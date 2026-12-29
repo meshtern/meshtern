@@ -484,7 +484,7 @@ pub(crate) fn track(
     change: impl FnOnce(&Connection) -> Result<()>,
 ) -> Result<Progress> {
     store.change(|db| {
-        let (op, ()) = track_in_transaction(db, a, online_relays, |db, _| change(db))?;
+        let (op, ()) = track_in_transaction(db, a, online_relays, |db, _, _| change(db))?;
         status(db, a, &op)
     })
 }
@@ -493,17 +493,35 @@ pub(crate) fn track_in_transaction<T>(
     db: &Connection,
     a: &Actor,
     online_relays: Option<&BTreeSet<String>>,
-    change: impl FnOnce(&Connection, &Compiled) -> Result<T>,
+    change: impl FnOnce(&Connection, &Compiled, &str) -> Result<T>,
 ) -> Result<(String, T)> {
     let at = now();
     let old = Policy::load(db, &a.tenant)?.compile_with_relays(at, online_relays)?;
-    let result = change(db, &old)?;
+    let op = id();
+    let before: i64 = db.query_row(
+        "SELECT coalesce(max(id),0) FROM audit WHERE tenant=?",
+        [&a.tenant],
+        |r| r.get(0),
+    )?;
+    let result = change(db, &old, &op)?;
+    // Batches finish with their summary. A network template may append a separate policy event.
+    let audit_id: i64 = db.query_row(
+        "SELECT id FROM audit WHERE tenant=? AND id>? AND action!='policy.changed' ORDER BY id DESC LIMIT 1",
+        params![a.tenant, before], |r| r.get(0),
+    )?;
     let policy = Policy::load(db, &a.tenant)?;
     let current = policy.compile_with_relays(at, online_relays)?;
-    let op = id();
     db.execute(
         "INSERT INTO operation VALUES(?,?,?,?,?,?,?)",
-        params![a.tenant, op, a.id, op, op, policy.rev, at],
+        params![
+            a.tenant,
+            op,
+            a.id,
+            op,
+            format!("audit:{audit_id}"),
+            policy.rev,
+            at
+        ],
     )?;
     deliveries(db, &a.tenant, &op, &old, &current, at)?;
     Ok((op, result))

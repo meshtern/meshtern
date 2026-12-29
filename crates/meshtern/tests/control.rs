@@ -1603,7 +1603,7 @@ async fn direct_status_upgrades_tcp_to_udp_without_disconnect() -> Result<()> {
     set_transports(r#"["tcp"]"#)?;
     let batch: Batch = serde_json::from_value(json!({"changes":[
         {"action":"put_rule","rule":{"id":"read","network":lab.network,"target":{"kind":"device","device_id":target.registration.device,"network":lab.network,"name":"Files"},
-            "subjects":{"devices":[source.registration.device]},"services":[{"protocol":"tcp","port":443}]}}
+            "subjects":{"devices":[source.registration.device]},"services":[{"protocol":"tcp","port":1,"last":65535}]}}
     ]}))?;
     let preview = lab
         .store
@@ -1645,6 +1645,39 @@ async fn direct_status_upgrades_tcp_to_udp_without_disconnect() -> Result<()> {
         }
     })
     .await??;
+    let report = client
+        .execute(Action::Diagnose {
+            resource: Some(format!(
+                "device:{}:{}",
+                lab.network,
+                target.registration.device.as_ref().unwrap()
+            )),
+        })
+        .await?;
+    assert_eq!(report["status"], "path_ready", "{report}");
+    assert_eq!(report["target_probe"]["reason"], "ok");
+    assert_eq!(report["target_probe"]["path"], "direct");
+    assert_eq!(report["target_probe"]["transport"], "udp");
+    assert!(report["target_probe"]["tcp_probe"].is_null());
+    assert!(report["target_probe"]["tunnel_rtt_ms"].is_u64());
+    assert_eq!(report["checks"].as_array().unwrap().len(), 4);
+    assert_eq!(report["checks"][3]["status"], "ok");
+    assert_eq!(report["netcheck"]["addresses"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        report["netcheck"]["local_transports"],
+        json!(["udp", "tcp"])
+    );
+    assert_eq!(report["netcheck"]["relays"], json!([]));
+    let denied = client
+        .execute(Action::Diagnose {
+            resource: Some("unlisted".into()),
+        })
+        .await?;
+    assert_eq!(denied["target_probe"]["reason"], "not_authorized");
+    assert_eq!(denied["target_probe"]["address"], "");
+    let idle = client.execute(Action::Diagnose { resource: None }).await?;
+    assert_eq!(idle["status"], "no_target");
+    assert!(idle.get("target_probe").is_none());
     client.stop().await;
     server.stop().await;
     Ok(())

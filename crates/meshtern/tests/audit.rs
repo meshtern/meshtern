@@ -69,6 +69,682 @@ impl Console {
 }
 
 #[tokio::test]
+async fn self_service_uses_only_the_callers_sessions_and_audits_changes() -> Result<()> {
+    use meshtern::store::digest;
+    let lab = Lab::new("100.64.0.0/24")?;
+    let mut api = Console::start(&lab).await?;
+    let old = id();
+    let new = id();
+    let account = auth::add_user(
+        &lab.store,
+        &lab.admin,
+        serde_json::from_value(json!({
+            "login":"a+b@example.org","password":old,"role":"admin"
+        }))?,
+    )?;
+    let login = |password: &str| {
+        api.http
+            .post(format!("{}/api/v1/login", api.remote.https))
+            .json(&json!({"login":account.login,"password":password}))
+    };
+    let first = login(&old)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<auth::Session>()
+        .await?;
+    let other = login(&old)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<auth::Session>()
+        .await?;
+    let owner = std::mem::replace(&mut api.token, first.token);
+    let profile = || {
+        api.http
+            .get(format!("{}/me/profile", api.base))
+            .header("cookie", format!("meshtern_session={}", api.token))
+    };
+    let data: Value = profile().send().await?.error_for_status()?.json().await?;
+    assert_eq!(data["id"], account.id);
+    assert_eq!(data["role_name"], "admin");
+    assert_eq!(data["has_password"], true);
+    assert_eq!(data["require_mfa"], false);
+    assert_eq!(data["min_password_len"], 12);
+    let sessions = data["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions.iter().filter(|s| s["current"] == true).count(), 1);
+    for s in sessions {
+        let hash = s["id"].as_str().unwrap();
+        assert_eq!(hash.len(), 16);
+        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(s["method"], "local");
+    }
+    for value in [
+        &api.token,
+        &other.token,
+        &old,
+        &digest(&api.token),
+        &digest(&other.token),
+    ] {
+        assert!(!data.to_string().contains(value));
+    }
+    let change = |current: &str, next: &str| {
+        api.request(Method::PUT, "me/password")
+            .json(&json!({"current_password":current,"new_password":next}))
+    };
+    assert_eq!(change("wrong", &new).send().await?.status(), 403);
+    for invalid in ["short", &"x".repeat(513)] {
+        assert_eq!(
+            change(&old, invalid).send().await?.json::<Value>().await?["code"],
+            "PASSWORD_LENGTH"
+        );
+    }
+    change(&old, &new).send().await?.error_for_status()?;
+    assert_eq!(login(&old).send().await?.status(), 401);
+    let session = |token: &str| {
+        api.http
+            .get(format!("{}/me/profile", api.base))
+            .bearer_auth(token)
+    };
+    assert_eq!(session(&other.token).send().await?.status(), 401);
+    assert_eq!(session(&owner).send().await?.status(), 200);
+    let current = api.get("me/profile").await?;
+    assert_eq!(current["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(current["sessions"][0]["current"], true);
+    let next = login(&new)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<auth::Session>()
+        .await?;
+    let revoked: Value = api
+        .request(Method::DELETE, "me/sessions")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(revoked, json!({"revoked":1}));
+    assert_eq!(session(&next.token).send().await?.status(), 401);
+    assert_eq!(profile().send().await?.status(), 200);
+    let audit = api.get("audit").await?;
+    let denied = api
+        .get("audit?action=account.password_changed&result=denied")
+        .await?;
+    assert_eq!(denied.as_array().unwrap().len(), 1);
+    assert_eq!(denied[0]["actor"], account.id);
+    assert_eq!(denied[0]["detail"], json!({}));
+    for action in ["account.password_changed", "account.sessions_revoked"] {
+        assert!(
+            audit
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["action"] == action
+                    && v["actor"] == account.id
+                    && v["object"] == account.id
+                    && v["result"] == "ok")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn self_service_totp_requires_password_and_fresh_code_and_honors_admin_policy() -> Result<()>
+{
+    let lab = Lab::new("100.64.0.0/24")?;
+    let mut api = Console::start(&lab).await?;
+    let password = id();
+    let actor = auth::add_user(
+        &lab.store,
+        &lab.admin,
+        serde_json::from_value(json!({
+            "login":"a+b@example.org","password":password,"role":"admin"
+        }))?,
+    )?;
+    api.token = lab
+        .store
+        .write(|db| auth::issue_session(db, actor.clone(), "local", None))?
+        .token;
+    let setup = api.post("me/totp/setup", json!({})).await?;
+    let secret = setup["secret"].as_str().unwrap();
+    let key = data_encoding::BASE32_NOPAD.decode(secret.as_bytes())?;
+    assert_eq!(key.len(), 20);
+    assert_eq!(
+        setup["otpauth_uri"],
+        format!("otpauth://totp/MeshTern:a%2Bb%40example.org?secret={secret}&issuer=MeshTern")
+    );
+    assert_eq!(api.get("me/profile").await?["mfa"], false);
+    let enable = |body: Value| api.request(Method::PUT, "me/totp").json(&body);
+    assert_eq!(
+        enable(json!({"secret":secret,"code":totp::code(&key)?}))
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    assert_eq!(
+        enable(json!({"secret":"?","code":"000000","current_password":password}))
+            .send()
+            .await?
+            .status(),
+        400
+    );
+    assert_eq!(
+        enable(json!({"secret":secret,"code":"12345","current_password":password}))
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    let code = totp::code(&key)?;
+    enable(json!({"secret":secret,"code":code,"current_password":password}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let profile = api.get("me/profile").await?;
+    assert_eq!(profile["mfa"], true);
+    assert!(!profile.to_string().contains(secret));
+    let disable = |code: &str| {
+        api.request(Method::DELETE, "me/totp")
+            .json(&json!({"code":code,"current_password":password}))
+    };
+    assert_eq!(disable(&code).send().await?.status(), 403);
+    let require = |value: bool| {
+        api.request(Method::PUT, "settings")
+            .json(&json!({"require_admin_mfa":value}))
+    };
+    require(true).send().await?.error_for_status()?;
+    assert_eq!(api.get("me/profile").await?["require_mfa"], true);
+    let denied = disable(&code).send().await?;
+    assert_eq!(denied.status(), 409);
+    assert_eq!(denied.json::<Value>().await?["code"], "MFA_REQUIRED");
+    require(false).send().await?.error_for_status()?;
+    // Move the recorded step back one window without a wall-clock sleep.
+    lab.store.write(|db| {
+        db.execute(
+            "UPDATE account SET totp_step=totp_step-1 WHERE tenant=? AND id=?",
+            params![actor.tenant, actor.id],
+        )?;
+        Ok(())
+    })?;
+    disable(&totp::code(&key)?)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(api.get("me/profile").await?["mfa"], false);
+    let audit = api.get("audit").await?;
+    assert!(!audit.to_string().contains(secret));
+    for action in ["account.mfa_enabled", "account.mfa_disabled"] {
+        assert!(
+            audit
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["action"] == action && v["actor"] == actor.id)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn group_admin_can_manage_own_credentials_and_sessions() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let mut api = Console::start(&lab).await?;
+    let password = id();
+    let next = id();
+    let manager = auth::add_user(
+        &lab.store,
+        &lab.admin,
+        serde_json::from_value(json!({
+            "login":"manager","role":"group_admin","scope":[lab.network],"password":password
+        }))?,
+    )?;
+    api.token = lab
+        .store
+        .write(|db| {
+            db.execute(
+                "UPDATE settings SET require_admin_mfa=1 WHERE tenant=?",
+                [&lab.admin.tenant],
+            )?;
+            auth::issue_session(db, manager, "local", None)
+        })?
+        .token;
+    let profile = api.get("me/profile").await?;
+    assert_eq!(profile["role"], "group_admin");
+    assert_eq!(profile["require_mfa"], false);
+    api.request(Method::PUT, "me/password")
+        .json(&json!({"current_password":password,"new_password":next}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let setup = api.post("me/totp/setup", json!({})).await?;
+    let secret = setup["secret"].as_str().unwrap();
+    let key = data_encoding::BASE32_NOPAD.decode(secret.as_bytes())?;
+    api.request(Method::PUT, "me/totp")
+        .json(&json!({"current_password":next,"secret":secret,"code":totp::code(&key)?}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(api.get("me/profile").await?["mfa"], true);
+    api.request(Method::DELETE, "me/sessions")
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oidc_only_totp_attempts_are_audited_and_rate_limited() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let key = [17; 20];
+    let secret = data_encoding::BASE32_NOPAD.encode(&key);
+    let actor = auth::add_user(
+        &lab.store,
+        &lab.admin,
+        serde_json::from_value(json!({
+            "login":"sso","role":"member","issuer":"https://example.org","subject":"sso","totp":secret
+        }))?,
+    )?;
+    let code = totp::code(&key)?;
+    let token = lab
+        .store
+        .write(|db| auth::issue_session(db, actor.clone(), "oidc", Some(&code)))?
+        .token;
+    let attempt = || {
+        api.http
+            .delete(format!("{}/me/totp", api.base))
+            .bearer_auth(&token)
+            .json(&json!({"code":"wrong"}))
+    };
+    for _ in 0..8 {
+        assert_eq!(attempt().send().await?.status(), 403);
+    }
+    let limited = attempt().send().await?;
+    assert_eq!(limited.status(), 429);
+    assert_eq!(limited.json::<Value>().await?["code"], "RATE_LIMITED");
+    let events = api
+        .get("audit?action=account.mfa_disabled&result=denied")
+        .await?;
+    assert_eq!(events.as_array().unwrap().len(), 8);
+    assert!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["actor"] == actor.id
+                && event["source_ip"] == "127.0.0.1"
+                && event["detail"] == json!({}))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn delegated_support_cannot_use_self_service() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let operator = std::fs::read_to_string(lab._dir.path().join("operator.token"))?;
+    let token = operator.trim();
+    let grant = api
+        .post(
+            "delegations",
+            json!({"operator":meshtern::store::digest(token),
+        "expires":now()+60_000,"scopes":[lab.network]}),
+        )
+        .await?;
+    for (method, path) in [
+        (Method::GET, "profile"),
+        (Method::PUT, "password"),
+        (Method::POST, "totp/setup"),
+        (Method::PUT, "totp"),
+        (Method::DELETE, "totp"),
+        (Method::DELETE, "sessions"),
+    ] {
+        let denied = api
+            .http
+            .request(method, format!("{}/me/{path}", api.base))
+            .bearer_auth(token)
+            .header("x-meshtern-delegation", grant["id"].as_str().unwrap())
+            .json(&json!({}))
+            .send()
+            .await?;
+        assert_eq!(denied.status(), 403);
+        assert_eq!(denied.json::<Value>().await?["code"], "DENIED");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrelated_changes_do_not_put_an_online_device_behind() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let profile = lab.profile(&api.remote, &lab.key(1, "setup")?, "unaffected")?;
+    let path = format!(
+        "devices/{}/diagnostics",
+        profile.registration.device.as_ref().unwrap()
+    );
+    let sync = tokio::spawn(async move {
+        meshtern::client::sync(&profile, &Default::default(), |_| Ok(())).await
+    });
+    let before = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let result = api.get(&path).await?;
+            if result["online"] == true {
+                return Ok::<_, anyhow::Error>(result);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    api.request(Method::PUT, "groups/unrelated")
+        .json(&json!({}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let diagnosis = api.get(&path).await?;
+    sync.abort();
+    assert_eq!(diagnosis["online"], true);
+    assert!(diagnosis["policy_rev"].as_u64() > before["policy_rev"].as_u64());
+    assert_eq!(diagnosis["applied_rev"], Value::Null);
+    assert_eq!(diagnosis["sync_lag"], 0);
+    assert_eq!(
+        diagnosis["checks"][1],
+        json!({"id":"policy_sync","status":"ok","code":"synced"})
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn operations_link_device_group_and_network_audits() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let device = lab
+        .profile(&api.remote, &lab.key(1, "setup")?, "laptop")?
+        .registration
+        .device
+        .unwrap();
+    let network = api
+        .post(
+            "networks",
+            json!({"name":"branch","initial_policy":"mesh",
+        "pool":{"cidr":"10.24.0.0/24"}}),
+        )
+        .await?;
+    let network = network["id"].as_str().unwrap();
+    let member = format!("networks/{network}/members/{device}");
+    for (method, path, body) in [
+        (Method::PUT, "groups/staff".to_owned(), json!({})),
+        (Method::PUT, member.clone(), json!({})),
+        (Method::DELETE, member, json!({})),
+        (
+            Method::PUT,
+            format!("devices/{device}/status"),
+            json!({"status":"disabled"}),
+        ),
+    ] {
+        api.request(method, &path)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+    }
+    let operations = api.get("operations").await?;
+    for (index, (kind, label)) in [
+        ("device", "laptop"),
+        ("network", "branch"),
+        ("network", "branch"),
+        ("group", "staff"),
+        ("network", "branch"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let summary = &operations[index]["summary"];
+        assert_eq!(summary["kind"], kind);
+        assert_eq!(summary["labels"], json!([label]));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn recent_operations_and_failed_deliveries_follow_current_scope() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let device = lab
+        .profile(&api.remote, &lab.key(1, "setup")?, "laptop")?
+        .registration
+        .device
+        .unwrap();
+    let other = api
+        .post(
+            "networks",
+            json!({"name":"branch","pool":{"cidr":"10.24.0.0/24"}}),
+        )
+        .await?;
+    let branch = other["id"].as_str().unwrap();
+    api.request(Method::PUT, &format!("networks/{branch}/members/{device}"))
+        .json(&json!({}))
+        .send()
+        .await?
+        .error_for_status()?;
+    api.request(Method::PUT, "groups/staff")
+        .json(&json!({}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let role = api.post("roles",json!({"name":"Maintainer","permissions":["devices:read","devices:write","devices:admin"]})).await?;
+    let actor: Actor = serde_json::from_value(
+        api.post(
+            "accounts",
+            json!({
+                "login":"maintainer","password":id(),"role_id":role["id"]
+            }),
+        )
+        .await?,
+    )?;
+    let session = || {
+        lab.store.write(|db| {
+            auth::issue_session(
+                db,
+                auth::account(db, &actor.tenant, &actor.id)?,
+                "local",
+                None,
+            )
+        })
+    };
+    let token = session()?.token;
+    for i in 1..=6 {
+        api.http
+            .put(format!("{}/devices/{device}/posture", api.base))
+            .bearer_auth(&token)
+            .json(&json!({"rx_bps":4096*i}))
+            .send()
+            .await?
+            .error_for_status()?;
+    }
+    lab.store.write(|db| {
+        db.execute(
+            "UPDATE delivery SET reason='REJECTED' WHERE tenant=? AND device=?",
+            params![actor.tenant, device],
+        )?;
+        Ok(())
+    })?;
+    let diagnosis = api.get(&format!("devices/{device}/diagnostics")).await?;
+    let failures = diagnosis["failed_deliveries"].as_array().unwrap();
+    assert_eq!(failures.len(), 10);
+    assert_eq!(failures[0]["rev"], diagnosis["policy_rev"]);
+    assert_eq!(failures[0]["operation_id"], failures[1]["operation_id"]);
+    assert_ne!(failures[0]["network_id"], failures[1]["network_id"]);
+    api.http
+        .post(format!("{}/devices/{device}/revoke", api.base))
+        .bearer_auth(&token)
+        .header("idempotency-key", id())
+        .send()
+        .await?
+        .error_for_status()?;
+    for (scope, visible) in [
+        (json!({"networks":[lab.network]}), 1),
+        (json!({"groups":["staff"]}), 0),
+    ] {
+        api.request(Method::PUT, &format!("roles/{}", actor.role_id))
+            .json(&json!({"resource_scopes":scope}))
+            .send()
+            .await?
+            .error_for_status()?;
+        let rows: Value = api
+            .http
+            .get(format!("{}/operations", api.base))
+            .bearer_auth(session()?.token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(rows[0]["summary"]["kind"], "revoke");
+        assert_eq!(rows[0]["summary"]["labels"], json!([]));
+        assert_eq!(rows[1]["required_executors"], visible);
+        assert_eq!(rows[1]["failed_executors"], visible);
+        assert_eq!(rows[1]["summary"]["labels"], json!([]));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn operations_and_device_diagnostics_follow_delivery_and_visibility() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let key = lab.key(2, "setup")?;
+    let phone = lab
+        .profile(&api.remote, &key, "phone")?
+        .registration
+        .device
+        .unwrap();
+    let server = lab
+        .profile(&api.remote, &key, "server")?
+        .registration
+        .device
+        .unwrap();
+    let path = format!("devices/{server}/diagnostics");
+    let tenant = &lab.admin.tenant;
+    let other = api
+        .post(
+            "networks",
+            json!({"name":"other","pool":{"cidr":"10.55.0.0/24"}}),
+        )
+        .await?;
+    for (login, role, network, status) in [
+        ("limited", "auditor", &other["id"], 404),
+        ("reader", "auditor", &json!(lab.network), 200),
+        ("employee", "member", &json!(lab.network), 403),
+    ] {
+        let actor = auth::add_user(
+            &lab.store,
+            &lab.admin,
+            serde_json::from_value(json!({
+                "login":login,"role":role,"password":id(),"resource_scopes":{"networks":[network]}
+            }))?,
+        )?;
+        let token = lab
+            .store
+            .write(|db| auth::issue_session(db, actor, "local", None))?
+            .token;
+        let response = api
+            .http
+            .get(format!("{}/{path}", api.base))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        assert_eq!(response.status(), status);
+    }
+    let changes = json!({"changes":[{"action":"put_rule","rule":{
+        "id":"read","network":lab.network,"target":{"kind":"device","device_id":server,
+        "network":lab.network,"name":"Files"},"subjects":{"devices":[phone]},"bidirectional":true,
+        "services":[{"protocol":"tcp","port":443}]
+    }}]});
+    let preview = api.post("policy/preview", changes.clone()).await?;
+    let progress: Value = api
+        .request(Method::POST, "policy/changes")
+        .header("if-match", preview["base_policy_rev"].to_string())
+        .header("idempotency-key", id())
+        .json(&changes)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let op = progress["operation_id"].as_str().unwrap();
+    let pending = &api.get("operations").await?[0];
+    assert_eq!(pending["id"], op);
+    assert_eq!(pending["actor_id"], lab.admin.id);
+    assert_eq!(pending["actor_login"], lab.admin.login);
+    assert_eq!(pending["rev"], progress["policy_rev"]);
+    assert_eq!(pending["accepted"], progress["accepted_at"]);
+    assert_eq!(pending["state"], "pending");
+    assert_eq!(pending["required_executors"], 2);
+    assert_eq!(pending["offline_executors"], 2);
+    assert_eq!(
+        pending["summary"],
+        json!({"kind":"policy","added_rules":1,"updated_rules":0,
+        "removed_rules":0,"added_resources":0,"updated_resources":0,"removed_resources":0,"labels":["read"]})
+    );
+    let initial = api.get(&path).await?;
+    assert_eq!(initial["device_id"], server);
+    assert_eq!(initial["online"], false);
+    assert_eq!(initial["pending_deliveries"], 1);
+    assert_eq!(initial["checks"][0]["code"], "offline");
+    assert_eq!(initial["checks"][1]["code"], "behind");
+    assert_eq!(initial["checks"][2]["code"], "ready");
+    assert_eq!(initial["checks"][3]["code"], "none_online");
+    assert_eq!(initial["checks"][4]["code"], "non_compliant");
+    lab.store.write(|db| {
+        db.execute(
+            "UPDATE delivery SET applied=? WHERE tenant=? AND operation=? AND device=?",
+            params![now(), tenant, op, phone],
+        )?;
+        db.execute(
+            "UPDATE delivery SET reason='REJECTED' WHERE tenant=? AND operation=? AND device=?",
+            params![tenant, op, server],
+        )?;
+        Ok(())
+    })?;
+    let failed = &api.get("operations").await?[0];
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["failed_executors"], 1);
+    assert_eq!(failed["applied_executors"], 1);
+    assert_eq!(failed["offline_executors"], 0);
+    let diagnosis = api.get(&path).await?;
+    assert_eq!(diagnosis["pending_deliveries"], 0);
+    assert_eq!(diagnosis["failed_deliveries"][0]["operation_id"], op);
+    assert_eq!(diagnosis["failed_deliveries"][0]["network_id"], lab.network);
+    assert_eq!(diagnosis["failed_deliveries"][0]["reason"], "REJECTED");
+    assert_eq!(diagnosis["checks"][1]["code"], "failed");
+    lab.store.write(|db| {
+        db.execute(
+            "UPDATE delivery SET applied=?,reason=NULL WHERE tenant=? AND operation=?",
+            params![now(), tenant, op],
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(api.get("operations").await?[0]["state"], "applied");
+    let synced = api.get(&path).await?;
+    assert_eq!(synced["applied_rev"], pending["rev"]);
+    assert_eq!(synced["sync_lag"], 0);
+    assert_eq!(synced["checks"][1]["code"], "synced");
+    api.request(Method::POST, &format!("devices/{server}/revoke"))
+        .header("idempotency-key", id())
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(api.get(&path).await?["checks"][0]["code"], "revoked");
+    let revoke = &api.get("operations").await?[0]["summary"];
+    assert_eq!(revoke["kind"], "revoke");
+    assert_eq!(revoke["labels"], json!(["server"]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn network_templates_create_audited_editable_rules_and_explain_concrete_access() -> Result<()>
 {
     let lab = Lab::new("100.64.0.0/24")?;
@@ -158,6 +834,10 @@ async fn network_templates_create_audited_editable_rules_and_explain_concrete_ac
             .await?
             .error_for_status()?;
         assert_eq!(api.get(&path).await?["allowed"], false);
+        assert_eq!(
+            api.get("operations").await?[0]["summary"]["removed_rules"],
+            1
+        );
     }
     Ok(())
 }
@@ -522,6 +1202,14 @@ async fn role_and_policy_snapshots_match_committed_state_and_skip_replays() -> R
     }
     let events = api.get("audit?action=policy.changed").await?;
     assert_eq!(events.as_array().unwrap().len(), 2);
+    let entries = api.get("operations").await?;
+    assert_eq!(entries[0]["summary"]["updated_rules"], 1);
+    assert_eq!(entries[0]["summary"]["updated_resources"], 1);
+    assert_eq!(entries[0]["summary"]["labels"], json!(["read", "Archive"]));
+    assert_eq!(entries[1]["summary"]["added_resources"], 1);
+    assert_eq!(entries[1]["state"], "no_targets");
+    assert_eq!(entries[2]["summary"]["kind"], "device");
+    assert_eq!(entries[2]["summary"]["labels"], json!(["server"]));
     let detail = &events[0]["detail"];
     assert_eq!(detail["before"]["resources"]["site"]["name"], "Files");
     assert_eq!(detail["after"]["resources"]["site"]["name"], "Archive");

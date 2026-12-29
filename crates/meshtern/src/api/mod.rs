@@ -3,6 +3,7 @@ mod batch;
 mod devices;
 mod inventory;
 mod operations;
+mod self_service;
 mod sessions;
 mod settings;
 
@@ -232,6 +233,14 @@ pub fn router(c: Center) -> Router {
         .route("/satellites/{id}/demote", delete(satellites::demote))
         .route("/satellites/deploy-plan", post(satellites::deploy))
         .route("/me", get(inventory::me))
+        .route("/me/profile", get(self_service::profile))
+        .route("/me/password", put(self_service::password))
+        .route("/me/totp/setup", post(self_service::setup))
+        .route(
+            "/me/totp",
+            put(self_service::enable).delete(self_service::disable),
+        )
+        .route("/me/sessions", delete(self_service::revoke))
         .route("/inventory", get(inventory::inventory))
         .route("/telemetry", get(inventory::telemetry))
         .route("/settings", get(settings::get).put(settings::put))
@@ -259,6 +268,7 @@ pub fn router(c: Center) -> Router {
         )
         .route("/networks/{n}/migrate", post(devices::migrate))
         .route("/devices/{d}/posture", put(devices::posture))
+        .route("/devices/{d}/diagnostics", get(devices::diagnostics))
         .route("/devices/{d}/status", put(devices::set_status))
         .route("/devices/{d}/revoke", post(devices::revoke))
         .route("/policy/preview", post(operations::preview))

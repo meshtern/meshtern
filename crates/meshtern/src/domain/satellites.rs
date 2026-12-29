@@ -289,7 +289,7 @@ pub(crate) fn track_device(
     let online = c.online(&a.tenant, now());
     c.store.change(|db| {
         let (operation, networks) =
-            changes::track_in_transaction(db, a, Some(&online), |db, old| {
+            changes::track_in_transaction(db, a, Some(&online), |db, old, _| {
                 let bandwidth_changed = change(db)?;
                 if !bandwidth_changed {
                     return Ok(Vec::new());
