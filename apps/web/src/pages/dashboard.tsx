@@ -1,3 +1,4 @@
+import * as layout from "@/components/shared/layout";
 import { useEffect, useState } from "react";
 import { ArrowUpRight, Laptop, Plus, Server, ShieldCheck, UserPlus, Waypoints, X } from "lucide-react";
 import type { Delivery, Progress } from "@/lib/api";
@@ -26,11 +27,11 @@ export function RecentDeliveries({ limit }: { limit?: number }) {
   }, [request, data.policy_rev, limit, t]);
   return <>
     <Alert message={error} />
-    <div className="records" aria-busy={!recent && !error}>
-      {recent?.map(item => <Action key={item.id} variant="ghost" run={async () =>
+    <div className={layout.records} aria-busy={!recent && !error}>
+      {recent?.map(item => <Action key={item.id} variant="ghost" className="flex-wrap py-3 text-left" run={async () =>
         showSync(await request<Progress>(`/operations/${item.id}`))}>
         <ShieldCheck />{t("revision")}{item.rev}
-        <small><time dateTime={new Date(item.accepted).toISOString()}>{dateTime(item.accepted)}</time></small><ArrowUpRight />
+        <small className="ml-auto"><time dateTime={new Date(item.accepted).toISOString()}>{dateTime(item.accepted)}</time></small><ArrowUpRight />
       </Action>)}
       {recent?.length === 0 && !error && <Empty title={t("noDeliveries")} />}
     </div>
@@ -48,9 +49,9 @@ export function Dashboard() {
     [Waypoints, t("directRate"), data.telemetry && rateFormat.format(data.telemetry.fleet.p2p_ratio), null, "devices"],
   ] as const;
   return <>
-    <div className="page-title">
+    <div className={layout.pageTitle}>
       <h1>{t("dashboard")}</h1>
-      <div className="row push">
+      <div className={layout.row + " ml-auto"}>
         {(can("policies:write") || delegated) && <Button variant="outline" onClick={newPolicy}><ShieldCheck />{t("newPolicy")}</Button>}
         {canEnroll && <Button variant="outline" onClick={enroll}><UserPlus />{t("enrollDevices")}</Button>}
         {canDeploy && <Button onClick={deploy}><Plus />{t("deploySatellite")}</Button>}
@@ -59,7 +60,7 @@ export function Dashboard() {
     <div className="mb-4 grid gap-3 tabular-nums max-lg:grid-cols-2 lg:auto-cols-fr lg:grid-flow-col lg:gap-4">
       {metrics.map(([Icon, label, value, total, destination]) => value &&
         <button key={label} type="button" onClick={() => show(destination)}
-          className="card flex min-w-0 flex-col gap-3 rounded-lg border bg-card p-5 text-left shadow-xs motion-safe:transition-[transform,background-color,border-color,box-shadow] motion-safe:duration-150 only:col-span-full hover:border-border-hover hover:bg-muted hover:shadow-sm motion-safe:hover:-translate-y-0.5 active:translate-y-0 active:scale-[0.99] active:bg-secondary max-sm:p-3">
+          data-slot="card" className="flex min-w-0 flex-col gap-3 rounded-lg border bg-card p-5 text-left shadow-xs motion-safe:transition-[transform,background-color,border-color,box-shadow] motion-safe:duration-150 only:col-span-full hover:border-border-hover hover:bg-muted hover:shadow-sm motion-safe:hover:-translate-y-0.5 active:translate-y-0 active:scale-[0.99] active:bg-muted max-sm:p-3">
           <span className="flex w-full items-center justify-between gap-1 text-sm font-medium">
             {label}<Icon className="size-5 shrink-0 text-secondary-foreground" />
           </span>
@@ -74,20 +75,20 @@ export function Dashboard() {
     </Card>}
     <div className="mb-4 grid gap-4 lg:auto-cols-fr lg:grid-flow-col empty:hidden">
       {can("devices:read") && <Card>
-        <div className="row">
-          <h2>{t("pendingEnrollments")} · {s.pending_enrollments}</h2>
+        <div className={layout.row}>
+          <h2 className="m-0">{t("pendingEnrollments")} · {s.pending_enrollments}</h2>
           <Button variant="link" size="sm" className="ml-auto px-0" onClick={() => show("pending")}>{t("viewAll")}<ArrowUpRight /></Button>
         </div>
         <Pending compact />
       </Card>}
       {can("satellites:read") && <Card>
-        <div className="row">
-          <h2>{t("edgeNodeStatus")}</h2>
+        <div className={layout.row}>
+          <h2 className="m-0">{t("edgeNodeStatus")}</h2>
           <Button variant="link" size="sm" className="ml-auto px-0" onClick={() => show("edges")}>{t("viewAll")}<ArrowUpRight /></Button>
         </div>
-        <div className="records">
-          {data.satellites.slice(0, 5).map(node => <article key={node.id}>
-            <Server /><strong className="grow">{node.name}</strong>
+        <div className={layout.records}>
+          {data.satellites.slice(0, 5).map(node => <article className={layout.record} key={node.id}>
+            <Server /><strong className={layout.grow}>{node.name}</strong>
             <small>{node.region}</small><Online node={node} />
           </article>)}
           {!data.satellites.length && <Empty title={t("noEdgeNodes")} />}
@@ -95,7 +96,7 @@ export function Dashboard() {
       </Card>}
     </div>
     <Card>
-      <h2>{t("recentChanges")}</h2>
+      <h2 className="m-0">{t("recentChanges")}</h2>
       <RecentDeliveries limit={5} />
     </Card>
   </>;
@@ -110,11 +111,11 @@ export function DeviceSummary() {
   const onboarding = !dismissed && s.networks_total > 0 && !s.satellites_online && (can("policies:write") || delegated);
   return <>
     {!s.networks_total && can("networks:read") && can("networks:write", true) &&
-      <div className="notice">{t("firstNetworkHint")}
-        <Button variant="outline" className="push" onClick={() => show("networks")}>{t("createANetwork")}<ArrowUpRight /></Button>
+      <div data-slot="notice" className={layout.notice}>{t("firstNetworkHint")}
+        <Button variant="outline" className="ml-auto" onClick={() => show("networks")}>{t("createANetwork")}<ArrowUpRight /></Button>
       </div>}
     {onboarding && <Card className="mb-4 flex items-start gap-2 p-3 sm:items-center" aria-label={t("gettingStarted")}>
-      <small className="grow">{t("gettingStartedHint")}</small>
+      <small className={layout.grow}>{t("gettingStartedHint")}</small>
       <Button variant="ghost" size="sm" onClick={newPolicy}><ShieldCheck />{t("allowServiceAccess")}</Button>
       <Button variant="ghost" size="icon" aria-label={t("dismissOnboarding")} onClick={() => {
         localStorage.setItem(preference, "1");

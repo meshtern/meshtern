@@ -1,3 +1,4 @@
+import * as layout from "./layout";
 import { Sheet } from "@/components/ui/sheet";
 import { Button } from "@/components/ui/button";
 import { receiptReason, statusText } from "@/i18n";
@@ -52,17 +53,17 @@ export function ReviewDialog({ review, close }: { review: Review; close: () => v
         case "remove_resource": return resources.get(change.resource_id);
       }
     }).join(" / ")}</p>
-    <div className="row tabs">
+    <div className={layout.tabs}>
       {(["gained", "lost", "retained"] as const).map(key =>
         <Button variant="ghost" size="sm" key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>
           {categories[key]} {result[key].length}
         </Button>)}
     </div>
     <Query label={t("findADeviceServiceOrResource")} value={query} change={setQuery} />
-    <div className="records compact">
-      {visible.map(row => <article key={JSON.stringify(row)}>
-        <div className="grow">{devices.get(row.source) ?? row.source}<small>{networks.get(row.network)}</small></div>
-        <div className="grow">{resources.get(row.resource) ?? row.resource}<small>{row.destination}</small></div>
+    <div className={layout.compactRecords}>
+      {visible.map(row => <article className={layout.record} key={JSON.stringify(row)}>
+        <div className={layout.grow}>{devices.get(row.source) ?? row.source}<small>{networks.get(row.network)}</small></div>
+        <div className={layout.grow}>{resources.get(row.resource) ?? row.resource}<small>{row.destination}</small></div>
         <span>{serviceText(row.service)}</span>
       </article>)}
       {!visible.length && <Empty title={t("noMatchingGrants")} />}
@@ -72,10 +73,10 @@ export function ReviewDialog({ review, close }: { review: Review; close: () => v
     {result.conflicts.length > 0 && <Alert message={t("conflictingExits") +
       result.conflicts.map(id => devices.get(id) ?? id).join(", ")} />}
     {outdated && <Alert message={t("previewOutdated")} />}
-    <div className="form-foot">
+    <div data-slot="form-foot" className={layout.formFoot}>
       <Action run={() => preview(changes, review.title, inspect ? "inspect" : undefined, review.applied)}><RefreshCcw />{t("refreshPreview")}</Action>
       {inspect ? <Button variant="outline" onClick={close}>{t("close")}</Button>
-        : <ActionForm run={() => submit(review)} disabled={outdated}
+        : <ActionForm footerClassName="mt-0" run={() => submit(review)} disabled={outdated}
           danger={changes.some(item => item.action.startsWith("remove_"))}
           label={t("confirmChanges")} />}
     </div>
@@ -105,17 +106,17 @@ export function Operation({ initial, close }: { initial: Progress; close: () => 
     return `${name} ${target.device_id}`.toLowerCase().includes(query.toLowerCase());
   });
   return <Sheet title={t("syncStatus")} close={close}>
-    <div className="row">
-      {done ? <CircleCheck className="success" /> : <Clock3 />}
+    <div className={layout.row}>
+      {done ? <CircleCheck className="text-brand" /> : <Clock3 />}
       <strong className="tabular-nums">{done ? t("syncComplete") : t("syncProgress", {
         count: result.applied_executors, total: result.required_executors,
       })}</strong>
     </div>
     {!!result.targets.length && <Query value={query} change={setQuery} label={t("findADeviceByNameOrId")} />}
     <Alert message={error} />
-    <div className="records compact">
-      {targets.map(item => <article key={item.network_id + item.device_id}>
-        <div className="grow">
+    <div className={layout.compactRecords}>
+      {targets.map(item => <article className={layout.record} key={item.network_id + item.device_id}>
+        <div className={layout.grow}>
           {data.devices.find(device => device.id === item.device_id)?.name ?? item.device_id}
           <small>{data.networks.find(network => network.id === item.network_id)?.name}</small>
         </div>
@@ -132,8 +133,8 @@ export function Operation({ initial, close }: { initial: Progress; close: () => 
         ? t("noMatchingDevices")
         : t("noEnforcementAcknowledgmentsRequired")} />}
     </div>
-    <details className="tabular-nums">
-      <summary>{t("troubleshooting")}</summary>
+    <details className={layout.details + " tabular-nums"}>
+      <summary className={layout.summary}>{t("troubleshooting")}</summary>
       <p>{t("revision")}{result.policy_rev}</p>
       <code>{result.operation_id}</code>
       {result.targets.map(item => <small key={item.network_id + item.device_id}>

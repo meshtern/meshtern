@@ -1,3 +1,4 @@
+import * as layout from "@/components/shared/layout";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
@@ -38,14 +39,15 @@ function ScopeFields({ initial, locked }: { initial?: Scopes; locked?: boolean }
   const sources = {
     networks: data.networks, groups: data.groups.map(g => ({ id: g.name, name: g.name })), satellites: data.satellites,
   };
-  return <fieldset disabled={locked} className="scopes">
-    <legend>{t("resourceScopes")}</legend>
+  return <fieldset disabled={locked}>
+    <legend className="mt-1.5 mb-2.5 text-[15px]">{t("resourceScopes")}</legend>
     {(["networks", "groups", "satellites"] as const).map(key => {
       const choices = new Map(sources[key].map(item => [item.id, item.name]));
       for (const id of initial?.[key] ?? []) if (!choices.has(id)) choices.set(id, id);
-      return <div className="row" key={key}>
-        <span>{t(key)}</span>
-        {Array.from(choices).map(([id, name]) => <Label key={id}>
+      return <div className="mb-2 flex flex-wrap items-center gap-1.5" key={key}>
+        <span className="w-25 text-secondary-foreground">{t(key)}</span>
+        {Array.from(choices).map(([id, name]) => <Label key={id}
+          className="cursor-pointer flex-row items-center rounded-[5px] bg-muted px-[9px] py-[5px] has-[[data-state=checked]]:bg-brand-soft has-[[data-state=checked]]:text-brand">
           <Checkbox name={"scope-" + key} value={id} defaultChecked={initial?.[key].includes(id)} />
           {name}
         </Label>)}
@@ -63,7 +65,7 @@ function Matrix({ initial, locked }: { initial?: Grant; locked?: boolean }) {
   const { data, can } = useBoard();
   const t = useText();
   return <>
-    <Table className="matrix">
+    <Table className="[&_tr>:not(:first-child)]:text-center">
       <thead><tr><th scope="col">{t("permissionMatrix")}</th>
         {actions.map(action => <th key={action} scope="col">{t(action)}</th>)}</tr></thead>
       <tbody>{domains.map(domain => <tr key={domain}>
@@ -107,39 +109,45 @@ function Roles({ roles }: { roles: Role[] }) {
     select(result.id);
   }
   const fields = <>
-    {!locked && <div className="split">
+    {!locked && <div className={layout.split}>
       <Label>{t("roleName")}<Input name="name" required defaultValue={role?.name} /></Label>
       <Label>{t("description")}<Input name="description" spellCheck defaultValue={role?.description} /></Label>
     </div>}
     <Matrix initial={role} locked={locked} />
   </>;
-  return <div className="role-layout">
-    <Card className="directory self-start p-3 max-sm:p-3">
-      {([true, false] as const).map(builtin => <section key={String(builtin)}>
-        <h2>{builtin ? t("builtInRoles") : t("customRoles")}</h2>
+  const directoryButton = "h-auto min-h-10 max-w-full py-2 min-[961px]:w-full aria-pressed:bg-brand-soft aria-pressed:text-brand";
+  return <div className="grid grid-cols-1 gap-4.5 min-[961px]:grid-cols-[210px_minmax(0,1fr)] min-[1161px]:grid-cols-[minmax(240px,24%)_minmax(0,1fr)]">
+    <Card data-slot="directory" className="self-start p-3 max-sm:p-3">
+      {([true, false] as const).map(builtin => <section key={String(builtin)}
+        className="mb-2.5 flex flex-wrap gap-1.5 min-[961px]:mb-4.5 min-[961px]:block">
+        <h2 className="mx-2 my-0 text-[13px] text-secondary-foreground max-[961px]:w-full min-[961px]:mt-1 min-[961px]:mb-2.5">
+          {builtin ? t("builtInRoles") : t("customRoles")}
+        </h2>
         {roles.filter(item => item.builtin === builtin).map(item =>
-          <Button key={item.id} variant="ghost" className="justify-start text-left whitespace-normal" aria-pressed={item.id === role?.id} onClick={() => select(item.id)}>
+          <Button key={item.id} variant="ghost" className={directoryButton + " justify-start text-left whitespace-normal"}
+            aria-pressed={item.id === role?.id} onClick={() => select(item.id)}>
             <Shield /><span className="min-w-0 wrap-anywhere">{roleName(t, item)}</span>
-            <span className="push text-xs text-secondary-foreground">{item.member_count}</span>
+            <span className="ml-auto text-xs text-secondary-foreground">{item.member_count}</span>
           </Button>)}
       </section>)}
-      {admin && <Button variant={locked ? "default" : "outline"} onClick={() => select("new")}><Plus />{t("newCustomRole")}</Button>}
+      {admin && <Button className={directoryButton} variant={locked ? "default" : "outline"} onClick={() => select("new")}><Plus />{t("newCustomRole")}</Button>}
     </Card>
-    <Card className="role-detail" key={id + "-" + role?.updated_at + "-" + revision}>
-      <div className="row">
-        <h2>{title}</h2>
+    <Card key={id + "-" + role?.updated_at + "-" + revision}
+      className="[&_[data-slot=table-container]]:rounded-none [&_[data-slot=table-container]]:border-0 [&_[data-slot=table-container]]:shadow-none">
+      <div className={layout.row + " mb-4"}>
+        <h2 className="m-0">{title}</h2>
         {role?.builtin && <Badge>{t("readOnly")}</Badge>}
-        {grantable && role && <Action className="push" run={async () => {
+        {grantable && role && <Action className="ml-auto" run={async () => {
           const copy = await request<Role>(`/roles/${role.id}/clone`, { body: {} });
           await refresh();
           select(copy.id);
         }}><Copy />{t("clone")}</Action>}
         {!locked && role && <Button variant="outline" className="text-danger" onClick={() => remove(true)}><Trash2 />{t("delete")}</Button>}
       </div>
-      {locked ? <div className="fields">{fields}</div> :
+      {locked ? <div className={layout.fields}>{fields}</div> :
         <ActionForm label={t("saveAndApply")} run={save}>
           {fields}
-          <div className="row">
+          <div className={layout.row}>
             <small>{t("roleSessionNotice")}</small>
             <Button variant="link" size="sm" className="ml-auto" onClick={() => reset(revision + 1)}>{t("resetRole")}</Button>
           </div>
@@ -185,7 +193,7 @@ function AccountEditor({ account, roles, close }: { account?: Account; roles: Ro
     <ActionForm run={save} cancel={close} label={account ? t("saveChanges") : t("createAccount")}>
       {!account && <>
         <Label>{t("account")}<Input name="login" required autoComplete="username" /></Label>
-        <Label className="check"><Checkbox checked={sso} onCheckedChange={on => setSso(on === true)} />
+        <Label className="min-h-7.5"><Checkbox checked={sso} onCheckedChange={on => setSso(on === true)} />
           {t("useSingleSignOn")}</Label>
         {sso ? <>
           <Label>{t("issuer")}<Input name="issuer" type="url" required /></Label>
@@ -210,7 +218,7 @@ function AccountEditor({ account, roles, close }: { account?: Account; roles: Ro
       {account && <>
         <Label>{t("accountExpiration")}
           <Input type="datetime-local" name="expires" defaultValue={localDate(account.expires)} /></Label>
-        <Label className="check"><Checkbox name="active" defaultChecked={!!account.active} />
+        <Label className="min-h-7.5"><Checkbox name="active" defaultChecked={!!account.active} />
           {t("activeAccount")}</Label>
         <small>{t("memberSessionNotice")}</small>
       </>}
@@ -279,10 +287,10 @@ function Profiles() {
   return <>
     {admin && <Button onClick={() => create(true)}><Plus />{t("newProfile")}</Button>}
     <Alert message={error} />
-    <div className="records">
-      {profiles.map(profile => <article key={profile.id}>
-        <KeyRound /><div className="grow"><strong>{profile.name}</strong><small>{profile.description}</small></div>
-        <span className="grow">{domains.flatMap(domain => actions
+    <div className={layout.records}>
+      {profiles.map(profile => <article className={layout.record} key={profile.id}>
+        <KeyRound /><div className={layout.grow}><strong>{profile.name}</strong><small>{profile.description}</small></div>
+        <span className={layout.grow}>{domains.flatMap(domain => actions
           .filter(action => profile.permissions.includes(domain + ":" + action))
           .map(action => t(domain) + " · " + t(action))).join(", ") || "—"}</span>
         <span>{profile.max_ttl_secs}&nbsp;s</span>
@@ -301,7 +309,7 @@ function Profiles() {
         update([...profiles, profile]);
         create(false);
       }}>
-        <div className="split">
+        <div className={layout.split}>
           <Label>{t("profileName")}<Input name="name" required /></Label>
           <Label>{t("maximumLifetimeSeconds")}<Input className="max-w-36" name="ttl" type="number" min={1} defaultValue={3600} required /></Label>
         </div>
@@ -320,15 +328,15 @@ export function Rbac() {
   if (data.roles || can("settings:read")) items.push({
     id: "roles", label: t("rbac"), content: <>
       {data.roles && <Roles roles={data.roles} />}
-      {(can("members:read") || can("settings:read")) && <details className="mt-4">
-        <summary>{t("apiTokenProfiles")}</summary>
+      {(can("members:read") || can("settings:read")) && <details className={layout.details + " mt-4"}>
+        <summary className={layout.summary}>{t("apiTokenProfiles")}</summary>
         <Profiles />
       </details>}
     </>,
   });
   if (canEnroll || data.credentials) items.push({ id: "keys", label: t("enrollmentKeys"), content: <Admission /> });
   return <>
-    <div className="page-title"><h1>{t("members")}</h1></div>
+    <div className={layout.pageTitle}><h1>{t("members")}</h1></div>
     <Tabs items={items} label={t("members")} />
   </>;
 }

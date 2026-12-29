@@ -1,3 +1,4 @@
+import * as layout from "@/components/shared/layout";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
@@ -28,7 +29,7 @@ export function Online({ node }: { node: Pick<Device, "status" | "online"> }) {
   const t = useText();
   const state = node.status === "active" ? (node.online ? "online" : "offline") : node.status;
   return <span className="inline-flex items-center gap-2 whitespace-nowrap">
-    <span aria-hidden="true" className={state === "online" ? "dot live" : "dot"} />{statusText(t, state)}
+    <span aria-hidden="true" className={layout.statusDot(state === "online")} />{statusText(t, state)}
   </span>;
 }
 
@@ -44,17 +45,17 @@ function Options({ initial, change, disabled }: {
     ["gateway", Router, t("subnetGateway"), t("routeTrafficToAuthorizedSubnets")],
     ["exit", Globe, t("internetExit"), t("routeInternetTrafficForDevices")],
   ] as const;
-  return <div className="fields">
+  return <div className={layout.fields}>
     <div>
-      {features.map(([key, Icon, label, hint]) => <label key={key} className="feature">
-        <Icon /><span className="grow"><strong>{label}</strong><small id={key + "-hint"}>{hint}</small></span>
+      {features.map(([key, Icon, label, hint]) => <label key={key} className={layout.feature}>
+        <Icon /><span className={layout.grow}><strong>{label}</strong><small id={key + "-hint"}>{hint}</small></span>
         <Switch name={key} aria-label={label} aria-describedby={key + "-hint"} disabled={disabled} checked={initial.capabilities[key]}
           onCheckedChange={on => change({ ...initial, capabilities: { ...initial.capabilities, [key]: on } })} />
       </label>)}
     </div>
     <h3>{t("allowedProtocols")}</h3>
-    <div className="row">
-      {protocols.map(protocol => <Label key={protocol} className="check">
+    <div className={layout.row}>
+      {protocols.map(protocol => <Label key={protocol} className="min-h-7.5">
         <Checkbox name="transports" value={protocol} disabled={disabled} checked={initial.transports.includes(protocol)}
           onCheckedChange={on => change({ ...initial, transports: protocols.filter(item =>
             item === protocol ? on : initial.transports.includes(item)) })} />
@@ -93,7 +94,7 @@ export function DeploySatellite({ node, close }: { node?: Satellite; close: () =
       {can("networks:read") && <Button onClick={() => { close(); show("networks"); }}>{t("network")}</Button>}
     </Empty> : <ActionForm label={t("generateDeploymentCommands")} cancel={close} run={generate}>
       <Label>{t("network")}<Select name="network" defaultValue={node?.memberships[0]?.network} options={data.networks} /></Label>
-      <div className="split">
+      <div className={layout.split}>
         <Label>{t("nodeName")}<Input name="name" required defaultValue={node?.name} /></Label>
         <Label>{t("region")}<Input name="region" defaultValue={node?.region} /></Label>
         <Label>{t("managementUrl")}<Input type="url" required name="server" defaultValue={urls.server} /></Label>
@@ -120,9 +121,9 @@ export function EdgePanel({ node, close }: { node: Satellite; close: () => void 
   const writable = can("satellites:write");
   const bandwidth = useBandwidth(node, !writable);
   const path = `/satellites/${node.id}`;
-  const overview = <div className="fields">
+  const overview = <div className={layout.fields}>
     <TelemetryChart className="grid gap-5" satelliteId={node.id} />
-    <dl className="properties">
+    <dl className={layout.properties}>
       <dt>{t("publicEndpoint")}</dt><dd>{node.endpoint || "—"}</dd>
       <dt>{t("virtualAddress")}</dt><dd>{node.memberships.map(m => m.address).join(", ")}</dd>
       <dt>{t("client")}</dt><dd>{node.os} · {node.version}</dd>
@@ -135,10 +136,10 @@ export function EdgePanel({ node, close }: { node: Satellite; close: () => void 
   </div>;
   const features = <>
     <Options initial={options} change={setOptions} disabled={!writable} />
-    <Label className="feature flex-row items-center"><span className="grow">{t("compliantDevice")}</span>
+    <Label className={layout.feature}><span className={layout.grow}>{t("compliantDevice")}</span>
       <Switch name="compliant" checked={compliant} onCheckedChange={setCompliant} disabled={!writable} /></Label>
   </>;
-  const operations = <div className="fields">
+  const operations = <div className={layout.fields}>
     <CopyValue text={node.id} />
     {!node.online && <p>{t("heartbeatMissing")}</p>}
     {canDeploy && <Button onClick={() => open("deploy")}>{t("generateDeploymentCommands")}</Button>}
@@ -153,11 +154,11 @@ export function EdgePanel({ node, close }: { node: Satellite; close: () => void 
       notify(t("deviceUpdated"));
     }}>{content}</ActionForm>;
   return <Sheet title={node.name} close={close}>
-    <div className="row"><Online node={node} />{node.region}<code translate="no">{node.endpoint || "—"}</code></div>
+    <div className={layout.row}><Online node={node} />{node.region}<code translate="no">{node.endpoint || "—"}</code></div>
     <Tabs label={node.name} items={[
       { id: "overview", label: t("overview"), content: edit(overview) },
       { id: "options", label: t("capabilitiesProtocols"), content: edit(features) },
-      { id: "routes", label: t("routes"), content: <div className="fields">
+      { id: "routes", label: t("routes"), content: <div className={layout.fields}>
         <IdentityTags device={node} />
         <NodeServices node={node} />
       </div> },

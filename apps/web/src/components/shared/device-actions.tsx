@@ -1,3 +1,4 @@
+import * as layout from "./layout";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -41,8 +42,8 @@ export function IdentityTags({ device }: { device: Device | Satellite }) {
   const writable = device.status === "active" && can("devices:admin", true) && can("devices:write") &&
     (!("capabilities" in device) || can("satellites:write"));
   if (!writable) return <p>{t("identityTags")} · {tags.join(", ") || "—"}</p>;
-  return <details>
-    <summary>{t("identityTags")} · {tags.join(", ") || "—"}</summary>
+  return <details className={layout.details}>
+    <summary className={layout.summary}>{t("identityTags")} · {tags.join(", ") || "—"}</summary>
     <ActionForm label={t("saveTags")} run={async form => {
       const selected = list(form, "identity");
       if (!selected.every(tag => identityPattern.test(tag))) throw new Failure(400, "INVALID_TAG");
@@ -61,8 +62,8 @@ export function DevicePosture({ device }: { device: Device }) {
   const { request, track, can } = useBoard();
   const t = useText();
   if (device.status !== "active" || !can("devices:write")) return null;
-  return <details>
-    <summary>{t("tunnelProtocolsAndCompliance")}</summary>
+  return <details className={layout.details}>
+    <summary className={layout.summary}>{t("tunnelProtocolsAndCompliance")}</summary>
     <ActionForm label={t("updateDevice")} run={async form => {
       const result = await request<Progress>(`/devices/${device.id}/posture`, {
         method: "PUT",
@@ -75,15 +76,15 @@ export function DevicePosture({ device }: { device: Device }) {
     }}>
       <fieldset>
         <legend>{t("allowedTunnelProtocols")}</legend>
-        <div className="row">
-          {protocols.map(protocol => <Label key={protocol} className="check">
+        <div className={layout.row}>
+          {protocols.map(protocol => <Label key={protocol} className="min-h-7.5">
             <Checkbox name="transports" value={protocol} defaultChecked={device.transports.includes(protocol)} />
             {protocol.toUpperCase()}
           </Label>)}
         </div>
         <small>{t("clearAllToBlockDataTunnelsOn")}</small>
       </fieldset>
-      <Label className="check"><Checkbox name="compliant" defaultChecked={!!device.compliant} />
+      <Label className="min-h-7.5"><Checkbox name="compliant" defaultChecked={!!device.compliant} />
         {t("compliantDevice")}</Label>
     </ActionForm>
   </details>;
@@ -111,9 +112,9 @@ export function DeviceActions({ device, close, showPosture = true, showIdentity 
     await track(result, t("deviceUpdated"));
   }
   return <>
-    <div className="records">
-      {device.memberships.map(item => <article key={item.id}>
-        <strong className="grow">{data.networks.find(net => net.id === item.network)?.name}</strong>
+    <div className={layout.records}>
+      {device.memberships.map(item => <article className={layout.record} key={item.id}>
+        <strong className={layout.grow}>{data.networks.find(net => net.id === item.network)?.name}</strong>
         <code>{item.address}</code>
         {can("networks:write") && <Button variant="ghost" size="sm" className="text-danger hover:text-danger" onClick={() => choose(item.network)}>
           {t("removeFromNetwork")}
@@ -121,8 +122,8 @@ export function DeviceActions({ device, close, showPosture = true, showIdentity 
       </article>)}
     </div>
     {active && <>
-      {can("networks:write") && !!available.length && <details>
-        <summary>{t("joinAnotherNetwork")}</summary>
+      {can("networks:write") && !!available.length && <details className={layout.details}>
+        <summary className={layout.summary}>{t("joinAnotherNetwork")}</summary>
         <ActionForm key={device.memberships.length} label={t("join")} run={form =>
           update(`/networks/${value(form, "network")}/members/${device.id}`, { address: value(form, "address") || null })}>
           <Label>{t("network")}<Select name="network" options={available} /></Label>
@@ -136,7 +137,7 @@ export function DeviceActions({ device, close, showPosture = true, showIdentity 
       <h3 className="border-t pt-4">{t("identityActions")}</h3>
       <IdentityTags device={device} />
     </>}
-    {admin && <div className="row">
+    {admin && <div className={layout.row}>
       {device.status !== "revoked" && <>
         <Button variant="outline" onClick={() => choose(active ? "disabled" : "active")}>{active ? commands.disabled : commands.active}</Button>
         <Button variant="outline" className="text-danger" onClick={() => choose("revoked")}>{commands.revoked}</Button>
@@ -166,17 +167,17 @@ export function Pending({ compact = false }: { compact?: boolean }) {
   const { data, request, refresh, can, notify } = useBoard();
   const t = useText();
   if (!data.pending.length) return <Empty title={t("noDevicesAwaitingApproval")} />;
-  return <div className="records">
+  return <div className={layout.records}>
     {data.pending.slice(0, compact ? 5 : undefined).map(item => {
       const owner = data.accounts.find(user => user.id === item.owner);
       const networks = item.networks.map(id => data.networks.find(net => net.id === id)?.name).join(", ");
-      return <article key={item.id}>
-        <div className="grow">
+      return <article className={layout.record} key={item.id}>
+        <div className={layout.grow}>
           <strong>{item.name}</strong>
           <small>{item.os} · {statusText(t, item.kind)}</small>
           {!compact && <small>SHA-256 · {item.fingerprint}</small>}
         </div>
-        <div className="grow">{owner?.login}<small>{networks}</small></div>
+        <div className={layout.grow}>{owner?.login}<small>{networks}</small></div>
         <div className="flex items-center gap-1">
           {owner?.can_enroll && <Action size="sm" run={async () => {
             await request(`/enrollments/${encodeURIComponent(item.id)}/approve`, { method: "POST" });

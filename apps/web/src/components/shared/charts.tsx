@@ -1,3 +1,4 @@
+import * as layout from "./layout";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { Telemetry, TimeRange } from "@/lib/api";
 import { Button } from "@/components/ui/button";
@@ -43,7 +44,7 @@ export function TelemetryChart({ satelliteId, className }: { satelliteId?: strin
     <Alert message={error} />
     <div className={className} aria-busy={!series && !error}>
       <Trend title={title} labels={labels} range={range} points={points} latency={!!satelliteId}>
-        <div className="tabs" role="group" aria-label={t("timeRange")}>
+        <div className={layout.tabs} role="group" aria-label={t("timeRange")}>
           {ranges.map(item => <Button key={item} size="sm" variant="ghost" aria-pressed={range === item}
             className="h-7 rounded-sm px-3 aria-pressed:bg-card aria-pressed:text-foreground aria-pressed:shadow-xs"
             onClick={() => setRange(item)}>{item}</Button>)}
@@ -82,8 +83,8 @@ function Trend({ points, labels, title, range, children, latency, throughput }: 
   const max = Math.max(1, ...points.map(p => Math.max(p.first ?? 0, latency ? 0 : p.second ?? 0)));
   const ceiling = Math.ceil(max / 4) * 4;
   const lines = [
-    { key: "first", color: "var(--chart-p2p)", dash: undefined, limit: ceiling, suffix: latency ? "\u00a0ms" : "" },
-    { key: "second", color: "var(--chart-relay)", dash: "5 3", limit: latency ? 100 : ceiling, suffix: latency ? "%" : "" },
+    { key: "first", stroke: "stroke-p2p", fill: "fill-p2p", dash: undefined, limit: ceiling, suffix: latency ? "\u00a0ms" : "" },
+    { key: "second", stroke: "stroke-relay", fill: "fill-relay", dash: "5 3", limit: latency ? 100 : ceiling, suffix: latency ? "%" : "" },
   ] as const;
   const left = throughput ? 86 : latency ? 55 : 40;
   const right = width - (latency ? 40 : 22);
@@ -108,7 +109,7 @@ function Trend({ points, labels, title, range, children, latency, throughput }: 
     <div className="flex flex-wrap gap-x-5 gap-y-1 text-[13px] text-secondary-foreground">
       {lines.map((line, index) => <span key={line.key} className="inline-flex items-center gap-2">
         <svg width="21" height="2" aria-hidden="true">
-          <path d="M0 1H21" stroke={line.color} strokeWidth="1.5" strokeDasharray={line.dash} />
+          <path d="M0 1H21" className={line.stroke} strokeWidth="1.5" strokeDasharray={line.dash} />
         </svg>
         {labels[index]}<strong className="text-foreground">{format(latest?.[line.key] ?? null, line.suffix)}</strong>
       </span>)}
@@ -150,7 +151,7 @@ function Trend({ points, labels, title, range, children, latency, throughput }: 
           const command = points[index - 1]?.[line.key] == null ? "M" : "L";
           return command + x(point.time) + " " + y(value, line.limit);
         }).join(" ");
-        return <g key={line.key} stroke={line.color} strokeWidth="1.5" strokeLinejoin="round">
+        return <g key={line.key} className={line.stroke} strokeWidth="1.5" strokeLinejoin="round">
           <path d={path} fill="none" strokeDasharray={line.dash} />
           {points.map((point, index) => {
             const value = point[line.key];
@@ -167,7 +168,7 @@ function Trend({ points, labels, title, range, children, latency, throughput }: 
           <rect width="174" height="80" rx="6" className="fill-card stroke-border" />
           <text x="12" y="20">{new Date(hovered.time).toLocaleString(document.documentElement.lang)}</text>
           {lines.map((line, index) => <g key={line.key} transform={`translate(12 ${42 + index * 21})`}>
-            <circle cy="-4" r="3" fill={line.color} />
+            <circle cy="-4" r="3" className={line.fill} />
             <text x="10" className="fill-foreground">{labels[index]}</text>
             <text x="150" textAnchor="end" className="fill-foreground">{format(hovered[line.key], line.suffix)}</text>
           </g>)}

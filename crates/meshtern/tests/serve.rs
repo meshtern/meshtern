@@ -2,7 +2,14 @@ use anyhow::{Result, ensure};
 use meshtern::{auth::Session, store::id};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
-use std::{fs, path::Path, process::Stdio};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    fs,
+    io::ErrorKind,
+    net::{SocketAddr, TcpListener, UdpSocket},
+    path::Path,
+    process::Stdio,
+};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
@@ -83,42 +90,72 @@ async fn default_listeners_match_the_local_api_client() -> Result<()> {
 async fn listener_overrides_follow_cli_address_port_and_mode_precedence() -> Result<()> {
     let dir = initialize().await?;
     let home = dir.path();
+    let mut reservations = HashMap::new();
+    let mut reserve = |ip: &str, control: bool| -> std::io::Result<SocketAddr> {
+        loop {
+            let tcp = TcpListener::bind((ip, 0))?;
+            let addr = tcp.local_addr()?;
+            if let Entry::Vacant(entry) = reservations.entry(addr.port()) {
+                let udp = match control.then(|| UdpSocket::bind(addr)).transpose() {
+                    Err(err) if err.kind() == ErrorKind::AddrInUse => continue,
+                    result => result?,
+                };
+                entry.insert((tcp, udp));
+                return Ok(addr);
+            }
+        }
+    };
+    let http_port = reserve("::1", false)?.port().to_string();
+    let https_port = reserve("::1", false)?.port().to_string();
+    let control_port = reserve("::1", true)?.port().to_string();
+    let port = reserve("::1", false)?.port().to_string();
+    let https_addr = reserve("127.0.0.1", false)?.to_string();
+    let grpc_addr = reserve("127.0.0.1", true)?.to_string();
+    let cli_https = reserve("127.0.0.1", false)?.to_string();
+    let cli_grpc = reserve("127.0.0.1", true)?.to_string();
     let mut env = vec![
         ("MESHTERN_BIND", "::1"),
-        ("MESHTERN_HTTP_PORT", "23000"),
-        ("MESHTERN_HTTPS_PORT", "23001"),
-        ("MESHTERN_CONTROL_PORT", "23002"),
+        ("MESHTERN_HTTP_PORT", &http_port),
+        ("MESHTERN_HTTPS_PORT", &https_port),
+        ("MESHTERN_CONTROL_PORT", &control_port),
         ("MESHTERN_PLAIN_HTTP", "false"),
     ];
-    for (args, expected) in [
-        (&[][..], "HTTPS [::1]:23001"),
-        (&["--plain-http"][..], "HTTP [::1]:23000"),
+    drop(reservations);
+    for (args, mode, expected_port) in [
+        (&[][..], "HTTPS", &https_port),
+        (&["--plain-http"][..], "HTTP", &http_port),
     ] {
         let (mut child, line) = serve(home, &env, args).await?;
-        assert_eq!(line, format!("MeshTern {expected} / gRPC [::1]:23002"));
+        assert_eq!(
+            line,
+            format!("MeshTern {mode} [::1]:{expected_port} / gRPC [::1]:{control_port}")
+        );
         child.kill().await?;
     }
-    env.push(("MESHTERN_PORT", "23003"));
-    for args in [&[][..], &["--plain-http"][..]] {
+    env.push(("MESHTERN_PORT", &port));
+    for (args, mode) in [(&[][..], "HTTPS"), (&["--plain-http"][..], "HTTP")] {
         let (mut child, line) = serve(home, &env, args).await?;
-        assert!(line.ends_with("[::1]:23003 / gRPC [::1]:23002"), "{line}");
+        assert_eq!(
+            line,
+            format!("MeshTern {mode} [::1]:{port} / gRPC [::1]:{control_port}")
+        );
         child.kill().await?;
     }
     env.extend([
-        ("MESHTERN_HTTPS", "127.0.0.1:23004"),
-        ("MESHTERN_GRPC_ADDR", "127.0.0.1:23005"),
+        ("MESHTERN_HTTPS", https_addr.as_str()),
+        ("MESHTERN_GRPC_ADDR", grpc_addr.as_str()),
     ]);
     let (mut child, line) = serve(home, &env, &[]).await?;
     assert_eq!(
         line,
-        "MeshTern HTTPS 127.0.0.1:23004 / gRPC 127.0.0.1:23005"
+        format!("MeshTern HTTPS {https_addr} / gRPC {grpc_addr}")
     );
     child.kill().await?;
-    let args = ["--https", "127.0.0.1:23006", "--grpc", "127.0.0.1:23007"];
+    let args = ["--https", &cli_https, "--grpc", &cli_grpc];
     let (mut child, line) = serve(home, &env, &args).await?;
     assert_eq!(
         line,
-        "MeshTern HTTPS 127.0.0.1:23006 / gRPC 127.0.0.1:23007"
+        format!("MeshTern HTTPS {cli_https} / gRPC {cli_grpc}")
     );
     child.kill().await?;
     Ok(())

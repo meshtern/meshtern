@@ -1,3 +1,4 @@
+import * as layout from "@/components/shared/layout";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -45,8 +46,8 @@ function GroupEditor({ group, close }: { group?: Group; close: () => void }) {
   }
   return <Modal title={group?.name ?? t("newGroup")} close={close} wide>
     <ActionForm run={save} label={admin ? t("saveChanges") : t("readOnly")} cancel={close} disabled={!admin}>
-      <fieldset disabled={!admin} className="fields">
-        <div className="split">
+      <fieldset disabled={!admin} className={layout.fields}>
+        <div className={layout.split}>
           <Label>{t("groupName")}<Input required name="name" readOnly={!!group} defaultValue={group?.name}
             onChange={event => event.currentTarget.setCustomValidity(
               !group && data.groups.some(item => item.name === event.currentTarget.value.trim())
@@ -57,7 +58,7 @@ function GroupEditor({ group, close }: { group?: Group; close: () => void }) {
           </Label>
         </div>
         <Checks title={t("permittedNetworks")} name="networks" options={data.networks} selected={p?.networks} />
-        <div className="split">
+        <div className={layout.split}>
           <Label>{t("devicesPerMember")}
             <Input type="number" min={0} name="max" placeholder={t("unlimited")} defaultValue={p?.max_devices ?? ""} /></Label>
           <Label>{t("devicesPerGroup")}
@@ -66,13 +67,13 @@ function GroupEditor({ group, close }: { group?: Group; close: () => void }) {
         {bandwidth.fields}
         <Label>{t("allowedOperatingSystems")}
           <Input name="systems" placeholder="windows, linux" defaultValue={p?.systems.join(", ")} /></Label>
-        <div className="row">
-          <Label className="check"><Checkbox name="sso" defaultChecked={p?.require_sso} />
+        <div className={layout.row}>
+          <Label className="min-h-7.5"><Checkbox name="sso" defaultChecked={p?.require_sso} />
             {t("requireSso")}</Label>
-          <Label className="check"><Checkbox name="mfa" defaultChecked={p?.require_mfa} />
+          <Label className="min-h-7.5"><Checkbox name="mfa" defaultChecked={p?.require_mfa} />
             {t("requireMfa")}</Label>
         </div>
-        <div className="split">
+        <div className={layout.split}>
           <Label>{t("exitControl")}
             <Select name="exit" defaultValue={p?.exit ?? "choose"} options={[
               { id: "choose", name: t("allowChanges") }, { id: "locked", name: t("locked") },
@@ -84,7 +85,7 @@ function GroupEditor({ group, close }: { group?: Group; close: () => void }) {
               options={data.resources.filter(item => item.kind === "exit")} />
           </Label>
         </div>
-        {!force && <Label className="check">
+        {!force && <Label className="min-h-7.5">
           <Checkbox name="fallback" defaultChecked={p?.allow_fallback} />
           {t("allowLocalFallback")}
         </Label>}
@@ -100,7 +101,7 @@ export function Groups() {
   const admin = can("members:write", true);
   const networks = new Map(data.networks.map(net => [net.id, net.name]));
   return <>
-    <div className="page-title">
+    <div className={layout.pageTitle}>
       {admin && <Button className="ml-auto" onClick={() => edit("new")}><Plus />{t("newGroup")}</Button>}
     </div>
     <Table>

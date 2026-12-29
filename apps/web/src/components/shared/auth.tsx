@@ -126,7 +126,10 @@ export function SignIn({ enter, language, message }: {
     setFailure(undefined);
   };
 
-  return <main className="auth-canvas flex min-h-dvh items-center justify-center bg-shell px-4">
+  return <main className="flex min-h-dvh items-center justify-center bg-shell px-4
+    pt-[max(4rem,env(safe-area-inset-top))] pb-[max(4rem,env(safe-area-inset-bottom))]
+    bg-[radial-gradient(ellipse_at_center,var(--surface-card)_12%,transparent_75%),radial-gradient(var(--border-hover)_.75px,transparent_1px)]
+    bg-size-[100%_100%,21px_21px]">
     <div className="absolute top-4 right-4 flex items-center gap-1">
       <ThemeButton />
       <Button variant="ghost" size="icon" aria-label={t("language")} onClick={language}><Globe2 /></Button>
@@ -211,7 +214,8 @@ export function CopyValue({ text, label }: { text: string; label?: string }) {
   const t = useText();
   const copy = useCopy();
   const [copied, setCopied] = useState(false);
-  return <div className="copy"><code translate="no">{text}</code>
+  return <div data-slot="copy" className="flex min-w-0 items-start gap-2.5 rounded-md border bg-muted p-3">
+    <code className="max-h-[33vh] min-w-0 flex-1 overflow-auto overscroll-contain whitespace-pre-wrap" translate="no">{text}</code>
     <Action size="sm" aria-live="polite" run={async () => {
       await copy(text);
       setCopied(true);

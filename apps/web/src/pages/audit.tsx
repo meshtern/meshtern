@@ -1,3 +1,4 @@
+import * as layout from "@/components/shared/layout";
 import { useEffect, useState } from "react";
 import { Download, RefreshCw } from "lucide-react";
 import { Action, Alert, dateTime, Empty, errorText, Query, useBoard, useText } from "@/components/shared/ui";
@@ -44,7 +45,7 @@ export function AuditLog() {
   const results = (["ok", "denied", "failed"] as const).map(id => ({ id, name: t(`auditV2.${id}`) }));
 
   return <>
-    <div className="page-title">
+    <div className={layout.pageTitle}>
       <h1 className="mr-auto">{t("audit")}</h1>
       <Button variant="outline" size="icon" aria-label={t("refresh")} onClick={() => setAsOf(Date.now())}>
         <RefreshCw />
@@ -54,13 +55,13 @@ export function AuditLog() {
         <Download />{t(`auditV2.${format}`)}
       </Action>)}
     </div>
-    <div className="toolbar">
+    <div data-slot="toolbar" className={layout.toolbar}>
       <Query label={t("auditV2.search")} value={filters.q} change={text => update("q", text)} />
-      <Select className="w-auto" aria-label={t("timeRange")} value={filters.range}
+      <Select className="w-auto max-w-[min(100%,16rem)]" aria-label={t("timeRange")} value={filters.range}
         options={[{ id: "all", name: t("auditV2.all") }, ...ranges]} onValueChange={v => update("range", v)} />
       <Select className="w-auto max-w-full sm:max-w-64" aria-label={t("auditV2.action")}
         clearLabel={t("auditV2.actions")} options={actions} value={filters.action} onValueChange={v => update("action", v)} />
-      <Select className="w-auto" aria-label={t("auditV2.result")} clearLabel={t("auditV2.results")}
+      <Select className="w-auto max-w-[min(100%,16rem)]" aria-label={t("auditV2.result")} clearLabel={t("auditV2.results")}
         options={results} value={filters.result} onValueChange={v => update("result", v)} />
       <Input className="w-40" type="search" aria-label={t("auditV2.actor")} placeholder={t("auditV2.actorHint")}
         value={filters.actor} onChange={e => update("actor", e.target.value)} />

@@ -1,3 +1,4 @@
+import * as layout from "./layout";
 import { useState, type ReactNode } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -55,7 +56,7 @@ export function ListTable<T extends { id: string }>({ items, headers, searchLabe
   }
 
   return <>
-    <div className="toolbar">
+    <div data-slot="toolbar" className={layout.toolbar}>
       <Query label={searchLabel} value={query} change={text => { setQuery(text); changePage(1); }} />
       {filters.map((filter, i) => <Select key={filter.label} aria-label={filter.label}
         className="w-auto max-w-full sm:max-w-56" options={filter.options} clearLabel={filter.all}

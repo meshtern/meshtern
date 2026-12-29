@@ -22,7 +22,7 @@ test("T34 a tenant can restrict support to one network and end a live session", 
   await page.getByLabel("研发网络").check();
   await page.getByLabel("研发组").check();
   await page.getByRole("button", { name: "确认授权" }).click();
-  const grant = await page.locator(".notice code").innerText();
+  const grant = await page.locator("[data-slot=notice] code").innerText();
   const delegated = { "X-MeshTern-Delegation": grant };
   const data = await center.send<Inventory>("GET", path + "/inventory", undefined, center.operator, delegated);
   expect(data.networks.map(n => n.id)).toEqual([center.network]);
@@ -127,7 +127,7 @@ test("T49 device protocol changes expose UDP and TCP while metadata edits preser
 test("first visit sets up the organization and enters the console immediately", async ({ center, page }) => {
   await page.goto(center.url);
   await expect(page.getByRole("heading", { name: "初始化 MeshTern" })).toBeVisible();
-  await expect(page.locator("main .card")).toHaveCSS("max-width", "400px");
+  await expect(page.locator("main [data-slot=card]")).toHaveCSS("max-width", "400px");
   await expect(page.locator("main input:not([placeholder])")).toHaveCount(0);
   await page.getByLabel("初始化口令").fill("wrong");
   await page.getByLabel("组织名称").fill("星云科技");
@@ -323,8 +323,8 @@ test("a stale policy preview requires fresh consent before submission", async ({
   await modal.getByRole("button", { name: "确认提交" }).click();
   await expect(page.getByText("规则已生效")).toBeVisible();
   await expect(modal).toHaveCount(0);
-  await expect(page.locator(".expanded")).toContainText("TCP 8443");
-  await expect(page.locator(".policy").filter({ hasText: "设计素材" })).toHaveCount(0);
+  await expect(page.locator("[data-slot=policy][data-state=expanded]")).toContainText("TCP 8443");
+  await expect(page.locator("[data-slot=policy]").filter({ hasText: "设计素材" })).toHaveCount(0);
 });
 
 test("an administrator approves one pending device and rejects another", async ({ center, page }) => {

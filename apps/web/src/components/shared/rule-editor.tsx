@@ -1,3 +1,4 @@
+import * as layout from "./layout";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -161,8 +162,8 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
     <ActionForm run={save} cancel={close} disabled={readOnly || !target}
       previewLabel={!readOnly && !saveDraft && publish ? t("previewImpact") : undefined}
       label={readOnly ? t("readOnly") : saveDraft ? t("saveDraft") : publish ? t("saveAndApply") : t("previewImpact")}>
-      <fieldset className="fields" disabled={readOnly}>
-        <div className="split">
+      <fieldset className={layout.fields} disabled={readOnly}>
+        <div className={layout.split}>
           <Label>{t("policyName")}
             <Input name="id" required readOnly={!!existing} value={name ?? nextRuleName(rules ?? data.rules, suggested)} maxLength={120}
               placeholder={t("policyNameExample")} onChange={event => {
@@ -192,12 +193,12 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
         {target?.kind === "tag" && <Label>{t("identityTags")}
           <Input required name="targetTag" placeholder="tag:nas" defaultValue={target.tag} />
         </Label>}
-        {target?.kind === "device" && <details key={selected} open={!!(target.names?.length || target.mapped)}>
-          <summary>MagicDNS · {t("mappedPrefix")}</summary>
+        {target?.kind === "device" && <details className={layout.details} key={selected} open={!!(target.names?.length || target.mapped)}>
+          <summary className={layout.summary}>MagicDNS · {t("mappedPrefix")}</summary>
           <Label>{t("aliases")}<Input name="aliases" defaultValue={target.names?.join(", ")} placeholder="nas.mesh" /></Label>
           <Label>{t("mappedPrefix")}<Input name="mapped" defaultValue={target.mapped ?? ""} placeholder={t("deviceAddressByDefault")} /></Label>
         </details>}
-        {target && !("id" in target) && (global || readOnly) && <Label className="check">
+        {target && !("id" in target) && (global || readOnly) && <Label className="min-h-7.5">
           <Checkbox name="bidirectional" defaultChecked={existing?.bidirectional} />
           {t("bidirectional")}
         </Label>}
@@ -205,15 +206,15 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
           <Input key={selected} name="host" defaultValue={initial?.kind === "subnet" && initial.id === subnet.id ? existing?.host ?? "" : ""}
             placeholder={t("entireSubnet", { name: subnet.backend! })} />
         </Label>}
-        <fieldset className="source-group">
-          {(admin || readOnly) && <Label className="check">
+        <fieldset className={layout.fields + " empty:hidden"}>
+          {(admin || readOnly) && <Label className="min-h-7.5">
             <Checkbox checked={all} onCheckedChange={on => setAll(on === true)} />
             {t("allGroups")}
           </Label>}
           {!all && <Checks title={t("anyOfTheseGroups")} name="groups" options={groups} selected={match?.any_groups} />}
         </fieldset>
-        <details open={!!(match?.all_groups.length || match?.tags.length || match?.users.length || match?.devices.length || match?.systems.length || match?.compliant || match?.minimum_version)}>
-          <summary>{t("userAndDeviceConditions")}</summary>
+        <details className={layout.details} open={!!(match?.all_groups.length || match?.tags.length || match?.users.length || match?.devices.length || match?.systems.length || match?.compliant || match?.minimum_version)}>
+          <summary className={layout.summary}>{t("userAndDeviceConditions")}</summary>
           {!all && <Checks title={t("allOfTheseGroups")} name="required" options={groups} selected={match?.all_groups} />}
           {(admin || readOnly) && <>
             <Checks title={t("specificMembers")} name="users" selected={match?.users}
@@ -221,23 +222,23 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
             <Checks title={t("specificDevices")} name="devices"
               options={members.map(device => ({ id: device.id, name: deviceLabel(device, network) }))} selected={match?.devices} />
           </>}
-          <div className="split">
+          <div className={layout.split}>
             <Label>{t("requiredTags")}
               <Input name="tags" defaultValue={match?.tags.join(", ")} placeholder="managed, office" /></Label>
             <Label>{t("operatingSystems")}
               <Input name="systems" defaultValue={match?.systems.join(", ")} placeholder="windows, linux" /></Label>
             <Label>{t("minimumVersion")}
               <Input name="minimum" defaultValue={match?.minimum_version ?? ""} placeholder={version} /></Label>
-            <Label className="check"><Checkbox name="compliant" defaultChecked={match?.compliant} />
+            <Label className="min-h-7.5"><Checkbox name="compliant" defaultChecked={match?.compliant} />
               {t("compliantDevicesOnly")}</Label>
           </div>
         </details>
-        <div className="rows">
+        <div className="grid grid-cols-[100%] gap-2">
           {!readOnly && target?.kind !== "dns" && <div className="flex flex-wrap gap-2 tabular-nums">
             {presets.map(([label, items]) => <Button key={label} data-edit variant="outline" size="sm"
               onClick={() => setServices(serviceRows(items))}>{label}</Button>)}
           </div>}
-          {services.map(item => <div key={item.key} className="service-line">
+          {services.map(item => <div key={item.key} className="grid grid-cols-2 items-end gap-2.5 min-[761px]:grid-cols-[repeat(3,minmax(0,1fr))_auto]">
             <Label>{t("protocol")}
               <Select name={"protocol" + item.key} defaultValue={item.protocol}
                 onValueChange={protocol => setServices(services.map(entry => entry === item
@@ -260,9 +261,9 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
             <Plus />{t("addService")}
           </Button>
         </div>
-        <details open={!!existing?.schedule || !!existing?.via}>
-          <summary>{t("leaseScheduleAndRelays")}</summary>
-          <div className="split">
+        <details className={layout.details} open={!!existing?.schedule || !!existing?.via}>
+          <summary className={layout.summary}>{t("leaseScheduleAndRelays")}</summary>
+          <div className={layout.split}>
             <Label>{t("sensitivity")}
               <Select name="grade" value={grade} onValueChange={value => setGrade(value as Rule["grade"])}
                 options={Object.keys(lifetimes).map(id => ({ id, name: t(id as Rule["grade"]) }))} />
@@ -278,7 +279,7 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
             <Label>{t("graceSeconds")}
               <Input name="grace" type="number" min={0} max={2} required defaultValue={existing?.grace_seconds ?? 0} /></Label>
           </div>
-          <Label className="check"><Checkbox checked={scheduled} onCheckedChange={on => schedule(on === true)} />
+          <Label className="min-h-7.5"><Checkbox checked={scheduled} onCheckedChange={on => schedule(on === true)} />
             {t("limitWeeklyHours")}</Label>
           {scheduled && <>
             <Checks title={t("days")} name="days"
@@ -287,14 +288,14 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
               selected={(existing?.schedule?.days ?? [1, 2, 3, 4, 5]).map(String)} />
             <Label>{t("timeZone")}<Input name="zone" required
               defaultValue={existing?.schedule?.zone ?? data.settings.default_timezone} /></Label>
-            <div className="split">
+            <div className={layout.split}>
               <Label>{t("start")}<Input type="time" name="from" required
                 defaultValue={formatMinute(existing?.schedule?.start_minute ?? 540)} /></Label>
               <Label>{t("end")}<Input type="time" name="until" required
                 defaultValue={formatMinute(existing?.schedule?.end_minute ?? 1080)} /></Label>
             </div>
           </>}
-          {(admin || readOnly) && <Label className="check">
+          {(admin || readOnly) && <Label className="min-h-7.5">
             <Checkbox checked={relay} onCheckedChange={on => setRelay(on === true)} />
             {t("configureRelayPath")}
           </Label>}
@@ -304,7 +305,7 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
               members={data.satellites.filter(node => node.capabilities.relay && node.status === "active" &&
                 node.memberships.some(member => member.network === network))
                 .map(node => ({ id: node.id, name: deviceLabel(node, network) }))} />
-            <div className="split">
+            <div className={layout.split}>
               <Label>{t("maximumHops")}
                 <Input type="number" name="hops" min={Math.max(1, hops.length)} max={255} required defaultValue={existing?.via?.max_hops ?? 2} /></Label>
               <Label>{t("relayRate")}
@@ -313,12 +314,12 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
               <Label>{t("relayQuota")}
                 <Input type="number" name="quota" step="any" min={1 / bytesPerGiB} required
                   defaultValue={existing?.via ? existing.via.quota_bytes / bytesPerGiB : 1} /></Label>
-              <Label className="check"><Checkbox name="required_path" defaultChecked={existing?.via?.required} />
+              <Label className="min-h-7.5"><Checkbox name="required_path" defaultChecked={existing?.via?.required} />
                 {t("requireRelay")}</Label>
             </div>
           </>}
         </details>
-        <Label className="check"><Checkbox name="enabled" defaultChecked={!existing?.disabled} />
+        <Label className="min-h-7.5"><Checkbox name="enabled" defaultChecked={!existing?.disabled} />
           {t("enablePolicy")}</Label>
       </fieldset>
     </ActionForm>
