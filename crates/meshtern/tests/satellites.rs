@@ -94,6 +94,21 @@ async fn check_subnet_router(platform: &str) -> Result<()> {
         )?;
         Ok(())
     })?;
+    if platform == "windows" {
+        for tag in ["relay", "p2p", "gateway", "exit"] {
+            let denied = http
+                .put(format!("{base}/devices/{gateway}/posture"))
+                .bearer_auth(&token)
+                .json(&json!({"tags":[tag]}))
+                .send()
+                .await?;
+            assert_eq!(denied.status(), 400);
+            assert_eq!(
+                denied.json::<Value>().await?["code"],
+                "ACTIVE_LINUX_DEVICE_REQUIRED"
+            );
+        }
+    }
     let resources = json!([
         {"action":"put_resource","resource":{"id":"site","name":"site","network":lab.network,
             "kind":"subnet","backend":"10.50.0.0/24","executors":[gateway]}},
@@ -232,7 +247,7 @@ async fn legacy_tags_and_promotion_drive_policy_and_block_referenced_demotion() 
     let satellites = format!("{base}/satellites");
     let inventory = || http.get(format!("{base}/inventory")).bearer_auth(&admin);
     for (id, tags) in [
-        (&relay, json!(["relay", "tag:rack2"])),
+        (&relay, json!(["relay", "tag:rack2", "relay"])),
         (&gateway, json!(["tag:custom"])),
     ] {
         http.put(format!("{base}/devices/{id}/posture"))
@@ -242,6 +257,24 @@ async fn legacy_tags_and_promotion_drive_policy_and_block_referenced_demotion() 
             .await?
             .error_for_status()?;
     }
+    let role: Value = http
+        .post(format!("{base}/roles"))
+        .bearer_auth(&admin)
+        .json(&json!({"name":"writer","permissions":["devices:write","satellites:write"]}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let writer = auth::add_user(
+        &lab.store,
+        &lab.admin,
+        serde_json::from_value(json!({"login":"writer","password":id(),"role_id":role["id"]}))?,
+    )?;
+    let writer = lab
+        .store
+        .write(|db| auth::issue_session(db, writer, "local", None))?
+        .token;
     let initial = inventory()
         .send()
         .await?
@@ -252,6 +285,37 @@ async fn legacy_tags_and_promotion_drive_policy_and_block_referenced_demotion() 
     assert_eq!(initial["summary"]["devices_total"], 2);
     assert_eq!(initial["summary"]["devices_online"], 0);
     assert_eq!(initial["satellites"][0]["id"], relay);
+    assert_eq!(
+        initial["satellites"][0]["tags"],
+        json!(["relay", "tag:rack2"])
+    );
+    let many = (0..33).map(|i| format!("tag:t{i}")).collect::<Vec<_>>();
+    assert_eq!(
+        http.put(format!("{base}/devices/{client}/posture"))
+            .bearer_auth(&admin)
+            .json(&json!({"tags":many}))
+            .send()
+            .await?
+            .status(),
+        400
+    );
+    for (route, body) in [
+        (
+            format!("devices/{relay}/posture"),
+            json!({"tags":["tag:rack2"]}),
+        ),
+        (format!("satellites/{relay}"), json!({"capabilities":{}})),
+    ] {
+        assert_eq!(
+            http.put(format!("{base}/{route}"))
+                .bearer_auth(&writer)
+                .json(&body)
+                .send()
+                .await?
+                .status(),
+            403
+        );
+    }
     http.post(format!("{satellites}/{gateway}/promote"))
         .bearer_auth(&admin)
         .json(&json!({"region":"SG","capabilities":{"p2p":true}}))
@@ -294,6 +358,7 @@ async fn legacy_tags_and_promotion_drive_policy_and_block_referenced_demotion() 
         &lab,
         json!([
             {"action":"put_resource","resource":{"id":"site","name":"site","network":lab.network,"kind":"subnet","backend":"10.50.0.0/24","executors":[gateway]}},
+            {"action":"put_resource","resource":{"id":"internet","name":"internet","network":lab.network,"kind":"exit","mapped":"0.0.0.0/0","executors":[gateway]}},
             {"action":"put_rule","rule":{"id":"via","network":lab.network,"target":{"kind":"subnet","id":"site"},"subjects":{"devices":[client]},
               "services":[{"protocol":"tcp","port":443}],"via":{"hops":[relay],"max_hops":1,"bytes_per_second":10000,"quota_bytes":100000,"required":true}}}
         ]),
@@ -307,6 +372,40 @@ async fn legacy_tags_and_promotion_drive_policy_and_block_referenced_demotion() 
         );
         Ok(())
     })?;
+    for (device, tags, caps, code) in [
+        (
+            &relay,
+            json!(["tag:rack2"]),
+            json!({}),
+            "SATELLITE_RELAY_IN_USE",
+        ),
+        (
+            &gateway,
+            json!(["tag:custom", "gateway"]),
+            json!({"gateway":true}),
+            "SATELLITE_RESOURCE_IN_USE",
+        ),
+        (
+            &gateway,
+            json!(["tag:custom", "exit"]),
+            json!({"exit":true}),
+            "SUBNET_ROUTER_IN_USE",
+        ),
+    ] {
+        for (route, body) in [
+            (format!("devices/{device}/posture"), json!({"tags":tags})),
+            (format!("satellites/{device}"), json!({"capabilities":caps})),
+        ] {
+            let reply = http
+                .put(format!("{base}/{route}"))
+                .bearer_auth(&admin)
+                .json(&body)
+                .send()
+                .await?;
+            assert_eq!(reply.status(), 409, "{route}");
+            assert_eq!(reply.json::<Value>().await?["code"], code);
+        }
+    }
     let demote = |id: &str| {
         http.delete(format!("{satellites}/{id}/demote"))
             .bearer_auth(&admin)
@@ -321,7 +420,7 @@ async fn legacy_tags_and_promotion_drive_policy_and_block_referenced_demotion() 
     }
     submit(
         &lab,
-        json!([{"action":"remove_rule","rule_id":"via"},{"action":"remove_resource","resource_id":"site"}]),
+        json!([{"action":"remove_rule","rule_id":"via"},{"action":"remove_resource","resource_id":"site"},{"action":"remove_resource","resource_id":"internet"}]),
     )?;
     for d in [&gateway, &relay] {
         assert_eq!(demote(d).send().await?.status(), 204);

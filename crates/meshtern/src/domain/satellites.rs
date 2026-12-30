@@ -6,7 +6,7 @@ use crate::{
     enroll::{self, KeyInput},
     error::{DENIED, MISSING, Result, conflict, invalid},
     network,
-    policy::{BandwidthLimit, Policy, Transport, ensure_router_unused},
+    policy::{BandwidthLimit, Kind, Policy, Transport, ensure_router_unused},
     store::{advance, audit, audit_event, audit_source_ip, digest, json_column, now},
 };
 use axum::{
@@ -69,7 +69,7 @@ impl Inventory {
     pub(crate) fn attach_telemetry(&mut self, c: &Center, tenant: &str) -> Value {
         let (telemetry, counters) = c.telemetry_snapshot(tenant, &self.targets);
         for item in self.devices.iter_mut().chain(&mut self.satellites) {
-            let latest = counters.get(item["id"].as_str().unwrap());
+            let latest = counters.get(item["id"].as_str().unwrap_or_default());
             item["relay_rx_bytes"] = json!(latest.map(|v| v.relay_rx_bytes));
             item["relay_tx_bytes"] = json!(latest.map(|v| v.relay_tx_bytes));
             item["qos_throttled"] = json!(latest.map(|v| v.qos_throttled));
@@ -79,10 +79,10 @@ impl Inventory {
 }
 
 fn visible(a: &Actor, id: &str, satellite: bool, groups: &[String], tags: &[String]) -> bool {
-    if satellite && !a.resource_scopes.satellites.is_empty() && !a.can_satellite(id) {
+    if satellite && !a.can_satellite(id) {
         return false;
     }
-    if !a.resource_scopes.groups.is_empty() || a.role == crate::auth::Role::GroupAdmin {
+    if a.group_scoped() {
         return !satellite
             && !tags.iter().any(|tag| tag.starts_with("tag:"))
             && groups.iter().any(|g| a.can_group(g));
@@ -92,14 +92,11 @@ fn visible(a: &Actor, id: &str, satellite: bool, groups: &[String], tags: &[Stri
 
 pub(crate) fn hidden_devices(db: &Connection, a: &Actor) -> Result<BTreeSet<String>> {
     let mut hidden = BTreeSet::new();
-    if a.resource_scopes.satellites.is_empty()
-        && a.resource_scopes.groups.is_empty()
-        && a.role != crate::auth::Role::GroupAdmin
-    {
+    if a.resource_scopes.satellites.is_empty() && !a.group_scoped() {
         return Ok(hidden);
     }
     let mut query = db.prepare_cached(
-        "SELECT d.id,d.tags,s.device IS NOT NULL,u.groups_json FROM device d
+        "SELECT d.id,d.tags,s.device IS NOT NULL,iif(u.role='admin','[]',u.groups_json) FROM device d
          JOIN account u ON u.tenant=d.tenant AND u.id=d.owner
          LEFT JOIN satellite_meta s ON s.tenant=d.tenant AND s.device=d.id WHERE d.tenant=?",
     )?;
@@ -138,7 +135,7 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
         'subnet_router',json(iif(d.subnet_router,'true','false')),'rx_bps',d.rx_bps,'tx_bps',d.tx_bps,
         'wireguard',json(iif(w.device IS NOT NULL,'true','false')),'wireguard_gateway',w.gateway,
         'wireguard_endpoint',s.wireguard_endpoint,'wireguard_public_key',s.wireguard_public_key,
-        'binding',binding,'session',session,'approver',log.actor,'region',s.region,'note',s.note,'groups',json(u.groups_json))
+        'binding',binding,'session',session,'approver',log.actor,'region',s.region,'note',s.note,'groups',json(iif(u.role='admin','[]',u.groups_json)))
         FROM device d JOIN account u ON u.tenant=d.tenant AND u.id=d.owner
         LEFT JOIN satellite_meta s ON s.tenant=d.tenant AND s.device=d.id
         LEFT JOIN wireguard_peer w ON w.tenant=d.tenant AND w.device=d.id
@@ -152,9 +149,12 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
                     .is_some_and(|v| crate::client::is_older_version(v, env!("CARGO_PKG_VERSION")))
         );
         let groups = serde_json::from_value::<Vec<String>>(
-            d.as_object_mut().unwrap().remove("groups").unwrap(),
+            d.as_object_mut()
+                .and_then(|fields| fields.remove("groups"))
+                .ok_or(invalid("INVALID_INPUT"))?,
         )?;
-        let id = d["id"].as_str().unwrap();
+        let id = d["id"].as_str().ok_or(invalid("INVALID_INPUT"))?;
+        let session = d["session"].as_u64().ok_or(invalid("INVALID_INPUT"))?;
         let tags = serde_json::from_value::<Vec<String>>(d["tags"].clone())?;
         let caps = Capabilities::from_tags(&tags);
         let satellite = !d["region"].is_null() || caps != Capabilities::default();
@@ -170,13 +170,13 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
             result.targets.push(Target {
                 id: id.to_owned(),
                 satellite,
-                session: d["session"].as_u64().unwrap(),
+                session,
                 networks: members.iter().map(|m| m.network.clone()).collect(),
             });
         }
         let last = members
             .iter()
-            .filter_map(|m| c.last_probe(t, id, &m.network, d["session"].as_u64().unwrap()))
+            .filter_map(|m| c.last_probe(t, id, &m.network, session))
             .max();
         d["online"] = json!(last.is_some_and(|time| time > now() - 3000));
         d["last_seen"] = json!(last);
@@ -184,7 +184,9 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
         if satellite && a.can("satellites:read") {
             let mut sat = d.clone();
             for field in ["owner", "binding", "session", "approver"] {
-                sat.as_object_mut().unwrap().remove(field);
+                if let Some(fields) = sat.as_object_mut() {
+                    fields.remove(field);
+                }
             }
             if sat["region"].is_null() {
                 sat["region"] = json!("");
@@ -196,6 +198,12 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
         }
         if a.can("devices:read") {
             d["satellite"] = json!(satellite);
+            if d["wireguard_gateway"]
+                .as_str()
+                .is_some_and(|gateway| a.group_scoped() || !a.can_satellite(gateway))
+            {
+                d["wireguard_gateway"] = Value::Null;
+            }
             for field in [
                 "region",
                 "note",
@@ -203,7 +211,9 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
                 "wireguard_endpoint",
                 "wireguard_public_key",
             ] {
-                d.as_object_mut().unwrap().remove(field);
+                if let Some(fields) = d.as_object_mut() {
+                    fields.remove(field);
+                }
             }
             result.devices.push(d);
         }
@@ -239,9 +249,18 @@ pub(crate) struct Device {
     compliant: bool,
 }
 
+impl Device {
+    pub(crate) fn require_native(&self) -> Result<()> {
+        if self.os == "wireguard" {
+            return Err(conflict("WIREGUARD_NOT_SUPPORTED"));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn device(db: &Connection, tenant: &str, id: &str) -> Result<(Device, Vec<String>)> {
     Ok(db.query_row(
-        "SELECT d.tags,d.os,d.status,d.transports,d.compliant,s.region,s.note,u.groups_json,d.subnet_router,d.rx_bps,d.tx_bps
+        "SELECT d.tags,d.os,d.status,d.transports,d.compliant,s.region,s.note,iif(u.role='admin','[]',u.groups_json),d.subnet_router,d.rx_bps,d.tx_bps
         FROM device d JOIN account u ON u.tenant=d.tenant AND u.id=d.owner
         LEFT JOIN satellite_meta s ON s.tenant=d.tenant AND s.device=d.id
         WHERE d.tenant=? AND d.id=? AND d.status!='deleted'",
@@ -276,7 +295,6 @@ pub(crate) fn device(db: &Connection, tenant: &str, id: &str) -> Result<(Device,
 pub(crate) fn target(db: &Connection, a: &Actor, id: &str) -> Result<Device> {
     let (device, groups) = device(db, &a.tenant, id)?;
     if !visible(a, id, device.satellite, &groups, &device.tags)
-        || device.satellite && !a.can_satellite(id)
         || a.group_scoped() && (groups.is_empty() || groups.iter().any(|g| !a.can_group(g)))
     {
         return Err(DENIED);
@@ -371,52 +389,77 @@ enum Action {
     Demote,
 }
 
+pub(crate) fn check_capabilities(
+    db: &Connection,
+    actor: &Actor,
+    id: &str,
+    initial: &Capabilities,
+    caps: &Capabilities,
+    demote: bool,
+) -> Result<()> {
+    let gateway = initial.gateway && !caps.gateway;
+    let relay = initial.relay && !caps.relay;
+    let exit = initial.exit && !caps.exit;
+    if demote || gateway || relay || exit || initial.p2p && !caps.p2p {
+        actor.require("satellites:admin")?;
+    }
+    if demote || exit || relay {
+        let policy = Policy::load(db, &actor.tenant)?;
+        if policy.resources.values().any(|r| {
+            (demote || exit && r.kind == Kind::Exit) && r.executors.iter().any(|d| d == id)
+        }) {
+            return Err(conflict("SATELLITE_RESOURCE_IN_USE"));
+        }
+        if (demote || relay)
+            && policy.rules.values().any(|r| {
+                !r.disabled
+                    && r.expires.is_none_or(|end| end > now())
+                    && r.via
+                        .as_ref()
+                        .is_some_and(|v| v.hops.iter().any(|d| d == id))
+            })
+        {
+            return Err(conflict("SATELLITE_RELAY_IN_USE"));
+        }
+    }
+    if (demote || gateway) && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wireguard_peer WHERE tenant=? AND gateway=? AND revoked_at IS NULL)",
+        params![actor.tenant, id], |r| r.get::<_, bool>(0),
+    )? {
+        return Err(conflict("WIREGUARD_GATEWAY_IN_USE"));
+    }
+    Ok(())
+}
+
 fn apply(
     db: &Connection,
-    t: &str,
+    actor: &Actor,
     id: &str,
     mut device: Device,
     input: Update,
     action: Action,
 ) -> Result<bool> {
+    let t = &actor.tenant;
     let initial = Capabilities::from_tags(&device.tags);
     let caps = input.capabilities.unwrap_or_else(|| initial.clone());
-    if matches!(action, Action::Demote) {
-        if !device.satellite {
-            return Err(MISSING);
-        }
-        let policy = Policy::load(db, t)?;
-        if policy
-            .resources
-            .values()
-            .any(|r| r.executors.iter().any(|d| d == id))
-        {
-            return Err(conflict("SATELLITE_RESOURCE_IN_USE"));
-        }
-        if policy.rules.values().any(|r| {
-            !r.disabled
-                && r.expires.is_none_or(|end| end > now())
-                && r.via
-                    .as_ref()
-                    .is_some_and(|v| v.hops.iter().any(|d| d == id))
-        }) {
-            return Err(conflict("SATELLITE_RELAY_IN_USE"));
-        }
+    if !matches!(action, Action::Promote) && !device.satellite {
+        return Err(MISSING);
+    }
+    let demote = matches!(action, Action::Demote);
+    check_capabilities(db, actor, id, &initial, &caps, demote)?;
+    if demote {
         db.execute(
             "DELETE FROM satellite_meta WHERE tenant=? AND device=?",
             params![t, id],
         )?;
     }
-    if !matches!(action, Action::Demote) {
+    if !demote {
         if initial.gateway && !caps.gateway && !device.subnet_router {
             ensure_router_unused(db, t, id, None)?;
         }
         if matches!(action, Action::Promote) && (device.os != "linux" || device.status != "active")
         {
             return Err(invalid("ACTIVE_LINUX_DEVICE_REQUIRED"));
-        }
-        if matches!(action, Action::Update) && !device.satellite {
-            return Err(MISSING);
         }
         db.execute("INSERT INTO satellite_meta(tenant,device,region,note,p2p_assist,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(tenant,device) DO UPDATE SET
             region=excluded.region,note=excluded.note,p2p_assist=excluded.p2p_assist,updated_at=excluded.updated_at",
@@ -498,7 +541,7 @@ fn edit(c: &Center, a: Actor, id: String, input: Update, action: Action) -> Repl
         let bandwidth_changed = input.rx_bps.is_some_and(|rx| rx != device.bandwidth.rx_bps)
             || input.tx_bps.is_some_and(|tx| tx != device.bandwidth.tx_bps);
         let before = json!(device);
-        if apply(db, &a.tenant, &id, device, input, action)? {
+        if apply(db, &a, &id, device, input, action)? {
             advance(db, &a.tenant)?;
         }
         let (after, _) = self::device(db, &a.tenant, &id)?;
@@ -595,14 +638,7 @@ impl EnrollmentPlan {
             return Err(invalid("SATELLITE_NAME_MISMATCH"));
         }
         let target = target(db, actor, device)?;
-        apply(
-            db,
-            &actor.tenant,
-            device,
-            target,
-            self.settings,
-            Action::Promote,
-        )?;
+        apply(db, actor, device, target, self.settings, Action::Promote)?;
         audit(db, &actor.tenant, &actor.id, "satellite.promoted", device)
     }
 }

@@ -93,6 +93,7 @@ pub(super) async fn delete_tenant(
             "account_rbac",
             "rbac_role",
             "api_token_profile",
+            "webhook",
             "satellite_meta",
             "session",
             "mfa_challenge",

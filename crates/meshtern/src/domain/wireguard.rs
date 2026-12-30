@@ -7,7 +7,7 @@ use crate::{
     network,
     policy::{Policy, identity_tag},
     satellites,
-    store::{advance, audit, changed, id, now, secret},
+    store::{advance, audit, id, now, secret},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, params};
@@ -89,7 +89,7 @@ fn gateway(
 struct Metadata {
     device_id: String,
     name: String,
-    address: Ipv4Addr,
+    address: Option<Ipv4Addr>,
     network: String,
     gateway: String,
     gateway_name: String,
@@ -103,11 +103,13 @@ struct Metadata {
 
 fn metadata(db: &Connection, a: &Actor, device: &str) -> Result<Metadata> {
     let mut peer = db.query_row(
-        "SELECT d.name,m.address,w.network,w.gateway,g.name,w.public_key,s.wireguard_endpoint,
+        "SELECT d.name,coalesce(m.address,(SELECT r.address FROM reservation r
+            WHERE r.tenant=w.tenant AND r.network=w.network AND r.device=w.device
+            ORDER BY r.until_ms DESC LIMIT 1)),w.network,w.gateway,g.name,w.public_key,s.wireguard_endpoint,
          w.created_at,w.rotated_at,w.revoked_at FROM wireguard_peer w
          JOIN device d ON d.tenant=w.tenant AND d.id=w.device
          JOIN device g ON g.tenant=w.tenant AND g.id=w.gateway
-         JOIN member m ON m.tenant=w.tenant AND m.device=w.device AND m.network=w.network
+         LEFT JOIN member m ON m.tenant=w.tenant AND m.device=w.device AND m.network=w.network
          LEFT JOIN satellite_meta s ON s.tenant=w.tenant AND s.device=w.gateway
          WHERE w.tenant=? AND w.device=?",
         params![a.tenant, device],
@@ -115,7 +117,7 @@ fn metadata(db: &Connection, a: &Actor, device: &str) -> Result<Metadata> {
             Ok(Metadata {
                 device_id: device.into(),
                 name: row.get(0)?,
-                address: row.get::<_, u32>(1)?.into(),
+                address: row.get::<_, Option<u32>>(1)?.map(Ipv4Addr::from),
                 network: row.get(2)?,
                 gateway: row.get(3)?,
                 gateway_name: row.get(4)?,
@@ -128,7 +130,7 @@ fn metadata(db: &Connection, a: &Actor, device: &str) -> Result<Metadata> {
             })
         },
     )?;
-    if !a.can_network(&peer.network) || !a.can_satellite(&peer.gateway) {
+    if !a.can_network(&peer.network) || a.group_scoped() || !a.can_satellite(&peer.gateway) {
         return Err(DENIED);
     }
     let policy = Policy::load(db, &a.tenant)?.compile(now())?;
@@ -140,8 +142,10 @@ fn metadata(db: &Connection, a: &Actor, device: &str) -> Result<Metadata> {
         peer.allowed_ips
             .extend(client.outgoing.iter().map(|g| g.destination.to_string()));
     }
-    if peer.allowed_ips.is_empty() {
-        peer.allowed_ips.insert(format!("{}/32", peer.address));
+    if peer.allowed_ips.is_empty()
+        && let Some(address) = peer.address
+    {
+        peer.allowed_ips.insert(format!("{address}/32"));
     }
     Ok(peer)
 }
@@ -186,7 +190,7 @@ fn config(
         .join(", ");
     let config = format!(
         "[Interface]\nPrivateKey = {secret}\nAddress = {}/32\nMTU = 1280\n\n[Peer]\nPublicKey = {public}\nEndpoint = {endpoint}\nAllowedIPs = {allowed}\nPersistentKeepalive = 25\n",
-        peer.address
+        peer.address.ok_or(crate::error::MISSING)?
     );
     let mut result = serde_json::to_value(peer)?;
     result["config"] = json!(config);
@@ -262,17 +266,11 @@ pub(crate) fn rotate(c: &Center, a: &Actor, device: &str, input: Rotate) -> Resu
 
 pub(crate) fn revoke(c: &Center, a: &Actor, device: &str) -> Result<()> {
     tracked(c, a, |db| {
-        satellites::target(db, a, device)?;
         let (gateway, network) = peer_location(db, a, device)?;
         if !a.can_network(&network) || !a.can_satellite(&gateway) {
             return Err(DENIED);
         }
-        changed(db.execute(
-            "UPDATE wireguard_peer SET revoked_at=? WHERE tenant=? AND device=? AND revoked_at IS NULL",
-            params![now(), a.tenant, device],
-        )?)?;
-        audit(db, &a.tenant, &a.id, "wireguard.revoked", device)?;
-        advance(db, &a.tenant)?;
-        Ok(())
+        crate::enroll::set_status(db, a, device, "revoked")?;
+        audit(db, &a.tenant, &a.id, "wireguard.revoked", device)
     })
 }

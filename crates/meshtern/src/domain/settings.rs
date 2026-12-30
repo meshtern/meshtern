@@ -129,7 +129,8 @@ impl Center {
         let t = &actor.tenant;
         let mut slot = self.settings.write();
         let (updated, response) = self.store.change(|db| {
-            input.save(db, actor)?;
+            let current = self.load_settings(db)?;
+            input.save(db, actor, current.get(t).ok_or(MISSING)?)?;
             let updated = self.load_settings(db)?;
             let response = updated[t].payload(db, t)?;
             Ok((updated, response))
@@ -224,7 +225,7 @@ fn endpoint_override<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Update {
-    fn save(self, db: &Connection, actor: &Actor) -> Result<()> {
+    fn save(self, db: &Connection, actor: &Actor, current: &Settings) -> Result<()> {
         if self
             .captcha_mode
             .as_deref()
@@ -275,12 +276,50 @@ impl Update {
             .map(parse_proxies)
             .transpose()
             .map_err(|_| invalid("INVALID_TRUSTED_PROXIES"))?;
+        let proxies = proxies.filter(|value| value != &current.trusted_proxies);
+        let change_mfa = self
+            .require_admin_mfa
+            .is_some_and(|v| v != current.require_admin_mfa);
+        let change_oidc = self.oidc_enabled.is_some_and(|v| v != current.oidc_enabled);
+        if proxies.is_some()
+            || change_mfa
+            || change_oidc
+            || self
+                .captcha_mode
+                .as_ref()
+                .is_some_and(|v| v != &current.captcha_mode)
+            || self
+                .captcha_threshold
+                .is_some_and(|v| v != current.captcha_threshold)
+            || self
+                .min_password_len
+                .is_some_and(|v| v != current.min_password_len)
+            || self
+                .session_ttl_hours
+                .is_some_and(|v| v != current.session_ttl_hours)
+            || self
+                .login_rate_per_min
+                .is_some_and(|v| v != current.login_rate_per_min)
+            || self
+                .auto_rotate_certs
+                .is_some_and(|v| v != current.auto_rotate_certs)
+        {
+            actor.require_global("settings:admin")?;
+        }
+        let retention = self
+            .audit_retention_days
+            .filter(|days| *days != current.audit_retention_days);
+        if retention.is_some() {
+            actor
+                .require_global("audit:admin")
+                .or_else(|_| actor.require_global("settings:admin"))?;
+        }
         let t = &actor.tenant;
         if let Some(name) = self.organization {
             auth::label(&name)?;
             db.execute("UPDATE tenant SET name=? WHERE id=?", params![name, t])?;
         }
-        if self.require_admin_mfa == Some(true) {
+        if change_mfa && self.require_admin_mfa == Some(true) {
             if !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM account WHERE tenant=? AND role='admin' AND active=1
                  AND (expires IS NULL OR expires>?) AND totp IS NOT NULL)",
@@ -295,7 +334,7 @@ impl Update {
                 [t],
             )?;
         }
-        if self.oidc_enabled == Some(false) {
+        if change_oidc && self.oidc_enabled == Some(false) {
             db.execute("DELETE FROM oidc_flow WHERE tenant=?", [t])?;
             db.execute("DELETE FROM session WHERE tenant=? AND method='oidc'", [t])?;
         }
@@ -324,7 +363,7 @@ impl Update {
                 self.default_timezone, self.max_enrollment_key_ttl_secs, self.login_rate_per_min, self.audit_retention_days, self.auto_rotate_certs, now(), t,
             ],
         )?;
-        if let Some(days) = self.audit_retention_days {
+        if let Some(days) = retention {
             prune_audit(db, t, days, &actor.id)?;
         }
         audit(db, t, &actor.id, "settings.updated", t)

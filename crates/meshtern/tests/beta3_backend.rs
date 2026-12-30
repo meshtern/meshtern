@@ -263,6 +263,14 @@ async fn password_then_totp_consumes_even_failed_challenges_and_honors_admin_mfa
     assert!((at + 7_200_000..=now() + 7_200_000).contains(&session.expires));
     error(finish(next, &code), 401, "SESSION_EXPIRED").await?;
     error(login(&credentials), 429, "RATE_LIMITED").await?;
+    error(login(&credentials), 429, "RATE_LIMITED").await?;
+    error(
+        api.login(&json!({"login":"alice","password":"incorrect"}))
+            .header("x-forwarded-for", "192.0.2.2"),
+        401,
+        "SESSION_EXPIRED",
+    )
+    .await?;
     let audit = response(api.get("audit?source_ip=192.0.2.7")).await?;
     let events: Vec<_> = audit
         .as_array()
@@ -884,10 +892,35 @@ async fn key_and_login_limits_apply_per_tenant_without_a_restart() -> Result<()>
         error(login(&lab.admin.tenant, "owner"), 401, "CAPTCHA_REQUIRED").await?;
     }
     error(login(&lab.admin.tenant, "another"), 429, "RATE_LIMITED").await?;
+    let (captcha, answer) = challenge(&api).await?;
+    error(
+        api.login(
+            &json!({"tenant":lab.admin.tenant,"login":"owner","password":"test",
+        "captcha_id":captcha,"captcha_answer":answer}),
+        ),
+        401,
+        "SESSION_EXPIRED",
+    )
+    .await?;
+    response(api.update(json!({"captcha_mode":"off"}))).await?;
+    for _ in 0..4 {
+        error(login(&lab.admin.tenant, "owner"), 401, "SESSION_EXPIRED").await?;
+    }
+    for _ in 0..3 {
+        error(login(&lab.admin.tenant, "another"), 429, "RATE_LIMITED").await?;
+    }
     error(login(&other.admin.tenant, "owner"), 401, "SESSION_EXPIRED").await?;
     response(api.update(json!({"login_rate_per_min":6}))).await?;
-    error(login(&lab.admin.tenant, "owner"), 401, "CAPTCHA_REQUIRED").await?;
+    error(login(&lab.admin.tenant, "owner"), 401, "SESSION_EXPIRED").await?;
     error(login(&lab.admin.tenant, "owner"), 429, "RATE_LIMITED").await?;
+    assert_eq!(
+        response(api.get("audit?action=login.lockout"))
+            .await?
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     Ok(())
 }
 
@@ -1389,7 +1422,44 @@ async fn metrics_environment_token_requires_a_single_tenant() -> Result<()> {
     metrics().send().await?.error_for_status()?;
     Lab::organization(lab.store.clone(), lab._dir.clone(), "Other", "10.1.0.0/24")?;
     error(metrics(), 401, "UNAUTHENTICATED").await?;
+    lab.store.change(|db| {
+        db.execute("UPDATE tenant SET status='deleted' WHERE name='Other'", [])?;
+        Ok(())
+    })?;
+    metrics()
+        .header("x-forwarded-for", "192.0.2.10")
+        .send()
+        .await?
+        .error_for_status()?;
     Ok(())
+}
+
+#[tokio::test]
+async fn metrics_rejects_missing_bearer_before_reading_authority() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let metrics = || api.http.get(format!("{}/metrics", api.remote.https));
+    response(api.get("settings")).await?;
+    std::fs::write(lab._dir.path().join("authority"), "stale")?;
+    error(metrics(), 401, "UNAUTHENTICATED").await?;
+    error(
+        metrics().header("authorization", "Bearer "),
+        401,
+        "UNAUTHENTICATED",
+    )
+    .await?;
+    error(metrics().bearer_auth("wrong"), 503, "AUTHORITY_UNAVAILABLE").await?;
+    for i in 0..40 {
+        let reply = metrics()
+            .header("x-forwarded-for", format!("192.0.2.{i}"))
+            .send()
+            .await?;
+        if reply.status() == 429 {
+            return Ok(());
+        }
+        assert_eq!(reply.status(), 401);
+    }
+    anyhow::bail!("metrics requests from the same peer must be throttled")
 }
 
 #[tokio::test]
@@ -1410,7 +1480,9 @@ async fn metrics_token_is_single_use_disclosure_and_tenant_scoped() -> Result<()
     );
     error(metrics(), 401, "UNAUTHENTICATED").await?;
     error(metrics().bearer_auth("wrong"), 401, "UNAUTHENTICATED").await?;
-    let first = response(rotate()).await?;
+    let first = rotate().send().await?.error_for_status()?;
+    assert_eq!(first.headers()["cache-control"], "no-store");
+    let first: Value = first.json().await?;
     let token = first["token"].as_str().unwrap();
     assert!(token.len() >= 40);
     assert_eq!(

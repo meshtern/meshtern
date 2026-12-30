@@ -139,6 +139,16 @@ impl Batch {
                     {
                         return Err(DENIED);
                     }
+                    if actor.group_scoped() {
+                        for device in r.executors.iter().chain(
+                            p.resources
+                                .get(&r.id)
+                                .into_iter()
+                                .flat_map(|old| &old.executors),
+                        ) {
+                            crate::satellites::target(db, actor, device)?;
+                        }
+                    }
                     let mut resource = r.clone();
                     if matches!(r.kind, Kind::Subnet | Kind::Dns) {
                         crate::mapping::assign(
@@ -187,6 +197,11 @@ impl Batch {
                     }
                     if let Some(old) = p.rules.get(&rule.id) {
                         old.check_scope(actor, p, hidden)?;
+                        if actor.group_scoped()
+                            && let RuleTarget::Device { device_id, .. } = &old.target
+                        {
+                            crate::satellites::target(db, actor, device_id)?;
+                        }
                     }
                     let service = rule
                         .target
@@ -265,6 +280,11 @@ impl Batch {
                     }
                     let old = p.rules.remove(rule_id).ok_or(MISSING)?;
                     old.check_scope(actor, p, hidden)?;
+                    if actor.group_scoped()
+                        && let RuleTarget::Device { device_id, .. } = &old.target
+                    {
+                        crate::satellites::target(db, actor, device_id)?;
+                    }
                     p.generations.remove(rule_id);
                 }
             }

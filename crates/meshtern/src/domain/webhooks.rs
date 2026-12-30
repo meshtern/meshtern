@@ -140,9 +140,10 @@ impl Queue {
                     }
                 };
                 let hooks = store.read(|db| {
-                    let mut query = db.prepare_cached("SELECT id,url,format,secret,updated_at FROM webhook
-                        WHERE tenant=? AND enabled AND ? IN (SELECT value FROM json_each(events_json))
-                        AND created_at<=?")?;
+                    let mut query = db.prepare_cached("SELECT w.id,w.url,w.format,w.secret,w.updated_at FROM webhook w
+                        JOIN tenant t ON t.id=w.tenant AND t.status='active'
+                        WHERE w.tenant=? AND w.enabled AND ? IN (SELECT value FROM json_each(w.events_json))
+                        AND w.created_at<=?")?;
                     Ok(query.query_map(params![event.tenant,event.event,event.timestamp], Hook::row)?
                         .collect::<rusqlite::Result<Vec<_>>>()?)
                 });
@@ -279,6 +280,12 @@ impl Hook {
     pub async fn deliver(&self, store: &Store, event: &Event, retry: bool) -> Result<Outcome> {
         let mut delays = [1, 3].into_iter();
         let outcome = loop {
+            if retry && !store.read(|db| Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM webhook w JOIN tenant t ON t.id=w.tenant
+                 WHERE t.status='active' AND w.tenant=? AND w.id=? AND w.enabled AND w.updated_at=?)",
+                params![event.tenant,self.id,self.updated], |r|r.get::<_,bool>(0))?))? {
+                return Err(crate::error::MISSING);
+            }
             let result = tokio::time::timeout(Duration::from_secs(5), self.attempt(event))
                 .await
                 .unwrap_or(Err("timeout"));
@@ -290,12 +297,7 @@ impl Hook {
                 && let Some(delay) = delays.next()
             {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
-                let current = store.read(|db| Ok(db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM webhook WHERE tenant=? AND id=? AND enabled AND updated_at=?)",
-                    params![event.tenant,self.id,self.updated], |r|r.get::<_,bool>(0))?))?;
-                if current {
-                    continue;
-                }
+                continue;
             }
             break match result {
                 Ok(code) => {
@@ -325,6 +327,34 @@ impl Hook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queued_hook_rechecks_tenant_before_delivery() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = Store::create(home.path())?;
+        let hook = store.change(|db| {
+            db.execute(
+                "INSERT INTO tenant(id,name,creation,digest) VALUES('org','Org','org','org')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO webhook(tenant,id,name,url,events_json,created_at,updated_at)
+                VALUES('org','hook','notify','http://127.0.0.1:0','[]',0,0)",
+                [],
+            )?;
+            Hook::load(db, "org", "hook")
+        })?;
+        let event = Event::new("org", "device.pending", "pending");
+        for status in ["suspended", "deleted"] {
+            store.change(|db| {
+                db.execute("UPDATE tenant SET status=? WHERE id='org'", [status])?;
+                Ok(())
+            })?;
+            let result = hook.deliver(&store, &event, true).await;
+            assert_eq!(result.err().unwrap().0, 404);
+        }
+        Ok(())
+    }
 
     #[test]
     fn payloads_and_signatures_are_provider_specific() {

@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/rpc.rs"]
+mod rpc;
 
 use anyhow::Result;
 use common::Lab;
@@ -178,7 +180,7 @@ fn same_intent_is_idempotent_and_key_rotation_preserves_the_address() -> Result<
             params![first.device,digest(&key)],|r|Ok((r.get(0)?,r.get(1)?)))?))?;
         assert_eq!(count, 0);
         let fresh = Keys::generate()?;
-        let rotation = || -> Result<Proof> {
+        let rotation = |fresh: &Keys| -> Result<Proof> {
             let intent = Intent {
                 tenant: Some(lab.admin.tenant.clone()),
                 request: id(),
@@ -194,21 +196,45 @@ fn same_intent_is_idempotent_and_key_rotation_preserves_the_address() -> Result<
                 intent,
                 String::new(),
                 enroll::challenge(&lab.store, &lab.ca)?,
-                &fresh,
+                fresh,
                 Some(&keys),
             )
         };
-        let rotated = enroll::rotate(&lab.store, &lab.ca, rotation()?, &fingerprint)?;
+        let rotated = enroll::rotate(&lab.store, &lab.ca, rotation(&fresh)?, &fingerprint)?;
         assert_eq!(rotated.binding, 2);
         assert_eq!(rotated.memberships[0].id, first.memberships[0].id);
-        assert!(enroll::rotate(&lab.store, &lab.ca, rotation()?, &fingerprint).is_err());
+        assert!(enroll::rotate(&lab.store, &lab.ca, rotation(&fresh)?, &fingerprint).is_err());
+        let deadline = now() + 60_000;
+        lab.store.write(|db| {
+            db.execute(
+                "UPDATE device SET prev_expires=? WHERE id=?",
+                params![deadline, first.device],
+            )?;
+            Ok(())
+        })?;
+        let retry = enroll::rotate(
+            &lab.store,
+            &lab.ca,
+            rotation(&Keys::generate()?)?,
+            &fingerprint,
+        )?;
+        assert_eq!(retry.binding, 3);
+        lab.store.read(|db| {
+            let expires: i64 = db.query_row(
+                "SELECT prev_expires FROM device WHERE id=?",
+                [&first.device],
+                |r| r.get(0),
+            )?;
+            assert_eq!(expires, deadline);
+            Ok(())
+        })?;
         assert!(lab.register(&key, &keys, kind).is_err());
     }
     Ok(())
 }
 
-#[test]
-fn forced_approval_and_device_limit_apply_at_commit() -> Result<()> {
+#[tokio::test]
+async fn forced_approval_and_device_limit_apply_at_commit() -> Result<()> {
     let lab = Lab::new("10.2.0.0/24")?;
     lab.store.change(|db| {
         db.execute(
@@ -220,11 +246,39 @@ fn forced_approval_and_device_limit_apply_at_commit() -> Result<()> {
     })?;
     let key = lab.key(2, "setup")?;
     let keys = Keys::generate()?;
-    assert_eq!(lab.register(&key, &keys, "first")?.status, "pending");
-    assert!(
-        lab.register(&key, &Keys::generate()?, "second")?
-            .device
-            .is_none()
+    assert!(lab.register("invalid", &keys, "first").is_err());
+    for _ in 0..2 {
+        let pending = lab.register(&key, &keys, "first")?;
+        assert_eq!(pending.status, "pending");
+        assert!(pending.certificate.is_none() && pending.device.is_none());
+    }
+    lab.store.read(|db| {
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM device", [], |r| r.get::<_, u32>(0))?,
+            0
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT remaining FROM enrollment_key WHERE digest=?",
+                [digest(&key)],
+                |r| r.get::<_, u32>(0)
+            )?,
+            2
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM audit WHERE action='enrollment.requested'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )?,
+            1
+        );
+        Ok(())
+    })?;
+    let remote = lab.start().await?;
+    assert_eq!(
+        lab.profile(&remote, &key, "second")?.registration.status,
+        "pending"
     );
     let device = enroll::approve(&lab.store, &lab.ca, &lab.admin, "first")?;
     assert_eq!(lab.register(&key, &keys, "first")?.device, Some(device));
@@ -234,6 +288,20 @@ fn forced_approval_and_device_limit_apply_at_commit() -> Result<()> {
             .1,
         "DEVICE_LIMIT"
     );
+    let token = lab
+        .store
+        .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?
+        .token;
+    let rejected = remote
+        .http()?
+        .delete(format!(
+            "{}/api/v1/tenants/{}/enrollments/second",
+            remote.https, lab.admin.tenant
+        ))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    assert_eq!(rejected.status(), 204);
     Ok(())
 }
 

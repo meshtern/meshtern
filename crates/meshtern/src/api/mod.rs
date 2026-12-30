@@ -348,7 +348,16 @@ pub fn router(c: Center) -> Router {
         .route("/session", get(sessions::current))
         .nest("/tenants/{t}", tenant)
         .route_layer(from_fn_with_state(c.clone(), sessions::source))
-        .route("/health", get(health));
+        .route("/health", get(health))
+        .layer(axum::middleware::map_response(
+            |mut response: axum::response::Response| async move {
+                response.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("no-store"),
+                );
+                response
+            },
+        ));
     Router::new()
         .route("/metrics", get(settings::metrics))
         .nest("/api/v1", v1)

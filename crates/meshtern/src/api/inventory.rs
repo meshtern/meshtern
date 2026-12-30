@@ -80,9 +80,10 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor, settings: &Settings
         t,
         "SELECT json_object('id',id,'name',name) FROM network WHERE tenant=? ORDER BY name",
     )?;
-    networks.retain(|v| a.can("networks:read") && a.can_network(v["id"].as_str().unwrap()));
+    networks
+        .retain(|v| a.can("networks:read") && v["id"].as_str().is_some_and(|id| a.can_network(id)));
     for net in &mut networks {
-        let mut pools = network::pools(db, t, net["id"].as_str().unwrap())?;
+        let mut pools = network::pools(db, t, net["id"].as_str().unwrap_or_default())?;
         pools.retain(|p| p.group.is_empty() || a.can_group(&p.group));
         net["pools"] = json!(pools);
     }
@@ -93,13 +94,12 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor, settings: &Settings
         "SELECT json_object('name',name,'policy',json(policy)) FROM group_policy WHERE tenant=? ORDER BY name",
     )?;
     let members = a.can("members:read") || a.delegated();
-    groups.retain(|v| members && a.can_group(v["name"].as_str().unwrap()));
+    groups.retain(|v| members && v["name"].as_str().is_some_and(|name| a.can_group(name)));
     for group in &mut groups {
         let policy = &mut group["policy"];
-        policy["networks"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|id| a.can_network(id.as_str().unwrap()));
+        if let Some(networks) = policy.get_mut("networks").and_then(Value::as_array_mut) {
+            networks.retain(|v| v.as_str().is_some_and(|id| a.can_network(id)));
+        }
         if let Some(exit) = policy["force_exit"].as_str()
             && !p
                 .resources
@@ -124,25 +124,28 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor, settings: &Settings
         if !members {
             return false;
         }
-        u["scope"].as_array_mut().unwrap().retain(|v| {
-            let object = v.as_str().unwrap();
-            a.can_network(object) && a.can_group(object)
-        });
+        if let Some(scope) = u["scope"].as_array_mut() {
+            scope.retain(|v| {
+                v.as_str()
+                    .is_some_and(|id| a.can_network(id) && a.can_group(id))
+            });
+        }
         rbac::filter_scopes(a, &mut u["resource_scopes"]);
-        u["can_enroll"] = json!(
-            a.can_enroll(
-                u["id"].as_str().unwrap(),
-                u["role_id"].as_str().unwrap(),
-                u["groups"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|g| g.as_str().unwrap())
-            )
-        );
-        let groups = u["groups"].as_array_mut().unwrap();
-        groups.retain(|g| a.can_group(g.as_str().unwrap()));
-        !a.group_scoped() || !groups.is_empty()
+        let can_enroll = match (
+            u["id"].as_str(),
+            u["role_id"].as_str(),
+            u["groups"].as_array(),
+        ) {
+            (Some(id), Some(role), Some(groups)) if groups.iter().all(Value::is_string) => {
+                a.can_enroll(id, role, groups.iter().filter_map(Value::as_str))
+            }
+            _ => return false,
+        };
+        u["can_enroll"] = json!(can_enroll);
+        u["groups"].as_array_mut().is_some_and(|groups| {
+            groups.retain(|g| g.as_str().is_some_and(|name| a.can_group(name)));
+            !a.group_scoped() || !groups.is_empty()
+        })
     });
     let mut pending=rows(db,t,"SELECT json_object('id',e.request,'name',e.intent->>'name','os',e.intent->>'os','owner',k.owner,
             'networks',json(k.networks),'kind',k.kind,'fingerprint',e.intent->>'data_key')
@@ -151,17 +154,17 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor, settings: &Settings
             AND k.expires>CAST(unixepoch('subsec')*1000 AS INTEGER)")?;
     pending.retain(|u| {
         a.can("devices:read")
-            && u["networks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|n| a.can_network(n.as_str().unwrap()))
+            && u["networks"].as_array().is_some_and(|networks| {
+                networks
+                    .iter()
+                    .all(|n| n.as_str().is_some_and(|id| a.can_network(id)))
+            })
             && accounts.iter().any(|acc| {
                 acc["id"] == u["owner"] && (acc["can_enroll"] == true || a.role == Role::Auditor)
             })
     });
     for item in &mut pending {
-        item["fingerprint"] = json!(digest(item["fingerprint"].as_str().unwrap()));
+        item["fingerprint"] = json!(digest(item["fingerprint"].as_str().unwrap_or_default()));
     }
     let resources = p
         .resources
@@ -171,7 +174,13 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor, settings: &Settings
     let rules = db
         .prepare_cached("SELECT id FROM rule WHERE tenant=? ORDER BY rowid DESC")?
         .query_map([t], |r| r.get::<_, String>(0))?
-        .map(|id| id.map(|key| &p.rules[&key]))
+        .map(|id| {
+            id.and_then(|key| {
+                p.rules
+                    .get(&key)
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)
+            })
+        })
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let rules = rules
         .into_iter()
@@ -206,11 +215,11 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor, settings: &Settings
                     .as_i64()
                     .is_some_and(|expiry| expiry < timestamp + 30 * 86_400_000_i64)
         })
-        .map(|item| item["id"].as_str().unwrap())
+        .filter_map(|item| item["id"].as_str())
         .collect::<std::collections::BTreeSet<_>>();
     response["summary"] = json!({
         "outdated_devices":devices.iter().chain(&satellites).filter(|d|d["outdated"]==true)
-            .map(|d|d["id"].as_str().unwrap()).collect::<std::collections::BTreeSet<_>>().len(),
+            .filter_map(|d|d["id"].as_str()).collect::<std::collections::BTreeSet<_>>().len(),
         "expiring_certs":expiring.len()+usize::from(c.server_metadata()?.days_remaining<30),
         "satellites_total":satellites.len(),"satellites_online":satellites.iter().filter(|v|v["online"]==true).count(),
         "devices_total":terminals.clone().count(),"devices_online":terminals.filter(|v|v["online"]==true).count(),

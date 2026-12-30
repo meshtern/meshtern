@@ -179,13 +179,13 @@ struct Credential {
     plan: Option<crate::satellites::EnrollmentPlan>,
 }
 
-fn eligible(
+fn credential(
     db: &Connection,
     i: &Intent,
     hash: &str,
     approver: Option<&Actor>,
-) -> Result<Credential> {
-    let mut k=db.query_row("SELECT k.owner,k.networks,k.manual,k.kind,k.satellite_plan FROM enrollment_key k
+) -> Result<(Credential, Actor)> {
+    let k=db.query_row("SELECT k.owner,k.networks,k.manual,k.kind,k.satellite_plan FROM enrollment_key k
         JOIN tenant t ON t.id=k.tenant WHERE t.id=? AND t.status='active' AND k.digest=? AND k.expires>?
         AND k.remaining>0 AND k.disabled=0",params![i.tenant,hash,now()],|r| Ok(Credential {
             owner:r.get(0)?,networks:json_column(r,1)?,manual:r.get(2)?,kind:r.get(3)?,plan:r.get::<_,Option<String>>(4)?.map(|_|json_column(r,4)).transpose()?
@@ -203,6 +203,16 @@ fn eligible(
     {
         return Err(MISSING);
     }
+    Ok((k, actor))
+}
+
+fn eligible(
+    db: &Connection,
+    i: &Intent,
+    hash: &str,
+    approver: Option<&Actor>,
+) -> Result<Credential> {
+    let (mut k, actor) = credential(db, i, hash, approver)?;
     if k.kind == "employee" && actor.role != Role::Admin {
         let allowed = group_policies(db, &actor)?
             .into_iter()
@@ -343,7 +353,6 @@ pub fn register(store: &Store, ca: &Issuer, mut proof: Proof) -> Result<Registra
         return Err(DENIED);
     }
     ca.verify(&proof, None).map_err(|_| UNAUTHENTICATED)?;
-    let cert = signed(ca, i, id())?;
     let hash = digest(proof.credential.trim());
     store.change(|db| {
         consume_nonce(db,&proof,store.epoch)?;
@@ -368,17 +377,32 @@ pub fn register(store: &Store, ca: &Issuer, mut proof: Proof) -> Result<Registra
             db.execute("INSERT INTO alerts VALUES(?,'device.pending',?)",params![i.tenant,i.request])?;
             return result(db,ca,store.epoch,i,None)
         }
+        let cert = signed(ca, i, id())?;
         let d=activate(db,i,&hash,k,cert,"auto")?;
         result(db,ca,store.epoch,i,Some(d))
     })
 }
 
+fn pending(db: &Connection, actor: &Actor, request: &str) -> Result<(Intent, String)> {
+    Ok(db.query_row(
+        "SELECT intent,credential FROM enrollment WHERE tenant=? AND request=? AND status='pending'",
+        params![actor.tenant,request],|r|Ok((json_column(r,0)?,r.get(1)?)))?)
+}
+
+pub(crate) fn reject(db: &Connection, actor: &Actor, request: &str) -> Result<()> {
+    let (intent, hash) = pending(db, actor, request)?;
+    credential(db, &intent, &hash, Some(actor))?;
+    crate::store::changed(db.execute(
+        "UPDATE enrollment SET status='cancelled' WHERE tenant=? AND request=? AND status='pending'",
+        params![actor.tenant, request],
+    )?)?;
+    audit(db, &actor.tenant, &actor.id, "enrollment.rejected", request)
+}
+
 pub fn approve(store: &Store, ca: &Issuer, actor: &Actor, request: &str) -> Result<String> {
     store.change(|db| {
-        let (i,hash):(Intent,String)=db.query_row(
-            "SELECT intent,credential FROM enrollment WHERE tenant=? AND request=? AND status='pending'",
-            params![actor.tenant,request],|r|Ok((json_column(r,0)?,r.get(1)?)))?;
-        let k=eligible(db,&i,&hash,Some(actor))?;
+        let (i,hash) = pending(db,actor,request)?;
+        let k = eligible(db, &i, &hash, Some(actor))?;
         let cert = signed(ca, &i, id())?;
         if db.execute("UPDATE enrollment SET status='approving' WHERE tenant=? AND request=? AND status='pending'",
             params![actor.tenant,request])?!=1 {return Err(conflict("ALREADY_DECIDED"))}
@@ -428,7 +452,7 @@ pub fn rotate(store: &Store, ca: &Issuer, proof: Proof, peer_cert: &str) -> Resu
         authorize_device(db, peer_cert)?;
         crate::store::changed(db.execute(
             "UPDATE device SET csr=?1,cert=?2,fingerprint=?3,data_key=?4,cert_not_after=?5,
-             prev_fingerprint=?6,prev_csr=?7,prev_data_key=?8,prev_expires=?9+86400000,
+             prev_fingerprint=?6,prev_csr=?7,prev_data_key=?8,prev_expires=iif(fingerprint=?6, ?9+86400000, prev_expires),
              rotate_requested=0,binding=binding+1,session=session+1
              WHERE tenant=?10 AND id=?11 AND binding=?12 AND status='active'
              AND (fingerprint=?6 OR (prev_fingerprint=?6 AND prev_expires>?9))",
@@ -472,6 +496,9 @@ pub fn set_status(db: &Connection, a: &Actor, d: &str, status: &str) -> Result<(
     if matches!(status, "revoked" | "deleted") {
         db.execute("UPDATE device SET prev_fingerprint=NULL,prev_expires=NULL,prev_csr=NULL,prev_data_key=NULL,
             rotate_requested=0 WHERE tenant=? AND id=?",params![t,d])?;
+        if target.os == "wireguard" {
+            db.execute("UPDATE wireguard_peer SET revoked_at=coalesce(revoked_at,?) WHERE tenant=? AND device=?", params![now(),t,d])?;
+        }
         for member in network::memberships(db, t, d)? {
             network::leave(db, t, &member.network, d)?;
         }

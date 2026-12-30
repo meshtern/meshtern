@@ -76,7 +76,7 @@ pub(super) async fn devices(
                 return Err(DENIED);
             }
             for id in &batch.ids {
-                satellites::target(db, &a, id)?;
+                satellites::target(db, &a, id)?.require_native()?;
                 if batch.action == "join_network" {
                     network::join(db, t, network, id, None)?;
                     continue;

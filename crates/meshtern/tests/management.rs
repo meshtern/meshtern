@@ -220,6 +220,9 @@ async fn only_the_operator_can_delete_a_tenant_and_reuse_its_name() -> Result<()
         .trim()
         .to_owned();
     let device = lab.profile(&remote, &lab.key(1, "setup")?, "gateway")?;
+    client.post(format!("{url}/webhooks")).bearer_auth(&token)
+        .json(&json!({"name":"notify","url":"https://example.test/api","events":["device.pending"],"secret":id()}))
+        .send().await?.error_for_status()?;
     let remove = |actor: &str, name: &str| {
         client
             .delete(&url)
@@ -276,6 +279,14 @@ async fn only_the_operator_can_delete_a_tenant_and_reuse_its_name() -> Result<()
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::PermissionDenied);
     lab.store.read(|db| {
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM webhook WHERE tenant=?",
+                [&lab.admin.tenant],
+                |r| r.get::<_, u32>(0)
+            )?,
+            0
+        );
         for action in ["tenant.created", "tenant.deleted"] {
             db.query_row(
                 "SELECT 1 FROM audit WHERE tenant=? AND action=?",
@@ -427,6 +438,153 @@ async fn delegated_access_is_bounded_and_rechecked_on_every_request() -> Result<
 }
 
 #[tokio::test]
+async fn support_inventory_and_policy_edits_respect_device_ownership() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let remote = lab.start().await?;
+    let http = remote.http()?;
+    let base = format!("{}/api/v1/tenants/{}", remote.https, lab.admin.tenant);
+    let token = lab
+        .store
+        .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?
+        .token;
+    let operator = fs::read_to_string(lab._dir.path().join("operator.token"))?;
+    for group in ["team", "other"] {
+        http.put(format!("{base}/groups/{group}"))
+            .bearer_auth(&token)
+            .json(&json!({"networks":[lab.network]}))
+            .send()
+            .await?
+            .error_for_status()?;
+    }
+    let grant:Value = http.post(format!("{base}/delegations")).bearer_auth(&token)
+        .json(&json!({"operator":digest(operator.trim()),"expires":now()+60_000,"scopes":[lab.network,"team"]}))
+        .send().await?.error_for_status()?.json().await?;
+    let delegated = |request: reqwest::RequestBuilder| {
+        request
+            .bearer_auth(operator.trim())
+            .header("x-meshtern-delegation", grant["id"].as_str().unwrap())
+    };
+    let get = |path: &str| delegated(http.get(format!("{base}/{path}")));
+    let key = lab.key(6, "setup")?;
+    let device = |name| -> Result<String> {
+        Ok(lab
+            .register(&key, &Keys::generate()?, name)?
+            .device
+            .unwrap())
+    };
+    let visible = device("visible")?;
+    let sat = device("sat")?;
+    let tagged = device("tagged")?;
+    let admin = device("owner")?;
+    let outside = device("outside")?;
+    let mixed = device("mixed")?;
+    lab.store.change(|db| {
+        for (owner, groups) in [("team",json!(["team"])),("other",json!(["other"])),("both",json!(["team","other"]))] {
+            db.execute("INSERT INTO account(tenant,id,login,role,groups_json,scope_json) VALUES(?1,?2,?2,'member',?3,'[]')",
+                [&lab.admin.tenant,owner,&groups.to_string()])?;
+        }
+        db.execute("UPDATE account SET groups_json=? WHERE role='admin'",[json!(["team"]).to_string()])?;
+        db.execute("UPDATE device SET owner='team',subnet_router=1 WHERE id!=?",[&admin])?;
+        db.execute("UPDATE device SET owner='other' WHERE id=?",[&outside])?;
+        db.execute("UPDATE device SET owner='both' WHERE id=?",[&mixed])?;
+        db.execute("UPDATE device SET tags=? WHERE id=?", [&json!(["relay"]).to_string(),&sat])?;
+        db.execute("UPDATE device SET tags=? WHERE id=?", [&json!(["tag:server"]).to_string(),&tagged])?;
+        Ok(())
+    })?;
+    let resource = |name: &str, executor: &str| {
+        json!({"action":"put_resource","resource":{"id":name,"name":name,
+        "network":lab.network,"kind":"subnet","backend":"10.50.0.0/24","executors":[executor]}})
+    };
+    let batch = serde_json::from_value(
+        json!({"changes":[resource("allowed",&visible),resource("hidden",&tagged),
+        {"action":"put_rule","rule":{"id":"mixed","network":lab.network,"subjects":{"any_groups":["team"]},
+        "target":{"kind":"device","device_id":mixed,"network":lab.network},"services":[{"protocol":"tcp","port":443}]}}]}),
+    )?;
+    let rev = lab
+        .store
+        .read(|db| changes::preview(db, &lab.admin, &batch))?
+        .base_policy_rev;
+    changes::submit(
+        &lab.store,
+        &lab.admin,
+        &id(),
+        Mutation::Policy(batch, rev),
+        now(),
+    )?;
+    let inventory: Value = get("inventory")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(inventory["satellites"], json!([]));
+    assert_eq!(inventory["resources"].as_array().unwrap().len(), 1);
+    assert_eq!(inventory["resources"][0]["id"], "allowed");
+    assert!(
+        inventory["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == visible)
+    );
+    for id in [&sat, &tagged, &admin, &outside] {
+        assert!(
+            inventory["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["id"] != *id)
+        );
+        assert_eq!(
+            get(&format!("devices/{id}/diagnostics"))
+                .send()
+                .await?
+                .status(),
+            404
+        );
+    }
+    let telemetry: Value = get("telemetry")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(telemetry["satellites"], json!({}));
+    let remove = json!({"changes":[{"action":"remove_rule","rule_id":"mixed"}]});
+    assert_eq!(
+        delegated(http.post(format!("{base}/policy/preview")))
+            .json(&remove)
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    for (rule_id, status) in [("new", 200), ("mixed", 403)] {
+        let overwrite = json!({"changes":[{"action":"put_rule","rule":{
+            "id":rule_id,"network":lab.network,"subjects":{"any_groups":["team"]},
+            "target":{"kind":"device","device_id":visible,"network":lab.network},
+            "services":[{"protocol":"tcp","port":443}]}}]});
+        let response = delegated(http.post(format!("{base}/policy/preview")))
+            .json(&overwrite)
+            .send()
+            .await?;
+        assert_eq!(response.status(), status);
+    }
+    let mut scoped = lab.admin.clone();
+    scoped.resource_scopes.groups = vec!["team".into()];
+    for (executor, allowed) in [(&visible, true), (&mixed, false)] {
+        let batch = serde_json::from_value(json!({"changes":[resource("check",executor)]}))?;
+        let result = lab.store.read(|db| changes::preview(db, &scoped, &batch));
+        if allowed {
+            result?;
+            continue;
+        }
+        assert_eq!(result.err().unwrap().1, "DENIED");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn delegated_enrollment_needs_the_entire_membership_scope() -> Result<()> {
     use meshtern::identity::Keys;
     let lab = Lab::new("100.64.0.0/24")?;
@@ -523,6 +681,24 @@ async fn delegated_enrollment_needs_the_entire_membership_scope() -> Result<()> 
             let pending =
                 lab.register(key["key"].as_str().unwrap(), &Keys::generate()?, &request)?;
             assert_eq!(pending.status, "pending");
+            let rejected = id();
+            let second =
+                lab.register(key["key"].as_str().unwrap(), &Keys::generate()?, &rejected)?;
+            assert_eq!(second.status, "pending");
+            let reject = http.delete(format!("{base}/enrollments/{rejected}"));
+            let reject = match support {
+                true => reject
+                    .bearer_auth(&operator)
+                    .header("x-meshtern-delegation", grant["id"].as_str().unwrap()),
+                false => reject.bearer_auth(&token),
+            };
+            assert_eq!(
+                reject.send().await?.status(),
+                match allowed {
+                    true => 204,
+                    false => 404,
+                }
+            );
             let response = post(&format!("enrollments/{request}/approve"))
                 .send()
                 .await?;

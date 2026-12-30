@@ -32,6 +32,7 @@ pub(super) async fn rotate(
     a.require("devices:admin")?;
     c.store.change(|db| {
         let target = satellites::target(db, &a, &d)?;
+        target.require_native()?;
         if target.satellite {
             a.require("satellites:admin")?;
         }
@@ -156,7 +157,10 @@ pub(super) async fn diagnostics(
 }
 
 pub(super) async fn enroll(State(c): State<Center>, Json(proof): Json<Proof>) -> Reply {
-    Ok(Json(json!(enroll::register(&c.store, &c.ca, proof)?)))
+    let registration = super::spawn_blocking(move || enroll::register(&c.store, &c.ca, proof))
+        .await
+        .map_err(|_| crate::error::UNAVAILABLE)??;
+    Ok(Json(json!(registration)))
 }
 
 pub(super) async fn key(
@@ -202,16 +206,9 @@ pub(super) async fn approve(
 pub(super) async fn reject(
     State(c): State<Center>,
     Tenant(a): Tenant,
-    Path((t, request)): Path<(String, String)>,
+    Path((_, request)): Path<(String, String)>,
 ) -> Result<StatusCode> {
-    a.require_global("devices:admin")?;
-    c.store.change(|db| {
-        changed(db.execute(
-            "UPDATE enrollment SET status='cancelled' WHERE tenant=? AND request=? AND status='pending'",
-            params![t, request],
-        )?)?;
-        audit(db, &t, &a.id, "enrollment.rejected", &request)
-    })?;
+    c.store.change(|db| enroll::reject(db, &a, &request))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -259,7 +256,7 @@ pub(super) async fn join(
         return Err(DENIED);
     }
     c.store.change(|db| {
-        satellites::target(db, &a, &d)?;
+        satellites::target(db, &a, &d)?.require_native()?;
         let online = c.online(&t, now());
         let (op, member) = changes::track_in_transaction(db, &a, Some(&online), |db, _, _| {
             let member = network::join(db, &t, &n, &d, body.address)?;
@@ -293,7 +290,7 @@ pub(super) async fn leave(
         if !a.can_network(&n) {
             return Err(DENIED);
         }
-        satellites::target(db, &a, &d)?;
+        satellites::target(db, &a, &d)?.require_native()?;
         ensure_router_unused(db, &t, &d, Some(&n))?;
         network::leave(db, &t, &n, &d)?;
         advance(db, &t)?;
@@ -385,11 +382,13 @@ pub(super) async fn posture(
                     );
                 }
             }
+            let mut seen = BTreeSet::new();
+            tags.retain(|tag| seen.insert(tag.clone()));
+            if tags.len() > 32 {
+                return Err(invalid("INVALID_TAG"));
+            }
         }
         let caps = satellites::Capabilities::from_tags(input.tags.as_ref().unwrap_or(&target.tags));
-        if target.os == "wireguard" && caps != satellites::Capabilities::default() {
-            return Err(invalid("INVALID_TAG"));
-        }
         let edits_posture = input.tags.is_some()
             || input.transports.is_some()
             || input.compliant.is_some()
@@ -403,6 +402,17 @@ pub(super) async fn posture(
             if !a.can_satellite(&d) {
                 return Err(DENIED);
             }
+            if target.os != "linux" && caps != satellites::Capabilities::default() {
+                return Err(invalid("ACTIVE_LINUX_DEVICE_REQUIRED"));
+            }
+            satellites::check_capabilities(
+                db,
+                &a,
+                &d,
+                &satellites::Capabilities::from_tags(&target.tags),
+                &caps,
+                false,
+            )?;
             db.execute(
                 "UPDATE satellite_meta SET p2p_assist=?,updated_at=? WHERE tenant=? AND device=?",
                 params![caps.p2p, now(), t, d],

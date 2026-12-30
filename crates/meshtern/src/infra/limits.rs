@@ -18,7 +18,11 @@ use tokio::sync::Semaphore;
 pub(crate) struct Limits {
     pub source: RateLimit<IpAddr>,
     pub public: RateLimit<()>,
-    login: Mutex<HashMap<String, VecDeque<Instant>>>,
+    login: Mutex<LoginWindows>,
+    captcha: Mutex<LoginWindows>,
+    pub login_lockout_audit: RateLimit<(String, IpAddr)>,
+    pub metrics: RateLimit<IpAddr>,
+    pub backup: Arc<Semaphore>,
     pub mfa: RateLimit<IpAddr>,
     pub me_auth: RateLimit<String>,
     pub passwords: Arc<Semaphore>,
@@ -29,12 +33,22 @@ pub(crate) struct Limits {
 }
 
 #[cfg(feature = "center")]
+struct LoginWindows {
+    attempts: HashMap<(String, IpAddr), VecDeque<Instant>>,
+    sweep: Instant,
+}
+
+#[cfg(feature = "center")]
 impl Default for Limits {
     fn default() -> Self {
         Self {
             source: RateLimit::new(60, Duration::from_millis(250)),
             public: RateLimit::new(256, Duration::from_millis(10)),
             login: Mutex::default(),
+            captcha: Mutex::default(),
+            login_lockout_audit: RateLimit::new(1, Duration::from_secs(60)),
+            metrics: RateLimit::new(30, Duration::from_secs(1)),
+            backup: Arc::new(Semaphore::new(1)),
             mfa: RateLimit::new(8, Duration::from_secs(10)),
             me_auth: RateLimit::new(8, Duration::from_secs(10)),
             passwords: Arc::new(Semaphore::new(8)),
@@ -51,17 +65,56 @@ impl Limits {
     pub async fn take_login(
         &self,
         tenant: &str,
+        ip: IpAddr,
         per_minute: u32,
         redis: Option<&Redis>,
     ) -> Result<()> {
-        self.take_local_login(tenant, per_minute)?;
-        distributed(redis, "login", tenant, per_minute, 60).await
+        self.login
+            .lock()
+            .take((tenant.to_owned(), ip), per_minute)?;
+        distributed(redis, "login", format!("{tenant}:{ip}"), per_minute, 60).await
     }
 
-    fn take_local_login(&self, tenant: &str, per_minute: u32) -> Result<()> {
-        let mut logins = self.login.lock();
-        let attempts = logins.entry(tenant.to_owned()).or_default();
+    pub async fn take_captcha(
+        &self,
+        tenant: &str,
+        ip: IpAddr,
+        per_minute: u32,
+        redis: Option<&Redis>,
+    ) -> Result<()> {
+        self.captcha
+            .lock()
+            .take((tenant.to_owned(), ip), per_minute)?;
+        distributed(redis, "captcha", format!("{tenant}:{ip}"), per_minute, 60).await
+    }
+}
+
+#[cfg(feature = "center")]
+impl Default for LoginWindows {
+    fn default() -> Self {
+        Self {
+            attempts: HashMap::new(),
+            sweep: Instant::now(),
+        }
+    }
+}
+
+#[cfg(feature = "center")]
+impl LoginWindows {
+    fn take(&mut self, key: (String, IpAddr), per_minute: u32) -> Result<()> {
         let now = Instant::now();
+        if now >= self.sweep {
+            self.attempts.retain(|_, entries| {
+                entries
+                    .back()
+                    .is_some_and(|at| now.duration_since(*at) < Duration::from_secs(60))
+            });
+            self.sweep = now + Duration::from_secs(1);
+        }
+        if self.attempts.len() >= 8192 && !self.attempts.contains_key(&key) {
+            return Err(RATE_LIMITED);
+        }
+        let attempts = self.attempts.entry(key).or_default();
         while attempts
             .front()
             .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))

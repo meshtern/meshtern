@@ -9,7 +9,7 @@ use crate::{
 };
 use axum::{
     Json,
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{HeaderMap, HeaderName, StatusCode, header},
 };
 
@@ -106,7 +106,14 @@ pub(super) async fn ca(State(c): State<Center>, Tenant(a): Tenant) -> Download {
 
 pub(super) async fn backup(State(c): State<Center>, Tenant(a): Tenant) -> Download {
     a.require_global("settings:admin")?;
+    let permit = c
+        .limits
+        .backup
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Fault(StatusCode::SERVICE_UNAVAILABLE, "RATE_LIMITED"))?;
     let bytes = super::spawn_blocking(move || {
+        let _permit = permit;
         let mut builder = tempfile::Builder::new();
         builder.prefix("meshtern-");
         #[cfg(unix)]
@@ -155,7 +162,11 @@ fn env_token(db: &rusqlite::Connection) -> Result<Option<String>> {
     else {
         return Ok(None);
     };
-    let single: bool = db.query_row("SELECT count(*)=1 FROM tenant", [], |r| r.get(0))?;
+    let single: bool = db.query_row(
+        "SELECT count(*)=1 FROM tenant WHERE status!='deleted'",
+        [],
+        |r| r.get(0),
+    )?;
     Ok(single.then(|| digest(token)))
 }
 
@@ -173,7 +184,10 @@ pub(super) async fn metrics_config(State(c): State<Center>, Tenant(a): Tenant) -
     })
 }
 
-pub(super) async fn rotate_metrics(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
+pub(super) async fn rotate_metrics(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+) -> Result<impl axum::response::IntoResponse> {
     a.require_global("settings:admin")?;
     let token = secret();
     c.store.change(|db| {
@@ -189,7 +203,10 @@ pub(super) async fn rotate_metrics(State(c): State<Center>, Tenant(a): Tenant) -
             &a.tenant,
         )
     })?;
-    Ok(Json(serde_json::json!({"enabled":true,"token":token})))
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"enabled":true,"token":token})),
+    ))
 }
 
 pub(super) async fn revoke_metrics(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
@@ -214,32 +231,42 @@ pub(super) async fn revoke_metrics(State(c): State<Center>, Tenant(a): Tenant) -
 
 pub(super) async fn metrics(
     State(c): State<Center>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     use subtle::ConstantTimeEq;
     const UNAUTHENTICATED: Fault = Fault(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED");
-    let result = c.store.read(|db| {
-        let token = crate::infra::bearer(&headers)
-            .filter(|t| !t.is_empty())
-            .ok_or(UNAUTHENTICATED)?;
-        let hash = digest(token);
-        let matches = |expected: &str| bool::from(hash.as_bytes().ct_eq(expected.as_bytes()));
-        let environment = env_token(db)?.as_deref().is_some_and(matches);
-        let mut statement = db.prepare_cached(
-            "SELECT s.tenant,s.metrics_token_hash FROM settings s
+    let result = c
+        .limits
+        .metrics
+        .take(peer.ip().to_canonical())
+        .and_then(|_| {
+            crate::infra::bearer(&headers)
+                .filter(|t| !t.is_empty())
+                .ok_or(UNAUTHENTICATED)
+        })
+        .and_then(|token| {
+            c.store.read(|db| {
+                let hash = digest(token);
+                let matches =
+                    |expected: &str| bool::from(hash.as_bytes().ct_eq(expected.as_bytes()));
+                let environment = env_token(db)?.as_deref().is_some_and(matches);
+                let mut statement = db.prepare_cached(
+                    "SELECT s.tenant,s.metrics_token_hash FROM settings s
             JOIN tenant t ON t.id=s.tenant WHERE t.status='active'",
-        )?;
-        let mut rows = statement.query([])?;
-        let mut tenant = None;
-        while let Some(r) = rows.next()? {
-            let stored = r.get::<_, Option<String>>(1)?;
-            if stored.as_deref().is_some_and(matches) || environment {
-                tenant = Some(r.get::<_, String>(0)?);
-            }
-        }
-        c.prometheus(db, &tenant.ok_or(UNAUTHENTICATED)?)
-    });
+                )?;
+                let mut rows = statement.query([])?;
+                let mut tenant = None;
+                while let Some(r) = rows.next()? {
+                    let stored = r.get::<_, Option<String>>(1)?;
+                    if stored.as_deref().is_some_and(matches) || environment {
+                        tenant = Some(r.get::<_, String>(0)?);
+                    }
+                }
+                c.prometheus(db, &tenant.ok_or(UNAUTHENTICATED)?)
+            })
+        });
     let mut response = result
         .map(|body| {
             (

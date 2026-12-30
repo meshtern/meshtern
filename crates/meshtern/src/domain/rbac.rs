@@ -196,18 +196,15 @@ pub(crate) fn roles(db: &Connection, a: &Actor) -> Result<Vec<Definition>> {
 }
 
 pub(crate) fn filter_scopes(a: &Actor, scopes: &mut Value) {
-    scopes["networks"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|n| a.can_network(n.as_str().unwrap()));
-    scopes["groups"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|g| a.can_group(g.as_str().unwrap()));
-    scopes["satellites"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|d| a.can_satellite(d.as_str().unwrap()));
+    for (key, allowed) in [
+        ("networks", Actor::can_network as fn(&Actor, &str) -> bool),
+        ("groups", Actor::can_group),
+        ("satellites", Actor::can_satellite),
+    ] {
+        if let Some(values) = scopes.get_mut(key).and_then(Value::as_array_mut) {
+            values.retain(|v| v.as_str().is_some_and(|id| allowed(a, id)));
+        }
+    }
 }
 
 pub(crate) fn resolve(db: &Connection, actor: &mut Actor, assigned: ResourceScopes) -> Result<()> {
@@ -513,6 +510,7 @@ pub(crate) async fn create_profile(
     manage_profiles(&a)?;
     label(&input.name)?;
     validate_permissions(&input.permissions)?;
+    authorize_grant(&a, &input.permissions)?;
     if input.max_ttl_secs == 0 || input.max_ttl_secs > i64::MAX as u64 {
         return Err(invalid("INVALID_TTL"));
     }
@@ -573,6 +571,7 @@ pub(crate) async fn delete_profile(
                 })
             },
         )?;
+        authorize_grant(&a, &before.permissions)?;
         audit_event(
             db,
             &t,

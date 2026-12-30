@@ -271,16 +271,36 @@ async fn password_login(
     settings: &crate::domain::settings::Settings,
 ) -> Result<Response> {
     let source_ip = ip.to_string();
+    if settings.captcha_mode == "always" {
+        let verified = c
+            .verify_captcha(input.captcha_id.as_deref(), input.captcha_answer.as_deref())
+            .await;
+        // Keep burst alerts for repeated challenges without blocking a solved CAPTCHA.
+        let budget = c
+            .limits
+            .take_captcha(tenant, ip, settings.login_rate_per_min, c.redis.as_deref())
+            .await;
+        if let Err(error) = verified {
+            budget?;
+            return Err(error);
+        }
+    }
     if let Err(err) = c
         .limits
-        .take_login(tenant, settings.login_rate_per_min, c.redis.as_deref())
+        .take_login(tenant, ip, settings.login_rate_per_min, c.redis.as_deref())
         .await
     {
-        auth::record_login_lockout(&c.store, tenant, &source_ip)?;
+        if c.limits
+            .login_lockout_audit
+            .take((tenant.to_owned(), ip))
+            .is_ok()
+        {
+            auth::record_login_lockout(&c.store, tenant, &source_ip)?;
+        }
         return Err(err);
     }
     let keys = failure_keys(tenant, ip, &input.login)?;
-    if settings.captcha_mode != "off"
+    if settings.captcha_mode == "on_failure"
         && (input.captcha_id.is_some()
             || keys
                 .iter()

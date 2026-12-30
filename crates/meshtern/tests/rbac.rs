@@ -338,6 +338,117 @@ async fn account_and_role_scopes_limit_inventory_and_writes() -> Result<()> {
 }
 
 #[tokio::test]
+async fn settings_and_token_profiles_require_the_corresponding_grants() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let admin = Console::start(&lab).await?;
+    let mut tokens = Vec::new();
+    for (name, perm) in [
+        ("writer", "members:admin"),
+        ("audit", "audit:admin"),
+        ("security", "settings:admin"),
+    ] {
+        let role = admin
+            .post(
+                "roles",
+                json!({"name":name,"permissions":["settings:write",perm]}),
+            )
+            .await?;
+        let actor = admin
+            .post(
+                "accounts",
+                json!({"login":name,"password":id(),"role_id":role["id"]}),
+            )
+            .await?;
+        tokens.push(session(&lab, serde_json::from_value(actor)?)?);
+    }
+    let update = |index: usize, body: Value| {
+        admin
+            .http
+            .put(format!("{}/settings", admin.base))
+            .bearer_auth(&tokens[index])
+            .json(&body)
+    };
+    let initial = admin.get("settings").await?;
+    let reply = update(0,json!({"organization":"Changed","captcha_mode":initial["captcha_mode"],
+        "audit_retention_days":initial["audit_retention_days"],"trusted_proxies":initial["trusted_proxies"]}))
+        .send().await?.error_for_status()?;
+    assert_eq!(reply.headers()["cache-control"], "no-store");
+    for body in [
+        json!({"trusted_proxies":"10.0.0.1"}),
+        json!({"require_admin_mfa":true}),
+        json!({"oidc_enabled":false}),
+        json!({"captcha_mode":"always"}),
+        json!({"captcha_threshold":8}),
+        json!({"min_password_len":20}),
+        json!({"session_ttl_hours":1}),
+        json!({"login_rate_per_min":6}),
+        json!({"auto_rotate_certs":false}),
+        json!({"audit_retention_days":7}),
+    ] {
+        let reply = update(0, body.clone()).send().await?;
+        assert_eq!(reply.status(), 403, "{body}");
+        assert_eq!(reply.json::<Value>().await?["code"], "DENIED");
+    }
+    update(1, json!({"audit_retention_days":8}))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        update(1, json!({"oidc_enabled":false}))
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    update(2, json!({"oidc_enabled":false,"audit_retention_days":9}))
+        .send()
+        .await?
+        .error_for_status()?;
+    admin
+        .request(Method::PUT, "settings")
+        .json(&json!({"audit_retention_days":10}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let profile = json!({"name":"security","permissions":["settings:admin"],"max_ttl_secs":60});
+    let profiles = format!("{}/token-profiles", admin.base);
+    assert_eq!(
+        admin
+            .http
+            .post(&profiles)
+            .bearer_auth(&tokens[0])
+            .json(&profile)
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    let created = admin.post("token-profiles", profile).await?;
+    let url = format!("{profiles}/{}", created["id"].as_str().unwrap());
+    assert_eq!(
+        admin
+            .http
+            .delete(&url)
+            .bearer_auth(&tokens[0])
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    assert_eq!(
+        admin
+            .http
+            .delete(&url)
+            .bearer_auth(&tokens[2])
+            .send()
+            .await?
+            .status(),
+        204
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn last_admin_and_token_profile_lifecycle() -> Result<()> {
     let lab = Lab::new("100.64.0.0/24")?;
     let admin = Console::start(&lab).await?;

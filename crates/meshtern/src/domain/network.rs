@@ -427,11 +427,20 @@ pub fn migrate(
     if !admin.can_network(n) {
         return Err(DENIED);
     }
-    crate::satellites::target(db, admin, next)?;
+    crate::satellites::target(db, admin, next)?.require_native()?;
     let t = &admin.tenant;
-    let release:i64=db.query_row("SELECT r.until_ms FROM reservation r JOIN device d ON d.tenant=r.tenant AND d.id=r.device
-        WHERE r.tenant=? AND r.network=? AND r.address=? AND r.device=? AND d.status IN ('deleted','revoked')",
-        params![t,n,u32::from(address),previous],|r|r.get(0)).optional()?.ok_or(DENIED)?;
+    let (wireguard, release): (bool,Option<i64>) = db.query_row(
+        "SELECT d.os='wireguard',r.until_ms FROM device d
+         LEFT JOIN reservation r ON r.tenant=d.tenant AND r.device=d.id AND r.network=?1 AND r.address=?2
+             AND d.status IN ('deleted','revoked')
+         WHERE d.tenant=?3 AND d.id=?4 AND (r.until_ms IS NOT NULL OR EXISTS(
+            SELECT 1 FROM member WHERE tenant=d.tenant AND device=d.id AND network=?1 AND address=?2))",
+        params![n,u32::from(address),t,previous], |r|Ok((r.get(0)?,r.get(1)?)),
+    ).optional()?.ok_or(DENIED)?;
+    if wireguard {
+        return Err(conflict("WIREGUARD_NOT_SUPPORTED"));
+    }
+    let release = release.ok_or(DENIED)?;
     if release > now() {
         return Err(conflict("ADDRESS_COOLING"));
     }

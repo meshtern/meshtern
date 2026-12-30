@@ -186,6 +186,21 @@ async fn wireguard_api_keys_inventory_scope_and_revocation() -> Result<()> {
         json!({"login":"limited","password":id(),"role_id":role["id"],"resource_scopes":{"satellites":[other]}}),
     ).send().await?.error_for_status()?.json().await?;
     let scoped = session(actor)?;
+    let scoped_inventory: Value = http
+        .get(format!("{base}/inventory"))
+        .bearer_auth(&scoped)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let scoped_device = scoped_inventory["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == device)
+        .unwrap();
+    assert!(scoped_device["wireguard_gateway"].is_null());
     for req in [
         http.post(format!("{base}/wireguard/peers")).json(
             &json!({"name":"denied","owner":lab.admin.id,"network":lab.network,"gateway":gw}),
@@ -223,7 +238,48 @@ async fn wireguard_api_keys_inventory_scope_and_revocation() -> Result<()> {
     assert_eq!(provision(&token, &prod).send().await?.status(), 201);
     prod["name"] = json!("untagged");
     prod["tags"] = json!([]);
-    assert_eq!(provision(&limited, &prod).send().await?.status(), 201);
+    http.put(format!("{base}/groups/team"))
+        .bearer_auth(&token)
+        .json(&json!({"networks":[lab.network]}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let account = |role: &str, groups: Value, scope: Value| {
+        post(
+            "accounts",
+            json!({"login":role,"password":id(),"role":role,"groups":groups,"scope":scope}),
+        )
+    };
+    let owner: Actor = account("member", json!(["team"]), json!([]))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let manager: Actor = account("group_admin", json!([]), json!(["team", lab.network]))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    prod["owner"] = json!(owner.id);
+    let untagged = provision(&limited, &prod).send().await?;
+    assert_eq!(untagged.status(), 201);
+    let peer = untagged.json::<Value>().await?;
+    let peer_id = peer["device_id"].as_str().unwrap();
+    let manager = session(manager)?;
+    http.get(format!("{base}/devices/{peer_id}/diagnostics"))
+        .bearer_auth(&manager)
+        .send()
+        .await?
+        .error_for_status()?;
+    let denied = http
+        .get(format!("{base}/devices/{peer_id}/wireguard"))
+        .bearer_auth(&manager)
+        .send()
+        .await?;
+    assert_eq!(denied.status(), 403);
+    assert_eq!(denied.json::<Value>().await?["code"], "DENIED");
     let rotate = || {
         http.post(format!("{base}/{path}/rotate"))
             .bearer_auth(&token)
@@ -233,64 +289,6 @@ async fn wireguard_api_keys_inventory_scope_and_revocation() -> Result<()> {
     let updated: Value = updated.json().await?;
     assert_ne!(updated["public_key"], result["public_key"]);
     assert!(!updated.to_string().contains(private));
-    let deleted = http
-        .delete(format!("{base}/{path}"))
-        .bearer_auth(&token)
-        .send()
-        .await?;
-    assert_eq!(deleted.status(), 204);
-    let revoked: Value = get(&path).send().await?.error_for_status()?.json().await?;
-    assert!(revoked["revoked_at"].is_number());
-    let operations: Vec<Value> = get("operations")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    assert_eq!(
-        operations
-            .iter()
-            .filter(
-                |o| o["summary"]["kind"] == "device" && o["summary"]["labels"] == json!(["phone"])
-            )
-            .count(),
-        3
-    );
-    let diagnostics: Value = get(&format!("devices/{device}/diagnostics"))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    assert_eq!(diagnostics["checks"].as_array().unwrap().len(), 1);
-    assert_eq!(diagnostics["checks"][0]["id"], "compliance");
-    let restored: Value = rotate()
-        .json(&json!({"public_key":result["public_key"]}))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    assert!(restored["revoked_at"].is_null() && restored["private_key_included"] == false);
-    endpoint(Value::Null).send().await?.error_for_status()?;
-    assert!(rotate().send().await?.status().is_client_error());
-    lab.store.read(|db| {
-        assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM audit WHERE action LIKE 'wireguard.%' AND object=?",
-                [device],
-                |r| r.get::<_, u32>(0)
-            )?,
-            4
-        );
-        let policy = Policy::load(db, tenant)?.compile(now())?;
-        assert!(
-            policy.views[&(gw.clone(), lab.network.clone())]
-                .wireguard_peers
-                .is_empty()
-        );
-        Ok(())
-    })?;
     lab.store.write(|db| {
         db.execute_batch("SAVEPOINT policy_test")?;
         let at = now();
@@ -353,6 +351,148 @@ async fn wireguard_api_keys_inventory_scope_and_revocation() -> Result<()> {
             db.execute_batch("ROLLBACK TO withdraw; RELEASE withdraw")?;
         }
         db.execute_batch("ROLLBACK TO policy_test; RELEASE policy_test")?;
+        Ok(())
+    })?;
+    let posture = http
+        .put(format!("{base}/devices/{device}/posture"))
+        .bearer_auth(&token)
+        .json(&json!({"tags":["tag:phone","relay"]}))
+        .send()
+        .await?;
+    assert_eq!(posture.status(), 400);
+    assert_eq!(
+        posture.json::<Value>().await?["code"],
+        "ACTIVE_LINUX_DEVICE_REQUIRED"
+    );
+    let member = format!("{base}/networks/{}/members/{device}", lab.network);
+    let migrate = |previous: &str, replacement: &str| {
+        post(
+            &format!("networks/{}/migrate", lab.network),
+            json!({"address":result["address"],"previous":previous,"replacement":replacement}),
+        )
+    };
+    for request in [
+        post(&format!("devices/{device}/rotate"), json!({})),
+        http.put(&member).bearer_auth(&token).json(&json!({})),
+        http.delete(&member).bearer_auth(&token),
+        migrate(&other, device),
+        migrate(device, &other),
+        post(
+            "devices/batch",
+            json!({"action":"join_network","ids":[device],"network":lab.network}),
+        ),
+        post(
+            "devices/batch",
+            json!({"action":"leave_network","ids":[device],"network":lab.network}),
+        ),
+    ] {
+        let response = request.send().await?;
+        assert_eq!(response.status(), 409);
+        assert_eq!(
+            response.json::<Value>().await?["code"],
+            "WIREGUARD_NOT_SUPPORTED"
+        );
+    }
+    for (route, update) in [
+        (format!("devices/{gw}/posture"), json!({"tags":[]})),
+        (format!("satellites/{gw}"), json!({"capabilities":{}})),
+    ] {
+        let denied = http
+            .put(format!("{base}/{route}"))
+            .bearer_auth(&token)
+            .json(&update)
+            .send()
+            .await?;
+        assert_eq!(denied.status(), 409);
+        assert_eq!(
+            denied.json::<Value>().await?["code"],
+            "WIREGUARD_GATEWAY_IN_USE"
+        );
+    }
+    let deleted = http
+        .delete(format!("{base}/{path}"))
+        .bearer_auth(&token)
+        .send()
+        .await?;
+    assert_eq!(deleted.status(), 204);
+    let revoked: Value = get(&path).send().await?.error_for_status()?.json().await?;
+    assert!(revoked["revoked_at"].is_number());
+    let operations: Vec<Value> = get("operations")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        operations
+            .iter()
+            .filter(
+                |o| o["summary"]["kind"] == "device" && o["summary"]["labels"] == json!(["phone"])
+            )
+            .count(),
+        3
+    );
+    let diagnostics: Value = get(&format!("devices/{device}/diagnostics"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(diagnostics["checks"].as_array().unwrap().len(), 1);
+    assert_eq!(diagnostics["checks"][0]["id"], "compliance");
+    assert_eq!(revoked["address"], result["address"]);
+    assert_eq!(diagnostics["status"], "revoked");
+    assert_eq!(rotate().send().await?.status(), 403);
+    let denied = migrate(device, &other).send().await?;
+    assert_eq!(denied.status(), 409);
+    assert_eq!(
+        denied.json::<Value>().await?["code"],
+        "WIREGUARD_NOT_SUPPORTED"
+    );
+    let tablet = own["device_id"].as_str().unwrap();
+    post("devices/batch", json!({"action":"revoke","ids":[tablet]}))
+        .send()
+        .await?
+        .error_for_status()?;
+    let deleted_peer: Value = create(json!({"name":"temp"}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let removed = deleted_peer["device_id"].as_str().unwrap();
+    http.put(format!("{base}/devices/{removed}/status"))
+        .bearer_auth(&token)
+        .json(&json!({"status":"deleted"}))
+        .send()
+        .await?
+        .error_for_status()?;
+    lab.store.read(|db| {
+        for (peer, status) in [(device,"revoked"),(tablet,"revoked"),(removed,"deleted")] {
+            db.query_row("SELECT 1 FROM wireguard_peer w JOIN device d ON d.tenant=w.tenant AND d.id=w.device
+                JOIN reservation r USING(tenant,device,network)
+                LEFT JOIN member m USING(tenant,device,network)
+                WHERE w.device=? AND d.status=? AND w.revoked_at IS NOT NULL AND m.device IS NULL", [peer,status], |_| Ok(()))?;
+        }
+        Ok(())
+    })?;
+    endpoint(Value::Null).send().await?.error_for_status()?;
+    assert!(rotate().send().await?.status().is_client_error());
+    lab.store.read(|db| {
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM audit WHERE action LIKE 'wireguard.%' AND object=?",
+                [device],
+                |r| r.get::<_, u32>(0)
+            )?,
+            3
+        );
+        let policy = Policy::load(db, tenant)?.compile(now())?;
+        assert!(
+            policy.views[&(gw.clone(), lab.network.clone())]
+                .wireguard_peers
+                .is_empty()
+        );
         Ok(())
     })?;
     let backup = lab._dir.path().join("backup.db");
