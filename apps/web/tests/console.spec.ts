@@ -305,7 +305,15 @@ test("edge node sheet manages networks, status and identity", async ({ center, p
   const node = await center.enroll(center.principal, "华南中继");
   await center.scoped("PUT", `/devices/${node.device}/posture`, { compliant: true, tags: ["relay"] });
   await center.signIn(page);
-  await page.getByRole("navigation").getByRole("button", { name: "边缘节点", exact: true }).click();
+  await page.goto(center.url + "/#/devices/" + node.device);
+  await expect(page.getByRole("dialog", { name: "华南中继" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page).toHaveURL(center.url + "/#/edges");
+  await page.keyboard.press("Control+k");
+  await page.getByRole("dialog").getByRole("combobox").fill("华南中继");
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(center.url + "/#/edges/" + node.device);
+  await page.reload();
   const row = page.getByRole("row").filter({ hasText: "华南中继" });
   const sheet = page.getByRole("dialog", { name: "华南中继" });
   async function openOperations() {
@@ -316,7 +324,15 @@ test("edge node sheet manages networks, status and identity", async ({ center, p
     await sheet.getByRole("button", { name: action }).click();
     await page.getByRole("dialog", { name: action }).getByRole("button", { name: "确认" }).click();
   }
-  await row.click();
+  await sheet.locator('[name="note"]').fill("本地备注");
+  await center.scoped("PUT", "/satellites/" + node.device, { region: "深圳" });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(sheet.locator('[name="region"]')).toHaveValue("深圳");
+  await expect(sheet.locator('[name="note"]')).toHaveValue("本地备注");
+  const update = page.waitForRequest(req => req.url().endsWith("/satellites/" + node.device) && req.method() === "PUT");
+  await sheet.getByRole("button", { name: "保存更改" }).click();
+  expect((await update).postDataJSON()).toEqual({ note: "本地备注" });
+  await expect(sheet.getByText("设备已更新")).toBeVisible();
   await sheet.getByRole("tab", { name: "能力与协议" }).click();
   await sheet.getByRole("checkbox", { name: "UDP" }).uncheck();
   await sheet.getByRole("checkbox", { name: "TCP" }).uncheck();
@@ -436,7 +452,8 @@ test("address copy, hash navigation, dashboard shortcuts and global search open 
   };
   for (const term of [address, laptop.name]) {
     await search(term);
-    await expect(page).toHaveURL(/#\/devices$/);
+    await expect(page).toHaveURL(center.url + "/#/devices/" + laptop.id);
+    await page.reload();
     await expect(dialog).toContainText(laptop.id);
     await page.keyboard.press("Escape");
   }
@@ -455,7 +472,14 @@ test("address copy, hash navigation, dashboard shortcuts and global search open 
 
 test("device filters survive navigation, a deep link opens its device, and mobile rows fit", async ({ center, page }) => {
   await center.seed();
+  const { rules } = await center.inventory();
+  await center.change([
+    { action: "put_rule", rule: { ...rules.find(rule => rule.id === "研发文件共享"), disabled: true } },
+    { action: "put_rule", rule: { ...rules.find(rule => rule.id === "设计素材"), expires: Date.now() - 1000 } },
+  ]);
   await center.signIn(page);
+  await expect(page.locator("tbody")).toContainText("app1.mesh");
+  await expect(page.locator("tbody")).not.toContainText(/app[02]\.mesh/);
   await page.getByRole("button", { name: "离线", exact: true }).click();
   await chooseOption(page, "每页条数", "25 条/页");
   await page.getByRole("tab", { name: /待审批/ }).click();

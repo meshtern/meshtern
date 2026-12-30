@@ -34,6 +34,7 @@ export function SignIn({ enter, language, message }: {
     if (!expectedState) return "code";
     return state === expectedState && tenant ? "oidc" : "login";
   });
+  const [callbackNotice, setCallbackNotice] = useState(callback && mode === "login");
   const [status, setStatus] = useState<BootstrapStatus>();
   const [failure, setFailure] = useState<unknown>();
   useEffect(() => {
@@ -77,21 +78,20 @@ export function SignIn({ enter, language, message }: {
   }
 
   async function submit(form: FormData) {
+    setCallbackNotice(false);
     setFailure(undefined);
-    if (mode === "oidc") {
-      const session = await client()<Session>("/oidc/complete", { body: { tenant, state, code, mfa: value(form, "mfa") || null } });
-      return enter(session.actor.tenant);
-    }
-    if (mfa) {
+    if (mode === "oidc" || mfa) {
+      const otp = value(form, "mfa");
       try {
-        const session = await client()<Session>("/login/mfa", {
-          body: { mfa_token: mfa, code: value(form, "mfa") },
-        });
+        const session = mode === "oidc"
+          ? await client()<Session>("/oidc/complete", { body: { tenant, state, code, mfa: otp || null } })
+          : await client()<Session>("/login/mfa", { body: { mfa_token: mfa, code: otp } });
         return enter(session.actor.tenant);
       } catch (error) {
-        // The center consumes the challenge even when the code fails.
+        // Both challenges are consumed even when verification fails.
+        setMode("login");
         setMfa(undefined);
-        setFailure(error instanceof Failure && error.status === 401
+        setFailure(error instanceof Failure && (error.status === 401 || error.message === "MFA_REQUIRED")
           ? new Failure(401, "MFA_RESTART") : error);
         return;
       }
@@ -122,6 +122,7 @@ export function SignIn({ enter, language, message }: {
   }
 
   const back = () => {
+    setCallbackNotice(false);
     setMfa(undefined);
     setMode("login");
     setFailure(undefined);
@@ -149,7 +150,7 @@ export function SignIn({ enter, language, message }: {
       {(unavailable || (!status && !!failure)) && <Button className="w-full" onClick={() => location.reload()}>{t("retry")}</Button>}
       {status && !unavailable && <div key={mfa ? "mfa" : mode}
         className="motion-safe:animate-[enter-step_.18s_ease-out] [&_input]:h-10 [&_button[type=submit]]:h-10 [&_button[type=submit]]:w-full">
-        <Alert message={message || (callback && login ? t("canceledOrInvalidSignIn") : "")} />
+        <Alert message={message || (callbackNotice && login && !failure ? t("canceledOrInvalidSignIn") : "")} />
         {mode === "code" && <>
           <p className="mb-3">{t("pasteThisOneTimeCodeIntoYour")}</p>
           <CopyValue text={code!} />

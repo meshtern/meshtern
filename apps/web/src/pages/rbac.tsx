@@ -293,7 +293,7 @@ function Profiles() {
           .filter(action => profile.permissions.includes(domain + ":" + action))
           .map(action => t(domain) + " · " + t(action))).join(", ") || "—"}</span>
         <span>{profile.max_ttl_secs}&nbsp;s</span>
-        {admin && <Action variant="outline" className="text-danger" run={async () => {
+        {admin && profile.permissions.every(permission => can(permission)) && <Action variant="outline" className="text-danger" run={async () => {
           await request("/token-profiles/" + profile.id, { method: "DELETE" });
           update(profiles.filter(item => item.id !== profile.id));
         }}><Trash2 />{t("delete")}</Action>}

@@ -265,7 +265,8 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
   const rows = rules.map(rule => {
     const groups = [...rule.subjects.any_groups, ...rule.subjects.all_groups];
     const dynamic = !("id" in rule.target) && rule.target.kind !== "device";
-    const inScope = (can("policies:write", true) || !dynamic && !rule.bidirectional) && (!scoped || groups.length > 0 &&
+    const inScope = (!actor.resource_scopes.satellites.length || rule.subjects.devices.length > 0) &&
+      (can("policies:write", true) || !dynamic && !rule.bidirectional) && (!scoped || groups.length > 0 &&
       groups.every(group => data.groups.some(item => item.name === group) && !actor.groups.includes(group)) &&
       !rule.subjects.users.length && !rule.subjects.devices.length && !rule.via);
     const sources = sourcePills(rule, data, t);

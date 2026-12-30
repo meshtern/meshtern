@@ -66,7 +66,7 @@ export function TelemetryChart({ satelliteId, className }: { satelliteId?: strin
   </>;
 }
 
-export function formatRate(bytes: number) {
+function formatRate(bytes: number) {
   const units = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
   const index = Math.min(units.length - 1, Math.floor(Math.log10(Math.max(1, bytes)) / 3));
   return valueFormat.format(bytes / 1000 ** index) + "\u00a0" + units[index];

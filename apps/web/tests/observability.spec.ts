@@ -142,6 +142,9 @@ test("Prometheus credentials are shown once and rotation and revocation require 
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(card.getByRole("button", { name: "Rotate token" })).toBeVisible();
   await expect(codes.first()).toHaveText(token);
+  await card.getByRole("button", { name: "Hide" }).click();
+  await expect(codes).toHaveCount(0);
+  await expect(card).not.toContainText(token);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
   await page.getByRole("button", { name: "中文" }).click();
   await page.setViewportSize({ width: 1280, height: 900 });

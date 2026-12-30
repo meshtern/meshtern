@@ -61,9 +61,10 @@ export function Online({ node }: { node: Pick<Device, "status" | "online"> }) {
   </span>;
 }
 
-function Options({ initial, change, disabled }: {
+function Options({ initial, changeCapability, changeTransports, disabled }: {
   initial: Pick<Satellite, "capabilities" | "transports">;
-  change: (next: Pick<Satellite, "capabilities" | "transports">) => void;
+  changeCapability: (key: keyof Satellite["capabilities"], on: boolean) => void;
+  changeTransports: (next: Satellite["transports"]) => void;
   disabled?: boolean;
 }) {
   const t = useText();
@@ -78,15 +79,15 @@ function Options({ initial, change, disabled }: {
       {features.map(([key, Icon, label, hint]) => <label key={key} className={layout.feature}>
         <Icon /><span className={layout.grow}><strong>{label}</strong><small id={key + "-hint"}>{hint}</small></span>
         <Switch name={key} aria-label={label} aria-describedby={key + "-hint"} disabled={disabled} checked={initial.capabilities[key]}
-          onCheckedChange={on => change({ ...initial, capabilities: { ...initial.capabilities, [key]: on } })} />
+          onCheckedChange={on => changeCapability(key, on)} />
       </label>)}
     </div>
     <h3>{t("allowedProtocols")}</h3>
     <div className={layout.row}>
       {protocols.map(protocol => <Label key={protocol} className="min-h-7.5">
         <Checkbox name="transports" value={protocol} disabled={disabled} checked={initial.transports.includes(protocol)}
-          onCheckedChange={on => change({ ...initial, transports: protocols.filter(item =>
-            item === protocol ? on : initial.transports.includes(item)) })} />
+          onCheckedChange={on => changeTransports(protocols.filter(item =>
+            item === protocol ? on : initial.transports.includes(item)))} />
         {protocol.toUpperCase()}
       </Label>)}
     </div>
@@ -130,7 +131,9 @@ export function DeploySatellite({ node, close }: { node?: Satellite; close: () =
         <Label>{t("listenAddress")}<Input name="listen" required defaultValue="0.0.0.0:31000" /></Label>
         <Label>{t("advertiseEndpoint")}<Input name="advertise" placeholder="203.0.113.10:31000" /></Label>
       </div>
-      <Options initial={options} change={setOptions} />
+      <Options initial={options}
+        changeCapability={(key, on) => setOptions({ ...options, capabilities: { ...options.capabilities, [key]: on } })}
+        changeTransports={transports => setOptions({ ...options, transports })} />
       <p className="text-sm text-secondary-foreground">
         {t("satelliteKeyNote", { duration: ttl >= 3600 ? t("oneHour") : t("countSeconds", { count: ttl }) })}
       </p>
@@ -138,13 +141,15 @@ export function DeploySatellite({ node, close }: { node?: Satellite; close: () =
   </Modal>;
 }
 
-export function EdgePanel({ node, close }: { node: Satellite; close: () => void }) {
+function EdgePanel({ node, close }: { node: Satellite; close: () => void }) {
   const { request, refresh, can, canDeploy, notify } = useBoard();
   const t = useText();
-  const [region, setRegion] = useState(node.region);
-  const [note, setNote] = useState(node.note);
-  const [compliant, setCompliant] = useState(node.compliant);
-  const [options, setOptions] = useState({ capabilities: node.capabilities, transports: node.transports });
+  const [draft, setDraft] = useState<Partial<Pick<Satellite, "region" | "note" | "compliant" | "transports">>>({});
+  const [featuresDraft, setFeaturesDraft] = useState<Partial<Satellite["capabilities"]>>({});
+  const options = {
+    capabilities: { ...node.capabilities, ...featuresDraft },
+    transports: draft.transports ?? node.transports,
+  };
   const [endpoint, setEndpoint] = useState<string>();
   const [panel, open] = useState("");
   const writable = can("satellites:write");
@@ -172,11 +177,15 @@ export function EdgePanel({ node, close }: { node: Satellite; close: () => void 
     </dl>
     {(node.capabilities.gateway || node.wireguard_endpoint) && publicKey}
     {bandwidth.fields}
-    <Label>{t("region")}<Input name="region" readOnly={!writable} value={region} onChange={e => setRegion(e.target.value)} /></Label>
-    <Label>{t("note")}<Textarea name="note" spellCheck readOnly={!writable} value={note} onChange={e => setNote(e.target.value)} /></Label>
+    <Label>{t("region")}<Input name="region" readOnly={!writable} value={draft.region ?? node.region}
+      onChange={e => setDraft({ ...draft, region: e.target.value })} /></Label>
+    <Label>{t("note")}<Textarea name="note" spellCheck readOnly={!writable} value={draft.note ?? node.note}
+      onChange={e => setDraft({ ...draft, note: e.target.value })} /></Label>
   </div>;
   const features = <>
-    <Options initial={options} change={setOptions} disabled={!writable} />
+    <Options initial={options} disabled={!writable}
+      changeCapability={(key, on) => setFeaturesDraft({ ...featuresDraft, [key]: on })}
+      changeTransports={transports => setDraft({ ...draft, transports })} />
     {gateway && <>
       <Label>{t("wireguardEndpoint")}
         <Input name="wireguard_endpoint" className="tabular-nums" readOnly={!editEndpoint}
@@ -186,7 +195,8 @@ export function EdgePanel({ node, close }: { node: Satellite; close: () => void 
       {publicKey}
     </>}
     <Label className={layout.feature}><span className={layout.grow}>{t("compliantDevice")}</span>
-      <Switch name="compliant" checked={compliant} onCheckedChange={setCompliant} disabled={!writable} /></Label>
+      <Switch name="compliant" checked={draft.compliant ?? node.compliant} disabled={!writable}
+        onCheckedChange={compliant => setDraft({ ...draft, compliant })} /></Label>
   </>;
   const operations = <div className={layout.fields}>
     <CopyValue text={node.id} />
@@ -197,10 +207,13 @@ export function EdgePanel({ node, close }: { node: Satellite; close: () => void 
   </div>;
   async function saveNode() {
     await request(path, { method: "PUT", body: {
-      ...(writable && { region, note, compliant, ...options, ...bandwidth.limits }),
+      ...(writable && { ...draft, ...bandwidth.limits }),
+      ...(writable && Object.keys(featuresDraft).length > 0 && { capabilities: options.capabilities }),
       ...(endpointChanged && { wireguard_endpoint: endpoint.trim() || null }),
     } });
     await refresh();
+    setDraft({});
+    setFeaturesDraft({});
     setEndpoint(undefined);
     bandwidth.reset();
     open("");
@@ -297,7 +310,7 @@ export function EdgeNodes({ initialId = "", clearTarget }: NodeTarget) {
           aria-label={t("nodeDetails", { name: node.name })}><Ellipsis /></Button></td>
       </tr>}
     </ListTable>
-    {current && <EdgePanel node={current} close={() => {
+    {current && <EdgePanel key={current.id} node={current} close={() => {
       select("");
       if (initialId) clearTarget?.();
     }} />}

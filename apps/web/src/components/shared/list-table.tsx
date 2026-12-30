@@ -126,7 +126,7 @@ export function BatchActions({ entity, rows, actions, clear, join, leave }: {
   leave?: Network[];
 }) {
   const t = useText();
-  const { request, data, refresh, track, preview } = useBoard();
+  const { request, data, track, preview } = useBoard();
   const [action, choose] = useState<BatchAction>();
   const [conflict, setConflict] = useState(false);
   const labels = {
@@ -150,8 +150,7 @@ export function BatchActions({ entity, rows, actions, clear, join, leave }: {
     try {
       const result = await request<Progress>(`/${entity}/batch`, { body });
       clear();
-      if (result.required_executors) return track(result);
-      await refresh();
+      await track(result);
     } catch (error) {
       if (!(error instanceof Failure && error.message === "NETWORK_IN_USE")) throw error;
       setConflict(true);

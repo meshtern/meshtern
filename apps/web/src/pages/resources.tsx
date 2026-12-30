@@ -203,7 +203,9 @@ export function deviceAliases(data: Inventory) {
   const devices = new Map([...data.devices, ...data.satellites].map(node => [node.id, node.name]));
   const internalCanonical = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.mesh$/i;
   const shortLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+  const now = Date.now();
   return data.rules.flatMap(rule => {
+    if (rule.disabled || rule.expires != null && rule.expires <= now) return [];
     const target = rule.target;
     if (target.kind !== "device") return [];
     const deviceName = devices.get(target.device_id) || "";

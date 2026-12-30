@@ -103,6 +103,10 @@ test("T33 group administrators can preview and submit only delegated batches", a
   });
   await center.signIn(page, "组长");
   await page.getByRole("navigation").getByText("访问控制").click();
+  await page.getByRole("tab", { name: "JSON 策略" }).click();
+  await page.getByRole("button", { name: "字段参考" }).click();
+  await expect(page.getByRole("button", { name: "插入示例规则" })).toHaveCount(0);
+  await page.getByRole("tab", { name: "可视化规则" }).click();
   await page.getByRole("button", { name: "批量管理" }).click();
   await expect(page.getByText("设计素材")).toHaveCount(0);
   await page.getByRole("checkbox", { name: "全选" }).check();
@@ -176,7 +180,13 @@ test("JSON workbench diagnoses, formats and navigates a shared draft", async ({ 
   for (const label of ["格式化", "复制", "导入 JSON", "导出 JSON", "规则大纲", "字段参考"]) {
     await expect(button(label)).toBeVisible();
   }
-  await expect(card.locator('input[type="file"]')).toHaveClass("sr-only");
+  const input = card.locator('input[type="file"]');
+  await expect(input).toHaveClass("sr-only");
+  await input.setInputFiles({
+    name: "oversized.json", mimeType: "application/json", buffer: Buffer.alloc(2 * 1024 * 1024 + 1, " "),
+  });
+  await expect(page.getByText("请选择不超过 2 MiB 的 JSON 文件。")).toBeVisible();
+  await expect(editor).toHaveValue(original);
   await expect(card.locator("[style], style")).toHaveCount(0);
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
   await button("复制").click();

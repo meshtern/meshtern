@@ -142,7 +142,8 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
       <dd>{device.approver === "auto" ? t("automatic") : account(device.approver)}</dd>
       {!!device.qos_throttled && <><dt>{t("qosThrottled")}</dt><dd className="tabular-nums">{device.qos_throttled}</dd></>}
     </dl>
-    {wireguard && device.status !== "revoked" && data.actor.role !== "support" && <WireGuardDetails device={device} />}
+    {wireguard && data.actor.role !== "support" && data.actor.role !== "group_admin" &&
+      !data.actor.resource_scopes.groups.length && <WireGuardDetails device={device} />}
     <DeviceActions device={device} close={close} showPosture={false} showIdentity={false} />
   </div>;
   const config = <div className={layout.fields}>
@@ -184,7 +185,7 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
   }
   return <Sheet title={device.name} close={close}>
     <div className={layout.row}>
-      <Online node={device} />
+      {wireguard ? <Badge>{statusText(t, device.status)}</Badge> : <Online node={device} />}
       {wireguard ? <Badge className={layout.tag}>WireGuard</Badge>
         : <span className="text-sm text-secondary-foreground" translate="no">{device.os} · {device.client_version ?? device.version}</span>}
       {device.memberships[0] && <code className="ml-auto" translate="no">{device.memberships[0].address}</code>}
@@ -266,7 +267,7 @@ function DeviceTable({ initialId = "", clearTarget, add }: NodeTarget & { add: R
   ];
   const online = (node: Device) => node.status === "active" && node.online;
   const filtered = devices.filter(node =>
-    (!status || online(node) === (status === "online")) &&
+    (!status || !isWireGuard(node) && node.status === "active" && node.online === (status === "online")) &&
     quick.every(item => !issues.includes(item.id) || item.matches(node)));
   const aliases = new Map<string, Map<string, Set<string>>>();
   for (const item of deviceAliases(data)) {
@@ -310,9 +311,9 @@ function DeviceTable({ initialId = "", clearTarget, add }: NodeTarget & { add: R
       </>}
       batch={can("devices:write") && (manage || membership) && {
         label: device => device.name,
-        selectable: device => device.status !== "revoked",
+        selectable: device => device.status !== "revoked" && (manage || !isWireGuard(device)),
         toolbar: (rows, clear) => {
-          const networks = membership ? data.networks : [];
+          const networks = membership && !rows.some(isWireGuard) ? data.networks : [];
           const member = (device: Device, network: Network) => device.memberships.some(m => m.network === network.id);
           const join = networks.filter(net => rows.every(device => device.status === "active" && !member(device, net)));
           const leave = networks.filter(net => rows.every(device => member(device, net)));
@@ -325,7 +326,7 @@ function DeviceTable({ initialId = "", clearTarget, add }: NodeTarget & { add: R
       headers={[t("device"), t("virtualAddress"), t("tagsAndProtocols"), t("versionAndOs"), t("actions")]}
       filters={[
         { advanced: true, label: t("status"), all: t("allStatuses"),
-          options: ["disabled", "revoked"].map(id => ({ id, name: statusText(t, id) })),
+          options: ["active", "disabled", "revoked"].map(id => ({ id, name: statusText(t, id) })),
           matches: (device, state) => device.status === state },
         { advanced: true, label: t("os"), all: t("allSystems"),
           options: Array.from(new Set(devices.map(d => d.os)), id => ({ id, name: id })),
@@ -341,12 +342,12 @@ function DeviceTable({ initialId = "", clearTarget, add }: NodeTarget & { add: R
         <td className="max-md:col-start-1 max-md:row-start-1"><div className={layout.identity + " md:min-w-44"}>
           <span className={layout.iconTile + " relative size-9"}>
             {isWireGuard(device) ? <Shield /> : <PlatformIcon os={device.os} />}
-            <span className={layout.statusDot(online(device)) + " absolute -right-0.5 -bottom-0.5 ring-2 ring-card"}
-              role="img" aria-label={statusText(t, device.status === "active" ? device.online ? "online" : "offline" : device.status)} />
+            {!isWireGuard(device) && <span className={layout.statusDot(online(device)) + " absolute -right-0.5 -bottom-0.5 ring-2 ring-card"}
+              role="img" aria-label={statusText(t, device.status === "active" ? device.online ? "online" : "offline" : device.status)} />}
           </span>
           <div className="min-w-0"><strong translate="no">{device.name}</strong>
             <small className="mt-0.5">{owners.get(device.owner) ?? t("infrastructure")}</small>
-            {device.status !== "active" && <Badge>{statusText(t, device.status)}</Badge>}
+            {(isWireGuard(device) || device.status !== "active") && <Badge>{statusText(t, device.status)}</Badge>}
           </div>
         </div></td>
         <td translate="no" className="max-md:col-span-2">
@@ -424,7 +425,7 @@ function NetworkPanel({ network, blockers, close }: { network?: Network; blocker
         <Label>{t("previousDeviceId")}<Input name="old" required /></Label>
         <Label>{t("reservedAddress")}<Input name="address" required /></Label>
         <Label>{t("replacementDevice")}<Select name="new" required
-          options={data.devices.filter(device => device.status === "active")} /></Label>
+          options={data.devices.filter(device => device.status === "active" && !isWireGuard(device))} /></Label>
         <small>{t("transferRequirements")}</small>
       </ActionForm>
     </details>}
@@ -435,6 +436,7 @@ export function Networks({ initialId = "" }: { initialId?: string }) {
   const { data, can } = useBoard();
   const t = useText();
   const [selected, select] = useState(initialId);
+  const current = data.networks.find(item => item.id === selected);
   const counts = new Map<string, number>();
   for (const device of data.devices) {
     for (const member of device.memberships) counts.set(member.network, (counts.get(member.network) ?? 0) + 1);
@@ -491,6 +493,6 @@ export function Networks({ initialId = "" }: { initialId?: string }) {
         <Plus />{t("newNetwork")}</Button>}
     </div>
     {pools}
-    {selected && <NetworkPanel blockers={blockers.get(selected)} network={data.networks.find(item => item.id === selected)} close={() => select("")} />}
+    {(selected === "new" || current) && <NetworkPanel network={current} blockers={blockers.get(selected)} close={() => select("")} />}
   </>;
 }

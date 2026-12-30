@@ -1,5 +1,6 @@
 import { test, expect, chooseOption } from "./center";
-import type { Inventory } from "@/lib/api";
+import { Failure, type Inventory } from "@/lib/api";
+import { errorText, translator } from "@/i18n";
 
 test("T34 a tenant can restrict support to one network and end a live session", async ({ center, page }) => {
   await center.seed();
@@ -169,6 +170,92 @@ test("first visit sets up the organization and enters the console immediately", 
   await center.signIn(page);
 });
 
+test("a rejected OIDC code returns to sign-in and allows a fresh SSO attempt", async ({ center, page }) => {
+  await center.seed();
+  await page.goto(center.url);
+  await page.evaluate(tenant => {
+    sessionStorage.setItem("oidc.state", "consumed");
+    sessionStorage.setItem("oidc.tenant", tenant);
+  }, center.tenant);
+  await page.route("**/bootstrap/status", async route => {
+    const status = await route.fetch();
+    await route.fulfill({ json: { ...await status.json(), oidc: true } });
+  });
+  await page.goto(center.url + "/oidc/callback?state=consumed&code=one-time");
+  await page.getByLabel("动态验证码（可选）").fill("123456");
+  await page.getByRole("button", { name: "登录", exact: true }).click();
+  await expect(page.getByRole("alert")).toHaveText("动态验证码有误或已过期，请重新登录。");
+  await expect(page.getByLabel("动态验证码（可选）")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "单点登录" })).toBeEnabled();
+  await page.getByLabel("账号", { exact: true }).fill("林晨");
+  await page.getByLabel("密码", { exact: true }).fill("wrong-password");
+  await page.getByRole("button", { name: "登录", exact: true }).click();
+  await expect(page.locator("form").getByRole("alert")).toBeVisible();
+  await expect(page.getByText("授权已取消或登录状态无效")).toHaveCount(0);
+});
+
+test("device errors and account, device and network audit events have both translations", () => {
+  for (const chinese of [true, false]) {
+    const t = translator(chinese);
+    const errors = ["INVALID_HOSTS", "DEVICE_NOT_ACTIVE", "EMPTY_POSTURE", "WIREGUARD_NOT_SUPPORTED"];
+    const messages = errors.map(code => errorText(t, new Failure(400, code)));
+    expect(messages).not.toContain(t("unknownError"));
+    const events = ["account.password_changed", "account.mfa_enabled", "account.mfa_disabled",
+      "account.sessions_revoked", "device.rotate_requested", "network.created"] as const;
+    for (const message of [...messages, ...events.map(event => t(`auditV2.event.${event}`))]) {
+      expect(message).toMatch(chinese ? /[\u4e00-\u9fff]/ : /^[A-Z]/);
+    }
+  }
+});
+
+test("audit search debounces without replacing the table or shifting the time range", async ({ center, page }) => {
+  await center.seed();
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("审计日志").click();
+  const requests: URLSearchParams[] = [];
+  page.on("request", request => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith("/audit") && url.searchParams.has("from_ms")) requests.push(url.searchParams);
+  });
+  await chooseOption(page, "时间范围", "近 24 小时");
+  const table = page.getByRole("table", { name: "审计日志" });
+  await expect(table.getByRole("button", { name: "创建网络" })).toBeVisible();
+  const original = await table.elementHandle();
+  const search = page.getByRole("searchbox", { name: "搜索操作人、事件或对象" });
+  await search.pressSequentially("network.created");
+  await expect.poll(() => requests.at(-1)?.get("q")).toBe("network.created");
+  await expect(table).toHaveAttribute("aria-busy", "false");
+  expect(requests).toHaveLength(2);
+  expect(requests[1].get("from_ms")).toBe(requests[0].get("from_ms"));
+  expect(await original.evaluate(node => node.isConnected)).toBe(true);
+  await table.getByRole("button", { name: "创建网络" }).click();
+  await expect(page.getByRole("dialog", { name: "创建网络" })).toContainText("network.created");
+});
+
+test("changing the audit language preserves loaded pages without repeating the cursor", async ({ center, page }) => {
+  await center.seed();
+  for (let i = 0; i < 50; i++) {
+    await center.scoped("PUT", "/groups/team" + i, { networks: [center.network] });
+  }
+  await center.signIn(page);
+  const cursors: string[] = [];
+  page.on("request", request => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith("/audit")) cursors.push(url.searchParams.get("before_id") ?? "");
+  });
+  await page.getByRole("navigation").getByText("审计日志").click();
+  await page.getByRole("button", { name: "加载更早记录" }).click();
+  const rows = page.locator("tbody tr");
+  await expect(rows.getByRole("button", { name: "创建网络" })).toBeVisible();
+  const count = await rows.count();
+  expect(count).toBeGreaterThan(50);
+  await page.getByRole("button", { name: "English" }).click();
+  await expect(rows.getByRole("button", { name: "Network created" })).toBeVisible();
+  await expect(page.getByRole("table", { name: "Activity" })).toHaveAttribute("aria-busy", "false");
+  await expect(rows).toHaveCount(count);
+  expect(cursors).toEqual(["", expect.stringMatching(/^\d+$/)]);
+});
+
 test("leaving the console discards the consumed OIDC callback", async ({ center, page }) => {
   await center.seed();
   await page.goto(center.url);
@@ -180,6 +267,7 @@ test("leaving the console discards the consumed OIDC callback", async ({ center,
   await expect(page.getByRole("heading", { name: "完成登录" })).toBeVisible();
   await expect(page).toHaveURL(center.url + "/");
   await page.getByRole("button", { name: "返回登录" }).click();
+  await expect(page.getByText("授权已取消或登录状态无效")).toHaveCount(0);
   await page.getByLabel("账号", { exact: true }).fill("林晨");
   await page.getByLabel("密码", { exact: true }).fill(center.password);
   await page.getByRole("button", { name: "登录", exact: true }).click();
@@ -347,6 +435,31 @@ test("a stale policy preview requires fresh consent before submission", async ({
   await expect(page.locator("[data-slot=policy]").filter({ hasText: "设计素材" })).toHaveCount(0);
 });
 
+test("an enrollment approver can reject requests and only delete profiles within their grants", async ({ center, page }) => {
+  await center.seed();
+  const role = await center.scoped<{ id: string }>("POST", "/roles", {
+    name: "入网审批", permissions: ["members:read", "members:admin", "devices:read", "devices:deploy"],
+  });
+  await center.scoped("POST", "/accounts", { login: "审批员", password: center.password, role_id: role.id });
+  for (const permission of ["devices:read", "devices:admin"]) {
+    await center.scoped("POST", "/token-profiles", { name: permission, permissions: [permission], max_ttl_secs: 3600 });
+  }
+  await center.enroll(center.principal, "审批测试", true);
+  await center.signIn(page, "审批员");
+  await page.getByRole("tab", { name: /待审批/ }).click();
+  const pending = page.getByRole("article").filter({ hasText: "审批测试" });
+  await expect(pending.getByRole("button", { name: "通过" })).toBeEnabled();
+  await pending.getByRole("button", { name: "拒绝" }).click();
+  await expect(pending).toHaveCount(0);
+  await page.getByRole("navigation").getByText("团队与权限", { exact: true }).click();
+  await page.getByRole("tab", { name: "令牌模板" }).click();
+  const profiles = page.getByRole("article");
+  await expect(profiles.filter({ hasText: "devices:read" }).getByRole("button", { name: "删除" })).toBeEnabled();
+  const restricted = profiles.filter({ hasText: "devices:admin" });
+  await expect(restricted).toBeVisible();
+  await expect(restricted.getByRole("button", { name: "删除" })).toHaveCount(0);
+});
+
 test("an administrator approves one pending device and rejects another", async ({ center, page }) => {
   await center.seed();
   await center.enroll(center.principal, "出差电脑", true);
@@ -398,6 +511,12 @@ test("network templates create explicit editable rules and default to deny", asy
       { protocol: "icmp", port: 0, last: 255 }, { protocol: "icmpv6", port: 0, last: 255 },
     ]));
   }
+  const empty = (await center.inventory()).networks.find(network => network.name === "默认拒绝")!;
+  await page.getByRole("row").filter({ hasText: empty.name }).click();
+  await expect(dialog).toHaveAccessibleName(empty.name);
+  await center.scoped("POST", "/networks/batch", { action: "delete", ids: [empty.id] });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(dialog).toHaveCount(0);
   await page.getByRole("navigation").getByText("访问控制").click();
   await page.locator("[data-slot=policy][data-state=expanded]").getByRole("button", { name: "编辑策略" }).click();
   await expect(dialog.getByRole("combobox", { name: "访问目标" })).toContainText("同网互通");

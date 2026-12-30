@@ -30,8 +30,43 @@ test("offline byte-mode QR has three complete finder patterns and handles versio
   expect(() => encodeQr("x".repeat(859))).toThrow(RangeError);
 });
 
+function setGatewayKey(center: { home: string; tenant: string }, gateway: string) {
+  const db = new DatabaseSync(join(center.home, "meshtern.sqlite"));
+  try {
+    db.prepare("UPDATE satellite_meta SET wireguard_public_key=? WHERE tenant=? AND device=?")
+      .run(serverKey, center.tenant, gateway);
+  } finally {
+    db.close();
+  }
+}
+
+test("group administrators can open a WireGuard device without requesting gateway details", async ({ center, page }) => {
+  await center.seed();
+  const inventory = await center.inventory();
+  const gateway = inventory.devices.find(device => device.name === "北京 NAS")!.id;
+  const owner = inventory.accounts.find(account => account.login === "测试员工")!.id;
+  await center.scoped("POST", `/satellites/${gateway}/promote`, { capabilities: { gateway: true } });
+  await center.scoped("PUT", `/satellites/${gateway}`, { wireguard_endpoint: endpoint });
+  setGatewayKey(center, gateway);
+  await center.scoped("POST", "/wireguard/peers", { name: "TeamPhone", gateway, owner, network: center.network });
+  await center.scoped("POST", "/accounts", {
+    role: "group_admin", scope: [center.network, "研发组"], login: "组长", password: center.password,
+  });
+  await center.signIn(page, "组长");
+  const requests: string[] = [];
+  page.on("request", request => {
+    if (request.url().endsWith("/wireguard")) requests.push(request.url());
+  });
+  await page.getByText("TeamPhone", { exact: true }).click();
+  const detail = page.getByRole("dialog", { name: "TeamPhone" });
+  await expect(detail).toBeVisible();
+  await expect(detail.getByRole("region", { name: "WireGuard 客户端" })).toHaveCount(0);
+  expect(requests).toEqual([]);
+});
+
 test("edge endpoint, offline WireGuard provisioning, rotation and revocation", async ({ center, page }) => {
   await center.seed();
+  await center.scoped("POST", "/networks", { name: "其他网络", pool: { cidr: "100.79.0.0/24" } });
   const external: string[] = [];
   page.on("request", request => {
     const url = new URL(request.url());
@@ -40,13 +75,7 @@ test("edge endpoint, offline WireGuard provisioning, rotation and revocation", a
   const gateway = (await center.inventory()).devices.find(device => device.name === "北京 NAS")!;
   const route = "/satellites/" + gateway.id;
   await center.scoped("POST", route + "/promote", { capabilities: { gateway: true } });
-  const db = new DatabaseSync(join(center.home, "meshtern.sqlite"));
-  try {
-    db.prepare("UPDATE satellite_meta SET wireguard_public_key=? WHERE tenant=? AND device=?")
-      .run(serverKey, center.tenant, gateway.id);
-  } finally {
-    db.close();
-  }
+  setGatewayKey(center, gateway.id);
 
   await center.signIn(page);
   await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
@@ -77,6 +106,7 @@ test("edge endpoint, offline WireGuard provisioning, rotation and revocation", a
   const name = "OfficePhone";
   await form.getByLabel("Device name").fill(name);
   await chooseOption(form, "Device owner", "林晨");
+  await chooseOption(form, "Network", "研发网络");
   await expect(form.getByRole("combobox", { name: "Gateway" })).toContainText(gateway.name);
   const created = page.waitForResponse(response => response.url().endsWith("/wireguard/peers"));
   await form.getByRole("button", { name: "Create client" }).click();
@@ -115,6 +145,37 @@ test("edge endpoint, offline WireGuard provisioning, rotation and revocation", a
   const metadata = page.waitForResponse(response => response.url().endsWith(path) && response.request().method() === "GET");
   const row = page.getByRole("row").filter({ hasText: name });
   await expect(row).toContainText("WireGuard");
+  await expect(row.getByText("Active", { exact: true })).toBeVisible();
+  await expect(row.getByRole("img", { name: "Offline" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Offline", exact: true }).click();
+  await expect(row).toHaveCount(0);
+  await page.getByRole("button", { name: "All", exact: true }).click();
+  await row.getByRole("checkbox").check();
+  await expect(page.getByRole("button", { name: /Join network|Remove from network/ })).toHaveCount(0);
+  await row.getByRole("checkbox").uncheck();
+  await page.getByRole("navigation").getByText("Networks", { exact: true }).click();
+  await page.getByRole("row").filter({ hasText: "研发网络" }).getByRole("button", { name: "Address pools" }).click();
+  await page.getByText("Approve address transfer").click();
+  await page.getByRole("combobox", { name: "Replacement device" }).click();
+  await expect(page.getByRole("option", { name: /GitLab/ })).toBeVisible();
+  await expect(page.getByRole("option", { name: /OfficePhone/ })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+  await page.getByRole("navigation").getByText("Access control").click();
+  await page.getByRole("button", { name: "New policy" }).click();
+  await page.getByRole("dialog").getByRole("combobox", { name: "Destination" }).click();
+  await expect(page.getByRole("option", { name: /GitLab/ })).toBeVisible();
+  await expect(page.getByRole("option", { name: /OfficePhone/ })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+  await page.getByRole("tab", { name: "Connectivity test" }).click();
+  await page.getByRole("combobox", { name: "Source device" }).click();
+  await page.getByRole("option", { name: /笔记本/ }).click();
+  await page.getByRole("combobox", { name: "Destination" }).click();
+  await expect(page.getByRole("option", { name: /GitLab/ })).toBeVisible();
+  await expect(page.getByRole("option", { name: /OfficePhone/ })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await page.getByRole("navigation").getByText("Devices").click();
   await row.getByText(name, { exact: true }).click();
   const peer: WireGuardPeer = await (await metadata).json();
   expect(peer.public_key).toBe(first.public_key);
@@ -122,6 +183,15 @@ test("edge endpoint, offline WireGuard provisioning, rotation and revocation", a
   const detail = page.getByRole("dialog", { name, exact: true });
   await expect(detail.getByText(peer.public_key)).toBeVisible();
   await expect(detail.getByText(endpoint)).toBeVisible();
+  await expect(detail.getByText("Offline", { exact: true })).toHaveCount(0);
+  await expect(detail.getByText("Active", { exact: true })).toHaveCount(2);
+  await expect(detail.getByText(/Remove from network|Join another network/)).toHaveCount(0);
+  for (const action of ["Disable device", "Enable device"]) {
+    await detail.getByRole("button", { name: action }).click();
+    await page.getByRole("dialog", { name: action }).getByRole("button", { name: "Confirm" }).click();
+    const state = action === "Disable device" ? "Disabled" : "Active";
+    await expect(detail.getByText(state, { exact: true })).toHaveCount(2);
+  }
   await expect(detail.getByRole("button", { name: "Rotate certificate" })).toHaveCount(0);
   await detail.getByRole("tab", { name: "Config & limits" }).click();
   await detail.getByText("Device compliance", { exact: true }).click();
@@ -141,14 +211,6 @@ test("edge endpoint, offline WireGuard provisioning, rotation and revocation", a
   expect(rotated.config).not.toBe(first.config);
   await checkConfig(rotated);
   await expect(detail.getByText(rotated.public_key)).toBeVisible();
-  await detail.getByRole("button", { name: "Revoke WireGuard access" }).click();
-  const revoke = page.getByRole("dialog", { name: "Revoke WireGuard access" });
-  const deletion = page.waitForResponse(response => response.url().endsWith(path) && response.request().method() === "DELETE");
-  await revoke.getByRole("button", { name: "Confirm" }).click();
-  expect((await deletion).status()).toBe(204);
-  await expect(detail.getByText(/^Revoked ·/)).toBeVisible();
-  await expect(detail.getByRole("button", { name: "Revoke WireGuard access" })).toHaveCount(0);
-  expect((await center.scoped<WireGuardPeer>("GET", path)).revoked_at).toBeGreaterThan(0);
   await detail.getByRole("button", { name: "Rotate WireGuard key" }).click();
   const custom = page.getByRole("dialog", { name: "Rotate WireGuard key" });
   await custom.getByLabel("WireGuard public key").fill(serverKey);
@@ -162,12 +224,22 @@ test("edge endpoint, offline WireGuard provisioning, rotation and revocation", a
   await expect(dialog.locator("pre")).toContainText("PrivateKey = <YOUR_PRIVATE_KEY>");
   expect(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
   await page.keyboard.press("Escape");
-  await detail.getByRole("button", { name: "Revoke identity" }).click();
-  await page.getByRole("dialog", { name: "Revoke identity" }).getByRole("button", { name: "Confirm" }).click();
+  await detail.getByRole("button", { name: "Revoke WireGuard access" }).click();
+  const revoke = page.getByRole("dialog", { name: "Revoke WireGuard access" });
+  const deletion = page.waitForResponse(response => response.url().endsWith(path) && response.request().method() === "DELETE");
+  await revoke.getByRole("button", { name: "Confirm" }).click();
+  expect((await deletion).status()).toBe(204);
+  await expect(detail.getByText(/^Revoked ·/)).toBeVisible();
+  await expect(detail.getByRole("button", { name: "Revoke WireGuard access" })).toHaveCount(0);
+  await expect(detail.getByRole("button", { name: "Rotate WireGuard key" })).toHaveCount(0);
+  await expect(detail.getByRole("button", { name: "Revoke identity" })).toHaveCount(0);
+  expect((await center.scoped<WireGuardPeer>("GET", path)).revoked_at).toBeGreaterThan(0);
+  await page.keyboard.press("Escape");
   await expect(detail).toHaveCount(0);
   await expect(row).toContainText("Revoked");
   await row.getByText(name, { exact: true }).click();
   await expect(detail).toBeVisible();
-  await expect(detail.getByRole("region", { name: "WireGuard client" })).toHaveCount(0);
+  await expect(detail.getByRole("region", { name: "WireGuard client" })).toBeVisible();
+  await expect(detail.getByText(/^Revoked ·/)).toBeVisible();
   expect(external).toEqual([]);
 });

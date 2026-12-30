@@ -31,7 +31,7 @@ export function AuditLog() {
   const [asOf, setAsOf] = useState(Date.now);
   const update = (field: keyof typeof filters, value: string) => {
     setFilters({ ...filters, [field]: value });
-    setAsOf(Date.now());
+    if (field === "range") setAsOf(Date.now());
   };
   const query = new URLSearchParams();
   for (const field of ["q", "actor", "action", "result", "source_ip"] as const) {
@@ -69,7 +69,7 @@ export function AuditLog() {
         value={filters.source_ip} onChange={e => update("source_ip", e.target.value)} />
       <Button variant="ghost" onClick={() => setFilters(initial)}>{t("reset")}</Button>
     </div>
-    <AuditTable key={[asOf, query, t("audit")].join("|")} query={query.toString()}
+    <AuditTable key={asOf} query={query.toString()}
       labels={new Map(actions.map(item => [item.id, item.name]))} />
   </>;
 }
@@ -78,36 +78,43 @@ function AuditTable({ query, labels }: { query: string; labels: Map<string, stri
   const { request } = useBoard();
   const t = useText();
   const [events, setEvents] = useState<AuditEvent[]>([]);
-  const [cursor, setCursor] = useState<{ before: number }>();
+  const [cursor, setCursor] = useState<{ query: string; before?: number }>({ query });
   const [more, setMore] = useState(false);
   const [selected, select] = useState<AuditEvent>();
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<unknown>();
+  if (cursor.query !== query) setCursor({ query });
   useEffect(() => {
+    setLoading(true);
+    setError(undefined);
+    if (!cursor.before) {
+      setEvents([]);
+      setMore(false);
+    }
     const controller = new AbortController();
     const params = new URLSearchParams(query);
     params.set("limit", String(pageSize));
-    if (cursor) params.set("before_id", String(cursor.before));
+    if (cursor.before) params.set("before_id", String(cursor.before));
     const timer = window.setTimeout(() => {
       request<AuditEvent[]>(`/audit?${params}`, { signal: controller.signal }).then(page => {
         if (controller.signal.aborted) return;
-        setEvents(previous => cursor ? [...previous, ...page] : page);
+        setEvents(previous => cursor.before ? [...previous, ...page] : page);
         setMore(page.length === pageSize);
         setLoading(false);
       }).catch(failure => {
         if (controller.signal.aborted) return;
-        setError(errorText(t, failure));
+        setError(failure);
         setLoading(false);
       });
-    }, query && !cursor ? 200 : 0);
+    }, query && !cursor.before ? 200 : 0);
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [request, query, cursor, t]);
+  }, [request, query, cursor]);
 
   return <>
-    <Alert message={error} />
+    <Alert message={error ? errorText(t, error) : ""} />
     <Table aria-label={t("audit")} aria-busy={loading}>
       <thead><tr>
         {(["time", "actor", "action", "object", "result", "ip"] as const).map(key =>
@@ -134,9 +141,7 @@ function AuditTable({ query, labels }: { query: string; labels: Map<string, stri
     </Table>
     <div className="mt-4 flex justify-end gap-2">
       {more && <Button variant="outline" disabled={loading} onClick={() => {
-        setCursor({ before: events[events.length - 1].id });
-        setLoading(true);
-        setError("");
+        setCursor({ query, before: events[events.length - 1].id });
       }}>{t("loadOlderEvents")}</Button>}
     </div>
     {selected && <Sheet title={labels.get(selected.action) ?? selected.action} close={() => select(undefined)}>

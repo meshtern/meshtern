@@ -153,6 +153,7 @@ export function DeviceActions({ device, close, showPosture = true, showIdentity 
   const satellite = "capabilities" in device;
   const admin = can("devices:admin") && (!satellite || can("satellites:admin"));
   const active = device.status === "active";
+  const changeNetwork = !isWireGuard(device) && can("networks:write");
   const available = data.networks.filter(net => !device.memberships.some(item => item.network === net.id));
   const commands: Record<string, string> = {
     rotate: t("rotateCertificate"),
@@ -170,13 +171,13 @@ export function DeviceActions({ device, close, showPosture = true, showIdentity 
       {device.memberships.map(item => <article className={layout.record} key={item.id}>
         <strong className={layout.grow}>{data.networks.find(net => net.id === item.network)?.name}</strong>
         <code>{item.address}</code>
-        {can("networks:write") && <Button variant="ghost" size="sm" className="text-danger hover:text-danger" onClick={() => choose(item.network)}>
+        {changeNetwork && <Button variant="ghost" size="sm" className="text-danger hover:text-danger" onClick={() => choose(item.network)}>
           {t("removeFromNetwork")}
         </Button>}
       </article>)}
     </div>
     {active && <>
-      {can("networks:write") && !!available.length && <details className={layout.details}>
+      {changeNetwork && !!available.length && <details className={layout.details}>
         <summary className={layout.summary}>{t("joinAnotherNetwork")}</summary>
         <ActionForm key={device.memberships.length} label={t("join")} run={form =>
           update(`/networks/${value(form, "network")}/members/${device.id}`, { address: value(form, "address") || null })}>
@@ -250,7 +251,7 @@ export function Pending({ compact = false }: { compact?: boolean }) {
             await refresh();
             notify(t("deviceApproved"));
           }}><Check />{t("approve")}</Action>}
-          {can("devices:admin", true) && <Action size="sm" variant="ghost" className="hover:text-danger" run={async () => {
+          {owner?.can_enroll && <Action size="sm" variant="ghost" className="hover:text-danger" run={async () => {
             await request(`/enrollments/${encodeURIComponent(item.id)}`, { method: "DELETE" });
             await refresh();
             notify(t("deviceRejected"));

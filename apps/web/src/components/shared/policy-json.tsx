@@ -46,7 +46,7 @@ interface WorkbenchProps {
 
 export function PolicyJsonWorkbench({ text, edit, diagnosis, writable, draft, modified, actions, describe }: WorkbenchProps) {
   const t = useText();
-  const { data, notify } = useBoard();
+  const { data, notify, can } = useBoard();
   const copy = useCopy();
   const [copied, setCopied] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -62,6 +62,7 @@ export function PolicyJsonWorkbench({ text, edit, diagnosis, writable, draft, mo
   const updated = modified.size - added;
   const changed = modified.size + removed.length > 0;
   const count = rules?.length === 1 ? t("oneRule") : t("ruleCount", { count: rules?.length ?? 0 });
+  const byteLength = useMemo(() => new TextEncoder().encode(text).length, [text]);
   const lineCount = text.split(/\r\n?|\n/).length;
   const errorLine = diagnosis.ok ? undefined : diagnosis.line;
   const numbers = useMemo(() => Array.from({ length: lineCount }, (_, i) =>
@@ -105,6 +106,10 @@ export function PolicyJsonWorkbench({ text, edit, diagnosis, writable, draft, mo
   async function importFile(file: File) {
     if (!file.name.toLowerCase().endsWith(".json") && file.type !== "application/json") {
       notify(t("jsonFileError"), { kind: "error" });
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      notify(t("jsonFileTooLarge"), { kind: "error" });
       return;
     }
     try {
@@ -198,7 +203,7 @@ export function PolicyJsonWorkbench({ text, edit, diagnosis, writable, draft, mo
       <div className="flex flex-1 flex-wrap items-center justify-between gap-2 border-t bg-muted/25 px-4 py-2 text-xs text-muted-foreground tabular-nums">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <span>{t("jsonLines", { count: lineCount })}</span>
-          <span>{t("jsonBytes", { count: new TextEncoder().encode(text).length })}</span>
+          <span>{t("jsonBytes", { count: byteLength })}</span>
           <span className="font-mono">JSON · UTF-8</span>
           {!writable && <Badge>{t("readOnly")}</Badge>}
         </div>
@@ -225,7 +230,7 @@ export function PolicyJsonWorkbench({ text, edit, diagnosis, writable, draft, mo
       </> : <div className="max-h-[min(62dvh,640px)] overflow-y-auto overscroll-contain px-4 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <code className="font-semibold">rules[]</code>
-          {writable && rules && data.networks.length > 0 && <Button variant="outline" size="sm" onClick={insertExample}>
+          {writable && can("policies:write", true) && rules && data.networks.length > 0 && <Button variant="outline" size="sm" onClick={insertExample}>
             <Plus />{t("jsonInsert")}
           </Button>}
         </div>

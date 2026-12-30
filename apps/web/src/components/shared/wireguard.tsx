@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
+import { statusText } from "@/i18n";
 import { downloadBlob, type Device, type WireGuardPeer, type WireGuardProvision } from "@/lib/api";
 import { CopyValue, useCopy } from "./auth";
 import * as layout from "./layout";
@@ -98,7 +99,7 @@ export function WireGuardDetails({ device }: { device: Device }) {
         <dt>{t("wireguardEndpoint")}</dt><dd className="wrap-anywhere">{peer.endpoint || "—"}</dd>
         <dt>{t("wireguardAllowedIps")}</dt><dd className="max-h-32 overflow-auto">{peer.allowed_ips.join(", ")}</dd>
         <dt>{t("wireguardRotated")}</dt><dd>{dateTime(peer.rotated_at)}</dd>
-        <dt>{t("status")}</dt><dd>{peer.revoked_at ? t("revoked") + " · " + dateTime(peer.revoked_at) : t("active")}</dd>
+        <dt>{t("status")}</dt><dd>{peer.revoked_at ? t("revoked") + " · " + dateTime(peer.revoked_at) : statusText(t, device.status)}</dd>
       </dl>
       <div className="grid min-w-0 gap-2">
         <h3>{t("wireguardPublicKey")}</h3>

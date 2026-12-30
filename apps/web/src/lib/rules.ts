@@ -138,11 +138,6 @@ export function diagnoseRules(text: string): RuleDiagnosis {
   return { ok: true, rules };
 }
 
-export function parseRules(text: string): Rule[] | undefined {
-  const result = diagnoseRules(text);
-  return result.ok ? result.rules : undefined;
-}
-
 function canonical(rule: Rule) {
   return JSON.stringify(rule, (_, value: unknown) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return value;

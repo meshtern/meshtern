@@ -150,7 +150,8 @@ function Console({ data, request, refresh, language, signOut }: {
   }, []);
   function show(next: Destination, id = "") {
     if (next !== "policies" && !canLeave()) return;
-    push(next === "pending" ? "#/devices?tab=pending" : "#/" + next);
+    const targetId = next === "devices" || next === "edges" ? id : "";
+    push(next === "pending" ? "#/devices?tab=pending" : route(next, new URLSearchParams(), targetId));
     navigate(readRoute(), id);
   }
   useLayoutEffect(() => {
@@ -306,7 +307,7 @@ function Console({ data, request, refresh, language, signOut }: {
             {page === "devices" || page === "edges" ? <NodePage key={target.id ? target.sequence : 0} initialId={target.id}
                 clearTarget={() => {
                   setTarget({ ...target, id: "" });
-                  setPage({ ...selected, id: "" });
+                  setPage({ ...selected, page, id: "" });
                 }} />
               : page === "networks" ? <Networks key={target.sequence} initialId={target.id} />
               : page === "policies" ? <Policies target={target} /> : <Content />}

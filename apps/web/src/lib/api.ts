@@ -70,6 +70,7 @@ export interface Settings {
   oidc_enabled: boolean;
   oidc_configured: boolean;
   auto_rotate_certs: boolean;
+  audit_retention_days: number;
   updated_at: number;
 }
 
@@ -181,7 +182,7 @@ export interface Device extends Bandwidth {
   memberships: { id: string; network: string; address: string }[];
 }
 
-export interface DiagnosticCheck {
+interface DiagnosticCheck {
   id: "control" | "policy_sync" | "transports" | "relay_fallback" | "compliance";
   status: "ok" | "warn" | "fail";
   code: string;
@@ -330,7 +331,7 @@ export interface Profile extends Grant {
   max_ttl_secs: number;
 }
 
-export type Capability = "relay" | "p2p" | "gateway" | "exit";
+type Capability = "relay" | "p2p" | "gateway" | "exit";
 
 export interface Satellite extends Omit<Device, "owner" | "approver" | "binding" | "compliant" | "satellite"> {
   wireguard_endpoint?: string | null;
@@ -445,7 +446,7 @@ export function deviceLabel(device: Pick<Device, "name" | "memberships">, networ
 
 export function deviceTargets(data: Inventory) {
   const networks = new Map(data.networks.map(net => [net.id, net.name]));
-  return data.devices.filter(device => device.status === "active").flatMap(device =>
+  return data.devices.filter(device => device.status === "active" && !isWireGuard(device)).flatMap(device =>
     device.memberships.map(member => ({
       id: `device:${member.network}:${device.id}`,
       name: `${device.name} · ${networks.get(member.network) ?? member.network} · ${member.address}`,

@@ -204,6 +204,47 @@ test("appearance follows the OS, persists and syncs between settings, the accoun
   await expect(root).toHaveAttribute("data-accent", "blue");
 });
 
+for (const auditAdmin of [false, true]) {
+  test(`settings writers can edit only authorized security fields (audit admin ${auditAdmin})`, async ({ center, page }) => {
+    await center.seed();
+    await center.scoped("PUT", "/provider", {
+      issuer: "https://id.example.com", authorization_endpoint: "https://id.example.com/authorize",
+      token_endpoint: "https://id.example.com/token", jwks_uri: "https://id.example.com/jwks",
+      redirect_uri: center.url + "/oidc/callback", client_id: "console", group_mapping: {},
+    });
+    const role = await center.scoped<{ id: string }>("POST", "/roles", {
+      name: "组织设置", permissions: ["devices:read", "settings:read", "settings:write",
+        ...(auditAdmin ? ["audit:read", "audit:admin"] : [])],
+    });
+    await center.scoped("POST", "/accounts", { login: "设置员", password: center.password, role_id: role.id });
+    await center.signIn(page, "设置员");
+    await page.getByRole("navigation").getByText("设置").click();
+    await expect(page.getByLabel("组织名称")).toBeEnabled();
+    await page.getByRole("tab", { name: "身份认证" }).click();
+    await expect(page.getByRole("switch", { name: "启用单点登录" })).toBeDisabled();
+    await page.getByRole("tab", { name: "证书与运维" }).click();
+    await expect(page.getByRole("switch", { name: "自动轮换证书" })).toBeDisabled();
+    await page.getByRole("tab", { name: "安全与登录" }).click();
+    await expect(page.getByRole("combobox", { name: "图形验证码策略" })).toBeDisabled();
+    await expect(page.getByRole("switch", { name: "强制管理员两步验证" })).toBeDisabled();
+    for (const name of ["captcha_threshold", "login_rate_per_min", "session_ttl_hours", "min_password_len", "trusted_proxies"]) {
+      await expect(page.locator(`[name="${name}"]`)).toBeDisabled();
+    }
+    const retention = page.locator('[name="audit_retention_days"]');
+    if (!auditAdmin) {
+      await expect(retention).toBeDisabled();
+      await expect(page.getByRole("button", { name: "只读" })).toBeDisabled();
+      return;
+    }
+    await retention.fill("51");
+    const saved = page.waitForResponse(res => res.url().endsWith("/settings") && res.request().method() === "PUT");
+    await page.getByRole("button", { name: "保存更改" }).click();
+    const response = await saved;
+    expect(response.request().postDataJSON()).toEqual({ audit_retention_days: 51 });
+    expect(await response.json()).toMatchObject({ audit_retention_days: 51 });
+  });
+}
+
 test("organization settings persist, OIDC maps groups, and CA and live backup files download", async ({ center, page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await center.seed();
@@ -234,8 +275,10 @@ test("organization settings persist, OIDC maps groups, and CA and live backup fi
   await page.getByLabel("密码最小长度").fill("14");
   await page.getByLabel("会话时长").fill("48");
   await page.getByLabel("组织每分钟登录尝试上限").fill("5");
-  await page.getByLabel("可信反向代理").fill("192.0.2.10\n198.51.100.0/24");
+  const proxies = page.getByLabel("可信反向代理");
+  await proxies.fill("192.0.2.10, 198.51.100.0/24");
   await save();
+  await expect(proxies).toHaveValue((await settings()).trusted_proxies.split(",").join("\n"));
   expect(await settings()).toMatchObject({
     captcha_threshold: 4, min_password_len: 14, session_ttl_hours: 48, login_rate_per_min: 5,
     trusted_proxies: expect.stringContaining("198.51.100.0/24"),
@@ -244,7 +287,7 @@ test("organization settings persist, OIDC maps groups, and CA and live backup fi
   await expect(page.getByLabel("失败阈值")).toHaveCount(0);
   await save();
   expect((await settings()).captcha_mode).toBe("always");
-  for (let attempt = 1; attempt <= 4; attempt++) {
+  for (let attempt = 1; attempt <= 5; attempt++) {
     const response = await center.api.post(center.base + "/login", { data: { login: "member", password: "test" } });
     expect(response.status()).toBe(401);
     expect(await response.json()).toMatchObject({ code: "CAPTCHA_REQUIRED", captcha_required: true });
