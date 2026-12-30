@@ -127,6 +127,9 @@ function Connection(props: Props) {
           </If>
         </View>
       </If>
+      <If when={props.account.update_available === true ? props.account.server_version : null}>
+        {version => <Text class="text-sm text-muted-foreground py-1">{t("updateAvailable", { version: version() })}</Text>}
+      </If>
     </View>
   );
 }

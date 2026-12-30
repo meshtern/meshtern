@@ -523,6 +523,21 @@ test("equal display names and addresses stay separate across resources and group
   app.dispose();
 });
 
+test("the home update hint requires an available update and a server version", async () => {
+  for (const [update_available, server_version] of [[true, "1.1.0"], [false, "1.1.0"], [true, null]] as const) {
+    const app = await open("./Client.tsx", {
+      ...screen, storage: { language: "en" },
+      network: { [endpoint]: { body: {
+        ...active, client_version: update_available ? "1.0.0" : "1.1.0", server_version, update_available,
+      } } },
+    });
+    await app.waitFor("Connected");
+    expect(app.texts().filter(text => text.includes("is available.")))
+      .toEqual(update_available && server_version ? ["MeshTern 1.1.0 is available."] : []);
+    app.dispose();
+  }
+});
+
 test("network selection is hidden for managed devices and disabled offline", async () => {
   for (const locked of [true, false]) {
     const app = await open("./Client.tsx", {

@@ -36,6 +36,7 @@ export const zh = {
   connect: "连接",
   connectWhenTheServiceStarts: "服务启动时自动连接",
   connected: "已连接",
+  updateAvailable: "可更新至 MeshTern {version}。",
   controlServer: "控制中心",
   controlServerUnavailable: "无法连接控制中心。",
   copied: "已复制",

@@ -21,6 +21,9 @@ export type Service = {
 
 export type Active = {
   state: "active";
+  client_version?: string;
+  server_version?: string | null;
+  update_available?: boolean;
   tenant: string;
   organization: string;
   login: string;

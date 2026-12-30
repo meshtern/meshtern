@@ -38,6 +38,7 @@ export const en: Record<MessageKey, string> = {
   connect: "Connect",
   connectWhenTheServiceStarts: "Connect when the service starts",
   connected: "Connected",
+  updateAvailable: "MeshTern {version} is available.",
   controlServer: "Control server",
   controlServerUnavailable: "Control server unavailable.",
   copied: "Copied",
