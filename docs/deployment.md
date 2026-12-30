@@ -264,9 +264,9 @@ For an OpenWrt router, use a matching musl target such as `--target aarch64-unkn
 
 For the Android ARM64 CLI, use the Android NDK toolchain and `--target aarch64-linux-android`. Enrollment and key rotation run from a shell with a writable device home. Running the tunnel directly requires network administration privileges, access to `/dev/tun`, iproute2 and nftables. A regular Android app needs a separate `VpnService` integration.
 
-## Upgrading to v0.0.1-rc.2
+## Upgrading to v0.0.1-rc.3
 
-Back up the center before upgrading. On first start, the center upgrades SQLite v8 to v9 in a transaction. Rules now bind directly to the destination device and network. Existing IP mappings, aliases and logical subnet, DNS and exit services remain in place. A failed migration leaves the v8 transaction uncommitted. Do not run an older center against the upgraded database.
+Back up the center before upgrading. On first start, the center upgrades SQLite losslessly in a transaction (`v8 → v9 → v10 → v11 → v12`), backfilling certificate expiry timestamps and adding dual-slot rotation, webhook subscriptions, Prometheus metrics token hash, client version tracking, and standard WireGuard peer metadata. Existing IP mappings, aliases, certificates, and logical subnet, DNS, and exit services remain in place. A failed migration leaves the transaction uncommitted. Do not run an older center against the upgraded database.
 
 A replacement device has its own ID even if its name is unchanged. For personal devices, use a self rule to cover new enrollments under the same account. For infrastructure, assign an administrator-managed tag and grant access to that tag. Check the resulting changes in **Access control**.
 

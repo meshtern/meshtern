@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag (e.g. v0.0.1-rc.2)
+        description: Existing release tag (e.g. v0.0.1-rc.3)
         required: true
         type: string
 
@@ -57,9 +57,9 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           ## MeshTern $TAG
 
-          本发布候选重设计了控制台近期变更（可读摘要、操作人与同步状态徽标）、新增个人设置中心（角色范围、改密、离线 2FA 与活跃会话管理）、按需收敛空待审批卡片、在 Windows/Android 客户端隐藏内部 UUID 规范域名，并升级了分层实时网络诊断（控制面、NAT/中继延迟、本地 UDP DNS 实测与显式单端口 TCP 探测）。保持 SQLite \`v9\` 零迁移兼容，核心引擎锁定 \`meshtern/easytier\`（\`061c97cd\`）。
+          本发布候选合入证书自动续签与 HTTPS/gRPC 零重启热重载、设备双槽防变砖自动轮换、Linux 一键安装脚本（DER CA 指纹校验与 systemd 托管）、多边缘节点智能择优与故障切换、事件告警 Webhook（6 种格式与防 SSRF）、受控 Prometheus \`/metrics\` 监控出口、客户端版本更新提醒、基于 \`easytier-core/wireguard\` 的标准 WireGuard 零信任接入（含纯离线 SVG 二维码）以及 Web 控制台高屏效视觉与字体清晰度精修。支持从 SQLite \`v9\` 无损自动迁移至 \`v12\`，核心引擎锁定 \`meshtern/easytier\`（\`061c97cd\`）。
 
-          This release candidate redesigns recent change history with readable summaries, actors and sync badges, adds self-service Account Settings (profile/scopes, password, offline 2FA and session revocation), hides empty pending-approval cards on the dashboard, hides internal UUID canonical DNS names on Windows and Android, and upgrades diagnostics with layered control, tunnel/NAT/relay, local DNS and explicit single-port TCP probes. Compatible with SQLite \`v9\` (no migration required) and pinned \`meshtern/easytier\` (\`061c97cd\`).
+          This release candidate adds automated server certificate renewal with zero-downtime HTTPS/gRPC hot reload, dual-slot grace device certificate auto-rotation, a Linux one-line installer with DER CA pinning and systemd hosting, multi-relay auto-selection and failover, SSRF-safe event alert webhooks, a controlled Prometheus \`/metrics\` endpoint, client version update notices, standard WireGuard zero-trust ingress powered by \`easytier-core/wireguard\` with pure offline SVG QR codes, and a widescreen Web Console visual craft and CJK typography pass. Automatically migrates SQLite losslessly from \`v9\` to \`v12\`, pinned to \`meshtern/easytier\` (\`061c97cd\`).
 
           - [安装与升级 / Setup and migration](https://github.com/$GH_REPO/blob/$TAG/docs/deployment.md) · [OpenWrt](https://github.com/$GH_REPO/blob/$TAG/apps/openwrt/README.md) · [Android](https://github.com/$GH_REPO/blob/$TAG/apps/android/README.md)
           - 升级前请备份数据。 / Back up your data before upgrading.
