@@ -172,7 +172,9 @@ test("organization settings persist, OIDC maps groups, and CA and live backup fi
   await center.signIn(page);
   await page.getByRole("navigation").getByText("设置").click();
   const save = async () => {
+    const saved = page.waitForResponse(res => res.url().endsWith("/settings") && res.request().method() === "PUT");
     await page.getByRole("button", { name: "保存更改" }).click();
+    expect((await saved).ok()).toBe(true);
     await expect(page.getByText("设置已保存")).toBeVisible();
     await page.getByText("设置已保存").locator("..").getByRole("button", { name: "关闭通知" }).click();
   };
@@ -423,6 +425,7 @@ test("devices, networks, MagicDNS records and members paginate, combine filters 
   await page.getByRole("option", { name: "研发网络", exact: true }).click();
   await expect(rows).toHaveCount(6);
   await expect(rows.first()).toContainText(".mesh");
+  await expect(rows.first()).not.toContainText(`.${center.network}.mesh`);
   await nav.getByText("成员", { exact: true }).click();
   await page.getByRole("tab", { name: "成员", exact: true }).click();
   await paginate(12);

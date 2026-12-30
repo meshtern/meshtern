@@ -69,8 +69,32 @@ export interface Settings {
   max_enrollment_key_ttl_secs: number;
   oidc_enabled: boolean;
   oidc_configured: boolean;
+  auto_rotate_certs: boolean;
   updated_at: number;
 }
+
+export type CertMeta = {
+  fingerprint: string;
+  not_before: number;
+  not_after: number;
+  days_remaining: number;
+  sans?: string[];
+};
+
+export type CertificateStatus = {
+  ca: CertMeta;
+  server: CertMeta & { sans: string[] };
+  auto_rotate_certs: boolean;
+  expiring_devices: {
+    id: string;
+    name: string;
+    satellite: boolean;
+    not_after: number;
+    days_remaining: number;
+    rotate_requested: boolean;
+  }[];
+  total_devices: number;
+};
 
 export type TimeRange = "24h" | "7d" | "30d";
 
@@ -103,7 +127,35 @@ export interface Bandwidth {
   tx_bps: number | null;
 }
 
+export interface Webhook {
+  id: string;
+  name: string;
+  url: string | null;
+  format: "generic" | "feishu" | "dingtalk" | "telegram" | "bark" | "gotify";
+  has_secret: boolean;
+  events: ("satellite.offline" | "device.pending" | "cert.renew_failed" | "auth.failed_burst" | "device.revoked")[];
+  enabled: boolean;
+  created_at: number;
+  updated_at: number;
+  last_status: number | null;
+  last_error: string | null;
+  last_sent_at: number | null;
+}
+
+export interface WebhookTestResult {
+  ok: boolean;
+  status: number | null;
+  error: string | null;
+}
+
+export interface MetricsConfig {
+  enabled: boolean;
+  token?: string;
+}
+
 export interface Device extends Bandwidth {
+  wireguard?: boolean;
+  wireguard_gateway?: string | null;
   relay_rx_bytes: number | null;
   relay_tx_bytes: number | null;
   qos_throttled: number | null;
@@ -113,12 +165,16 @@ export interface Device extends Bandwidth {
   name: string;
   owner: string;
   version: string;
+  client_version?: string | null;
+  outdated?: boolean;
   os: string;
   status: string;
   tags: string[];
   compliant: number;
   transports: ("udp" | "tcp" | "wss")[];
   binding: number;
+  cert_not_after?: number | null;
+  rotate_requested?: boolean;
   approver: string | null;
   online: boolean;
   last_seen: number | null;
@@ -277,11 +333,34 @@ export interface Profile extends Grant {
 export type Capability = "relay" | "p2p" | "gateway" | "exit";
 
 export interface Satellite extends Omit<Device, "owner" | "approver" | "binding" | "compliant" | "satellite"> {
+  wireguard_endpoint?: string | null;
+  wireguard_public_key?: string | null;
   region: string;
   note: string;
   endpoint: string;
   capabilities: Record<Capability, boolean>;
   compliant: boolean;
+}
+
+export interface WireGuardPeer {
+  device_id: string;
+  name: string;
+  address: string;
+  network: string;
+  gateway: string;
+  gateway_name: string;
+  public_key: string;
+  endpoint: string | null;
+  allowed_ips: string[];
+  created_at: number;
+  rotated_at: number;
+  revoked_at: number | null;
+}
+
+export type WireGuardProvision = WireGuardPeer & { config: string; private_key_included: boolean };
+
+export function isWireGuard(device: Device | Satellite) {
+  return device.wireguard || device.os === "wireguard";
 }
 
 export interface DeployPlan {
@@ -316,6 +395,8 @@ export interface Delivery {
 }
 
 export interface Inventory {
+  version: string;
+  ca_fingerprint: string;
   endpoints: { control_port: number; public_grpc: string | null; public_url: string | null };
   settings: Pick<Settings, "default_transports" | "default_language" | "default_timezone" |
     "default_approval" | "max_lease_secs" | "max_enrollment_key_ttl_secs">;
@@ -324,6 +405,8 @@ export interface Inventory {
   roles?: Role[];
   permission_catalog: Record<string, string[]>;
   summary: {
+    expiring_certs?: number;
+    outdated_devices?: number;
     satellites_total: number;
     satellites_online: number;
     devices_total: number;

@@ -23,6 +23,8 @@ export function IssueKey({ close }: { close: () => void }) {
   const [grpc, setGrpc] = useState(urls.grpc);
   const quote = (text: string) => `'${text.replaceAll("'", "'\"'\"'")}'`;
   const [issuedAt] = useState(Date.now);
+  const args = `--server ${quote(urls.server)} --grpc ${quote(grpc.trim())} --name "$(hostname)"`;
+  const tag = `v${data.version}`;
   const limit = data.settings.max_enrollment_key_ttl_secs;
   const owners = data.accounts.filter(user => user.active && user.can_enroll);
   async function create(form: FormData) {
@@ -37,9 +39,11 @@ export function IssueKey({ close }: { close: () => void }) {
     {key ? <>
       <p>{t("keyShownOnce")}</p>
       <CopyValue text={key} />
-      <h3>Linux CLI</h3>
       <Label>{t("controlUrl")}<Input type="url" name="grpc" required value={grpc} onChange={event => setGrpc(event.target.value)} /></Label>
-      <CopyValue text={`MESHTERN_ENROLLMENT_KEY=${quote(key)} meshtern enroll --ca ./ca.pem --server ${quote(urls.server)} --grpc ${quote(grpc.trim())} --name "$(hostname)"`} />
+      <h3>{t("linuxInstall")}</h3>
+      <CopyValue text={`curl -fsSL https://raw.githubusercontent.com/meshtern/meshtern/${tag}/deploy/install-agent.sh | sudo env MESHTERN_ENROLLMENT_KEY=${quote(key)} bash -s -- --version ${quote(tag)} --ca ./ca.pem --ca-sha256 ${quote(data.ca_fingerprint)} ${args}`} />
+      <h3>Linux CLI</h3>
+      <CopyValue text={`MESHTERN_ENROLLMENT_KEY=${quote(key)} meshtern enroll --ca ./ca.pem ${args}`} />
     </> : <ActionForm run={create} cancel={close} label={t("generateKey")}>
       <Label>{t("deviceOwner")}<Select name="owner" required
         options={owners.map(user => ({ id: user.id, name: user.login }))} /></Label>
@@ -67,11 +71,12 @@ export function Admission() {
         <KeyRound />{t("issueEnrollmentKey")}</Button>}
     </div>
     {data.credentials && <>
-      <div className={layout.records}>
+      <div className={layout.records + " rounded-lg border bg-card shadow-xs"}>
         {data.credentials.map(item => {
           const usable = !item.disabled && item.remaining > 0 && item.expires > Date.now();
           return <article className={layout.record} key={item.id}>
-            <KeyRound /><div className={layout.grow}>{data.accounts.find(user => user.id === item.owner)?.login}
+            <span className={layout.iconTile}><KeyRound /></span>
+            <div className={layout.grow}>{data.accounts.find(user => user.id === item.owner)?.login}
               <small>{statusText(t, item.kind)} · {item.id.slice(0, 10)}</small></div>
             <span className={layout.grow}>{networkNames(item.networks)}</span>
             <div className={layout.grow}>{usable ? t("remainingUses") + item.remaining : t("inactive")}

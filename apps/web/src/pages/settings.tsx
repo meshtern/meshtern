@@ -5,9 +5,13 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useEffect, useState, type ReactNode } from "react";
-import { Clock3, DatabaseBackup, Download, FileKey2, Plus } from "lucide-react";
-import { protocols, type Settings as ApiSettings } from "@/lib/api";
-import { CopyValue } from "@/components/shared/auth";
+import { Activity, BellRing, Clock3, Copy, DatabaseBackup, Download, KeyRound, Plus, ShieldCheck, type LucideIcon } from "lucide-react";
+import {
+  protocols, type CertMeta, type CertificateStatus, type Settings as ApiSettings,
+  type MetricsConfig, type Webhook, type WebhookTestResult,
+} from "@/lib/api";
+import { CopyValue, useCopy } from "@/components/shared/auth";
+import { certificateLifetime, useRotateCertificate } from "@/components/shared/device-actions";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Select } from "@/components/ui/select";
@@ -16,7 +20,7 @@ import { Tabs } from "@/components/ui/tabs";
 import { approvalOptions } from "./groups";
 import {
   Action, ActionForm, ActionSwitch, Alert, changedProtocols, Checks, dateTime, Empty, errorText, list, localDate, Modal,
-  time, useBoard, useText, value,
+  time, useBoard, useText, value, type Text,
 } from "@/components/shared/ui";
 
 export { AuditLog } from "./audit";
@@ -149,6 +153,7 @@ function Setting({ children }: { children: ReactNode }) {
 function CaptchaPolicy({ config }: { config: Settings }) {
   const t = useText();
   const [mode, setMode] = useState<string>(config.captcha_mode);
+  useEffect(() => setMode(config.captcha_mode), [config.captcha_mode]);
   return <>
     <Setting>{t("captchaPolicy")}
       <Select name="captcha_mode" value={mode} onValueChange={setMode}
@@ -163,34 +168,365 @@ function CaptchaPolicy({ config }: { config: Settings }) {
   </>;
 }
 
-function Maintenance({ version }: { version: string }) {
+function RemainingDays({ days }: { days: number }) {
+  const t = useText();
+  return <Badge className={days < 30 ? "bg-(--status-warn)/15 text-foreground" : undefined}>
+    {certificateLifetime(t, days)}
+  </Badge>;
+}
+
+function MaintenanceHeading({ icon: Icon, title }: { icon: LucideIcon; title: string }) {
+  return <h2 className="m-0 flex items-center gap-2.5">
+    <span className={layout.iconTile}><Icon /></span>{title}
+  </h2>;
+}
+
+function CertificateCard({ title, icon, cert, children, action }: {
+  title: string; icon: LucideIcon; cert: CertMeta; children: ReactNode; action: ReactNode;
+}) {
+  const t = useText();
+  const copy = useCopy();
+  return <Card aria-label={title} className="space-y-3 tabular-nums sm:p-6">
+    <div className={layout.row + " justify-between"}>
+      <MaintenanceHeading icon={icon} title={title} />
+      {action}
+    </div>
+    <div className="flex items-center gap-2 text-secondary-foreground">
+      <span className="shrink-0">SHA-256</span>
+      <code translate="no" className="min-w-0 truncate" title={cert.fingerprint}>{cert.fingerprint}</code>
+      <Action variant="ghost" size="sm" aria-label={t("copyFingerprint")} run={() => copy(cert.fingerprint)}>
+        <Copy />{t("copy")}
+      </Action>
+    </div>
+    <div className={layout.row}>
+      <span className="text-secondary-foreground">{t("expires")}</span>
+      <time dateTime={new Date(cert.not_after).toISOString()}>{dateTime(cert.not_after)}</time>
+      <RemainingDays days={cert.days_remaining} />
+    </div>
+    {children}
+  </Card>;
+}
+
+type MaintenanceProps = { config: Settings; save: (changes: Partial<Settings>) => Promise<void> };
+
+function Certificates({ config, save }: MaintenanceProps) {
+  const { data, request, refresh, can, notify } = useBoard();
+  const t = useText();
+  const rotate = useRotateCertificate();
+  const [certs, setCerts] = useState<CertificateStatus>();
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const [editing, edit] = useState(false);
+  const reload = () => {
+    setError("");
+    setAttempt(value => value + 1);
+  };
+  useEffect(() => {
+    const controller = new AbortController();
+    request<CertificateStatus>("/settings/certificates", { signal: controller.signal }).then(status => {
+      if (controller.signal.aborted) return;
+      setCerts(status);
+      setError("");
+    }).catch(failure => { if (!controller.signal.aborted) setError(errorText(t, failure)); });
+    return () => controller.abort();
+  }, [request, t, data.summary.expiring_certs, attempt]);
+
+  const failure = error && <div className={layout.row + " col-span-full"}>
+    <Alert message={error} />
+    <Button variant="outline" onClick={reload}>{t("retry")}</Button>
+  </div>;
+  if (!certs) return failure || <p className="col-span-full" role="status">{t("connecting")}</p>;
+  const admin = can("settings:admin", true);
+  const close = () => edit(false);
+  return <>
+    {failure}
+    <CertificateCard title={t("caCertificate")} icon={ShieldCheck} cert={certs.ca} action={
+      <Action run={() => request("/settings/ca.pem", { download: "meshtern-ca.pem" })}>
+        <Download />{t("downloadCa")}
+      </Action>
+    }>
+      <small>{t("caCertificateHint")}</small>
+    </CertificateCard>
+    <CertificateCard title={t("serverCertificate")} icon={KeyRound} cert={certs.server} action={
+      admin && <Button variant="outline" onClick={() => edit(true)}>{t("editServerSans")}</Button>
+    }>
+      <div className={layout.row} translate="no">
+        <span className="text-secondary-foreground">SAN</span>
+        {certs.server.sans.map(host => <Badge className="max-w-full wrap-anywhere whitespace-normal" key={host}>{host}</Badge>)}
+      </div>
+    </CertificateCard>
+    {certs.expiring_devices.length > 0 && <Card className="col-span-full sm:p-6">
+      <h2 className="m-0">{t("expiringDeviceCerts")}</h2>
+      <div className={layout.compactRecords}>
+        {certs.expiring_devices.map(device => <article key={device.id} className={layout.record}>
+          <span className={layout.grow}>{device.name}</span>
+          <RemainingDays days={device.days_remaining} />
+          {device.rotate_requested ? <Badge>{t("rotationQueued")}</Badge> :
+            can("devices:admin") && (!device.satellite || can("satellites:admin")) && <Action size="sm" run={async () => {
+              await rotate(device.id);
+              reload();
+            }}>{t("rotateNow")}</Action>}
+        </article>)}
+      </div>
+    </Card>}
+    <Card className={layout.row + " justify-between sm:px-6 last:col-span-full"}>
+      <strong>{t("autoRotateCerts")}</strong>
+      <ActionSwitch label={t("autoRotateCerts")} checked={config.auto_rotate_certs}
+        disabled={!can("settings:write", true)} run={auto_rotate_certs => save({ auto_rotate_certs })} />
+    </Card>
+    {editing && admin && <Modal title={t("editServerSans")} close={close}>
+      <ActionForm label={t("reissueCertificate")} cancel={close} run={async form => {
+        await request<CertMeta>("/settings/certificates/server/reissue", { body: { hosts: list(form, "hosts") } });
+        close();
+        reload();
+        notify(t("certificateReissued"));
+        await refresh();
+      }}>
+        <Label>{t("sanHosts")}
+          <Textarea name="hosts" required rows={5} defaultValue={certs.server.sans.join("\n")} />
+        </Label>
+        <small>{t("reissueHint")}</small>
+      </ActionForm>
+    </Modal>}
+  </>;
+}
+
+function useMaintenanceData<T>(path: string) {
+  const { request } = useBoard();
+  const t = useText();
+  const [result, setResult] = useState<T>();
+  const [error, setError] = useState<unknown>();
+  const [attempt, setAttempt] = useState(0);
+  const reload = () => {
+    setError(undefined);
+    setResult(undefined);
+    setAttempt(current => current + 1);
+  };
+  useEffect(() => {
+    const controller = new AbortController();
+    request<T>(path, { signal: controller.signal }).then(response => {
+      if (controller.signal.aborted) return;
+      setResult(response);
+    }).catch(failure => { if (!controller.signal.aborted) setError(failure); });
+    return () => controller.abort();
+  }, [path, request, attempt]);
+  const feedback = error ? <div className={layout.row}>
+    <Alert message={errorText(t, error)} />
+    <Button variant="outline" onClick={reload}>{t("retry")}</Button>
+  </div> : !result && <p role="status">{t("connecting")}</p>;
+  return { result, feedback, reload, setResult };
+}
+
+function webhookOptions(t: Text) {
+  const formats: Record<Webhook["format"], string> = {
+    generic: t("webhookGeneric"), feishu: t("webhookFeishu"), dingtalk: t("webhookDingTalk"),
+    telegram: "Telegram", bark: "Bark", gotify: "Gotify",
+  };
+  const events: Record<Webhook["events"][number], string> = {
+    "satellite.offline": t("webhookOffline"), "device.pending": t("webhookPending"),
+    "cert.renew_failed": t("webhookRenewFailed"), "auth.failed_burst": t("webhookFailedBurst"),
+    "device.revoked": t("webhookRevoked"),
+  };
+  return { formats, events };
+}
+
+function deliveryError(t: Text, error: string | null) {
+  switch (error) {
+    case "blocked address": return t("webhookBlocked");
+    case "DNS failure": return t("webhookDns");
+    case "timeout": return t("webhookTimeout");
+    case "HTTP error": return t("webhookRejected");
+    default: return t("webhookTransport");
+  }
+}
+
+function WebhookEditor({ hook, close, saved }: { hook?: Webhook; close: () => void; saved: () => void }) {
+  const { request } = useBoard();
+  const t = useText();
+  const { formats, events } = webhookOptions(t);
+  const [clearSecret, setClearSecret] = useState(false);
+  return <Modal title={t(hook ? "editWebhook" : "addWebhook")} close={close}>
+    <ActionForm label={t("saveChanges")} cancel={close} run={async form => {
+      await request(hook ? `/webhooks/${hook.id}` : "/webhooks", {
+        method: hook ? "PUT" : "POST",
+        body: {
+          name: value(form, "name"), url: value(form, "url"), format: value(form, "format"),
+          events: form.getAll("events"), enabled: form.has("enabled"),
+          secret: clearSecret ? "" : form.get("secret") || undefined,
+        },
+      });
+      saved();
+    }}>
+      <div className={layout.split}>
+        <Label>{t("webhookName")}<Input name="name" defaultValue={hook?.name} required maxLength={120} /></Label>
+        <Label>{t("webhookFormat")}<Select name="format" defaultValue={hook?.format}
+          options={Object.entries(formats).map(([id, name]) => ({ id, name }))} /></Label>
+      </div>
+      <Label>{t("webhookUrl")}<Input type="url" name="url" autoComplete="off" placeholder="https://"
+        defaultValue={hook?.url ?? ""} required maxLength={512} /></Label>
+      <div className="[&>fieldset]:max-h-none">
+        <Checks title={t("webhookEvents")} name="events" selected={hook?.events}
+          options={Object.entries(events).map(([id, name]) => ({ id, name }))} />
+      </div>
+      <Label>{t("webhookSecret")}
+        <Input type="password" name="secret" autoComplete="new-password" disabled={clearSecret}
+          maxLength={4096} placeholder={hook?.has_secret ? t("webhookKeepSecret") : undefined} />
+      </Label>
+      {hook?.has_secret && <Label>
+        <Checkbox checked={clearSecret} onCheckedChange={checked => setClearSecret(checked === true)} />
+        {t("webhookClearSecret")}
+      </Label>}
+      <Label className="flex-row items-center justify-between">{t("enabled")}
+        <Switch name="enabled" defaultChecked={hook?.enabled ?? true} />
+      </Label>
+    </ActionForm>
+  </Modal>;
+}
+
+function WebhookAlerts() {
+  const { can, request, notify } = useBoard();
+  const t = useText();
+  const admin = can("settings:admin", true);
+  const { formats, events } = webhookOptions(t);
+  const { result, feedback, reload } = useMaintenanceData<{ webhooks: Webhook[] }>("/webhooks");
+  const [panel, open] = useState<{ action: "edit"; hook?: Webhook } | { action: "delete"; hook: Webhook }>();
+  const close = () => open(undefined);
+  const saved = () => {
+    close();
+    notify(t("changesSaved"));
+    reload();
+  };
+  async function testDelivery(hook: Webhook) {
+    const { ok, status, error } = await request<WebhookTestResult>(`/webhooks/${hook.id}/test`, { method: "POST" });
+    const message = ok ? t("webhookTestSent") : deliveryError(t, error);
+    notify(status ? `${message} · HTTP ${status}` : message, { kind: ok ? "success" : "error" });
+    reload();
+  }
+  return <Card aria-label={t("webhookAlerts")} className="space-y-3 sm:p-6">
+    <div className={layout.row + " justify-between"}>
+      <MaintenanceHeading icon={BellRing} title={t("webhookAlerts")} />
+      {admin && result && <Button variant="outline" onClick={() => open({ action: "edit" })}>
+        <Plus />{t("addWebhook")}
+      </Button>}
+    </div>
+    {feedback}
+    {result?.webhooks.length === 0 && <small>{t("noWebhooks")}</small>}
+    <div className={layout.records}>
+      {result?.webhooks.map(hook => <article key={hook.id} className={layout.record}>
+        <div className={layout.grow + " space-y-1"}>
+          <div className={layout.row}>
+            <strong translate="no">{hook.name}</strong>
+            <Badge>{formats[hook.format]}</Badge>
+            <Badge>{t(hook.enabled ? "enabled" : "disabled")}</Badge>
+          </div>
+          <small>{hook.events.map(event => events[event]).join(" · ")}</small>
+          {hook.last_sent_at !== null && <small className="tabular-nums">
+            {t("webhookLastDelivery")} · {dateTime(hook.last_sent_at)}
+            {hook.last_status !== null && ` · HTTP ${hook.last_status}`}
+            {hook.last_error && <span className="text-danger"> · {deliveryError(t, hook.last_error)}</span>}
+          </small>}
+        </div>
+        {admin && <div className="flex flex-wrap gap-1">
+          <Action size="sm" run={() => testDelivery(hook)}>{t("testWebhook")}</Action>
+          <Button size="sm" variant="ghost" onClick={() => open({ action: "edit", hook })}>{t("editWebhook")}</Button>
+          <Button size="sm" variant="ghost" className="text-danger" onClick={() => open({ action: "delete", hook })}>
+            {t("delete")}
+          </Button>
+        </div>}
+      </article>)}
+    </div>
+    {admin && panel?.action === "edit" && <WebhookEditor hook={panel.hook} close={close} saved={saved} />}
+    {admin && panel?.action === "delete" && <Modal title={t("deleteWebhook")} close={close}>
+      <ActionForm danger label={t("delete")} cancel={close} run={async () => {
+        await request(`/webhooks/${panel.hook.id}`, { method: "DELETE" });
+        saved();
+      }}>
+        <p className="wrap-anywhere">{t("deleteWebhookHint", { name: panel.hook.name })}</p>
+      </ActionForm>
+    </Modal>}
+  </Card>;
+}
+
+function MetricsCard() {
+  const { request, can, notify } = useBoard();
+  const t = useText();
+  const admin = can("settings:admin", true);
+  const { result, feedback, reload, setResult } = useMaintenanceData<MetricsConfig>("/settings/metrics");
+  const [confirm, setConfirm] = useState<"rotate" | "revoke">();
+  const close = () => setConfirm(undefined);
+  const issue = async () => {
+    setResult(await request<MetricsConfig>("/settings/metrics/token", { method: "POST" }));
+    close();
+  };
+  const revoke = async () => {
+    await request("/settings/metrics/token", { method: "DELETE" });
+    close();
+    reload();
+    notify(t("metricsRevoked"));
+  };
+  const target = location.hostname + ":" + (location.port || (location.protocol === "https:" ? "443" : "80"));
+  return <Card aria-label={t("metricsTitle")} className="space-y-3 sm:p-6">
+    <div className={layout.row}>
+      <MaintenanceHeading icon={Activity} title={t("metricsTitle")} />
+      {result && <Badge>{t(result.enabled ? "enabled" : "disabled")}</Badge>}
+      {admin && result && <div className={layout.row + " sm:ml-auto"}>
+        {result.enabled ? <>
+          <Button variant="outline" onClick={() => setConfirm("rotate")}>{t("rotateToken")}</Button>
+          <Button variant="ghost" className="text-danger" onClick={() => setConfirm("revoke")}>{t("revokeToken")}</Button>
+        </> : <Action run={issue}>{t("generateToken")}</Action>}
+      </div>}
+    </div>
+    {feedback}
+    {admin && result?.token && <div className="grid min-w-0 grid-cols-1 gap-2" key={result.token}>
+      <p>{t("metricsTokenHint")}</p>
+      <CopyValue text={result.token} />
+      <strong translate="no" className="mt-2">prometheus.yml</strong>
+      <CopyValue text={`scrape_configs:
+  - job_name: meshtern
+    scheme: ${location.protocol.slice(0, -1)}
+    metrics_path: /metrics
+    authorization: { credentials: "${result.token}" }
+    static_configs:
+      - targets: ["${target}"]`} />
+    </div>}
+    {admin && confirm && <Modal title={t(confirm === "rotate" ? "rotateToken" : "revokeToken")} close={close}>
+      <ActionForm danger label={t(confirm === "rotate" ? "rotateToken" : "revokeToken")}
+        cancel={close} run={confirm === "rotate" ? issue : revoke}>
+        <p>{t(confirm === "rotate" ? "rotateTokenHint" : "revokeTokenHint")}</p>
+      </ActionForm>
+    </Modal>}
+  </Card>;
+}
+
+function Maintenance({ config, save }: MaintenanceProps) {
   const { data, request, can } = useBoard();
   const t = useText();
   const admin = can("settings:admin", true);
-  return <>
-    <Card className="space-y-4 sm:p-6">
+  return <div className="space-y-4">
+    <Card className="flex flex-wrap items-center justify-between gap-3 py-4 sm:px-6
+      [&>[data-slot=copy]]:items-center [&>[data-slot=copy]]:bg-muted/50 [&>[data-slot=copy]]:p-1 [&>[data-slot=copy]]:pl-3">
       <div className="flex flex-wrap items-center gap-x-8 gap-y-2">
-        <span className="text-secondary-foreground">{t("systemVersion")} <strong translate="no" className="ml-2 text-foreground">MeshTern {version}</strong></span>
+        <span className="text-secondary-foreground">{t("systemVersion")} <strong translate="no" className="ml-2 text-foreground">MeshTern {config.version}</strong></span>
         <span className="text-secondary-foreground">{t("revision")}<strong className="ml-2 text-foreground">{data.policy_rev}</strong></span>
       </div>
       <CopyValue text={data.actor.tenant} />
-      <div className={layout.row + " border-t pt-5"}>
-        <FileKey2 className="text-muted-foreground" />
-        <div className={layout.grow}><strong>{t("caCertificate")}</strong><small>meshtern-ca.pem</small></div>
-        <Action run={() => request("/settings/ca.pem", { download: "meshtern-ca.pem" })}>
-          <Download />{t("downloadCa")}
-        </Action>
-      </div>
-      {admin && <div className={layout.row + " border-t pt-5"}>
-        <DatabaseBackup className="text-muted-foreground" />
+    </Card>
+    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <Certificates config={config} save={save} />
+      {admin && <Card className={layout.row + " sm:p-6"}>
+        <span className={layout.iconTile}><DatabaseBackup /></span>
         <div className={layout.grow}><strong>{t("onlineBackup")}</strong><small>meshtern-backup.db</small></div>
         <Action run={() => request("/settings/backup", { method: "POST", download: "meshtern-backup.db" })}>
           <Download />{t("downloadBackup")}
         </Action>
-      </div>}
-    </Card>
+      </Card>}
+    </div>
+    <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
+      <WebhookAlerts />
+      <MetricsCard />
+    </div>
     <SupportGrants />
-  </>;
+  </div>;
 }
 
 export function OrganizationSettings() {
@@ -207,7 +543,7 @@ export function OrganizationSettings() {
   }, [request, t]);
 
   const heading = <div className={layout.pageTitle}><h1>{t("settings")}</h1></div>;
-  if (!config) return <div className="mx-auto max-w-3xl">
+  if (!config) return <div className="mx-auto max-w-5xl">
     {heading}{error ? <Alert message={error} /> : <p role="status">{t("connecting")}</p>}
   </div>;
   const save = async (changes: Partial<Settings>) => {
@@ -331,14 +667,14 @@ export function OrganizationSettings() {
     }} />}
   </Card>;
 
-  return <div className="mx-auto max-w-3xl">
+  return <div className="mx-auto max-w-5xl">
     {heading}
     <Tabs label={t("settings")} items={[
       { id: "general", label: t("general"), content: general },
       { id: "security", label: t("securityAndLogin"), content: security },
       { id: "network", label: t("networkDefaults"), content: network },
       { id: "identity", label: t("identityProvider"), content: identity },
-      { id: "maintenance", label: t("certificatesAndOperations"), content: <Maintenance version={config.version} /> },
+      { id: "maintenance", label: t("certificatesAndOperations"), content: <Maintenance config={config} save={save} /> },
     ]} />
   </div>;
 }

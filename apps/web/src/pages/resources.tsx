@@ -143,12 +143,20 @@ export function Dns() {
   const upstreams = data.resources.filter(item => item.kind === "dns");
   const networks = new Map(data.networks.map(net => [net.id, net.name]));
   const devices = new Map([...data.devices, ...data.satellites].map(node => [node.id, node.name]));
+  const internalCanonical = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.mesh$/i;
+  const shortLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
   const aliases = data.rules.flatMap(rule => {
     const target = rule.target;
     if (target.kind !== "device") return [];
+    const deviceName = devices.get(target.device_id) || "";
+    const autoName = shortLabel.test(deviceName.toLowerCase()) ? `${deviceName.toLowerCase()}.mesh` : "";
+    const names = Array.from(new Set([
+      ...(autoName ? [autoName] : []),
+      ...(target.names ?? []).filter(name => !internalCanonical.test(name)),
+    ]));
     return [{
-      id: rule.id, name: target.name || devices.get(target.device_id) || target.device_id,
-      network: target.network, names: [...(target.names ?? []), `${target.device_id}.${target.network}.mesh`],
+      id: rule.id, name: target.name || deviceName || target.device_id,
+      network: target.network, names,
     }];
   });
   return <>
@@ -166,7 +174,7 @@ export function Dns() {
         headers={[t("device"), t("aliases"), t("network"), t("policyName")]}
         filters={[{ label: t("network"), all: t("allNetworks"), options: data.networks,
           matches: (item, network) => item.network === network }]}>
-        {item => <tr key={item.id}><td>{item.name}</td><td><code>{item.names.join(", ")}</code></td>
+        {item => <tr key={item.id}><td>{item.name}</td><td><code>{item.names.join(", ") || "—"}</code></td>
           <td>{networks.get(item.network) ?? item.network}</td><td>{item.id}</td></tr>}
       </ListTable>
       <Button variant="link" onClick={() => show("policies")}>{t("policies")}</Button>
@@ -187,8 +195,8 @@ export function Dns() {
       {(item, checkbox, checked) => {
         return <tr key={item.id} className={checked ? "bg-brand-soft" : ""}>
           {checkbox}
-          <td><div className="flex items-center gap-2">
-            <Server className="text-muted-foreground" />
+          <td><div className={layout.identity}>
+            <span className={layout.iconTile}><Server /></span>
             <div><strong>{item.name}</strong><small>{item.names.join(", ")}</small></div>
           </div></td>
           <td>{item.dns_priority}</td>

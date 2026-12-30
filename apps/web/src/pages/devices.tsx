@@ -10,19 +10,20 @@ import { DeviceSummary } from "./dashboard";
 import { NodeServices } from "./resources";
 import { Explain } from "./policies";
 import { Tabs } from "@/components/ui/tabs";
-import { EdgeNodes, EdgePanel, Online } from "./satellites";
+import { ClientVersion, EdgeNodes, EdgePanel, EdgeVitals, Online } from "./satellites";
 import { receiptReason, statusText } from "@/i18n";
 import { DropdownMenu } from "@/components/ui/dropdown";
 import { useEffect, useState } from "react";
 import {
   ChevronDown, CircleCheck, CircleX, Download, KeyRound, Laptop, Server, Network as NetworkIcon,
-  Plus, QrCode, RefreshCw, TriangleAlert,
+  Monitor, PanelsTopLeft, Plus, QrCode, RefreshCw, Shield, Smartphone, SquareTerminal, TabletSmartphone, TriangleAlert,
 } from "lucide-react";
-import { enrollmentUrls, protocols, type Device, type DeviceDiagnostics, type Network, type Progress, type Satellite } from "@/lib/api";
+import { enrollmentUrls, isWireGuard, protocols, type Device, type DeviceDiagnostics, type Network, type Progress, type Satellite } from "@/lib/api";
 import { Action, ActionForm, ActionSwitch, Alert, dateTime, errorText, Modal, useBandwidth, useBoard, useText, value } from "@/components/shared/ui";
-import { DeviceActions, DevicePosture, IdentityTags, Pending, VirtualAddresses } from "@/components/shared/device-actions";
+import { CertificateExpiry, DeviceActions, DevicePosture, IdentityTags, Pending, VirtualAddresses } from "@/components/shared/device-actions";
 import { CopyValue } from "@/components/shared/auth";
 import { Qr } from "@/components/shared/qr";
+import { ProvisionWireGuard, WireGuardDetails } from "@/components/shared/wireguard";
 
 function ConnectClient({ close }: { close: () => void }) {
   const { data, request } = useBoard();
@@ -122,6 +123,7 @@ function LiveDiagnostics({ id }: { id: string }) {
 function DevicePanel({ device, close }: { device: Device; close: () => void }) {
   const { data, request, can, track } = useBoard();
   const t = useText();
+  const wireguard = isWireGuard(device);
   const writable = can("devices:write") && device.status === "active";
   const bandwidth = useBandwidth(device, !writable);
   const account = (id: string | null) => data.accounts.find(user => user.id === id)?.login ?? id ?? "—";
@@ -129,14 +131,18 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
     <CopyValue text={device.id} />
     <dl className={layout.properties}>
       <dt>{device.tags.some(tag => tag.startsWith("tag:")) ? t("registrant") : t("account")}</dt><dd>{account(device.owner)}</dd>
-      <dt>{t("os")}</dt><dd>{device.os}</dd>
-      <dt>{t("client")}</dt><dd>{device.version}</dd>
-      <dt>{t("keyVersion")}</dt><dd>{device.binding}</dd>
-      <dt>{t("lastSeen")}</dt><dd>{dateTime(device.last_seen)}</dd>
+      {!wireguard && <>
+        <dt>{t("os")}</dt><dd>{device.os}</dd>
+        <dt>{t("client")}</dt><dd><ClientVersion node={device} /></dd>
+        <dt>{t("keyVersion")}</dt><dd>{device.binding}</dd>
+        <CertificateExpiry device={device} />
+        <dt>{t("lastSeen")}</dt><dd>{dateTime(device.last_seen)}</dd>
+      </>}
       <dt>{t("approvedBy")}</dt>
       <dd>{device.approver === "auto" ? t("automatic") : account(device.approver)}</dd>
       {!!device.qos_throttled && <><dt>{t("qosThrottled")}</dt><dd className="tabular-nums">{device.qos_throttled}</dd></>}
     </dl>
+    {wireguard && device.status !== "revoked" && data.actor.role !== "support" && <WireGuardDetails device={device} />}
     <DeviceActions device={device} close={close} showPosture={false} showIdentity={false} />
   </div>;
   const config = <div className={layout.fields}>
@@ -166,9 +172,10 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
     { id: "config", label: t("configAndLimits"), content: config },
   ];
   const explain = can("policies:read") && device.memberships.length > 0;
-  if (can("devices:read") || explain) {
+  const liveDiagnostics = !wireguard && can("devices:read");
+  if (liveDiagnostics || explain) {
     tabs.push({ id: "diagnostics", label: t("diagnostics"), content: <div className={layout.fields}>
-      {can("devices:read") && <LiveDiagnostics id={device.id} />}
+      {liveDiagnostics && <LiveDiagnostics id={device.id} />}
       {explain && <section className={layout.fields + " border-t pt-4"} aria-label={t("staticPolicyCheck")}>
         <h3>{t("staticPolicyCheck")}</h3>
         <Explain key={data.policy_rev} source={device} />
@@ -178,7 +185,8 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
   return <Sheet title={device.name} close={close}>
     <div className={layout.row}>
       <Online node={device} />
-      <span className="text-sm text-secondary-foreground" translate="no">{device.os} · {device.version}</span>
+      {wireguard ? <Badge className={layout.tag}>WireGuard</Badge>
+        : <span className="text-sm text-secondary-foreground" translate="no">{device.os} · {device.client_version ?? device.version}</span>}
       {device.memberships[0] && <code className="ml-auto" translate="no">{device.memberships[0].address}</code>}
     </div>
     <Tabs label={device.name} items={tabs} />
@@ -188,6 +196,7 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
 export function Devices({ initialTab, initialId }: { initialTab?: string; initialId?: string }) {
   const { data, can, canEnroll, enroll, canDeploy, deploy, show } = useBoard();
   const [connecting, setConnecting] = useState(false);
+  const [provisioning, setProvisioning] = useState(false);
   const t = useText();
   const filters = [{ id: "all", label: t("allDevices"), content: <DeviceTable initialId={initialId} /> }];
   if (can("satellites:read")) filters.push({ id: "edges", label: t("satellites"), content: <EdgeNodes /> });
@@ -197,6 +206,7 @@ export function Devices({ initialTab, initialId }: { initialTab?: string; initia
   const addItems = [
     { id: "connect", icon: QrCode, label: t("connectClient"), run: () => setConnecting(true) },
     ...(canEnroll ? [{ id: "enroll", icon: KeyRound, label: t("enrollDevices"), run: enroll }] : []),
+    ...(can("devices:admin") ? [{ id: "wireguard", icon: Shield, label: t("wireguardClient"), run: () => setProvisioning(true) }] : []),
     ...(canDeploy ? [{ id: "deploy", icon: Server, label: t("deploySatellite"), run: deploy }] : []),
   ];
   return <>
@@ -213,10 +223,33 @@ export function Devices({ initialTab, initialId }: { initialTab?: string; initia
       </div>
     </div>
     {connecting && <ConnectClient close={() => setConnecting(false)} />}
+    {provisioning && <ProvisionWireGuard close={() => setProvisioning(false)} />}
     <DeviceSummary />
     <Tabs items={filters} label={t("devices")} initialTab={initialTab === "devices" ? "all" : initialTab}
       onChange={tab => show(tab === "edges" || tab === "pending" ? tab : "devices")} />
   </>;
+}
+
+function PlatformIcon({ os }: { os: string }) {
+  switch (os.toLowerCase()) {
+    case "linux": return <SquareTerminal />;
+    case "windows": return <PanelsTopLeft />;
+    case "android": return <Smartphone />;
+    case "darwin":
+    case "macos": return <Monitor />;
+    case "ios": return <TabletSmartphone />;
+    default: return <Laptop />;
+  }
+}
+
+function ProtocolBadges({ transports }: { transports: string[] }) {
+  const visible = protocols.filter(protocol => transports.includes(protocol));
+  if (!visible.length) return <>—</>;
+  return <div className="flex flex-wrap gap-1.5">
+    {visible.map((protocol, index) => <span key={protocol} className="rounded border bg-muted/50 px-1.5 py-0.5 font-mono text-[11px]">
+      {index > 0 && <span className="sr-only"> · </span>}{protocol.toUpperCase()}
+    </span>)}
+  </div>;
 }
 
 function DeviceTable({ initialId = "" }: { initialId?: string }) {
@@ -258,20 +291,32 @@ function DeviceTable({ initialId = "" }: { initialId?: string }) {
         { label: t("protocol"), all: t("allProtocols"), options: protocols.map(id => ({ id, name: id.toUpperCase() })),
           matches: (device, protocol) => device.transports.some(item => item === protocol) },
       ]}>
-      {(device, checkbox, checked) => <tr key={device.id} aria-selected={checked || selected === device.id} onClick={() => select(device.id)}>
+      {(device, checkbox, checked) => <tr key={device.id} aria-selected={checked || selected === device.id}
+        className="aria-[selected=false]:hover:bg-muted/50" onClick={() => select(device.id)}>
         {checkbox}
-        <td><div className="flex items-center gap-2">
-          {"capabilities" in device ? <Server aria-label={t("satellites")} /> : <Laptop className="text-muted-foreground" />}
-          <div className="min-w-0" translate="no"><strong>{device.name}</strong><small className="mt-0.5">{device.os} · {device.version}</small></div>
-          {device.subnet_router && <Badge>{t("subnetRouter")}</Badge>}
+        <td><div className={layout.identity + " min-w-44"}>
+          <span className={layout.iconTile}>
+            {"capabilities" in device ? <Server aria-label={t("satellites")} />
+              : isWireGuard(device) ? <Shield /> : <PlatformIcon os={device.os} />}
+          </span>
+          <div className="min-w-0"><strong translate="no">{device.name}</strong>
+            <small className="mt-1">{isWireGuard(device) ? <Badge className={layout.tag}>WireGuard</Badge>
+              : <>{device.os} · <ClientVersion node={device} /></>}</small>
+            {device.subnet_router && <Badge className={layout.tag}>{t("subnetRouter")}</Badge>}
+          </div>
         </div></td>
         <td>{"owner" in device
           ? device.tags.some(tag => tag.startsWith("tag:")) ? t("infrastructure") : owners.get(device.owner) ?? "—"
           : t("satellites")}
-          <small>{device.tags.filter(tag => "owner" in device || tag.startsWith("tag:")).join(", ")}</small></td>
+          {"region" in device && <small>{device.region}</small>}
+          <small className="mt-1 flex flex-wrap gap-1 empty:hidden">{device.tags
+            .filter(tag => "owner" in device || tag.startsWith("tag:"))
+            .map(tag => <Badge className={layout.tag} key={tag}>{tag}</Badge>)}</small></td>
         <td translate="no"><VirtualAddresses device={device} /></td>
-        <td translate="no"><code>{protocols.filter(p => device.transports.includes(p)).join(" · ").toUpperCase() || "—"}</code></td>
-        <td><Online node={device} /></td>
+        <td translate="no"><ProtocolBadges transports={device.transports} /></td>
+        <td><div className="flex flex-col items-start gap-1">
+          <Online node={device} />{"capabilities" in device && <EdgeVitals node={device} />}
+        </div></td>
         <td><Button variant="outline" size="sm" onClick={event => { event.stopPropagation(); select(device.id); }}>{t("details")}</Button></td>
       </tr>}
     </ListTable>
@@ -400,7 +445,7 @@ export function Networks({ initialId = "" }: { initialId?: string }) {
       ]}>
       {(net, checkbox, checked) => <tr key={net.id} aria-selected={checked || selected === net.id} onClick={() => select(net.id)}>
         {checkbox}
-        <td><strong className="inline-flex items-center gap-2"><NetworkIcon className="text-muted-foreground" />{net.name}</strong></td>
+        <td><strong className={layout.identity}><span className={layout.iconTile}><NetworkIcon /></span>{net.name}</strong></td>
         <td>{net.pools.map(pool => <div key={pool.cidr}><code>{pool.cidr}</code> {pool.group}</div>)}</td>
         <td>{counts.get(net.id) ?? 0}</td>
         <td><Button size="sm" variant="outline">{t("addressPools")}</Button></td>

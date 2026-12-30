@@ -1,4 +1,5 @@
 import * as layout from "./layout";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -8,8 +9,8 @@ import { useEffect, useRef, useState } from "react";
 import { Check, Copy, X } from "lucide-react";
 import { useCopy } from "./auth";
 import { statusText } from "@/i18n";
-import { Failure, protocols, type Device, type Progress, type Satellite } from "@/lib/api";
-import { Action, ActionForm, Empty, changedProtocols, list, Modal, useBoard, useText, value } from "./ui";
+import { Failure, isWireGuard, protocols, type Device, type Progress, type Satellite } from "@/lib/api";
+import { Action, ActionForm, Empty, changedProtocols, dateTime, list, Modal, useBoard, useText, value, type Text } from "./ui";
 
 const identityPattern = /^tag:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
@@ -20,7 +21,7 @@ export function VirtualAddresses({ device }: { device: Device | Satellite }) {
   useEffect(() => () => clearTimeout(timer.current), []);
   return device.memberships.length ? device.memberships.map(member => {
     const done = copied === member.id;
-    return <Action key={member.id} className="group flex h-auto items-center gap-1.5 px-1.5 py-0.5" variant="ghost"
+    return <Action key={member.id} className="group my-0.5 flex h-auto items-center gap-1.5 bg-primary/5 py-1 text-foreground tabular-nums hover:bg-primary/10 has-[>svg]:px-2" variant="ghost"
       onClick={event => event.stopPropagation()} run={async () => {
         await copy(member.address);
         setCopied(member.id);
@@ -30,7 +31,7 @@ export function VirtualAddresses({ device }: { device: Device | Satellite }) {
       <code>{member.address}</code>
       {done
         ? <Check className="size-3.5 text-ok motion-safe:animate-[check-pop_.14s_cubic-bezier(.22,1,.36,1)]" />
-        : <Copy className="size-3.5 text-muted-foreground opacity-0 motion-safe:transition-opacity motion-safe:duration-150 group-hover:opacity-100 group-focus-visible:opacity-100" />}
+        : <Copy className="size-3 opacity-60 motion-safe:transition-opacity motion-safe:duration-150 group-hover:opacity-100 group-focus-visible:opacity-100" />}
     </Action>;
   }) : "—";
 }
@@ -63,6 +64,7 @@ export function DevicePosture({ device }: { device: Device }) {
   const t = useText();
   const [pending, setPending] = useState<{ compliant: boolean; transports: Device["transports"] } | null>(null);
   if (device.status !== "active" || !can("devices:write")) return null;
+  const wireguard = isWireGuard(device);
   async function commit(body: { compliant: boolean; transports?: Device["transports"] }) {
     const result = await request<Progress>(`/devices/${device.id}/posture`, { method: "PUT", body });
     setPending(null);
@@ -70,9 +72,9 @@ export function DevicePosture({ device }: { device: Device }) {
   }
   return <>
     <details className={layout.details}>
-      <summary className={layout.summary}>{t("tunnelProtocolsAndCompliance")}</summary>
+      <summary className={layout.summary}>{t(wireguard ? "nodeCompliance" : "tunnelProtocolsAndCompliance")}</summary>
       <ActionForm label={t("updateDevice")} run={async form => {
-        const transports = changedProtocols(form, device.transports);
+        const transports = wireguard ? undefined : changedProtocols(form, device.transports);
         const body = { compliant: form.has("compliant"), transports };
         if (device.transports.length > 0 && transports && transports.length === 0) {
           setPending({ compliant: body.compliant, transports });
@@ -80,7 +82,7 @@ export function DevicePosture({ device }: { device: Device }) {
         }
         await commit(body);
       }}>
-        <fieldset>
+        {!wireguard && <fieldset>
           <legend>{t("allowedTunnelProtocols")}</legend>
           <div className={layout.row}>
             {protocols.map(protocol => <Label key={protocol} className="min-h-7.5">
@@ -89,7 +91,7 @@ export function DevicePosture({ device }: { device: Device }) {
             </Label>)}
           </div>
           <small>{t("clearAllToBlockDataTunnelsOn")}</small>
-        </fieldset>
+        </fieldset>}
         <Label className="min-h-7.5"><Checkbox name="compliant" defaultChecked={!!device.compliant} />
           {t("compliantDevice")}</Label>
       </ActionForm>
@@ -103,18 +105,51 @@ export function DevicePosture({ device }: { device: Device }) {
   </>;
 }
 
+export function certificateLifetime(t: Text, days: number) {
+  if (days < 0) return t("expired");
+  if (days === 0) return t("lessThanOneDay");
+  return t(days === 1 ? "oneDayLeft" : "daysLeft", { count: days });
+}
+
+export function CertificateExpiry({ device }: { device: Device | Satellite }) {
+  const t = useText();
+  if (device.cert_not_after == null) return null;
+  const days = Math.floor((device.cert_not_after - Date.now()) / 86_400_000);
+  return <>
+    <dt>{t("certificateExpiry")}</dt>
+    <dd className="flex flex-wrap items-center gap-1.5 tabular-nums">
+      <span className={days < 30 ? "text-[color-mix(in_srgb,var(--status-warn)_65%,var(--text-primary))]" : "text-secondary-foreground"}>
+        {dateTime(device.cert_not_after)} · {certificateLifetime(t, days)}
+      </span>
+      {device.rotate_requested && <Badge>{t("rotationQueued")}</Badge>}
+    </dd>
+  </>;
+}
+
+export function useRotateCertificate() {
+  const { request, refresh, notify } = useBoard();
+  const t = useText();
+  return async (id: string) => {
+    await request(`/devices/${id}/rotate`, { method: "POST" });
+    await refresh();
+    notify(t("rotationQueued"));
+  };
+}
+
 export function DeviceActions({ device, close, showPosture = true, showIdentity = true }: {
   device: Device | Satellite; close: () => void; showPosture?: boolean; showIdentity?: boolean;
 }) {
   const { data, request, track, can } = useBoard();
   const t = useText();
   const [action, choose] = useState("");
+  const rotate = useRotateCertificate();
   const [nonce] = useState(() => crypto.randomUUID());
   const satellite = "capabilities" in device;
   const admin = can("devices:admin") && (!satellite || can("satellites:admin"));
   const active = device.status === "active";
   const available = data.networks.filter(net => !device.memberships.some(item => item.network === net.id));
   const commands: Record<string, string> = {
+    rotate: t("rotateCertificate"),
     disabled: satellite ? t("disableSatellite") : t("disableDevice"),
     active: satellite ? t("enableSatellite") : t("enableDevice"),
     revoked: t("revokeIdentity"), deleted: satellite ? t("deleteSatellite") : t("deleteDevice"),
@@ -151,6 +186,9 @@ export function DeviceActions({ device, close, showPosture = true, showIdentity 
       <IdentityTags device={device} />
     </>}
     {admin && <div className={layout.row}>
+      {active && !isWireGuard(device) && <Button variant="outline" disabled={device.rotate_requested} onClick={() => choose("rotate")}>
+        {device.rotate_requested ? t("rotationQueued") : commands.rotate}
+      </Button>}
       {device.status !== "revoked" && <>
         <Button variant="outline" onClick={() => choose(active ? "disabled" : "active")}>{active ? commands.disabled : commands.active}</Button>
         <Button variant="outline" className="text-danger" onClick={() => choose("revoked")}>{commands.revoked}</Button>
@@ -158,7 +196,12 @@ export function DeviceActions({ device, close, showPosture = true, showIdentity 
       <Button variant="outline" className="text-danger" onClick={() => choose("deleted")}>{commands.deleted}</Button>
     </div>}
     {action && <Modal title={commands[action] ?? t("removeFromNetwork")} close={() => choose("")}>
-      <ActionForm label={t("confirm")} danger={action !== "active"} cancel={() => choose("")} run={async () => {
+      <ActionForm label={t("confirm")} danger={action !== "active" && action !== "rotate"} cancel={() => choose("")} run={async () => {
+        if (action === "rotate") {
+          await rotate(device.id);
+          choose("");
+          return;
+        }
         if (action === "revoked") {
           await track(await request<Progress>(`/devices/${device.id}/revoke`, { method: "POST", key: nonce }), t("identityRevoked"));
           close();
@@ -169,6 +212,7 @@ export function DeviceActions({ device, close, showPosture = true, showIdentity 
         if (action === "deleted") close();
       }}>
         <p>{device.name} · {commands[action] ?? data.networks.find(net => net.id === action)?.name}</p>
+        {action === "rotate" && <p>{t("rotateCertificateHint")}</p>}
         {["revoked", "deleted"].includes(action) &&
           <p>{t("permanentRevocationWarning")}</p>}
       </ActionForm>

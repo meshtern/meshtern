@@ -5,11 +5,11 @@ import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useState, type ReactNode } from "react";
 import {
-  ArrowLeftRight, Ellipsis, Globe, Router, Waypoints,
+  ArrowLeftRight, Ellipsis, Globe, Router, Server, Waypoints,
 } from "lucide-react";
 import { enrollmentUrls, protocols, type DeployPlan, type Device, type Satellite } from "@/lib/api";
 import { NodeServices } from "./resources";
-import { DeviceActions, IdentityTags, VirtualAddresses } from "@/components/shared/device-actions";
+import { CertificateExpiry, DeviceActions, IdentityTags, VirtualAddresses } from "@/components/shared/device-actions";
 import { CopyValue } from "@/components/shared/auth";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -17,13 +17,41 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Sheet } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { ListTable } from "@/components/shared/list-table";
-import { TelemetryChart } from "@/components/shared/charts";
+import { ProgressStrip, TelemetryChart } from "@/components/shared/charts";
 import { Tabs } from "@/components/ui/tabs";
 import { statusText } from "@/i18n";
 import { ActionForm, dateTime, Empty, Modal, useBandwidth, useBoard, useText, value } from "@/components/shared/ui";
 
 const capabilities = ["relay", "p2p", "gateway", "exit"] as const;
 const defaults = { relay: true, p2p: true, gateway: false, exit: false };
+const latencyFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+
+export function ClientVersion({ node }: { node: Pick<Device, "version" | "client_version" | "outdated"> }) {
+  const { data } = useBoard();
+  const t = useText();
+  return <span className="inline-flex flex-wrap items-center gap-1.5 tabular-nums">
+    <Badge translate="no" className={layout.tag}>{node.client_version ?? node.version}</Badge>
+    {node.outdated === true && <Badge className="max-w-full bg-(--status-warn)/12 whitespace-normal text-foreground">
+      {t("updateAvailable")} · {data.version}
+    </Badge>}
+  </span>;
+}
+
+export function EdgeVitals({ node }: { node: Satellite }) {
+  const { data } = useBoard();
+  const t = useText();
+  const sample = data.telemetry?.satellites[node.id];
+  if (!node.online || !sample?.online) return null;
+  return <span className="inline-flex flex-wrap items-center gap-2 text-xs text-secondary-foreground tabular-nums empty:hidden">
+    {sample.latency_ms !== null && <Badge className="rounded-full bg-ok/10 text-foreground" title={t("latency")}>
+      {latencyFormat.format(sample.latency_ms)} ms
+    </Badge>}
+    {sample.load_pct !== null && <span className="inline-flex items-center gap-1.5" title={t("load")}>
+      <span className="w-10"><ProgressStrip percent={sample.load_pct} /></span>
+      {sample.load_pct}%
+    </span>}
+  </span>;
+}
 
 export function Online({ node }: { node: Pick<Device, "status" | "online"> }) {
   const t = useText();
@@ -117,25 +145,46 @@ export function EdgePanel({ node, close }: { node: Satellite; close: () => void 
   const [note, setNote] = useState(node.note);
   const [compliant, setCompliant] = useState(node.compliant);
   const [options, setOptions] = useState({ capabilities: node.capabilities, transports: node.transports });
+  const [endpoint, setEndpoint] = useState<string>();
   const [panel, open] = useState("");
   const writable = can("satellites:write");
+  const gateway = options.capabilities.gateway || node.capabilities.gateway || !!node.wireguard_endpoint;
+  const editEndpoint = gateway && can("satellites:admin");
+  const endpointChanged = editEndpoint && endpoint !== undefined && endpoint.trim() !== (node.wireguard_endpoint ?? "");
+  const publicKey = <div className="grid min-w-0 gap-2">
+    <h3>{t("wireguardPublicKey")}</h3>
+    {node.wireguard_public_key ? <CopyValue text={node.wireguard_public_key} /> : <small>{t("wireguardNotReported")}</small>}
+  </div>;
   const bandwidth = useBandwidth(node, !writable);
   const path = `/satellites/${node.id}`;
   const overview = <div className={layout.fields}>
     <TelemetryChart className="grid gap-5" satelliteId={node.id} />
     <dl className={layout.properties}>
       <dt>{t("publicEndpoint")}</dt><dd>{node.endpoint || "—"}</dd>
+      {(node.capabilities.gateway || node.wireguard_endpoint) && <>
+        <dt>{t("wireguardEndpoint")}</dt><dd className="wrap-anywhere">{node.wireguard_endpoint || "—"}</dd>
+      </>}
       <dt>{t("virtualAddress")}</dt><dd>{node.memberships.map(m => m.address).join(", ")}</dd>
-      <dt>{t("client")}</dt><dd>{node.os} · {node.version}</dd>
+      <dt>{t("client")}</dt><dd>{node.os} · <ClientVersion node={node} /></dd>
       <dt>{t("lastSeen")}</dt><dd>{dateTime(node.last_seen)}</dd>
+      <CertificateExpiry device={node} />
       {!!node.qos_throttled && <><dt>{t("qosThrottled")}</dt><dd className="tabular-nums">{node.qos_throttled}</dd></>}
     </dl>
+    {(node.capabilities.gateway || node.wireguard_endpoint) && publicKey}
     {bandwidth.fields}
     <Label>{t("region")}<Input name="region" readOnly={!writable} value={region} onChange={e => setRegion(e.target.value)} /></Label>
     <Label>{t("note")}<Textarea name="note" spellCheck readOnly={!writable} value={note} onChange={e => setNote(e.target.value)} /></Label>
   </div>;
   const features = <>
     <Options initial={options} change={setOptions} disabled={!writable} />
+    {gateway && <>
+      <Label>{t("wireguardEndpoint")}
+        <Input name="wireguard_endpoint" className="tabular-nums" readOnly={!editEndpoint}
+          placeholder="wg.example.com:51820" value={endpoint ?? node.wireguard_endpoint ?? ""}
+          onChange={event => setEndpoint(event.target.value)} />
+      </Label>
+      {publicKey}
+    </>}
     <Label className={layout.feature}><span className={layout.grow}>{t("compliantDevice")}</span>
       <Switch name="compliant" checked={compliant} onCheckedChange={setCompliant} disabled={!writable} /></Label>
   </>;
@@ -147,14 +196,18 @@ export function EdgePanel({ node, close }: { node: Satellite; close: () => void 
     {can("satellites:admin") && <Button variant="outline" className="text-danger" onClick={() => open("demote")}>{t("demoteToDevice")}</Button>}
   </div>;
   async function saveNode() {
-    await request(path, { method: "PUT", body: { region, note, compliant, ...options, ...bandwidth.limits } });
+    await request(path, { method: "PUT", body: {
+      ...(writable && { region, note, compliant, ...options, ...bandwidth.limits }),
+      ...(endpointChanged && { wireguard_endpoint: endpoint.trim() || null }),
+    } });
     await refresh();
+    setEndpoint(undefined);
     bandwidth.reset();
     open("");
     notify(t("deviceUpdated"));
   }
-  const edit = (content: ReactNode) => <ActionForm label={writable ? t("saveChanges") : t("readOnly")}
-    disabled={!writable} cancel={close} run={async () => {
+  const edit = (content: ReactNode, admin = false) => <ActionForm label={writable || admin ? t("saveChanges") : t("readOnly")}
+    disabled={!writable && !(admin && endpointChanged)} cancel={close} run={async () => {
       if (node.transports.length > 0 && options.transports.length === 0) {
         open("block-tunnels");
         return;
@@ -165,7 +218,7 @@ export function EdgePanel({ node, close }: { node: Satellite; close: () => void 
     <div className={layout.row}><Online node={node} />{node.region}<code translate="no">{node.endpoint || "—"}</code></div>
     <Tabs label={node.name} items={[
       { id: "overview", label: t("overview"), content: edit(overview) },
-      { id: "options", label: t("capabilitiesProtocols"), content: edit(features) },
+      { id: "options", label: t("capabilitiesProtocols"), content: edit(features, editEndpoint) },
       { id: "routes", label: t("routes"), content: <div className={layout.fields}>
         <IdentityTags device={node} />
         <NodeServices node={node} />
@@ -224,13 +277,18 @@ export function EdgeNodes() {
           matches: (node, protocol) => node.transports.some(item => item === protocol) },
       ]}>
       {node => <tr key={node.id} onClick={() => select(node.id)} aria-selected={node.id === selected}>
-        <td><strong translate="no">{node.name}</strong><small className="mt-0.5">{node.region || "—"}</small></td>
+        <td><div className={layout.identity + " min-w-44"}>
+          <span className={layout.iconTile}><Server /></span>
+          <div><strong translate="no">{node.name}</strong>
+            <small className="mt-1">{node.region || "—"} · <ClientVersion node={node} /></small>
+          </div>
+        </div></td>
         <td><div className="flex flex-wrap gap-1">{capabilities.filter(key => node.capabilities[key])
-          .map(key => <Badge key={key}>{t(key)}</Badge>)}</div></td>
+          .map(key => <Badge className={layout.tag} key={key}>{t(key)}</Badge>)}</div></td>
         <td translate="no"><code>{protocols.filter(item => node.transports.includes(item)).join(" · ").toUpperCase() || "—"}</code></td>
         <td><code translate="no">{node.endpoint || "—"}</code></td>
         <td translate="no"><VirtualAddresses device={node} /></td>
-        <td><Online node={node} /></td>
+        <td><div className="flex flex-col items-start gap-1"><Online node={node} /><EdgeVitals node={node} /></div></td>
         <td><Button variant="ghost" size="icon" onClick={event => { event.stopPropagation(); select(node.id); }}
           aria-label={t("nodeDetails", { name: node.name })}><Ellipsis /></Button></td>
       </tr>}

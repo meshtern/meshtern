@@ -122,14 +122,16 @@ export async function chooseOption(container: Page | Locator, label: string, opt
   await container.getByRole("option", { name: option, exact: true }).click();
 }
 
-export const test = base.extend<{ center: Center }>({
-  center: async ({ request }, use) => {
+export const test = base.extend<{ center: Center; allowLoopbackWebhooks: boolean }>({
+  allowLoopbackWebhooks: [false, { option: true }],
+  center: async ({ request, allowLoopbackWebhooks }, use) => {
     const directory = mkdtempSync(join(tmpdir(), "meshtern-web-"));
     const args = ["--home", directory];
     execFileSync(executable, [...args, "init"], { windowsHide: true });
     const assets = process.env.MESHTERN_EMBEDDED ? [] : ["--web", resolve(import.meta.dirname, "../dist")];
     const proc = spawn(executable, [...args, "serve", "--https", "127.0.0.1:0", "--grpc", "127.0.0.1:0", ...assets],
-      { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
+      { windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
+        env: allowLoopbackWebhooks ? { ...process.env, MESHTERN_ALLOW_LOOPBACK_WEBHOOKS: "1" } : process.env });
     try {
       const lines = createInterface({ input: proc.stderr });
       const [line] = await once(lines, "line");
