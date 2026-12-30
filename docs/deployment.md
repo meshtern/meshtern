@@ -95,8 +95,8 @@ Set `MESHTERN_PASSWORD` for CLI sign-in. If the center requests a captcha, open 
 ## First network
 
 1. Create a network with an unused address pool. Leave the policy empty for default deny, or select an explicit personal or same-network rule.
-2. Set group membership, allowed networks, admission mode and device limits.
-3. Enroll a client and a destination. Use employee sign-in or issue a scoped key for each unattended device under **Members → Enrollment keys**. When rules allow automatic admission, review only the exceptions in **Devices**.
+2. Set allowed networks, admission mode and device limits in **Team → Member groups**. Assign accounts in **Team → Members**.
+3. Enroll a client and a destination. Use employee sign-in or issue a scoped key for each unattended device under **Setup keys** (入网密钥). When rules allow automatic admission, review only the exceptions in **Devices → Pending approval**.
 4. In **Access control**, select the destination device directly. Grant a source group access to one service, such as TCP 445 on a NAS. Enable bidirectional access only when both sides need to initiate connections. Preview the change, submit it and check delivery receipts for each device.
 5. Verify that the service responds and an unrelated port stays closed. Withdraw the grant, check the enforcement receipts and confirm the service is no longer reachable.
 
@@ -110,7 +110,7 @@ The agent needs Linux TUN, network administration rights, iproute2 and nftables.
 
 On an amd64 or arm64 host with systemd, run the [installer](../deploy/install-agent.sh) as root. The console command expects `./ca.pem` in your current directory. For an online install, use a trusted HTTPS location serving the same single certificate.
 
-For `--ca-sha256`, copy the root CA's 64-digit X.509 DER SHA-256 fingerprint from **Settings → Certificates & operations** or run `openssl x509 -in ca.pem -outform DER | sha256sum` on the center. Transfer the fingerprint over a trusted channel. PEM line endings do not affect it. Keep the enrollment key out of command arguments and shell history when using the prompts below.
+For `--ca-sha256`, copy the root CA's 64-digit X.509 DER SHA-256 fingerprint from **Settings → Certificates and operations** or run `openssl x509 -in ca.pem -outform DER | sha256sum` on the center. Transfer the fingerprint over a trusted channel. PEM line endings do not affect it. Keep the enrollment key out of command arguments and shell history when using the prompts below.
 
 ```bash
 read -rp 'CA X.509 DER SHA-256: ' pin
@@ -162,7 +162,7 @@ The agent listens on the same port for UDP and TCP. Allow UDP for datagrams and 
 
 ### Transport policy
 
-Upgrade the center and agents together. In **Devices → Details → Tunnel protocols, tags and compliance**, set the protocols allowed on each device. Adjacent nodes try their shared transports in order, from UDP to TCP to WSS. A relay can use TCP on one hop and WSS on the other.
+Upgrade the center and agents together. Open the device in **Devices** and select **Config & limits → Tunnel protocols and compliance** to set the allowed protocols. Adjacent nodes try their shared transports in order, from UDP to TCP to WSS. A relay can use TCP on one hop and WSS on the other.
 
 Clearing every protocol blocks data tunnels while keeping the control connection available. A required relay stays in the path. A transport change cannot open an additional application port.
 
@@ -182,13 +182,13 @@ Open a second shell with access to the same device home. Set `export MESHTERN_HO
 
 ## Gateways and DNS
 
-Only Linux devices can act as subnet, DNS or exit gateways.
+Windows and Linux devices can route subnets. Open the device in **Devices** and enable **Subnet router** under **Config & limits**. Subnet routers can also forward authorized DNS traffic. Dedicated DNS gateways and internet exits require Linux. Manage dedicated gateways in **Edge nodes**.
 
 ### Subnets and internet exits
 
-On a dedicated gateway, enable IP forwarding for the address families in use. In **Devices**, configure a subnet route with the real LAN prefix and grant the required services. If sites share a subnet, assign each a distinct mapped prefix for clients. A conflict with a client's local subnet makes the affected mapping unavailable.
+In **Network routes**, configure a subnet route with the real LAN prefix. Grant the required services in **Access control**. If sites share a subnet, assign each a distinct mapped prefix for clients. A conflict with a client's local subnet makes the affected mapping unavailable.
 
-Run [gateway.sh](../deploy/gateway.sh) with administrative rights. This example forwards traffic from tunnel `mt0` through `eth0` to the site's actual LAN prefix, `192.168.1.0/24`.
+On a dedicated Linux gateway, enable IP forwarding for the address families in use. Run [gateway.sh](../deploy/gateway.sh) with administrative rights. This example forwards traffic from tunnel `mt0` through `eth0` to the site's actual LAN prefix, `192.168.1.0/24`.
 
 ```sh
 bash deploy/gateway.sh up mt0 eth0 192.168.1.0/24

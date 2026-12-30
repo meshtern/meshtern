@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag (e.g. v0.0.1-rc.6)
+        description: Existing release tag (including the v prefix)
         required: true
         type: string
 
@@ -49,7 +49,7 @@ jobs:
             echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/meshtern:$version"
           } >> "$GITHUB_OUTPUT"
           python3 tools/preflight.py
-      - name: Prepare the draft pre-release
+      - name: Prepare the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE: ${{ steps.meta.outputs.image }}
@@ -57,16 +57,17 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           ## MeshTern $TAG
 
-          本发布候选合入证书自动续签与 HTTPS/gRPC 零重启热重载、设备双槽防变砖自动轮换、Linux 一键安装脚本（DER CA 指纹校验与 systemd 托管）、多边缘节点智能择优与故障切换、事件告警 Webhook（6 种格式与防 SSRF）、受控 Prometheus \`/metrics\` 监控出口、客户端版本更新提醒、基于 \`easytier-core/wireguard\` 的标准 WireGuard 零信任接入（含纯离线 SVG 二维码）以及 Web 控制台高屏效视觉与字体清晰度精修。支持从 SQLite \`v9\` 无损自动迁移至 \`v12\`，核心引擎锁定 \`meshtern/easytier\`（\`061c97cd\`）。
+          请下载与系统和处理器架构匹配的 MeshTern $TAG 安装包。升级前请备份控制中心数据，并查阅此版本的部署指南。
 
-          This release candidate adds automated server certificate renewal with zero-downtime HTTPS/gRPC hot reload, dual-slot grace device certificate auto-rotation, a Linux one-line installer with DER CA pinning and systemd hosting, multi-relay auto-selection and failover, SSRF-safe event alert webhooks, a controlled Prometheus \`/metrics\` endpoint, client version update notices, standard WireGuard zero-trust ingress powered by \`easytier-core/wireguard\` with pure offline SVG QR codes, and a widescreen Web Console visual craft and CJK typography pass. Automatically migrates SQLite losslessly from \`v9\` to \`v12\`, pinned to \`meshtern/easytier\` (\`061c97cd\`).
+          Download the MeshTern $TAG package for your operating system and architecture. Before upgrading, back up the center data and review the deployment guide for this version.
 
           - [安装与升级 / Setup and migration](https://github.com/$GH_REPO/blob/$TAG/docs/deployment.md) · [OpenWrt](https://github.com/$GH_REPO/blob/$TAG/apps/openwrt/README.md) · [Android](https://github.com/$GH_REPO/blob/$TAG/apps/android/README.md)
-          - 升级前请备份数据。 / Back up your data before upgrading.
           - Docker (amd64, arm64): \`$IMAGE\`
           - SHA-256: \`sha256sum -c SHA256SUMS.txt\` · [许可和源码 / Licenses and source](https://github.com/$GH_REPO/blob/$TAG/NOTICE)
           EOF
-          args=(--draft --prerelease --verify-tag --title "MeshTern $TAG" --notes-file "$RUNNER_TEMP/notes.md")
+          prerelease=false
+          [[ $TAG == *-* ]] && prerelease=true
+          args=(--draft --prerelease="$prerelease" --verify-tag --title "MeshTern $TAG" --notes-file "$RUNNER_TEMP/notes.md")
           if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
             test "$draft" = true
             gh release edit "$TAG" "${args[@]}"
@@ -382,11 +383,13 @@ jobs:
           push: true
           build-args: VERSION=${{ needs.prepare.outputs.version }}
           tags: ${{ needs.prepare.outputs.image }}
-      - name: Publish the pre-release
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE: ${{ needs.prepare.outputs.image }}
           DIGEST: ${{ steps.docker.outputs.digest }}
         run: |
           echo "$IMAGE@$DIGEST" >> "$GITHUB_STEP_SUMMARY"
-          gh release edit "$TAG" --draft=false --prerelease --verify-tag
+          prerelease=false
+          [[ $TAG == *-* ]] && prerelease=true
+          gh release edit "$TAG" --draft=false --prerelease="$prerelease" --verify-tag
