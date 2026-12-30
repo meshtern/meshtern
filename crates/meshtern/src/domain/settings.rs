@@ -141,11 +141,17 @@ impl Center {
 }
 
 impl Settings {
+    pub(crate) fn grpc_address(&self) -> Option<String> {
+        self.public_grpc
+            .as_ref()
+            .map(|url| url.as_str().trim_end_matches('/').to_owned())
+    }
+
     pub(crate) fn endpoints(&self) -> Value {
         let address = |url: &Url| url.as_str().trim_end_matches('/').to_owned();
         json!({
             "public_url": self.public_url.as_ref().map(address),
-            "public_grpc": self.public_grpc.as_ref().map(address),
+            "public_grpc": self.grpc_address(),
         })
     }
 

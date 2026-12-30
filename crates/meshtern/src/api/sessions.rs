@@ -73,7 +73,28 @@ fn client_ip(peer: IpAddr, headers: &HeaderMap, proxies: &[ipnet::IpNet]) -> IpA
 #[derive(Clone, Copy)]
 pub(super) struct Tls(pub bool);
 
+#[derive(Serialize)]
+struct Authenticated<'a, S> {
+    #[serde(flatten)]
+    session: &'a S,
+    public_grpc: Option<String>,
+    ca_pem: Option<&'a String>,
+}
+
 impl Tls {
+    fn authenticated<'a, S>(
+        self,
+        c: &'a Center,
+        tenant: &str,
+        session: &'a S,
+    ) -> Result<Json<Authenticated<'a, S>>> {
+        Ok(Json(Authenticated {
+            session,
+            public_grpc: c.tenant_settings(tenant)?.grpc_address(),
+            ca_pem: self.0.then_some(&c.ca.ca_pem),
+        }))
+    }
+
     fn cookie(self, token: &str, seconds: i64) -> String {
         let secure = match self.0 {
             true => "; Secure",
@@ -84,13 +105,14 @@ impl Tls {
         )
     }
 
-    async fn signed_in(self, c: &Center, session: auth::Session) -> Response {
+    async fn signed_in(self, c: &Center, session: auth::Session) -> Result<Response> {
         if c.redis.is_some() {
             let _ = session_summary(c, &session.token, false).await;
         }
         let seconds = (session.expires - now() + 999) / 1000;
         let cookie = self.cookie(&session.token, seconds);
-        ([(header::SET_COOKIE, cookie)], Json(session)).into_response()
+        let body = self.authenticated(c, &session.actor.tenant, &session)?;
+        Ok(([(header::SET_COOKIE, cookie)], body).into_response())
     }
 }
 
@@ -153,7 +175,6 @@ pub(super) async fn captcha(State(c): State<Center>) -> impl axum::response::Int
 
 pub(super) async fn bootstrap_status(
     State(c): State<Center>,
-    Extension(tls): Extension<Tls>,
     Extension(ip): Extension<IpAddr>,
 ) -> Reply {
     let (org, initialized) = c.store.read(|db| {
@@ -180,8 +201,6 @@ pub(super) async fn bootstrap_status(
     Ok(Json(json!({
         "initialized": initialized,
         "public_url": endpoints["public_url"],
-        "public_grpc": endpoints["public_grpc"],
-        "ca_pem": (initialized && tls.0).then_some(&c.ca.ca_pem),
         "suspended": org.as_ref().is_some_and(|org| org.suspended),
         "organization": org.as_ref().map(|org| &org.name),
         "tenant": org.as_ref().map(|org| &org.tenant),
@@ -222,7 +241,7 @@ pub(super) async fn bootstrap_init(
         .await
         .map_err(|_| UNAVAILABLE)??;
     c.settings.write().take();
-    Ok((StatusCode::CREATED, tls.signed_in(&c, session).await))
+    Ok((StatusCode::CREATED, tls.signed_in(&c, session).await?))
 }
 
 fn failure_keys(tenant: &str, ip: IpAddr, login: &str) -> Result<[String; 2]> {
@@ -332,7 +351,7 @@ async fn password_login(
     }
     let response = result?;
     Ok(match response {
-        LoginResponse::SignedIn(session) => tls.signed_in(c, *session).await,
+        LoginResponse::SignedIn(session) => tls.signed_in(c, *session).await?,
         LoginResponse::Challenge { ref mfa_token, .. } => {
             if let Some(redis) = &c.redis {
                 cache_mfa(c, redis, mfa_token).await;
@@ -366,7 +385,7 @@ pub(super) async fn login_mfa(
             .lock()
             .record(failure_keys(&tenant, ip, &login)?, result.is_ok());
     }
-    Ok(tls.signed_in(&c, result?).await)
+    tls.signed_in(&c, result?).await
 }
 
 async fn cache_mfa(c: &Center, redis: &Redis, token: &str) {
@@ -473,14 +492,19 @@ async fn session_summary(c: &Center, token: &str, read_cache: bool) -> Result<Se
     Ok(summary)
 }
 
-pub(super) async fn current(State(c): State<Center>, h: HeaderMap) -> Result<Response> {
+pub(super) async fn current(
+    State(c): State<Center>,
+    Extension(tls): Extension<Tls>,
+    h: HeaderMap,
+) -> Result<Response> {
     let summary = session_summary(&c, session_token(&h)?, true)
         .await
         .map_err(|err| match err.0 {
             StatusCode::NOT_FOUND => UNAUTHENTICATED,
             _ => err,
         })?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(summary)).into_response())
+    let body = tls.authenticated(&c, &summary.tenant, &summary)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], body).into_response())
 }
 
 pub(super) async fn logout(
@@ -532,5 +556,5 @@ pub(super) async fn finish_oidc(
             oidc::complete(&c.store, input, |tenant| c.online(tenant, now())),
         )
         .await?;
-    Ok(tls.signed_in(&c, session).await)
+    tls.signed_in(&c, session).await
 }

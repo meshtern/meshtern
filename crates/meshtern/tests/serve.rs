@@ -316,7 +316,7 @@ async fn setup_is_atomic_and_returns_the_first_live_session() -> Result<()> {
         status().await?.json::<Value>().await?,
         json!({
             "initialized":false, "suspended":false, "tenant":null, "organization":null, "oidc":false,
-            "public_url":null, "public_grpc":null, "ca_pem":null,
+            "public_url":null,
             "oidc_enabled":false,"captcha_mode":"on_failure","captcha_required":false,"captcha_url":"/api/v1/captcha"
         })
     );
@@ -367,7 +367,7 @@ async fn setup_is_atomic_and_returns_the_first_live_session() -> Result<()> {
         status().await?.json::<Value>().await?,
         json!({
             "initialized":true, "suspended":false, "tenant":session.actor.tenant, "organization":"Acme", "oidc":false,
-            "public_url":null, "public_grpc":null, "ca_pem":null,
+            "public_url":null,
             "oidc_enabled":false,"captcha_mode":"on_failure","captcha_required":false,"captcha_url":"/api/v1/captcha"
         })
     );
@@ -405,7 +405,7 @@ async fn setup_is_atomic_and_returns_the_first_live_session() -> Result<()> {
     assert_eq!(
         status().await?.json::<Value>().await?,
         json!({"initialized":true, "suspended":true, "tenant":session.actor.tenant, "organization":"Acme", "oidc":false,
-            "public_url":null, "public_grpc":null, "ca_pem":null,
+            "public_url":null,
             "oidc_enabled":false,"captcha_mode":"on_failure","captcha_required":false,"captcha_url":"/api/v1/captcha"})
     );
     let second = http
@@ -445,7 +445,14 @@ async fn serve_provisions_once_and_ignores_later_bootstrap_credentials() -> Resu
             .header("x-forwarded-proto", "https")
             .send()
     };
-    assert!(forwarded().await?.json::<Value>().await?["ca_pem"].is_null());
+    assert!(
+        forwarded()
+            .await?
+            .json::<Value>()
+            .await?
+            .get("ca_pem")
+            .is_none()
+    );
     let login = |api: &str| {
         http.post(format!("{api}/login"))
             .json(&json!({"login":"admin","password":password}))
@@ -457,6 +464,15 @@ async fn serve_provisions_once_and_ignores_later_bootstrap_credentials() -> Resu
         .json::<Session>()
         .await?;
     assert_eq!(session.organization, "MeshTern");
+    let current = || {
+        http.get(format!("{api}/session"))
+            .bearer_auth(&session.token)
+            .header("x-forwarded-proto", "https")
+            .send()
+    };
+    let insecure = current().await?.error_for_status()?.json::<Value>().await?;
+    assert_eq!(insecure["public_grpc"], vars[2].1);
+    assert!(insecure["ca_pem"].is_null());
     let base = format!("{api}/tenants/{}", session.actor.tenant);
     let inventory = http
         .get(format!("{base}/inventory"))
@@ -478,8 +494,10 @@ async fn serve_provisions_once_and_ignores_later_bootstrap_credentials() -> Resu
         .send()
         .await?
         .error_for_status()?;
+    let status = forwarded().await?.json::<Value>().await?;
+    assert!(status.get("public_grpc").is_none() && status.get("ca_pem").is_none());
     assert_eq!(
-        forwarded().await?.json::<Value>().await?["ca_pem"],
+        current().await?.error_for_status()?.json::<Value>().await?["ca_pem"],
         fs::read_to_string(home.path().join("ca.pem"))?
     );
     http.put(format!("{base}/settings"))

@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use common::Lab;
 use meshtern::{
     auth::{self, Session},
-    client::Remote,
+    client::{Profile, Remote},
     identity::Keys,
     store::{Store, digest, id, now},
 };
@@ -80,17 +80,59 @@ async fn error(request: RequestBuilder, status: u16, code: &str) -> Result<()> {
 }
 
 #[tokio::test]
-async fn discovery_uses_the_https_origin_and_public_ca() -> Result<()> {
+async fn discovery_completes_after_authentication() -> Result<()> {
     // Give only this child process the test deployment's system trust root.
     if let Ok(server) = std::env::var("MESHTERN_TEST_DISCOVERY_URL") {
         meshtern::client::configure_tls();
         let (remote, bootstrap) = Remote::discover(&server, None, None).await?;
         assert_eq!(remote.https, server);
-        assert_eq!(remote.grpc, "https://control.example:8443");
-        assert_eq!(
-            remote.ca,
-            std::fs::read_to_string(std::env::var("SSL_CERT_FILE")?)?
-        );
+        assert!(remote.grpc.is_empty() && remote.ca.is_empty());
+        let ca = std::fs::read_to_string(std::env::var("SSL_CERT_FILE")?)?;
+        let grpc = std::env::var("MESHTERN_TEST_GRPC")?;
+        let home = tempfile::tempdir()?;
+        let active = Profile::enroll(
+            home.path(),
+            remote.clone(),
+            None,
+            "OpenWrt".into(),
+            None,
+            std::env::var("MESHTERN_TEST_KEY")?,
+        )
+        .await?;
+        assert_eq!(active.status, "active");
+        assert_eq!(active.public_grpc.as_ref(), Some(&grpc));
+        assert_eq!(active.ca_pem.as_ref(), Some(&ca));
+        let profile = Profile::load(home.path())?;
+        assert_eq!(profile.remote.ca, ca);
+        assert_eq!(profile.remote.grpc, grpc);
+        profile.channel().await?;
+        let pending_home = tempfile::tempdir()?;
+        let pending = Profile::enroll(
+            pending_home.path(),
+            remote,
+            None,
+            "Pending".into(),
+            None,
+            std::env::var("MESHTERN_TEST_PENDING")?,
+        )
+        .await?;
+        assert_eq!(pending.status, "pending");
+        assert_eq!(pending.public_grpc.as_ref(), Some(&grpc));
+        assert_eq!(pending.ca_pem.as_ref(), Some(&ca));
+        assert!(pending_home.path().join("pending.json").is_file());
+        assert!(!pending_home.path().join("device.json").exists());
+        let retry = Profile::enroll(
+            pending_home.path(),
+            profile.remote.clone(),
+            None,
+            "Pending".into(),
+            None,
+            std::env::var("MESHTERN_TEST_PENDING")?,
+        )
+        .await?;
+        assert_eq!(retry.request, pending.request);
+        #[cfg(feature = "engine")]
+        desktop_url_only(&profile.remote).await?;
         assert_eq!(
             bootstrap.public_url.as_deref(),
             Some("https://console.example")
@@ -101,15 +143,37 @@ async fn discovery_uses_the_https_origin_and_public_ca() -> Result<()> {
     let api = Console::start(&lab).await?;
     let server = &api.remote.https;
     let ca = &api.remote.ca;
-    let (default, _) = Remote::discover(server, Some(""), Some(ca)).await?;
+    let (mut default, _) = Remote::discover(server, Some(""), Some(ca)).await?;
+    assert!(default.grpc.is_empty());
+    default.complete(None, None)?;
     assert_eq!(default.grpc, "https://localhost:28444");
     response(api.update(json!({
-        "public_grpc":"https://control.example:8443","public_url":"https://console.example"
+        "public_grpc":api.remote.grpc,"public_url":"https://console.example"
     })))
     .await?;
     let status = response(api.status()).await?;
-    assert_eq!(status["ca_pem"], *ca);
-    assert_eq!(status["public_grpc"], "https://control.example:8443");
+    assert!(status.get("public_grpc").is_none() && status.get("ca_pem").is_none());
+    let password = id();
+    auth::add_user(
+        &lab.store,
+        &lab.admin,
+        serde_json::from_value(json!({
+            "login":"member","role":"member","password":password
+        }))?,
+    )?;
+    let login = response(api.login(&json!({"login":"member","password":password}))).await?;
+    assert_eq!(login["public_grpc"], api.remote.grpc);
+    assert_eq!(login["ca_pem"], *ca);
+    let pending = response(
+        api.http
+            .post(format!("{}/enrollment-keys", api.base))
+            .bearer_auth(&api.admin)
+            .json(&json!({
+                "owner":lab.admin.id,"networks":[lab.network],"kind":"setup","uses":1,
+                "manual":true,"expires":now()+60_000
+            })),
+    )
+    .await?;
     assert!(!status.to_string().contains("PRIVATE KEY"));
     let link = format!(
         "meshtern://connect?server={}&grpc=https%3A%2F%2Fother.example",
@@ -118,20 +182,65 @@ async fn discovery_uses_the_https_origin_and_public_ca() -> Result<()> {
     let (linked, _) = Remote::discover(&link, None, Some(ca)).await?;
     assert_eq!(linked.https, *server);
     assert_eq!(linked.grpc, "https://other.example");
-    let (explicit, _) = Remote::discover(&link, Some(&api.remote.grpc), Some(ca)).await?;
+    let (mut explicit, _) = Remote::discover(&link, Some(&api.remote.grpc), Some(ca)).await?;
+    explicit.complete(Some("https://ignored.example"), Some("ignored"))?;
     assert!(explicit == api.remote);
     let result = tokio::process::Command::new(std::env::current_exe()?)
-        .args(["--exact", "discovery_uses_the_https_origin_and_public_ca"])
+        .args(["--exact", "discovery_completes_after_authentication"])
         .env("MESHTERN_TEST_DISCOVERY_URL", server)
+        .env("MESHTERN_TEST_GRPC", &api.remote.grpc)
+        .env("MESHTERN_TEST_KEY", lab.key(1, "setup")?)
+        .env("MESHTERN_TEST_PENDING", pending["key"].as_str().unwrap())
+        .env("MESHTERN_TEST_PASSWORD", password)
         .env("SSL_CERT_FILE", lab._dir.path().join("ca.pem"))
         .status()
         .await?;
     assert!(result.success());
+    #[cfg(feature = "engine")]
+    {
+        let home = tempfile::tempdir()?;
+        let result = tokio::process::Command::new(env!("CARGO_BIN_EXE_meshtern-agent"))
+            .arg("--home")
+            .arg(home.path())
+            .args(["enroll", "--server", server, "--name", "OpenWrt"])
+            .env_remove("MESHTERN_CA")
+            .env_remove("MESHTERN_GRPC")
+            .env("MESHTERN_ENROLLMENT_KEY", lab.key(1, "setup")?)
+            .env("SSL_CERT_FILE", lab._dir.path().join("ca.pem"))
+            .output()
+            .await?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(Profile::load(home.path())?.remote == api.remote);
+    }
     Ok(())
 }
 
 #[tokio::test]
 async fn discovery_rejects_untrusted_input() {
+    let mut remote = Remote {
+        https: "https://vpn.test".into(),
+        grpc: String::new(),
+        ca: String::new(),
+    };
+    assert_eq!(
+        remote
+            .complete(Some("http://invalid"), None)
+            .unwrap_err()
+            .to_string(),
+        "INVALID_URL"
+    );
+    assert_eq!(
+        remote.complete(None, None).unwrap_err().to_string(),
+        "CA_REQUIRED"
+    );
+    assert_eq!(
+        remote.complete(None, Some("bad")).unwrap_err().to_string(),
+        "INVALID_CA"
+    );
     for url in [
         "http://vpn.test",
         "https://user:pwd@vpn.test",
@@ -186,7 +295,7 @@ async fn password_then_totp_consumes_even_failed_challenges_and_honors_admin_mfa
         }))?,
     )?;
     response(api.update(json!({
-        "captcha_mode":"off","session_ttl_hours":2,"login_rate_per_min":5,
+        "captcha_mode":"off","session_ttl_hours":2,"login_rate_per_min":5,"public_grpc":api.remote.grpc,
         "trusted_proxies":"127.0.0.1/32"
     })))
     .await?;
@@ -204,6 +313,7 @@ async fn password_then_totp_consumes_even_failed_challenges_and_honors_admin_mfa
     assert_eq!(challenge["mfa_required"], true);
     assert_eq!(challenge["organization"], "Acme");
     assert!(challenge.get("token").is_none());
+    assert!(challenge.get("public_grpc").is_none() && challenge.get("ca_pem").is_none());
     let token = challenge["mfa_token"].as_str().unwrap();
     let finish = |token: &str, code: &str| {
         api.http
@@ -258,7 +368,10 @@ async fn password_then_totp_consumes_even_failed_challenges_and_honors_admin_mfa
     let code = totp::code(&secret)?;
     error(finish(token, &code), 401, "SESSION_EXPIRED").await?;
     let at = now();
-    let session: Session = serde_json::from_value(response(finish(next, &code)).await?)?;
+    let signed_in = response(finish(next, &code)).await?;
+    assert_eq!(signed_in["public_grpc"], api.remote.grpc);
+    assert_eq!(signed_in["ca_pem"], api.remote.ca);
+    let session: Session = serde_json::from_value(signed_in)?;
     assert_eq!(session.actor.id, account.id);
     assert!((at + 7_200_000..=now() + 7_200_000).contains(&session.expires));
     error(finish(next, &code), 401, "SESSION_EXPIRED").await?;
@@ -434,12 +547,9 @@ async fn cli_login_requires_a_private_captcha_image_and_accepts_a_direct_otp() -
 #[cfg(feature = "engine")]
 #[tokio::test]
 async fn desktop_restart_syncs_the_selected_profile_before_opening_the_tunnel() -> Result<()> {
-    use meshtern::{
-        client::Profile,
-        engine::{
-            desktop,
-            employee::{Network, Selection},
-        },
+    use meshtern::engine::{
+        desktop,
+        employee::{Network, Selection},
     };
 
     let lab = Lab::new("100.64.0.0/24")?;
@@ -500,23 +610,15 @@ async fn desktop_restart_syncs_the_selected_profile_before_opening_the_tunnel() 
 }
 
 #[cfg(feature = "engine")]
-#[tokio::test]
-async fn desktop_sign_in_refreshes_captcha_and_keeps_mfa_token_inside_service() -> Result<()> {
+async fn start_desktop() -> Result<(
+    tempfile::TempDir,
+    impl Fn(Value) -> RequestBuilder,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<()>>,
+)> {
     use meshtern::engine::desktop;
     use tokio::sync::oneshot;
 
-    let lab = Lab::new("100.64.0.0/24")?;
-    let api = Console::start(&lab).await?;
-    let password = id();
-    let secret = rand::random::<[u8; 20]>();
-    auth::add_user(
-        &lab.store,
-        &lab.admin,
-        serde_json::from_value(json!({
-            "login":"employee","role":"member","password":password,
-            "totp":data_encoding::BASE32_NOPAD.encode(&secret)
-        }))?,
-    )?;
     let home = tempfile::tempdir()?;
     let config = desktop::Config {
         home: home.path().to_owned(),
@@ -542,12 +644,51 @@ async fn desktop_sign_in_refreshes_captcha_and_keeps_mfa_token_inside_service() 
     started.await?;
     let ipc: Value = serde_json::from_slice(&std::fs::read(home.path().join("ipc/service.json"))?)?;
     let client = Client::builder().no_proxy().build()?;
-    let command = |input: Value| {
+    let command = move |input: Value| {
         client
             .post(format!("http://127.0.0.1:{}/local/v1", ipc["port"]))
             .bearer_auth(ipc["token"].as_str().unwrap())
             .json(&input)
     };
+    Ok((home, command, stop, task))
+}
+
+#[cfg(feature = "engine")]
+async fn desktop_url_only(expected: &Remote) -> Result<()> {
+    let (home, command, stop, task) = start_desktop().await?;
+    let configure = response(command(
+        json!({"action":"configure_server","server":expected.https}),
+    ))
+    .await?;
+    assert_eq!(configure["configured"], true);
+    assert!(configure["grpc"].is_null());
+    let result = response(command(json!({"action":"sign_in","login":"member",
+        "password":std::env::var("MESHTERN_TEST_PASSWORD")?})))
+    .await?;
+    assert_eq!(result["state"], "choose");
+    let saved = std::fs::read(home.path().join("remote.json"))?;
+    assert!(&serde_json::from_slice::<Remote>(&saved)? == expected);
+    stop.send(()).unwrap();
+    task.await??;
+    Ok(())
+}
+
+#[cfg(feature = "engine")]
+#[tokio::test]
+async fn desktop_sign_in_refreshes_captcha_and_keeps_mfa_token_inside_service() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let password = id();
+    let secret = rand::random::<[u8; 20]>();
+    auth::add_user(
+        &lab.store,
+        &lab.admin,
+        serde_json::from_value(json!({
+            "login":"employee","role":"member","password":password,
+            "totp":data_encoding::BASE32_NOPAD.encode(&secret)
+        }))?,
+    )?;
+    let (home, command, stop, task) = start_desktop().await?;
     let configure = || {
         command(
             json!({"action":"configure_server","server":api.remote.https,

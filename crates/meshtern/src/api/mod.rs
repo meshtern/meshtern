@@ -310,6 +310,7 @@ pub fn router(c: Center) -> Router {
         .route("/accounts/{u}", put(admin::update_user))
         .route("/groups/{g}", put(admin::group))
         .route("/networks", post(devices::network))
+        .route("/networks/{n}", put(devices::rename_network))
         .route("/networks/{n}/pools", post(devices::pool))
         .route(
             "/networks/{n}/members/{d}",

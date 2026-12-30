@@ -1,4 +1,4 @@
-use super::{Created, Reply, Status, Tenant, operations};
+use super::{Created, Reply, Status, Tenant, operations, sessions::Tls};
 use crate::{
     changes::{self, Mutation},
     control::Center,
@@ -11,7 +11,7 @@ use crate::{
     store::{advance, audit, audit_event, audit_source_ip, changed, digest, now},
 };
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
@@ -156,10 +156,20 @@ pub(super) async fn diagnostics(
     })
 }
 
-pub(super) async fn enroll(State(c): State<Center>, Json(proof): Json<Proof>) -> Reply {
-    let registration = super::spawn_blocking(move || enroll::register(&c.store, &c.ca, proof))
-        .await
-        .map_err(|_| crate::error::UNAVAILABLE)??;
+pub(super) async fn enroll(
+    State(c): State<Center>,
+    Extension(tls): Extension<Tls>,
+    Json(proof): Json<Proof>,
+) -> Reply {
+    let center = c.clone();
+    let mut registration =
+        super::spawn_blocking(move || enroll::register(&center.store, &center.ca, proof))
+            .await
+            .map_err(|_| crate::error::UNAVAILABLE)??;
+    if tls.0 {
+        registration.public_grpc = c.tenant_settings(&registration.tenant)?.grpc_address();
+        registration.ca_pem = Some(c.ca.ca_pem.clone());
+    }
     Ok(Json(json!(registration)))
 }
 
@@ -224,6 +234,30 @@ pub(super) async fn network(
         })
     })?;
     Ok((StatusCode::CREATED, Json(json!({"id":network}))))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RenameNetwork {
+    name: String,
+}
+
+pub(super) async fn rename_network(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((_, n)): Path<(String, String)>,
+    Json(input): Json<RenameNetwork>,
+) -> Reply {
+    a.require("networks:write")?;
+    if !a.can_network(&n) {
+        return Err(DENIED);
+    }
+    let name = input.name.trim();
+    if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+        return Err(invalid("INVALID_NAME"));
+    }
+    c.store.change(|db| network::rename(db, &a, &n, name))?;
+    Ok(Json(json!({"id":n,"name":name})))
 }
 
 pub(super) async fn pool(

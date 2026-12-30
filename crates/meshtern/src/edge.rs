@@ -40,18 +40,39 @@ impl Connection {
 
     pub(super) fn load_optional_ca(self, home: &Path) -> Result<Option<Remote>> {
         let https = self.server(false).to_owned();
+        let explicit_ca = self.ca.is_some();
         let ca = match fs::read_to_string(self.ca.unwrap_or_else(|| home.join("ca.pem"))) {
             Ok(pem) => pem,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) if !explicit_ca && error.kind() == std::io::ErrorKind::NotFound => {
+                String::new()
+            }
             Err(error) => return Err(error).context("Supply the deployment CA using --ca"),
         };
+        ensure!(!explicit_ca || !ca.trim().is_empty(), "INVALID_CA");
         if self.server.is_none() && ca.is_empty() {
             return Ok(None);
         }
-        let grpc = match self.grpc {
-            Some(grpc) => grpc,
-            None if ca.trim().is_empty() => String::new(),
-            None => "https://localhost:28444".into(),
+        let grpc = match self
+            .grpc
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(value) => {
+                let url = reqwest::Url::parse(value).context("INVALID_URL")?;
+                ensure!(
+                    url.scheme() == "https"
+                        && url.host_str().is_some()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.path() == "/"
+                        && url.query().is_none()
+                        && url.fragment().is_none(),
+                    "INVALID_URL"
+                );
+                url.origin().ascii_serialization()
+            }
+            None => String::new(),
         };
         Ok(Some(Remote { ca, https, grpc }))
     }
@@ -117,9 +138,13 @@ impl Command {
                     !home.join("issuer.json").exists(),
                     "Use a separate device home"
                 );
-                let r =
-                    Profile::enroll(&home, connection.load(&home)?, tenant, name, endpoint, key)
-                        .await?;
+                let remote = match (&connection.grpc, &connection.ca) {
+                    (Some(_), Some(_)) => connection.load(&home)?,
+                    _ => connection
+                        .load_optional_ca(&home)?
+                        .context("Supply the server URL using --server")?,
+                };
+                let r = Profile::enroll(&home, remote, tenant, name, endpoint, key).await?;
                 print_json(
                     json!({"status":r.status,"device":r.device,"request":r.request,"memberships":r.memberships}),
                 )

@@ -87,7 +87,12 @@ impl Config {
     fn configured_remote(&self) -> Option<&Remote> {
         self.remote
             .as_ref()
-            .filter(|remote| !remote.ca.trim().is_empty())
+            .filter(|remote| !remote.https.trim().is_empty())
+    }
+
+    fn save_remote(&self, remote: &Remote) -> Result<()> {
+        write_file(&self.home.join("remote.json"), serde_json::to_vec(remote)?)?;
+        Ok(())
     }
 }
 
@@ -107,6 +112,10 @@ impl Desktop {
     }
 
     async fn authenticate(&mut self, session: Session) -> Result<()> {
+        let mut remote = self.remote()?.clone();
+        remote.complete(session.public_grpc.as_deref(), session.ca_pem.as_deref())?;
+        self.config.save_remote(&remote)?;
+        self.config.remote = Some(remote);
         self.choosing = Some(Choosing::authenticate(self.remote()?, session).await?);
         self.sso = None;
         self.mfa = None;
@@ -256,11 +265,9 @@ impl Desktop {
                 {
                     return Err(StatusCode::BAD_GATEWAY);
                 }
-                write_file(
-                    &self.config.home.join("remote.json"),
-                    serde_json::to_vec(&remote).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-                )
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                self.config
+                    .save_remote(&remote)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 self.forget_session().await;
                 self.config.remote = Some(remote);
                 let mut status = self.signed_out();

@@ -226,9 +226,12 @@ impl Bridge {
     }
 
     async fn authenticate(&mut self, session: Session) -> Result<()> {
-        let State::Password(sign_in) = &self.state else {
+        let State::Password(sign_in) = &mut self.state else {
             bail!("INVALID_STATE")
         };
+        sign_in
+            .remote
+            .complete(session.public_grpc.as_deref(), session.ca_pem.as_deref())?;
         let user = Choosing::authenticate(&sign_in.remote, session).await?;
         self.state = State::Choose {
             remote: sign_in.remote.clone(),

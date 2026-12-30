@@ -200,6 +200,10 @@ pub struct Membership {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Registration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_grpc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_pem: Option<String>,
     #[serde(default)]
     pub tenant: String,
     pub request: String,
@@ -237,10 +241,6 @@ pub struct Bootstrap {
     pub oidc_enabled: bool,
     #[serde(default)]
     pub public_url: Option<String>,
-    #[serde(default)]
-    pub public_grpc: Option<String>,
-    #[serde(default)]
-    pub ca_pem: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -334,7 +334,10 @@ impl Remote {
     }
 
     pub fn http(&self) -> Result<reqwest::Client> {
-        Self::client(Some(reqwest::Certificate::from_pem(self.ca.as_bytes())?))
+        Self::client(match self.ca.trim().is_empty() {
+            true => None,
+            false => Some(root_certificate(&self.ca)?),
+        })
     }
 
     pub async fn discover(
@@ -349,34 +352,40 @@ impl Remote {
             .filter(|s| !s.is_empty())
             .or(linked_grpc.as_deref().filter(|s| !s.is_empty()))
             .map(origin)
-            .transpose()?;
-        let ca = ca_override.filter(|pem| !pem.trim().is_empty());
-        let response = Self::client(ca.map(root_certificate).transpose()?)?
-            .get(format!("{https}/api/v1/bootstrap/status"))
-            .send()
-            .await?;
-        let bootstrap: Bootstrap = Self::response(response).await?;
-        let grpc = match (grpc, bootstrap.public_grpc.as_deref()) {
-            (Some(url), _) => url.origin().ascii_serialization(),
-            (None, Some(endpoint)) => origin(endpoint)?.origin().ascii_serialization(),
-            (None, None) => format!("https://{}:28444", server.host_str().unwrap()),
+            .transpose()?
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or_default();
+        let remote = Self {
+            https,
+            grpc,
+            ca: ca_override
+                .filter(|pem| !pem.trim().is_empty())
+                .unwrap_or_default()
+                .to_owned(),
         };
-        let ca = match ca {
-            Some(pem) => pem,
-            None => {
-                let pem = bootstrap.ca_pem.as_deref().context("CA_REQUIRED")?;
-                root_certificate(pem)?;
-                pem
-            }
+        let bootstrap = remote.get("bootstrap/status").await?;
+        Ok((remote, bootstrap))
+    }
+
+    pub fn complete(&mut self, public_grpc: Option<&str>, ca_pem: Option<&str>) -> Result<()> {
+        let grpc = match self.grpc.is_empty() {
+            true => Some(match public_grpc {
+                Some(endpoint) => origin(endpoint)?.origin().ascii_serialization(),
+                None => format!("https://{}:28444", origin(&self.https)?.host_str().unwrap()),
+            }),
+            false => None,
         };
-        Ok((
-            Self {
-                https,
-                grpc,
-                ca: ca.to_owned(),
-            },
-            bootstrap,
-        ))
+        if self.ca.trim().is_empty() {
+            let pem = ca_pem
+                .filter(|pem| !pem.trim().is_empty())
+                .context("CA_REQUIRED")?;
+            root_certificate(pem)?;
+            self.ca = pem.to_owned();
+        }
+        if let Some(grpc) = grpc {
+            self.grpc = grpc;
+        }
+        Ok(())
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -524,9 +533,21 @@ impl Profile {
         write_file(&home.join("device.json"), serde_json::to_vec(self)?)
     }
 
+    pub(crate) fn enrollment_request(home: &Path, remote: &Remote) -> std::path::PathBuf {
+        let pending = home.join("pending.json");
+        let draft = home.join("enrolling.json");
+        // Pinned installers recognize pending.json even after an interrupted request.
+        if pending.is_file()
+            || (!remote.grpc.is_empty() && !remote.ca.is_empty() && !draft.is_file())
+        {
+            return pending;
+        }
+        draft
+    }
+
     pub async fn enroll(
         home: &Path,
-        remote: Remote,
+        mut remote: Remote,
         tenant: Option<String>,
         name: String,
         endpoint: Option<SocketAddr>,
@@ -537,11 +558,11 @@ impl Profile {
             !home.join("device.json").exists(),
             "Already registered. Rotate or use a new device directory"
         );
-        let pending = home.join("pending.json");
-        let (mut intent, keys) = match pending.is_file() {
+        let request = Self::enrollment_request(home, &remote);
+        let (mut intent, keys) = match request.is_file() {
             true => {
                 let (mut intent, keys): (Intent, Keys) =
-                    serde_json::from_slice(&fs::read(&pending)?)?;
+                    serde_json::from_slice(&fs::read(&request)?)?;
                 if intent.tenant.is_none() {
                     intent.tenant.clone_from(&tenant);
                 }
@@ -564,26 +585,35 @@ impl Profile {
                     data_key: keys.public.clone(),
                     rotation: None,
                 };
-                write_file(&pending, serde_json::to_vec(&(&intent, &keys))?)?;
+                write_file(&request, serde_json::to_vec(&(&intent, &keys))?)?;
                 (intent, keys)
             }
         };
         let challenge: Challenge = remote.post("challenge", ()).await?;
         let proof = Proof::create(intent.clone(), credential, challenge, &keys, None)?;
         let registration: Registration = remote.post("enroll", proof).await?;
-        if registration.device.is_some() {
-            intent
-                .tenant
-                .get_or_insert_with(|| registration.tenant.clone());
-            Self {
-                remote,
-                intent,
-                keys,
-                registration: registration.clone(),
+        remote.complete(
+            registration.public_grpc.as_deref(),
+            registration.ca_pem.as_deref(),
+        )?;
+        if registration.device.is_none() {
+            let pending = home.join("pending.json");
+            if request != pending {
+                fs::rename(request, pending)?;
             }
-            .save(home)?;
-            fs::remove_file(pending)?;
+            return Ok(registration);
         }
+        intent
+            .tenant
+            .get_or_insert_with(|| registration.tenant.clone());
+        Self {
+            remote,
+            intent,
+            keys,
+            registration: registration.clone(),
+        }
+        .save(home)?;
+        fs::remove_file(request)?;
         Ok(registration)
     }
 

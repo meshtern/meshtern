@@ -29,6 +29,10 @@ pub struct Session {
     pub token: String,
     pub actor: Actor,
     pub expires: i64,
+    #[serde(default)]
+    pub public_grpc: Option<String>,
+    #[serde(default)]
+    pub ca_pem: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -407,7 +411,7 @@ impl Choosing {
                 .downcast_ref::<reqwest::Error>()
                 .and_then(reqwest::Error::status)
         {
-            fs::remove_file(home.join("pending.json"))?;
+            fs::remove_file(Profile::enrollment_request(&home, remote))?;
             fs::remove_file(&pending)?;
         }
         let registration = registration?;

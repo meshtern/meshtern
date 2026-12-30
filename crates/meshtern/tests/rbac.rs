@@ -205,6 +205,109 @@ async fn roles_guard_presets_and_revoke_all_affected_sessions() -> Result<()> {
 }
 
 #[tokio::test]
+async fn rename_network_respects_scope_and_preserves_memberships_and_rules() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let admin = Console::start(&lab).await?;
+    let network = admin
+        .post(
+            "networks",
+            json!({
+                "name":"other","pool":{"cidr":"10.0.1.0/24"},"initial_policy":"mesh"
+            }),
+        )
+        .await?;
+    let target = network["id"].as_str().unwrap();
+    let key = admin
+        .post(
+            "enrollment-keys",
+            json!({
+                "owner":lab.admin.id,"networks":[target],"kind":"setup","uses":1,
+                "expires":meshtern::store::now()+60_000
+            }),
+        )
+        .await?;
+    lab.register(
+        key["key"].as_str().unwrap(),
+        &meshtern::identity::Keys::generate()?,
+        "router",
+    )?;
+    let role = admin
+        .post(
+            "roles",
+            json!({
+                "name":"Operator","permissions":["networks:read","networks:write"],
+                "resource_scopes":{"networks":[target]}
+            }),
+        )
+        .await?;
+    let actor: Actor = serde_json::from_value(
+        admin
+            .post(
+                "accounts",
+                json!({
+                    "login":"operator","password":id(),"role_id":role["id"]
+                }),
+            )
+            .await?,
+    )?;
+    let token = session(&lab, actor)?;
+    let rename = |network: &str, name: &str, bearer: &str| {
+        admin
+            .http
+            .put(format!("{}/networks/{network}", admin.base))
+            .bearer_auth(bearer)
+            .json(&json!({"name":name}))
+    };
+    let before = admin.get("inventory").await?;
+    let name = "网".repeat(120);
+    for input in [format!("  {name}  "), name.clone()] {
+        let reply = rename(target, &input, &token).send().await?;
+        assert_eq!(reply.status(), 200);
+        assert_eq!(
+            reply.json::<Value>().await?,
+            json!({"id":target,"name":name})
+        );
+    }
+    for (request, status, code) in [
+        (rename(target, " office ", &token), 409, "NAME_TAKEN"),
+        (rename(target, "   ", &token), 400, "INVALID_NAME"),
+        (
+            rename(target, &"网".repeat(121), &token),
+            400,
+            "INVALID_NAME",
+        ),
+        (rename(&lab.network, "denied", &token), 403, "DENIED"),
+        (
+            rename("missing", "absent", &admin.token),
+            404,
+            "RESOURCE_NOT_FOUND",
+        ),
+    ] {
+        let reply = request.send().await?;
+        assert_eq!(reply.status(), status);
+        assert_eq!(reply.json::<Value>().await?["code"], code);
+    }
+    let after = admin.get("inventory").await?;
+    assert!(
+        after["networks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["id"] == target && n["name"] == name)
+    );
+    assert_eq!(before["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(before["rules"], after["rules"]);
+    let members = &before["devices"][0]["memberships"];
+    assert_eq!(members[0]["network"], target);
+    assert_eq!(*members, after["devices"][0]["memberships"]);
+    let audit = admin.get("audit?action=network.renamed").await?;
+    assert_eq!(audit.as_array().unwrap().len(), 1);
+    assert_eq!(audit[0]["object"], target);
+    assert_eq!(audit[0]["detail"], json!({"from":"other","to":name}));
+    Ok(())
+}
+
+#[tokio::test]
 async fn account_and_role_scopes_limit_inventory_and_writes() -> Result<()> {
     let lab = Lab::new("100.64.0.0/24")?;
     let admin = Console::start(&lab).await?;

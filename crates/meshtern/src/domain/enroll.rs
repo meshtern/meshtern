@@ -148,6 +148,8 @@ fn result(
     device: Option<String>,
 ) -> Result<Registration> {
     let mut state = Registration {
+        public_grpc: None,
+        ca_pem: None,
         tenant: intent.resolved_tenant().to_owned(),
         request: intent.request.clone(),
         status: "pending".into(),

@@ -52,6 +52,7 @@ async fn enrollment_without_a_tenant_binds_the_device_to_the_only_active_organiz
     let other = tempfile::tempdir()?;
     let error = enroll(other.path()).await.err().unwrap();
     assert!(error.to_string().contains("MULTIPLE_ACTIVE_TENANTS"));
+    assert!(other.path().join("pending.json").is_file());
     Ok(())
 }
 
@@ -106,11 +107,15 @@ async fn management_login_works_over_https_and_plain_http_behind_a_proxy() -> Re
         let cookie = set_cookie.split(';').next().unwrap().to_owned();
         assert!(set_cookie.contains("; Path=/api/v1; HttpOnly; SameSite=Strict; Max-Age="));
         assert_eq!(set_cookie.ends_with("; Secure"), secure);
-        let session = login.json::<Session>().await?;
+        let signed_in = login.json::<Value>().await?;
+        assert_eq!(signed_in["ca_pem"], json!(secure.then_some(&tls.ca)));
+        assert_eq!(signed_in.get("public_grpc"), Some(&Value::Null));
+        let session: Session = serde_json::from_value(signed_in)?;
         assert_eq!(cookie, format!("meshtern_session={}", session.token));
         let current = || {
             client
                 .get(format!("{api}/session"))
+                .header("x-forwarded-proto", proto)
                 .header("cookie", format!("other=1; {cookie}"))
         };
         let inventory = || {
@@ -125,7 +130,8 @@ async fn management_login_works_over_https_and_plain_http_behind_a_proxy() -> Re
                 .error_for_status()?
                 .json::<Value>()
                 .await?,
-            json!({"tenant":employee.tenant,"organization":"Acme","expires":session.expires})
+            json!({"tenant":employee.tenant,"organization":"Acme","expires":session.expires,
+                "public_grpc":null,"ca_pem":secure.then_some(&tls.ca)})
         );
         assert_eq!(current().bearer_auth("invalid").send().await?.status(), 401);
         inventory().send().await?.error_for_status()?;
@@ -1005,12 +1011,15 @@ async fn oidc_binds_pkce_nonce_issuer_subject_and_trusted_groups() -> Result<()>
             assert_eq!(response.json::<Value>().await?["code"], "SESSION_EXPIRED");
             continue;
         }
-        let response = remote.post::<Session>("oidc/complete", &body).await;
+        let response = remote.post::<Value>("oidc/complete", &body).await;
         if matches!(mode, "unknown" | "wrong_nonce" | "wrong_verifier") {
             assert!(response.is_err());
             continue;
         }
-        let session = response?;
+        let signed_in = response?;
+        assert_eq!(signed_in["ca_pem"], remote.ca);
+        assert_eq!(signed_in.get("public_grpc"), Some(&Value::Null));
+        let session: Session = serde_json::from_value(signed_in)?;
         assert_eq!(session.actor.id, user["id"]);
         let expected: &[&str] = match mode {
             "removed" => &[],

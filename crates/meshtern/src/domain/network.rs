@@ -152,6 +152,38 @@ pub struct NetworkInput {
     pub initial_policy: InitialPolicy,
 }
 
+pub(crate) fn rename(db: &Connection, actor: &Actor, network: &str, name: &str) -> Result<()> {
+    let tenant = &actor.tenant;
+    let previous: String = db.query_row(
+        "SELECT name FROM network WHERE tenant=? AND id=?",
+        params![tenant, network],
+        |row| row.get(0),
+    )?;
+    if previous == name {
+        return Ok(());
+    }
+    db.execute(
+        "UPDATE network SET name=? WHERE tenant=? AND id=?",
+        params![name, tenant, network],
+    )
+    .map_err(|err| match err.sqlite_error() {
+        Some(e) if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE => {
+            conflict("NAME_TAKEN")
+        }
+        _ => err.into(),
+    })?;
+    audit_event(
+        db,
+        tenant,
+        &actor.id,
+        "network.renamed",
+        network,
+        "ok",
+        &audit_source_ip(),
+        &serde_json::json!({"from":previous,"to":name}),
+    )
+}
+
 pub fn create(db: &Connection, actor: &Actor, input: NetworkInput) -> Result<String> {
     actor.require_global("networks:write")?;
     let target = match input.initial_policy {
