@@ -148,6 +148,8 @@ test("always-on captcha refresh and two-step MFA lead to network selection", asy
           return { body: { state: "captcha", id: String(images), svg, invalid: false } };
         }
         if (command.action === "sign_in") {
+          expect(command.login).toBe("lin");
+          expect(command.password).toBe("example");
           expect(command.captcha_id).toBe("2");
           expect(command.captcha_answer).toBe("46");
           return { body: { state: "mfa" } };
@@ -248,6 +250,7 @@ test("employee login, connection, filtering and account isolation", async () => 
   expect(app.clipboard()).toBe("100.78.4.30");
   await app.press("label:复制内网域名");
   expect(app.clipboard()).toBe("nas.bj.mesh");
+  expect(app.value("id:search")).toBe("nas");
   await app.press("北京 NAS");
   await app.press("运行诊断");
   await app.waitFor("路径可用，目标服务未响应");
@@ -282,6 +285,7 @@ test("switching networks keeps the account and clears the previous device search
   await app.press("label:切换网络");
   await app.press("办公网络");
   await app.waitFor("10.2.0.1");
+  expect(app.value("id:search")).toBe("");
   expect(app.texts()).toContain("代码仓库");
   expect(app.texts()).toContain(active.login);
   await app.press("北京 NAS");
@@ -408,6 +412,7 @@ test("layered diagnostics show measured paths, explain failures and accept older
   expect(app.texts()).not.toContain("Policy denied 2 packets.");
   expect(app.texts()).not.toContain("Active links");
   await app.press("label:Show detailed counters");
+  expect(app.storage()["details/a/lin/desktop"]).toBe("show");
   for (const line of ["Active links", "Sessions", "Delivered packets", "Denied packets", "Queue drops"]) {
     expect(app.texts()).toContain(line);
   }
@@ -675,6 +680,8 @@ test("appearance and language change without losing the active account", async (
   await app.press("设置");
   await app.press("English");
   await app.press("Dark");
+  expect(app.storage().language).toBe("en");
+  expect(app.storage().theme).toBe("dark");
   await app.press("label:Back");
   await app.waitFor("Connected");
   expect(app.texts()).toContain("北京 NAS");

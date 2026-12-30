@@ -65,6 +65,7 @@ export function Field(props: {
         testID={props.label}
         autoCapitalize="none"
         autoCorrect={false}
+        spellCheck={false}
         masked={props.masked}
         value={props.value()}
         onChange={e => props.value.set(e.value)}

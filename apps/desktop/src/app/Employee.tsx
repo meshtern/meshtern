@@ -1,7 +1,7 @@
 import { cleanup, effect, Image, Text, View } from "nsh";
 import { Application, displays, Menu, Tray, Window } from "nsh/desktop";
 import { createModel, type Model } from "../lib/model";
-import { restoreAppearance, t } from "../lib/language";
+import { english, restoreAppearance, t } from "../lib/language";
 import { ChooseNetwork, SignIn } from "../pages/SignIn";
 import { Home } from "../pages/Home";
 import { Details, Settings } from "../pages/Details";
@@ -75,7 +75,11 @@ export function Employee(props: { model: Model }) {
   Application.setQuitMode("explicit");
   cleanup(Application.on("secondInstance", show));
   cleanup(Application.on("reopen", show));
-  effect(() => {
+  let menusInEnglish: boolean | undefined;
+  function updateMenus() {
+    const inEnglish = english();
+    if (menusInEnglish === inEnglish) return;
+    menusInEnglish = inEnglish;
     const open = { label: t("openMeshtern"), onSelect: show };
     const quit = { label: t("quitClient"), onSelect: () => Application.quit() };
     Tray.set({
@@ -91,7 +95,10 @@ export function Employee(props: { model: Model }) {
         { role: "paste" }, { role: "selectAll" },
       ] },
     ]);
-  });
+  }
+  // Windows needs the application menu before the first window, while effects run after render.
+  updateMenus();
+  effect(updateMenus);
   const workArea = displays().find(display => display.primary)?.visibleBounds.size;
   return (
     <Window
@@ -104,6 +111,7 @@ export function Employee(props: { model: Model }) {
       minSize={{ width: 360, height: 330 }}
       defaultPosition="center"
       restoreBounds
+      smoothWheel
       titleBar={{ style: "hidden", controls: "system", height: 40 }}
       closeOnPress={false}
       onClosePress={() => Window.get("main")?.hide()}

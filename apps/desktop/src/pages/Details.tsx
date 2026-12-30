@@ -1,7 +1,7 @@
 import { description } from "../i18n";
-import { computed, Scroll, signal, Storage, Text, View, type JSX } from "nsh";
+import { computed, Scroll, signal, Text, View, type JSX } from "nsh";
 import { Application } from "nsh/desktop";
-import { changeLanguage, changeTheme, t, theme } from "../lib/language";
+import { changeLanguage, changeTheme, readPreference, savePreference, t, theme } from "../lib/language";
 import { pathName, Reasons } from "./Home";
 import {
   address, isInternalCanonicalName, report, serviceLabel, targets,
@@ -147,7 +147,7 @@ export function Details(props: Props) {
   });
   const preference = "details/" + [props.account.tenant, props.account.owner, props.account.device].join("/");
   const details = signal(false);
-  Storage.getItem(preference).then(value => details.set(value === "show"));
+  readPreference(preference).then(value => details.set(value === "show"));
   const removed = () => model.selected() && !target();
 
   return (
@@ -211,7 +211,7 @@ export function Details(props: Props) {
               <Toggle label={t("showDetailedCounters")} value={details()}
                 change={value => {
                   details.set(value);
-                  Storage.setItem(preference, value ? "show" : "hide");
+                  savePreference(preference, value ? "show" : "hide");
                 }} />
               <If when={details()}>
                 <Pair label={t("activeLinks")} value={result().links} />

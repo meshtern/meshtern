@@ -20,7 +20,7 @@ Run `npm ci --prefix apps/web` for a clean installation and `npm run build --pre
 
 ## Windows desktop
 
-[apps/desktop/nsh.json](../../../apps/desktop/nsh.json) selects [src/app/App.tsx](../../../apps/desktop/src/app/App.tsx) as the NSH 0.10.0 entry. `Employee.tsx` owns the window and tray. Keep the [native desktop design](../../../docs/design/desktop.md) and `theme.json` separate from Web CSS.
+[apps/desktop/nsh.json](../../../apps/desktop/nsh.json) selects [src/app/App.tsx](../../../apps/desktop/src/app/App.tsx) as the NSH 0.12.0 entry. `Employee.tsx` owns the window and tray. Keep the [native desktop design](../../../docs/design/desktop.md) and `theme.json` separate from Web CSS.
 
 - [src/pages/](../../../apps/desktop/src/pages) composes `SignIn.tsx`, `Home.tsx` and `Details.tsx` from [src/ui/](../../../apps/desktop/src/ui) controls and icons.
 - [src/lib/](../../../apps/desktop/src/lib) holds `model.ts` for signals, `service.ts` for local IPC and `language.ts` for preferences. [src/i18n/](../../../apps/desktop/src/i18n) owns the desktop message dictionaries.

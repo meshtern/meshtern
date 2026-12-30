@@ -10,7 +10,7 @@ If a tunnel worker stops, use **Reconnect** to restart it with the selected prof
 
 ## Build and check
 
-Use NSH 0.10.0 on Windows. Run in `apps/desktop/` with `nsh` on PATH. [nsh.json](nsh.json) selects [src/app/App.tsx](src/app/App.tsx) as the entry. NSH searches for tests under the entry directory by default, so pass the test file explicitly. See the [desktop design](../../docs/design/desktop.md) for window and tray behavior.
+Use NSH 0.12.0 on Windows. Run in `apps/desktop/` with `nsh` on PATH. [nsh.json](nsh.json) selects [src/app/App.tsx](src/app/App.tsx) as the entry. NSH searches for tests under the entry directory by default, so pass the test file explicitly. See the [desktop design](../../docs/design/desktop.md) for window and tray behavior.
 
 ```powershell
 nsh check
@@ -20,7 +20,9 @@ nsh test --target windows tests/App.test.tsx
 nsh package --target windows
 ```
 
-The portable package is `.nsh/out/MeshTern.zip`. The package can use the prebuilt NSH runner. The [combined installer](../../deploy/windows/meshtern.iss) uses Inno Setup 6 and the release workflow’s staged Windows bundle. NSH tests exercise the native UI and headless rendering against controlled service responses. For the live service check, run from the repository root.
+On first use, `nsh package` downloads the Windows linker to omit unused runtime features. The portable package is `.nsh/out/MeshTern.zip`. Keep `MeshTern.exe` and its adjacent `nsh/` directory together. The [combined installer](../../deploy/windows/meshtern.iss) uses Inno Setup 6 and the release workflow’s staged Windows bundle.
+
+NSH tests exercise the native UI and headless rendering against controlled service responses. For the live service check, run from the repository root.
 
 ```powershell
 python tests/lab/windows.py target/x86_64-pc-windows-gnu/debug/meshtern.exe

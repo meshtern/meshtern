@@ -37,13 +37,14 @@ git diff --check
 
 The first Playwright run passes `--web` with the built directory to a disposable center. The second omits `--web` to exercise assets embedded at Rust compile time. Rebuild in this order after an asset change. Use `MESHTERN_BIN` to specify another executable and `MESHTERN_BROWSER` to select an installed browser channel. Record both pass counts and any CSP errors separately.
 
-For Windows [desktop](../../../apps/desktop/nsh.json) work, run the following in `apps/desktop/` with NSH 0.10.0. The Windows run exercises the native target.
+For Windows [desktop](../../../apps/desktop/nsh.json) work, run the following in `apps/desktop/` with NSH 0.12.0. The Windows run exercises the native target.
 
 ```sh
 nsh check
 nsh build
 nsh test tests/App.test.tsx
 nsh test --target windows tests/App.test.tsx
+nsh package --target windows
 ```
 
 Use the [OpenWrt](../../../apps/openwrt/README.md) and [Android](../../../apps/android/README.md) build and validation steps for those apps. Browser tests cannot establish that a native tunnel or router service works.

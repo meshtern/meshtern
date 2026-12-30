@@ -190,6 +190,9 @@ function Overview(props: Props) {
           <Input class="flex-1 h-8 text-[15px] text-foreground placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring"
             accessibilityLabel={t("searchTargets")}
             testID="search"
+            autoCapitalize="none"
+            autoCorrect={false}
+            spellCheck={false}
             value={model.search()} placeholder={t("searchTargets")}
             onChange={event => model.search.set(event.value)}
           />

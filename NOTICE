@@ -49,7 +49,7 @@ primitives, cmdk, clsx and tailwind-merge (MIT), class-variance-authority
 from Feather). See apps/web/package-lock.json for versions and
 third-party/web/ in the binary packages for the original notices.
 
-The Windows desktop app uses the Native Shell (NSH) 0.10.0 runtime from
+The Windows desktop app uses the Native Shell (NSH) 0.12.0 runtime from
 Longbridge (Apache License 2.0). See third-party/NSH/LICENSE-APACHE in the
 Windows package. The Windows installer and ZIP include the unmodified,
 signed amd64 wintun.dll from Wintun 0.14.1 (WireGuard LLC). The Wintun
