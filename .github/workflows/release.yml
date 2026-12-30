@@ -220,7 +220,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config libssl-dev zlib1g-dev lua5.3 fakeroot jq
           commit=b5a31c0d865342ad80be10d68f1bb3d3ad9b0866
-          curl -fsSL "https://gitlab.alpinelinux.org/alpine/apk-tools/-/archive/$commit/apk-tools-$commit.tar.gz" -o apk-tools.tar.gz
+          curl -fsSL "https://codeload.github.com/alpinelinux/apk-tools/tar.gz/$commit" -o apk-tools.tar.gz
           echo '598056e338fa96af030b0f6f2127cc7df151e6f078b0e44a5cae95cc4bba1f79  apk-tools.tar.gz' | sha256sum -c -
           tar -xzf apk-tools.tar.gz
           CC=gcc meson setup apk "apk-tools-$commit" -Ddefault_library=static -Ddocs=disabled \
