@@ -51,6 +51,14 @@ meshtern serve --https 0.0.0.0:3001 --grpc 0.0.0.0:28444
 
 Distribute the deployment's `ca.pem` to clients. The CLI and desktop service accept public and system roots alongside this CA for management HTTPS. Device gRPC trusts only the deployment CA and requires a client certificate. Keep `operator.token` private. A proxy that replaces the source IP on the control connection can interfere with discovery and inbound source checks.
 
+### Certificate renewal and address changes
+
+With automatic renewal enabled, the center renews its server certificate during the final 30 days of validity. It keeps the deployment CA and the current subject alternative names (SANs). The management HTTPS and control gRPC listeners load the new certificate for new connections without a restart. Manage a reverse proxy's own certificate separately.
+
+Online agents also rotate their device credentials automatically in the final 30 days. The center keeps the previous and new credentials in two slots during the handover so an interrupted update can retry. Keep the device home writable and allow access to both management HTTPS and control gRPC.
+
+Before moving the center, open **Settings** in the console and reissue the server certificate online with both the old and new DNS names or IP addresses in the SAN list. Test the new addresses, migrate clients and remove the old SANs only after the move. Reissuing the certificate keeps the CA and leaves saved client URLs unchanged.
+
 ### HTTPS reverse proxy
 
 For a local Nginx or Caddy proxy, run `meshtern serve --plain-http --trusted-proxies 127.0.0.1,::1`. With Compose set `MESHTERN_PLAIN_HTTP=true` and put the proxy's actual source address as seen by the container in `MESHTERN_TRUSTED_PROXIES`. Restrict the HTTP listener to the proxy and local clients. TCP 28444 still requires device mTLS.
@@ -98,6 +106,35 @@ See the [console guide](../apps/web/README.md#configure-a-network) for group rul
 
 The agent needs Linux TUN, network administration rights, iproute2 and nftables. Use a privileged Bash shell and a separate home for each device. Replace the example addresses, CA path and device name.
 
+### One-line Linux installation (systemd)
+
+On an amd64 or arm64 host with systemd, run the [installer](../deploy/install-agent.sh) as root. The console command expects `./ca.pem` in your current directory. For an online install, use a trusted HTTPS location serving the same single certificate.
+
+For `--ca-sha256`, copy the root CA's 64-digit X.509 DER SHA-256 fingerprint from **Settings → Certificates & operations** or run `openssl x509 -in ca.pem -outform DER | sha256sum` on the center. Transfer the fingerprint over a trusted channel. PEM line endings do not affect it. Keep the enrollment key out of command arguments and shell history when using the prompts below.
+
+```bash
+read -rp 'CA X.509 DER SHA-256: ' pin
+read -rsp 'Enrollment key: ' key
+echo
+curl -fsSL https://raw.githubusercontent.com/meshtern/meshtern/v0.0.1-rc.3/deploy/install-agent.sh -o install-agent.sh && MESHTERN_ENROLLMENT_KEY="$key" bash install-agent.sh --version v0.0.1-rc.3 --server https://vpn.example.org:3001 --grpc https://vpn.example.org:28444 --ca-url https://files.example.org/ca.pem --ca-sha256 "$pin"
+unset key
+```
+
+The installer checks the release archive against `SHA256SUMS.txt`. If `/etc/meshtern/ca.pem` exists, it skips the CA download. A supplied pin must match even for an existing or local CA.
+
+For an offline or private release, copy the script, CA and a verified Linux archive to the device. Use the same prompts above, then run the following command. To use a trusted executable, replace `--bundle ./MeshTern-v0.0.1-rc.3-Linux-amd64.tar.gz` with `--binary ./meshtern`. First enrollment still needs access to the center.
+
+```bash
+MESHTERN_ENROLLMENT_KEY="$key" bash install-agent.sh --bundle ./MeshTern-v0.0.1-rc.3-Linux-amd64.tar.gz --ca ./ca.pem --ca-sha256 "$pin" --server https://vpn.example.org:3001 --grpc https://vpn.example.org:28444
+unset key
+```
+
+The device name defaults to the hostname. Use `--name` and `--tenant` to override enrollment settings. If approval is pending, repeat the install with the same options and key after approval. On upgrade, rerun with the same `--home` (default `/var/lib/meshtern`) and service options. An existing `device.json` skips enrollment, preserving the device identity, virtual IP and saved connection settings. The installer restarts the service without needing the key.
+
+Check `systemctl status meshtern-agent`. Run `bash install-agent.sh --uninstall` to stop and disable the service and remove its unit and environment file. Add `--purge` on that same command to delete device state. Repeat any custom `--service-name` and `--home` options. The executable and CA remain installed.
+
+### Manual enrollment
+
 ```sh
 export MESHTERN_HOME=/var/lib/meshtern/device
 export MESHTERN_URL=https://vpn.example.org:3001
@@ -131,7 +168,7 @@ Clearing every protocol blocks data tunnels while keeping the control connection
 
 ### Status and diagnostics
 
-Open a second shell with access to the same device home and set `export MESHTERN_HOME=/var/lib/meshtern/device`.
+Open a second shell with access to the same device home. Set `export MESHTERN_HOME=/var/lib/meshtern` for the systemd default or `export MESHTERN_HOME=/var/lib/meshtern/device` for the manual example.
 
 | Command | Result |
 | --- | --- |
