@@ -123,6 +123,12 @@ msgstr ""
 msgid "Latency"
 msgstr ""
 
+msgid "Leave empty for public HTTPS; upload a custom CA for self-signed servers."
+msgstr ""
+
+msgid "Leave empty to discover automatically from the server."
+msgstr ""
+
 msgid "Listen address"
 msgstr ""
 

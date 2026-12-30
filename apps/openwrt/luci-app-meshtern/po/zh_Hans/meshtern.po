@@ -123,6 +123,12 @@ msgstr "最近错误"
 msgid "Latency"
 msgstr "延迟"
 
+msgid "Leave empty for public HTTPS; upload a custom CA for self-signed servers."
+msgstr "使用公共 HTTPS 证书时留空。使用自签名证书时，请上传自定义 CA 证书。"
+
+msgid "Leave empty to discover automatically from the server."
+msgstr "留空时自动从服务器获取。"
+
 msgid "Listen address"
 msgstr "监听地址"
 

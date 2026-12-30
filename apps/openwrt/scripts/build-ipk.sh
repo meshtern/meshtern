@@ -13,8 +13,11 @@ apk_version=$(printf '%s' "$pkg_version" | sed -E 's/-(alpha|beta|rc)\.([0-9]+)$
 mkdir -p "$out"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-arm_arch=${OPENWRT_ARM_ARCH:-aarch64_generic}
-[[ $arm_arch =~ ^aarch64_[a-z0-9_+-]+$ ]] || { echo "Invalid OpenWrt ARM64 package architecture" >&2; exit 2; }
+read -r -a arm_archs <<< "${OPENWRT_ARM_ARCHS:-${OPENWRT_ARM_ARCH:-aarch64_generic aarch64_cortex-a53}}"
+(( ${#arm_archs[@]} )) || { echo "Missing OpenWrt ARM64 package architecture" >&2; exit 2; }
+for arch in "${arm_archs[@]}"; do
+    [[ $arch =~ ^aarch64_[a-z0-9_+-]+$ ]] || { echo "Invalid OpenWrt ARM64 package architecture" >&2; exit 2; }
+done
 po2lmo=${PO2LMO:-po2lmo}
 command -v "$po2lmo" >/dev/null || { echo "Set PO2LMO to LuCI's po2lmo" >&2; exit 1; }
 apk_bin=${APK-apk}
@@ -124,33 +127,8 @@ EOF
     fi
 }
 
-for cpu in x86_64 aarch64; do
-    arch=$cpu
-    machine='Advanced Micro Devices X86-64'
-    if [[ $cpu == aarch64 ]]; then
-        arch=$arm_arch
-        machine=AArch64
-    fi
-    target=$cpu-unknown-linux-musl
-    sdk=OPENWRT_${cpu^^}_SDK
-    if [[ -n ${!sdk:-} ]]; then
-        export STAGING_DIR="${!sdk}/staging_dir"
-        compiler=("$STAGING_DIR"/toolchain-"$cpu"*/bin/"$cpu"-openwrt-linux-musl-gcc)
-        if [[ ${#compiler[@]} -ne 1 || ! -x ${compiler[0]} ]]; then
-            echo "Expected one $cpu musl toolchain in $STAGING_DIR" >&2
-            exit 1
-        fi
-        key=${target//-/_}
-        export "CC_$key=${compiler[0]}" "AR_$key=${compiler[0]%gcc}ar" "CARGO_TARGET_${key^^}_LINKER=${compiler[0]}"
-    fi
-    bash tools/cargo.sh build --locked -p meshtern --bin meshtern-agent --no-default-features \
-        --features engine --profile release-lite --target "$target"
-    binary=${CARGO_TARGET_DIR:-target}/$target/release-lite/meshtern-agent
-    readelf -h "$binary" | grep -F "$machine" >/dev/null
-    if readelf -d "$binary" | grep -F '(NEEDED)'; then
-        echo "Expected a static musl agent" >&2
-        exit 1
-    fi
+package_agent() {
+    local binary=$1 arch=$2 stage data chain
     stage=$work/meshtern-agent-$arch
     data=$stage/data
     install -Dm755 "$binary" "$data/usr/bin/meshtern-agent"
@@ -184,6 +162,38 @@ SH
 SH
     chmod 755 "$stage/control/postinst" "$stage/control/prerm"
     package meshtern-agent "$arch" 'kmod-tun, ca-bundle, ip-full, nftables-json, firewall4' 'MeshTern edge agent'
+}
+
+for cpu in x86_64 aarch64; do
+    archs=("$cpu")
+    machine='Advanced Micro Devices X86-64'
+    if [[ $cpu == aarch64 ]]; then
+        archs=("${arm_archs[@]}")
+        machine=AArch64
+    fi
+    target=$cpu-unknown-linux-musl
+    sdk=OPENWRT_${cpu^^}_SDK
+    if [[ -n ${!sdk:-} ]]; then
+        export STAGING_DIR="${!sdk}/staging_dir"
+        compiler=("$STAGING_DIR"/toolchain-"$cpu"*/bin/"$cpu"-openwrt-linux-musl-gcc)
+        if [[ ${#compiler[@]} -ne 1 || ! -x ${compiler[0]} ]]; then
+            echo "Expected one $cpu musl toolchain in $STAGING_DIR" >&2
+            exit 1
+        fi
+        key=${target//-/_}
+        export "CC_$key=${compiler[0]}" "AR_$key=${compiler[0]%gcc}ar" "CARGO_TARGET_${key^^}_LINKER=${compiler[0]}"
+    fi
+    bash tools/cargo.sh build --locked -p meshtern --bin meshtern-agent --no-default-features \
+        --features engine --profile release-lite --target "$target"
+    binary=${CARGO_TARGET_DIR:-target}/$target/release-lite/meshtern-agent
+    readelf -h "$binary" | grep -F "$machine" >/dev/null
+    if readelf -d "$binary" | grep -F '(NEEDED)'; then
+        echo "Expected a static musl agent" >&2
+        exit 1
+    fi
+    for arch in "${archs[@]}"; do
+        package_agent "$binary" "$arch"
+    done
 done
 
 stage=$work/luci-app-meshtern-all

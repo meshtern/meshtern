@@ -345,9 +345,11 @@ jobs:
             "MeshTern-$TAG-Windows-x64-Setup.exe"
             "luci-app-meshtern_${VERSION}-1_all.ipk"
             "meshtern-agent_${VERSION}-1_aarch64_generic.ipk"
+            "meshtern-agent_${VERSION}-1_aarch64_cortex-a53.ipk"
             "meshtern-agent_${VERSION}-1_x86_64.ipk"
             "luci-app-meshtern_${APK_VERSION}_noarch.apk"
             "meshtern-agent_${APK_VERSION}_aarch64_generic.apk"
+            "meshtern-agent_${APK_VERSION}_aarch64_cortex-a53.apk"
             "meshtern-agent_${APK_VERSION}_x86_64.apk"
           )
           gh release view "$TAG" --json assets --jq '.assets[] | select(.name != "SHA256SUMS.txt") | [(.digest | sub("^sha256:"; "")), .name] | join("  ")' > "$RUNNER_TEMP/digests"

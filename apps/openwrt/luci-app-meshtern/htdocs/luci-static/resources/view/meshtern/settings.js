@@ -29,14 +29,20 @@ return view.extend({
 		const enabled = section.option(form.Flag, 'enabled', _('Enable MeshTern'));
 		enabled.rmempty = false;
 		const server = section.option(form.Value, 'server_url', _('Server URL'));
+		server.placeholder = 'https://vpn.example.org';
 		server.validate = validateUrl;
 		server.rmempty = false;
-		const grpc = section.option(form.Value, 'grpc_url', _('gRPC URL'));
-		grpc.validate = validateUrl;
-		grpc.rmempty = false;
-		const ca = section.option(form.Value, 'ca_file', _('CA PEM path'));
-		ca.rmempty = false;
+		const grpc = section.option(form.Value, 'grpc_url', _('gRPC URL'),
+			_('Leave empty to discover automatically from the server.'));
+		grpc.placeholder = _('Automatic');
+		grpc.validate = (section, value) => !value || validateUrl(section, value);
+		grpc.rmempty = true;
+		const ca = section.option(form.Value, 'ca_file', _('CA PEM path'),
+			_('Leave empty for public HTTPS; upload a custom CA for self-signed servers.'));
+		ca.placeholder = _('Automatic');
+		ca.rmempty = true;
 		ca.validate = function(section, path) {
+			if (!path) return true;
 			return (/^\/etc\/(meshtern|ssl\/certs)\/[\w.\/-]+\.pem$/.test(path) && !path.includes('..')) ||
 				_('Choose a PEM file under /etc/meshtern or /etc/ssl/certs');
 		};

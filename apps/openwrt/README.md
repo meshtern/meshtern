@@ -1,10 +1,10 @@
 # MeshTern for OpenWrt
 
-The OpenWrt agent runs under procd. The optional LuCI app adds **Services → MeshTern → Status** and **Settings**. The agent starts disabled. You need the center's HTTPS and gRPC origins, its public CA certificate and an enrollment key for the router.
+The OpenWrt agent runs under procd. The optional LuCI app adds **Services → MeshTern → Status** and **Settings**. The agent starts disabled. For a publicly trusted HTTPS server, you only need the server URL and an enrollment key for the router.
 
 ## Install
 
-The release workflow builds agent packages for `x86_64` and `aarch64_generic` in both formats. Choose the format for your router's package manager. Copy one matching agent and the optional LuCI package from the release or `out/openwrt/` to the router's `/tmp/`. Run the commands below over SSH with working package feeds. For a headless installation, omit the LuCI package.
+The release workflow builds agent packages for `x86_64`, `aarch64_generic` and `aarch64_cortex-a53` in both formats. Choose the format for your router's package manager. Copy one matching agent and the optional LuCI package from the release or `out/openwrt/` to the router's `/tmp/`. Run the commands below over SSH with working package feeds. For a headless installation, omit the LuCI package.
 
 ### OpenWrt 23.05 / 24.10 (`opkg`, `.ipk`)
 
@@ -30,8 +30,8 @@ Both formats depend on `kmod-tun`, `ca-bundle`, `ip-full`, `nftables-json` and `
 
 ## Enroll in LuCI
 
-1. Refresh LuCI and open **Services → MeshTern → Settings**. Enter both HTTPS origins with their ports, for example `https://vpn.example.org:3001` and `https://vpn.example.org:28444`.
-2. Import the public CA as a single PEM certificate up to 16 KiB. The upload replaces `/etc/meshtern/ca.pem`. You can also select an existing PEM path under `/etc/meshtern/` or `/etc/ssl/certs/`.
+1. Refresh LuCI and open **Services → MeshTern → Settings**. Enter the **Server URL**, for example `https://vpn.example.org`. Leave **gRPC URL** empty to use the endpoint returned after enrollment key validation. If none is configured, the agent uses the server host on port 28444. Enter an explicit HTTPS origin to override it.
+2. Leave **CA PEM path** empty for public HTTPS. For a self-signed server, import its CA as a single PEM certificate up to 16 KiB. The upload replaces `/etc/meshtern/ca.pem`. You can also select an existing PEM path under `/etc/meshtern/` or `/etc/ssl/certs/`.
 3. Leave the TUN name at `mt0` and the listener at `0.0.0.0:31000` unless they conflict with another service. Leave the advertised endpoint empty for automatic discovery. For a fixed endpoint, enter a reachable host and port. The package leaves WAN input policy unchanged. See [discovery and fixed endpoints](../../docs/deployment.md#discovery-and-fixed-endpoints).
 4. Check **Enable MeshTern** and choose **Save & Apply**. Paste the enrollment key and choose **Enroll**. The form clears the key immediately. If approval is pending, wait for approval and submit the same key again without changing the device name or home.
 5. Open **Status**. Check the virtual IP and control connection. Each authorized destination shows its path, transport and latency when available. Direct paths distinguish LAN from public connections. Relayed paths identify the first edge node when known. **Disconnect** pauses the tunnel while the agent keeps running. Clear **Enable MeshTern** and apply to stop the service.
@@ -40,11 +40,10 @@ The enrollment helper uses the router hostname. Keep the [UCI home](meshtern/fil
 
 ## Enroll from SSH
 
-Copy the public CA to `/etc/meshtern/ca.pem` first. Use an interactive OpenWrt shell and turn off command tracing. The helper passes the key to the agent through `MESHTERN_ENROLLMENT_KEY`. It also accepts a single line on standard input. The key stays out of UCI and process arguments.
+For a self-signed server, copy its CA to `/etc/meshtern/ca.pem` first. The agent automatically loads `ca.pem` from its home when no CA path is configured. Use `meshtern.main.ca_file` for a different path and `meshtern.main.grpc_url` for an explicit gRPC origin. Use an interactive OpenWrt shell and turn off command tracing. The helper passes the key to the agent through `MESHTERN_ENROLLMENT_KEY`. It also accepts a single line on standard input. The key stays out of UCI and process arguments.
 
 ```sh
-uci set meshtern.main.server_url='https://vpn.example.org:3001'
-uci set meshtern.main.grpc_url='https://vpn.example.org:28444'
+uci set meshtern.main.server_url='https://vpn.example.org'
 uci commit meshtern
 set +x
 read -rs -p 'Enrollment key: ' MESHTERN_ENROLLMENT_KEY
@@ -100,9 +99,9 @@ export PO2LMO="$OPENWRT_X86_64_SDK/staging_dir/hostpkg/bin/po2lmo"
 bash apps/openwrt/scripts/build-ipk.sh
 ```
 
-The script builds static `release-lite` agents, verifies their ELF architectures, compiles Simplified Chinese translations and inspects all three IPK archives. Set `OPENWRT_ARM_ARCH` to the matching package architecture reported by your ARM64 router when using its SDK. The Rust Tier 3 targets `mips` and `mipsel` lack prebuilt standard libraries and require a custom toolchain.
+The script builds static `release-lite` agents, verifies their ELF architectures, compiles Simplified Chinese translations and inspects each IPK archive. It compiles the ARM64 binary once and packages it for both ARM64 architectures. Set `OPENWRT_ARM_ARCHS` to a space-separated list to customize the targets, or set `OPENWRT_ARM_ARCH` for a single target. The list takes precedence. The Rust Tier 3 targets `mips` and `mipsel` lack prebuilt standard libraries and require a custom toolchain.
 
-With `apk-tools` 3.x on `PATH`, the script also builds three APKv3 packages in `out/openwrt/`. Install `fakeroot` and `jq` and use a full host build with `mkpkg`, `adbdump` and `add` (see the [release workflow](../../.github/workflows/release.yml)). The script checks metadata and unpacks each APK into a temporary root with scripts and networking disabled. An empty local package supplies the router dependencies for this check.
+With `apk-tools` 3.x on `PATH`, the script also builds matching APKv3 packages in `out/openwrt/`. Install `fakeroot` and `jq` and use a full host build with `mkpkg`, `adbdump` and `add` (see the [release workflow](../../.github/workflows/release.yml)). The script checks metadata and unpacks each APK into a temporary root with scripts and networking disabled. An empty local package supplies the router dependencies for this check.
 
 Set `APK` to select a host binary or `REQUIRE_APK=1` to require APK output in CI. Either setting makes a missing or incompatible tool an error. With both unset and no `apk-tools` 3.x detected, the script builds only IPKs.
 
