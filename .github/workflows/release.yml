@@ -104,7 +104,8 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           file=openwrt-toolchain-24.10.5-x86-64_gcc-13.3.0_musl.Linux-x86_64.tar.zst
-          curl -fsSLO "https://downloads.openwrt.org/releases/24.10.5/targets/x86/64/$file"
+          curl -fsSLO --http1.1 --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 --speed-time 60 --speed-limit 10240 \
+            "https://downloads.openwrt.org/releases/24.10.5/targets/x86/64/$file"
           echo "25d4af62a9c445aab876cbc0fc764603bbb681386370ac06371f86da91a2b721  $file" | sha256sum -c -
           mkdir -p x86_64/staging_dir
           tar --zstd -xf "$file" --strip-components=1 -C x86_64/staging_dir
@@ -130,7 +131,8 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           file=openwrt-toolchain-24.10.5-armsr-armv8_gcc-13.3.0_musl.Linux-x86_64.tar.zst
-          curl -fsSLO "https://downloads.openwrt.org/releases/24.10.5/targets/armsr/armv8/$file"
+          curl -fsSLO --http1.1 --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 --speed-time 60 --speed-limit 10240 \
+            "https://downloads.openwrt.org/releases/24.10.5/targets/armsr/armv8/$file"
           echo "b6cd9d46849d94dc9543d0707e15caa233ac1781d3e9c7093320e933e3778758  $file" | sha256sum -c -
           mkdir -p aarch64/staging_dir
           tar --zstd -xf "$file" --strip-components=1 -C aarch64/staging_dir
@@ -157,18 +159,29 @@ jobs:
     runs-on: windows-latest
     steps:
       - *checkout
-      - name: Package the native desktop client with NSH 0.10.0
+      - name: Package the native desktop client with NSH 0.12.0
         working-directory: apps/desktop
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $zip = Join-Path $env:RUNNER_TEMP nsh.zip
-          Invoke-WebRequest 'https://github.com/longbridge/nsh/releases/download/v0.10.0/nsh-windows-x86_64.zip' -OutFile $zip
-          if ((Get-FileHash $zip).Hash -ne '2afa06c3d2514c062a7b02d7acec1a3ff6bdd8a3187b9dc40cc804e23681c8d2') {
+          Invoke-WebRequest 'https://github.com/longbridge/nsh/releases/download/v0.12.0/nsh-windows-x86_64.zip' -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'd2301b25c0356f74ff3fdbcf738a527f0eaec168ede43b5263639e7460073430') {
             throw 'NSH archive checksum mismatch'
           }
+          $linker = Join-Path $env:RUNNER_TEMP nsh-windows-linker.tar.gz
+          Invoke-WebRequest 'https://github.com/longbridge/nsh/releases/download/v0.12.0/nsh-windows-linker.tar.gz' -OutFile $linker
+          if ((Get-FileHash $linker -Algorithm SHA256).Hash -ne 'e671cb69c3a046b74d46b20fe647bb9284c4693aa1f821e4216eb44e670d9c2e') {
+            throw 'NSH Windows linker checksum mismatch'
+          }
           Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          tar -xzf $linker -C $env:RUNNER_TEMP
           $env:NSH_RUNTIME = Join-Path $env:RUNNER_TEMP 'nsh/runtime'
-          & "$env:RUNNER_TEMP/nsh/bin/nsh.exe" package --target windows
+          & "$env:RUNNER_TEMP/nsh/bin/nsh.exe" --offline package --target windows
+          $packaged = Get-Item .nsh/out/MeshTern/MeshTern.exe
+          $prebuilt = Get-Item "$env:RUNNER_TEMP/nsh/runtime/windows/nsh-windows-app.exe"
+          if ((Get-FileHash $packaged.FullName -Algorithm SHA256).Hash -eq (Get-FileHash $prebuilt.FullName -Algorithm SHA256).Hash -or $packaged.Length -ge $prebuilt.Length) {
+            throw "Expected stripped linked runner, got $($packaged.Length) bytes vs prebuilt $($prebuilt.Length) bytes"
+          }
       - name: Verify Wintun and build the Windows installer and ZIP
         env:
           GH_TOKEN: ${{ github.token }}
