@@ -14,6 +14,10 @@ pub struct EndToEnd {
     received: ReplayWindow,
     last_rx: i64,
     pub(super) last_tx: i64,
+    last_poll: i64,
+    probes: [i64; 5],
+    next_probe: usize,
+    pub(super) rtt_ms: Option<i64>,
 }
 
 impl EndToEnd {
@@ -28,11 +32,20 @@ impl EndToEnd {
         target: &Peer,
         tick: i64,
     ) -> Result<Option<Hop>> {
-        if tick - self.last_tx < 700 && self.last_tx != 0 {
+        if tick - self.last_poll < 700 && self.last_poll != 0 {
             return Ok(None);
         }
+        self.last_poll = tick;
         if self.available(tick) {
-            return self.seal(route, &Business::default(), tick).map(Some);
+            // Only empty sealed heartbeats use flow as a correlation token.
+            let probe = Business {
+                flow: tick as u64,
+                ..Default::default()
+            };
+            let hop = self.seal(route, &probe, tick)?;
+            self.probes[self.next_probe] = tick;
+            self.next_probe = (self.next_probe + 1) % self.probes.len();
+            return Ok(Some(hop));
         }
         let remote = B64.decode(&target.data_key)?;
         let mut ik = noise()
@@ -77,12 +90,15 @@ impl EndToEnd {
     pub fn finish(&mut self, hop: &Hop, tick: i64) -> Result<()> {
         let mut ik = self.pending.take().context("No pending session")?;
         ik.read_message(&hop.payload, &mut [0; 128])?;
-        self.install(ik, tick)
+        self.install(ik, tick)?;
+        self.rtt_ms = Some((tick - self.last_poll).max(0));
+        Ok(())
     }
 
     fn install(&mut self, ik: HandshakeState, tick: i64) -> Result<()> {
         self.cipher = Some(ik.into_stateless_transport_mode()?);
         self.received = ReplayWindow::default();
+        self.probes.fill(0);
         self.sent = 0;
         self.last_rx = tick;
         self.last_tx = tick;
@@ -119,6 +135,16 @@ impl EndToEnd {
         ensure!(body.reply == hop.reverse, "Direction mismatch");
         ensure!(self.received.accept(hop.nonce), "Stale relay datagram");
         self.last_rx = tick;
+        if body.reply
+            && body.flow != 0
+            && body.packet.is_empty()
+            && body.dns.is_empty()
+            && body.forwarding.is_none()
+            && let Some(sent) = self.probes.iter_mut().find(|t| **t as u64 == body.flow)
+        {
+            self.rtt_ms = Some((tick - *sent).max(0));
+            *sent = 0;
+        }
         Ok(body)
     }
 }

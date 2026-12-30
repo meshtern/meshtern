@@ -20,9 +20,9 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, net::SocketAddr};
 
 // Queries using this predicate alias the device as d. Its owner is retained for audit.
-pub(crate) const INFRASTRUCTURE: &str = "(EXISTS(
+pub(crate) const INFRASTRUCTURE: &str = "(NOT EXISTS(SELECT 1 FROM wireguard_peer w WHERE w.tenant=d.tenant AND w.device=d.id) AND (EXISTS(
     SELECT 1 FROM json_each(d.tags) WHERE value GLOB 'tag:*' OR value IN ('relay','p2p','gateway','exit'))
-    OR EXISTS(SELECT 1 FROM satellite_meta s WHERE s.tenant=d.tenant AND s.device=d.id))";
+    OR EXISTS(SELECT 1 FROM satellite_meta s WHERE s.tenant=d.tenant AND s.device=d.id)))";
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -133,14 +133,24 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
         return Ok(result);
     }
     let devices=rows(db,t,"SELECT json_object('id',d.id,'name',d.name,'owner',owner,'version',version,'os',os,'status',status,
+        'client_version',d.client_version,'cert_not_after',d.cert_not_after,'rotate_requested',json(iif(d.rotate_requested,'true','false')),
         'tags',json(tags),'compliant',compliant,'transports',json(transports),'endpoint',endpoint,
         'subnet_router',json(iif(d.subnet_router,'true','false')),'rx_bps',d.rx_bps,'tx_bps',d.tx_bps,
+        'wireguard',json(iif(w.device IS NOT NULL,'true','false')),'wireguard_gateway',w.gateway,
+        'wireguard_endpoint',s.wireguard_endpoint,'wireguard_public_key',s.wireguard_public_key,
         'binding',binding,'session',session,'approver',log.actor,'region',s.region,'note',s.note,'groups',json(u.groups_json))
         FROM device d JOIN account u ON u.tenant=d.tenant AND u.id=d.owner
         LEFT JOIN satellite_meta s ON s.tenant=d.tenant AND s.device=d.id
+        LEFT JOIN wireguard_peer w ON w.tenant=d.tenant AND w.device=d.id
         LEFT JOIN audit log ON log.tenant=d.tenant AND log.action='enrollment.approved' AND log.object=d.id
         WHERE d.tenant=? AND status!='deleted' ORDER BY d.name,d.id")?;
     for mut d in devices {
+        d["outdated"] = json!(
+            d["status"] == "active"
+                && d["client_version"]
+                    .as_str()
+                    .is_some_and(|v| crate::client::is_older_version(v, env!("CARGO_PKG_VERSION")))
+        );
         let groups = serde_json::from_value::<Vec<String>>(
             d.as_object_mut().unwrap().remove("groups").unwrap(),
         )?;
@@ -186,7 +196,13 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
         }
         if a.can("devices:read") {
             d["satellite"] = json!(satellite);
-            for field in ["region", "note", "endpoint"] {
+            for field in [
+                "region",
+                "note",
+                "endpoint",
+                "wireguard_endpoint",
+                "wireguard_public_key",
+            ] {
                 d.as_object_mut().unwrap().remove(field);
             }
             result.devices.push(d);
@@ -328,11 +344,25 @@ pub(crate) struct Update {
         skip_serializing_if = "Option::is_none"
     )]
     tx_bps: Option<Option<u64>>,
+    #[serde(
+        default,
+        deserialize_with = "optional_endpoint",
+        skip_serializing_if = "Option::is_none"
+    )]
+    wireguard_endpoint: Option<Option<String>>,
     region: Option<String>,
     note: Option<String>,
     capabilities: Option<Capabilities>,
     transports: Option<BTreeSet<Transport>>,
     compliant: Option<bool>,
+}
+
+fn optional_endpoint<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Ok(Some(
+        Option::<String>::deserialize(input)?.filter(|v| !v.is_empty()),
+    ))
 }
 
 enum Action {
@@ -388,9 +418,18 @@ fn apply(
         if matches!(action, Action::Update) && !device.satellite {
             return Err(MISSING);
         }
-        db.execute("INSERT INTO satellite_meta VALUES(?,?,?,?,?,?) ON CONFLICT(tenant,device) DO UPDATE SET
+        db.execute("INSERT INTO satellite_meta(tenant,device,region,note,p2p_assist,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(tenant,device) DO UPDATE SET
             region=excluded.region,note=excluded.note,p2p_assist=excluded.p2p_assist,updated_at=excluded.updated_at",
             params![t,id,input.region.unwrap_or(device.region),input.note.unwrap_or(device.note),caps.p2p,now()])?;
+        if let Some(endpoint) = input.wireguard_endpoint {
+            if let Some(value) = &endpoint {
+                crate::domain::wireguard::validate_endpoint(value)?;
+            }
+            db.execute(
+                "UPDATE satellite_meta SET wireguard_endpoint=? WHERE tenant=? AND device=?",
+                params![endpoint, t, id],
+            )?;
+        }
     }
     let compliant = input.compliant.unwrap_or(device.compliant);
     let transports = input.transports.as_ref().unwrap_or(&device.transports);
@@ -428,10 +467,25 @@ fn apply(
 fn edit(c: &Center, a: Actor, id: String, input: Update, action: Action) -> Reply {
     let (permission, event) = match action {
         Action::Promote => ("satellites:write", "satellite.promoted"),
+        Action::Update
+            if input.wireguard_endpoint.is_some()
+                && input.region.is_none()
+                && input.note.is_none()
+                && input.capabilities.is_none()
+                && input.transports.is_none()
+                && input.compliant.is_none()
+                && input.rx_bps.is_none()
+                && input.tx_bps.is_none() =>
+        {
+            ("satellites:admin", "satellite.updated")
+        }
         Action::Update => ("satellites:write", "satellite.updated"),
         Action::Demote => ("satellites:admin", "satellite.demoted"),
     };
     a.require(permission)?;
+    if permission == "satellites:write" && input.wireguard_endpoint.is_some() {
+        a.require("satellites:admin")?;
+    }
     if !a.can_satellite(&id) {
         return Err(DENIED);
     }
@@ -566,7 +620,7 @@ pub fn https_url(value: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
-fn valid_advertise(endpoint: &str) -> bool {
+pub(crate) fn valid_advertise(endpoint: &str) -> bool {
     if let Ok(addr) = endpoint.parse::<SocketAddr>() {
         return !enroll::invalid_endpoint(addr);
     }

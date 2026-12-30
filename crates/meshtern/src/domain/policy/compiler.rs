@@ -1,7 +1,7 @@
 use super::{
     Access, Assistant, Balance, BandwidthLimit, Compiled, DnsMapping, Grant, Inbound, Kind, Limit,
     Outbound, Peer, Policy, RelayPath, Resource, Restrictions, Rule, RuleTarget, Target, Transit,
-    Transport, Via, View, check_capability,
+    Transport, Via, View, WireGuardGrant, WireGuardPeerView, check_capability,
 };
 use crate::{
     auth::ExitControl,
@@ -115,6 +115,8 @@ impl Policy {
                     restrictions,
                     internal: BTreeSet::new(),
                     enforced: BTreeSet::new(),
+                    wireguard_peers: Vec::new(),
+                    wireguard_routes: Vec::new(),
                     outgoing: Vec::new(),
                     incoming: Vec::new(),
                     transit: Vec::new(),
@@ -201,13 +203,20 @@ impl Policy {
                     true => reverse_path.as_ref(),
                     false => rule.via.as_ref(),
                 };
-                let path = explicit.or_else(|| {
-                    relays
-                        .get(src.1.as_str())?
-                        .values()
-                        .find(|v| v.hops[0] != src.0 && v.hops[0] != dst.0)
-                });
-                self.grant(out, rule, service, (src, dst), end, path)
+                let automatic = relays
+                    .get(src.1.as_str())
+                    .into_iter()
+                    .flat_map(|network| network.values())
+                    .filter(|v| explicit.is_none() && v.hops[0] != src.0 && v.hops[0] != dst.0)
+                    .take(8);
+                self.grant(
+                    out,
+                    rule,
+                    service,
+                    (src, dst),
+                    end,
+                    explicit.into_iter().chain(automatic),
+                )
             };
             for (src, d) in &self.members {
                 if !out.views.contains_key(src) || !rule.matches(d) {
@@ -313,7 +322,80 @@ impl Policy {
                 );
             }
         }
+        self.attach_wireguard(&mut out);
         Ok(out)
+    }
+
+    fn attach_wireguard(&self, out: &mut Compiled) {
+        if self.wireguard.is_empty() {
+            return;
+        }
+        for view in out.views.values_mut() {
+            for inbound in &mut view.incoming {
+                let source = &mut inbound.grant.peer;
+                let gateway = match self
+                    .wireguard
+                    .get(&(source.device.clone(), source.network.clone()))
+                {
+                    Some((gateway, _)) => gateway,
+                    None => continue,
+                };
+                if view.local.device == *gateway {
+                    source.wireguard = true;
+                    continue;
+                }
+                // Authenticate the gateway transport but enforce this client's source /32.
+                let transport = &self.members[&(gateway.clone(), source.network.clone())].peer;
+                *source = Peer {
+                    address: source.address,
+                    membership: source.membership.clone(),
+                    ..transport.clone()
+                };
+            }
+        }
+        for (key, (gateway, public_key)) in &self.wireguard {
+            let source = match out.views.get(key) {
+                Some(source) => source,
+                None => continue,
+            };
+            let address = source.local.address;
+            let routes = source
+                .outgoing
+                .iter()
+                .filter(|o| !o.grant.excluded.contains(&o.grant.destination))
+                .map(|o| o.grant.clone())
+                .collect::<Vec<_>>();
+            if routes.is_empty() {
+                continue;
+            }
+            let mut outgoing = Vec::new();
+            let view = out
+                .views
+                .get_mut(&(gateway.clone(), key.1.clone()))
+                .unwrap();
+            for grant in routes {
+                let remote = grant.peer.device != *gateway;
+                outgoing.push(WireGuardGrant {
+                    generation: grant.generation.clone(),
+                    resource: grant.resource.clone(),
+                    kind: grant.kind,
+                    destination: grant.destination,
+                    services: grant.services.clone(),
+                    limit: grant.limit.clone(),
+                    peer: remote.then(|| grant.peer.clone()),
+                });
+                if remote {
+                    view.wireguard_routes.push(grant);
+                }
+            }
+            view.wireguard_peers.push(WireGuardPeerView {
+                device: key.0.clone(),
+                network: key.1.clone(),
+                address,
+                public_key: public_key.clone(),
+                outgoing,
+            });
+        }
     }
 
     // Only names visible to this client participate in short-name collisions.
@@ -428,15 +510,18 @@ impl Policy {
         }
     }
 
-    fn grant(
+    fn grant<'a>(
         &self,
         out: &mut Compiled,
         rule: &Rule,
         service: Option<&Resource>,
         (src, dst): (&Target, &Target),
         end: Option<i64>,
-        path: Option<&Via>,
+        paths: impl Iterator<Item = &'a Via>,
     ) -> Result<()> {
+        if self.wireguard.contains_key(dst) {
+            return Ok(());
+        }
         let m = &self.members[dst];
         let kind = service.map_or(Kind::Device, |r| r.kind);
         if check_capability(m, kind).is_err() {
@@ -444,8 +529,22 @@ impl Policy {
         }
         let source = &self.members[src].peer;
         let target = &m.peer;
+        let ingress = self.wireguard.get(src);
+        let gateway = ingress.map(|(id, _)| &self.members[&(id.clone(), src.1.clone())].peer);
+        let local = gateway.is_some_and(|g| g.device == dst.0);
+        if local && rule.via.as_ref().is_some_and(|v| v.required) {
+            return Ok(());
+        }
         let generation = &self.generations[&rule.id];
         let generation = match kind {
+            _ if ingress.is_some() => digest(serde_json::to_vec(&(
+                generation,
+                ingress,
+                gateway.map(|g| g.binding),
+                &source.membership,
+                &target.membership,
+                target.binding,
+            ))?),
             Kind::Device => digest(serde_json::to_vec(&(
                 generation,
                 &source.membership,
@@ -468,58 +567,6 @@ impl Policy {
             grace: rule.grace_seconds,
             end,
         };
-        let mut via = None;
-        if let Some(v) = path {
-            let network = match rule.via {
-                Some(_) => &rule.network,
-                None => &src.1,
-            };
-            let hops: Vec<_> = v
-                .hops
-                .iter()
-                .filter_map(|hop| self.members.get(&(hop.clone(), network.clone())))
-                .filter(|m| {
-                    m.tags.contains("relay")
-                        && m.peer.device != src.0
-                        && m.peer.device != dst.0
-                        && out
-                            .views
-                            .contains_key(&(m.peer.device.clone(), m.peer.network.clone()))
-                })
-                .map(|m| &m.peer)
-                .collect();
-            if hops.len() == v.hops.len() {
-                let route = digest(serde_json::to_vec(&(
-                    &self.generations[&rule.id],
-                    &source.membership,
-                    source.binding,
-                    &target.membership,
-                    target.binding,
-                    hops.iter()
-                        .map(|p| (&p.membership, p.binding))
-                        .collect::<Vec<_>>(),
-                ))?);
-                for (idx, h) in hops.iter().enumerate() {
-                    let key = (h.device.clone(), h.network.clone());
-                    let bandwidth = self.members[&key].bandwidth;
-                    out.views.get_mut(&key).unwrap().transit.push(Transit {
-                        route: route.clone(),
-                        previous: idx.checked_sub(1).map_or(source, |i| hops[i]).clone(),
-                        next: hops.get(idx + 1).copied().unwrap_or(target).clone(),
-                        limit: limit.clone(),
-                        bytes_per_second: [bandwidth.rx_bps, bandwidth.tx_bps]
-                            .into_iter()
-                            .flatten()
-                            .fold(v.bytes_per_second, u64::min),
-                        quota_bytes: v.quota_bytes,
-                    });
-                }
-                via = Some((route, hops, v.required));
-            }
-            if v.required && via.is_none() {
-                return Ok(());
-            }
-        }
         let (resource, name, mut names, mapped) = match service {
             Some(r) => (r.id.clone(), r.name.clone(), r.names.clone(), r.mapped),
             None => {
@@ -546,15 +593,85 @@ impl Policy {
             Some(addr) => IpNet::from(crate::mapping::translate(addr, range).unwrap()),
             None => range,
         };
+        if ingress.is_some() && destination.addr().is_ipv6() {
+            return Ok(());
+        }
+        let mut via = Vec::new();
+        for v in paths {
+            if local {
+                break;
+            }
+            let network = match rule.via {
+                Some(_) => &rule.network,
+                None => &src.1,
+            };
+            let hops: Vec<_> = v
+                .hops
+                .iter()
+                .filter_map(|hop| self.members.get(&(hop.clone(), network.clone())))
+                .filter(|m| {
+                    m.tags.contains("relay")
+                        && gateway.is_none_or(|g| g.device != m.peer.device)
+                        && m.peer.device != src.0
+                        && m.peer.device != dst.0
+                        && out
+                            .views
+                            .contains_key(&(m.peer.device.clone(), m.peer.network.clone()))
+                })
+                .map(|m| &m.peer)
+                .collect();
+            if hops.len() == v.hops.len() {
+                let route = digest(serde_json::to_vec(&(
+                    ingress.map_or(&self.generations[&rule.id], |_| &generation),
+                    &source.membership,
+                    source.binding,
+                    &target.membership,
+                    target.binding,
+                    hops.iter()
+                        .map(|p| (&p.membership, p.binding))
+                        .collect::<Vec<_>>(),
+                ))?);
+                for (idx, h) in hops.iter().enumerate() {
+                    let key = (h.device.clone(), h.network.clone());
+                    let bandwidth = self.members[&key].bandwidth;
+                    out.views.get_mut(&key).unwrap().transit.push(Transit {
+                        route: route.clone(),
+                        previous: idx
+                            .checked_sub(1)
+                            .map_or(gateway.unwrap_or(source), |i| hops[i])
+                            .clone(),
+                        next: hops.get(idx + 1).copied().unwrap_or(target).clone(),
+                        limit: limit.clone(),
+                        bytes_per_second: [bandwidth.rx_bps, bandwidth.tx_bps]
+                            .into_iter()
+                            .flatten()
+                            .fold(v.bytes_per_second, u64::min),
+                        quota_bytes: v.quota_bytes,
+                    });
+                }
+                via.push((route, hops, v.required));
+            }
+            if v.required && via.is_empty() {
+                return Ok(());
+            }
+        }
         let grant = |peer: &Peer, from_source: bool| {
-            let path = via.as_ref().map(|(route, hops, required)| RelayPath {
-                route: route.clone(),
-                adjacent: match from_source {
-                    true => hops[0].clone(),
-                    false => (*hops.last().unwrap()).clone(),
-                },
-                required: *required,
-            });
+            let mut paths = via
+                .iter()
+                .enumerate()
+                .map(|(index, (route, hops, required))| RelayPath {
+                    name: (from_source && index > 0).then(|| {
+                        self.members[&(hops[0].device.clone(), hops[0].network.clone())]
+                            .name
+                            .clone()
+                    }),
+                    route: route.clone(),
+                    adjacent: match from_source {
+                        true => hops[0].clone(),
+                        false => (*hops.last().unwrap()).clone(),
+                    },
+                    required: *required,
+                });
             Grant {
                 generation: generation.clone(),
                 resource: resource.clone(),
@@ -563,7 +680,8 @@ impl Policy {
                 excluded: BTreeSet::new(),
                 services: rule.services.clone(),
                 peer: peer.clone(),
-                path,
+                path: paths.next(),
+                candidates: paths.collect(),
                 limit: limit.clone(),
             }
         };
@@ -592,7 +710,7 @@ impl Policy {
             same_owner: kind == Kind::Device
                 && m.owner.is_some()
                 && self.members[src].owner == m.owner,
-            relay_name: via.as_ref().map(|(_, hops, _)| {
+            relay_name: via.first().map(|(_, hops, _)| {
                 self.members[&(hops[0].device.clone(), hops[0].network.clone())]
                     .name
                     .clone()

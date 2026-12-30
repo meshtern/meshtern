@@ -334,3 +334,141 @@ fn competing_tenants_cannot_exceed_the_community_quota() -> Result<()> {
     assert_eq!(create("third").unwrap_err().1, "COMMUNITY_SINGLE_ORG");
     Ok(())
 }
+
+#[test]
+fn v9_backfills_expiry_without_changing_identity_or_membership() -> Result<()> {
+    let lab = Lab::new("10.123.0.0/29")?;
+    let reg = lab.register(&lab.key(1, "setup")?, &Keys::generate()?, "prior")?;
+    let cert = reg.certificate.unwrap();
+    let expiry = meshtern::identity::cert_metadata(&cert)?.not_after;
+    lab.store.change(|db| {
+        db.execute_batch(
+            "ALTER TABLE device DROP COLUMN cert_not_after;
+        ALTER TABLE device DROP COLUMN prev_expires;
+        ALTER TABLE device DROP COLUMN prev_csr;
+        ALTER TABLE device DROP COLUMN prev_data_key;
+        ALTER TABLE device DROP COLUMN prev_fingerprint;
+        ALTER TABLE device DROP COLUMN rotate_requested;
+        ALTER TABLE settings DROP COLUMN auto_rotate_certs;
+        PRAGMA user_version=9;",
+        )?;
+        Ok(())
+    })?;
+    drop(lab.store);
+    for _ in 0..2 {
+        Store::open(lab._dir.path())?.read(|db|{
+            assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,u32>(0))?,12);
+            let device=reg.device.as_deref().unwrap();
+            db.query_row("SELECT cert,cert_not_after,rotate_requested,auto_rotate_certs,prev_fingerprint,prev_expires
+                FROM device JOIN settings USING(tenant) WHERE id=?",[device],|r|{
+                assert_eq!(r.get::<_,String>(0)?,cert);
+                assert_eq!(r.get::<_,i64>(1)?,expiry);
+                assert!(!r.get::<_,bool>(2)?);
+                assert!(r.get::<_,bool>(3)?);
+                assert!(r.get::<_,Option<String>>(4)?.is_none());
+                assert!(r.get::<_,Option<i64>>(5)?.is_none());
+                Ok(())
+            })?;
+            assert_eq!(network::memberships(db,&lab.admin.tenant,device)?[0].id,reg.memberships[0].id);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn device_expiry_matches_x509_for_utc_and_generalized_time() -> Result<()> {
+    use meshtern::{client::cert_not_after_ms, identity::cert_metadata};
+    for year in [2028, 2049, 2050, 2125] {
+        let mut cert = rcgen::CertificateParams::new(vec!["localhost".into()])?;
+        cert.not_after = rcgen::date_time_ymd(year, 12, 31) + time::Duration::seconds(86399);
+        let pem = cert.self_signed(&rcgen::KeyPair::generate()?)?.pem();
+        assert_eq!(
+            cert_not_after_ms(&pem),
+            Some(cert_metadata(&pem)?.not_after)
+        );
+    }
+    for invalid in [
+        "",
+        "-----BEGIN CERTIFICATE-----\nMIH/\n-----END CERTIFICATE-----",
+    ] {
+        assert!(cert_not_after_ms(invalid).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn v10_preserves_devices_memberships_and_settings() -> Result<()> {
+    let lab = Lab::new("10.121.0.0/29")?;
+    let reg = lab.register(&lab.key(1, "setup")?, &Keys::generate()?, "v10")?;
+    let device = reg.device.unwrap();
+    lab.store.change(|db| {
+        db.execute_batch(
+            "DROP TABLE webhook;
+            ALTER TABLE device DROP COLUMN client_version;
+            ALTER TABLE settings DROP COLUMN metrics_token_hash;
+            UPDATE settings SET auto_rotate_certs=0;
+            UPDATE device SET rotate_requested=1;
+            PRAGMA user_version=10;",
+        )?;
+        Ok(())
+    })?;
+    drop(lab.store);
+    for _ in 0..2 {
+        Store::open(lab._dir.path())?.read(|db| {
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+                12
+            );
+            assert!(db.table_exists(None, "webhook")?);
+            let certificate: String = db.query_row(
+                "SELECT cert FROM device JOIN settings USING(tenant)
+                WHERE id=? AND rotate_requested AND NOT auto_rotate_certs
+                AND client_version IS NULL AND metrics_token_hash IS NULL",
+                [&device],
+                |row| row.get(0),
+            )?;
+            assert_eq!(Some(&certificate), reg.certificate.as_ref());
+            assert_eq!(
+                network::memberships(db, &lab.admin.tenant, &device)?[0].id,
+                reg.memberships[0].id
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn v11_preserves_satellite_metadata_and_memberships() -> Result<()> {
+    let lab = Lab::new("10.121.0.0/29")?;
+    let reg = lab.register(&lab.key(1, "setup")?, &Keys::generate()?, "v11")?;
+    let device = reg.device.unwrap();
+    lab.store.change(|db| {
+        db.execute_batch(
+            "DROP TABLE wireguard_peer;
+            ALTER TABLE satellite_meta DROP COLUMN wireguard_endpoint;
+            ALTER TABLE satellite_meta DROP COLUMN wireguard_public_key;
+            PRAGMA user_version=11;",
+        )?;
+        db.execute(
+            "INSERT INTO satellite_meta VALUES(?,?,'West','keep',0,123)",
+            params![lab.admin.tenant, device],
+        )?;
+        Ok(())
+    })?;
+    drop(lab.store);
+    for _ in 0..2 {
+        Store::open(lab._dir.path())?.read(|db|{
+            assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,u32>(0))?,12);
+            assert!(db.table_exists(None,"wireguard_peer")?);
+            let membership:String=db.query_row("SELECT m.id FROM satellite_meta s JOIN member m USING(tenant,device)
+                JOIN device d ON d.tenant=s.tenant AND d.id=s.device WHERE s.device=? AND s.region='West' AND s.note='keep'
+                AND s.updated_at=123 AND NOT s.p2p_assist AND s.wireguard_endpoint IS NULL AND s.wireguard_public_key IS NULL",
+                [&device],|r|r.get(0))?;
+            assert_eq!(membership,reg.memberships[0].id);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}

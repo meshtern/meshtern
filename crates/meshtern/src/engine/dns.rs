@@ -217,10 +217,7 @@ fn authenticated(g: &Grant, peer: &str, generation: &str, route: Option<&str>) -
     g.kind == Kind::Dns
         && g.generation == generation
         && g.peer.device == peer
-        && match route {
-            Some(r) => g.path.as_ref().is_some_and(|p| p.route == r),
-            None => g.path.as_ref().is_none_or(|p| !p.required),
-        }
+        && g.allows_route(route)
 }
 
 impl Node {
@@ -233,6 +230,14 @@ impl Node {
         at: Time,
     ) -> Option<()> {
         if body.reply {
+            #[cfg(feature = "wireguard")]
+            if live_views(nets).any(|live| {
+                live.view.wireguard_routes.iter().any(|g| {
+                    authenticated(g, remote, &body.generation, route) && live.valid(&g.limit, at)
+                })
+            }) {
+                return self.wireguard.as_mut()?.dns_reply(nets, body, at);
+            }
             let pending = self.requests.get(&body.flow)?;
             if pending.peer != remote || pending.generation != body.generation {
                 return None;
@@ -655,6 +660,10 @@ async fn forward(shared: Shared, request: Forward) -> Option<()> {
         ..Default::default()
     };
     let mut node = shared.node.lock();
+    #[cfg(feature = "wireguard")]
+    if grant.peer.wireguard {
+        return node.wireguard.as_mut()?.dns_reply(&state, body, at);
+    }
     let permit = node.permits.get(&grant.generation)?.clone();
     node.send_business(grant, request.route.as_deref(), body, &permit, until, at)
 }

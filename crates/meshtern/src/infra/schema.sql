@@ -124,6 +124,13 @@ CREATE TABLE IF NOT EXISTS device (
     csr TEXT NOT NULL,
     cert TEXT NOT NULL,
     fingerprint TEXT NOT NULL UNIQUE,
+    cert_not_after INTEGER,
+    prev_fingerprint TEXT,
+    prev_expires INTEGER,
+    prev_csr TEXT,
+    prev_data_key TEXT,
+    client_version TEXT,
+    rotate_requested INTEGER NOT NULL DEFAULT 0,
     binding INTEGER NOT NULL DEFAULT 1,
     session INTEGER NOT NULL DEFAULT 0,
     endpoint TEXT,
@@ -240,7 +247,20 @@ CREATE TABLE IF NOT EXISTS api_token_profile (
 CREATE TABLE IF NOT EXISTS satellite_meta (
     tenant TEXT NOT NULL, device TEXT NOT NULL, region TEXT NOT NULL DEFAULT '',
     note TEXT NOT NULL DEFAULT '', p2p_assist INTEGER NOT NULL DEFAULT 1,
-    updated_at INTEGER NOT NULL, PRIMARY KEY(tenant,device)
+    updated_at INTEGER NOT NULL, wireguard_endpoint TEXT, wireguard_public_key TEXT,
+    PRIMARY KEY(tenant,device)
+);
+CREATE TABLE IF NOT EXISTS wireguard_peer (
+    tenant TEXT NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,
+    device TEXT NOT NULL,
+    gateway TEXT NOT NULL,
+    network TEXT NOT NULL,
+    public_key TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    rotated_at INTEGER NOT NULL,
+    revoked_at INTEGER,
+    PRIMARY KEY (tenant, device),
+    FOREIGN KEY (tenant, device) REFERENCES device(tenant, id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS mfa_challenge (
     id TEXT PRIMARY KEY,
@@ -267,10 +287,28 @@ CREATE TABLE IF NOT EXISTS settings (
     max_enrollment_key_ttl_secs INTEGER NOT NULL DEFAULT 604800,
     login_rate_per_min INTEGER NOT NULL DEFAULT 20,
     audit_retention_days INTEGER NOT NULL DEFAULT 90,
+    metrics_token_hash TEXT,
+    auto_rotate_certs INTEGER NOT NULL DEFAULT 1,
     oidc_enabled INTEGER NOT NULL DEFAULT 1,
     updated_at INTEGER NOT NULL
 );
 CREATE TRIGGER IF NOT EXISTS tenant_settings AFTER INSERT ON tenant BEGIN
     INSERT INTO settings(tenant,updated_at) VALUES(NEW.id,0);
 END;
-PRAGMA user_version = 9;
+CREATE TABLE IF NOT EXISTS webhook (
+    tenant TEXT NOT NULL REFERENCES tenant(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    url TEXT NOT NULL,
+    format TEXT NOT NULL DEFAULT 'generic',
+    secret TEXT,
+    events_json TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_status INTEGER,
+    last_error TEXT,
+    last_sent_at INTEGER,
+    PRIMARY KEY (tenant, id)
+);
+PRAGMA user_version = 12;

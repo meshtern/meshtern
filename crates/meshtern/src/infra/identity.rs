@@ -3,22 +3,78 @@ use crate::store::{digest, directory, secret, write_file};
 use anyhow::Result;
 #[cfg(feature = "center")]
 use anyhow::ensure;
+#[cfg(any(feature = "center", feature = "wireguard"))]
+use base64::engine::general_purpose::STANDARD as B64_STANDARD;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 #[cfg(feature = "center")]
 use rcgen::{
-    BasicConstraints, Certificate, CertificateSigningRequestParams, ExtendedKeyUsagePurpose, IsCa,
-    KeyUsagePurpose, PublicKeyData,
+    BasicConstraints, Certificate, CertificateParams, CertificateSigningRequestParams,
+    DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+    PKCS_ED25519, PublicKeyData,
 };
-use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ED25519};
-use ring::signature::Ed25519KeyPair;
 #[cfg(feature = "center")]
 use ring::signature::{ED25519, UnparsedPublicKey};
+use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use rustls::pki_types::{PrivatePkcs8KeyDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use snow::Builder;
 use std::net::SocketAddr;
 #[cfg(feature = "center")]
 use std::{fs, path::Path};
+#[cfg(feature = "center")]
 use time::{Duration, OffsetDateTime};
+
+#[cfg(any(feature = "center", feature = "wireguard"))]
+pub(crate) fn wireguard_public(private: [u8; 32]) -> String {
+    B64_STANDARD
+        .encode(curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(private).to_bytes())
+}
+
+#[cfg(any(feature = "center", feature = "wireguard"))]
+pub(crate) fn wireguard_key(value: &str) -> Option<[u8; 32]> {
+    use curve25519_dalek::montgomery::MontgomeryPoint;
+
+    const MODULUS: [u8; 32] = {
+        let mut p = [0xff; 32];
+        p[0] = 0xed;
+        p[31] = 0x7f;
+        p
+    };
+    let bytes: [u8; 32] = B64_STANDARD.decode(value).ok()?.try_into().ok()?;
+    if bytes.iter().rev().ge(MODULUS.iter().rev()) {
+        return None;
+    }
+    // Clamping sets bit 254, so this fixed public scalar clears the cofactor.
+    (MontgomeryPoint(bytes).mul_clamped([0; 32]).to_bytes() != [0; 32]).then_some(bytes)
+}
+
+#[cfg(all(test, any(feature = "center", feature = "wireguard")))]
+#[test]
+fn wireguard_keys_must_be_canonical_and_contributory() {
+    for key in [
+        "4Ot6fDtBuK4WVuP68Z/EatoJjeucMrH9hmIFFl9JuAA=",
+        "X5yVvKNQjCSx0LFVnIPvWwREXMRYHI6G2CJO3dCfEVc=",
+    ] {
+        assert_eq!(wireguard_key(key), None);
+    }
+    for (low, high) in [(0, 0), (1, 0), (0, 0x80)] {
+        let mut key = [0; 32];
+        key[0] = low;
+        key[31] = high;
+        assert_eq!(wireguard_key(&B64_STANDARD.encode(key)), None);
+    }
+    for low in [0xec, 0xed, 0xee, 0xff] {
+        let mut key = [0xff; 32];
+        key[0] = low;
+        key[31] = 0x7f;
+        assert_eq!(wireguard_key(&B64_STANDARD.encode(key)), None);
+    }
+    let public = wireguard_public(rand::random());
+    let mut key = wireguard_key(&public).unwrap();
+    assert_eq!(B64_STANDARD.encode(key), public);
+    key[31] |= 0x80;
+    assert_eq!(wireguard_key(&B64_STANDARD.encode(key)), None);
+}
 
 pub fn noise() -> Builder<'static> {
     Builder::new(
@@ -32,6 +88,70 @@ pub fn tunnel_host(device: &str) -> String {
     format!("{device}.meshtern.invalid")
 }
 
+#[cfg(feature = "center")]
+#[derive(Debug, Serialize)]
+pub struct CertMeta {
+    pub fingerprint: String,
+    pub not_before: i64,
+    pub not_after: i64,
+    pub days_remaining: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sans: Vec<String>,
+}
+
+#[cfg(feature = "center")]
+pub fn cert_metadata(pem: &str) -> Result<CertMeta> {
+    use rustls::pki_types::CertificateDer;
+    use sha2::{Digest, Sha256};
+    let der = CertificateDer::from_pem_slice(pem.as_bytes())?;
+    let cert = CertificateParams::from_ca_cert_der(&der)?;
+    let not_after = cert.not_after.unix_timestamp() * 1000;
+    Ok(CertMeta {
+        fingerprint: format!("{:x}", Sha256::digest(der)),
+        not_before: cert.not_before.unix_timestamp() * 1000,
+        not_after,
+        days_remaining: (not_after - crate::store::now()).div_euclid(86_400_000),
+        sans: cert
+            .subject_alt_names
+            .into_iter()
+            .filter_map(|name| match name {
+                rcgen::SanType::DnsName(value) => Some(value.to_string()),
+                rcgen::SanType::IpAddress(ip) => Some(ip.to_string()),
+                _ => None,
+            })
+            .collect(),
+    })
+}
+
+#[cfg(feature = "center")]
+fn server_hosts(hosts: Vec<String>) -> Result<Vec<String>> {
+    ensure!((1..=32).contains(&hosts.len()), "INVALID_HOSTS");
+    let mut result = Vec::new();
+    for host in hosts {
+        let host = host.trim();
+        let host = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => ip.to_string(),
+            Err(_) => {
+                ensure!(
+                    host.len() <= 253
+                        && host.split('.').all(|part| (1..=63).contains(&part.len())
+                            && !part.starts_with('-')
+                            && !part.ends_with('-')
+                            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                        && host.bytes().any(|b| b.is_ascii_alphabetic()),
+                    "INVALID_HOSTS"
+                );
+                host.to_ascii_lowercase()
+            }
+        };
+        if !result.contains(&host) {
+            result.push(host);
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(feature = "center")]
 fn params(name: &str, hosts: Vec<String>) -> Result<CertificateParams> {
     let mut p = CertificateParams::new(hosts)?;
     p.distinguished_name = DistinguishedName::new();
@@ -112,6 +232,22 @@ impl Issuer {
         })
     }
 
+    pub fn reissue_server(&self, home: &Path, hosts: Vec<String>) -> Result<CertMeta> {
+        let mut leaf = params("MeshTern", server_hosts(hosts)?)?;
+        leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let key = KeyPair::generate()?;
+        let pem = leaf.signed_by(&key, &self.ca, &self.ca_key)?.pem();
+        let meta = cert_metadata(&pem)?;
+        let path = home.join("server.key");
+        let prior = fs::read(&path)?;
+        write_file(&path, key.serialize_pem())?;
+        if let Err(error) = write_file(&home.join("server.pem"), pem) {
+            write_file(&path, prior)?;
+            return Err(error);
+        }
+        Ok(meta)
+    }
+
     pub fn issue(&self, csr: &str, device: &str) -> Result<(String, String)> {
         let mut request = CertificateSigningRequestParams::from_pem(csr)?;
         let mut leaf = params(device, vec![])?;
@@ -174,15 +310,45 @@ pub struct Keys {
     pub csr: String,
 }
 
+fn pem(label: &str, der: &[u8]) -> String {
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for chunk in der.chunks(48) {
+        base64::engine::general_purpose::STANDARD.encode_string(chunk, &mut out);
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
 impl Keys {
     pub fn generate() -> Result<Self> {
-        let key = KeyPair::generate_for(&PKCS_ED25519)?;
-        let csr = params("MeshTern device", vec![])?
-            .serialize_request(&key)?
-            .pem()?;
+        let key = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+            .map_err(|_| anyhow::anyhow!("Control key generation failed"))?;
+        let pair = Ed25519KeyPair::from_pkcs8(key.as_ref())
+            .map_err(|_| anyhow::anyhow!("Invalid control key"))?;
+        // PKCS#10 with an empty subject and attributes. The issuer assigns the device name.
+        let algorithm = b"\x30\x05\x06\x03\x2b\x65\x70";
+        let info = [
+            b"\x30\x33\x02\x01\x00\x30\x00\x30\x2a".as_slice(),
+            algorithm,
+            b"\x03\x21\x00",
+            pair.public_key().as_ref(),
+            b"\xa0\x00",
+        ]
+        .concat();
+        let signature = pair.sign(&info);
+        let request = [
+            b"\x30\x7f".as_slice(),
+            &info,
+            algorithm,
+            b"\x03\x41\x00",
+            signature.as_ref(),
+        ]
+        .concat();
+        let csr = pem("CERTIFICATE REQUEST", &request);
         let data = noise().generate_keypair()?;
         Ok(Self {
-            control: key.serialize_pem(),
+            control: pem("PRIVATE KEY", key.as_ref()),
             data: B64.encode(data.private),
             public: B64.encode(data.public),
             csr,
@@ -190,8 +356,8 @@ impl Keys {
     }
 
     fn sign(&self, context: &[u8], recipient: &str) -> Result<(String, String)> {
-        let key = KeyPair::from_pem(&self.control)?;
-        let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(key.serialized_der())
+        let key = PrivatePkcs8KeyDer::from_pem_slice(self.control.as_bytes())?;
+        let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(key.secret_pkcs8_der())
             .map_err(|_| anyhow::anyhow!("Invalid control key"))?;
         let data = B64.decode(&self.data)?;
         let remote = B64.decode(recipient)?;

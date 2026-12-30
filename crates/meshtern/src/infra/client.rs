@@ -23,6 +23,82 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
+pub fn is_older_version(client: &str, server: &str) -> bool {
+    fn numeric(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+    }
+    fn identifiers(s: &str) -> bool {
+        s.split('.')
+            .all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    }
+    fn parse(version: &str) -> Option<([u64; 3], Option<&str>)> {
+        let mut parts = version.split('+');
+        let version = parts.next()?;
+        if parts.next().is_some_and(|s| !identifiers(s)) || parts.next().is_some() {
+            return None;
+        }
+        let mut parts = version.splitn(2, '-');
+        let mut numbers = parts.next()?.split('.');
+        let mut core = [0; 3];
+        for value in &mut core {
+            let s = numbers.next()?;
+            if !numeric(s) || s.len() > 1 && s.starts_with('0') {
+                return None;
+            }
+            *value = s.parse().ok()?;
+        }
+        let pre = parts.next();
+        if numbers.next().is_some()
+            || pre.is_some_and(|s| {
+                !identifiers(s)
+                    || s.split('.')
+                        .any(|id| numeric(id) && id.len() > 1 && id.starts_with('0'))
+            })
+        {
+            return None;
+        }
+        Some((core, pre))
+    }
+    let (Some((a, x)), Some((b, y))) = (parse(client), parse(server)) else {
+        return false;
+    };
+    if a != b {
+        return a < b;
+    }
+    let rank = |s: &str| (!numeric(s), if numeric(s) { s.len() } else { 0 });
+    match (x, y) {
+        (Some(_), None) => true,
+        (Some(x), Some(y)) => x
+            .split('.')
+            .map(|s| (rank(s), s))
+            .lt(y.split('.').map(|s| (rank(s), s))),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn semver_precedence_ignores_build_and_rejects_invalid_input() {
+    for pair in [
+        "0.0.1-rc.2",
+        "0.0.1-rc.10",
+        "0.0.1-rc.10.a",
+        "0.0.1",
+        "0.1.0",
+        "1.0.0",
+    ]
+    .windows(2)
+    {
+        assert!(is_older_version(pair[0], pair[1]));
+        assert!(!is_older_version(pair[1], pair[0]));
+    }
+    assert!(!is_older_version("1.0.0+1", "1.0.0+2"));
+    for v in ["", "0.1", "1.0.0-rc.02", "1.0.0-", "01.0.0"] {
+        assert!(!is_older_version(v, "2.0.0"));
+        assert!(!is_older_version("0.0.0", v));
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Membership {
     pub id: String,
@@ -259,7 +335,90 @@ pub struct Profile {
     pub registration: Registration,
 }
 
+fn der_value<'a>(input: &mut &'a [u8], tag: u8) -> Option<&'a [u8]> {
+    let (&actual, rest) = input.split_first()?;
+    if actual != tag {
+        return None;
+    }
+    let (&len, mut rest) = rest.split_first()?;
+    let size = match len {
+        0..=127 => usize::from(len),
+        0x81..=0x84 => {
+            let (bytes, tail) = rest.split_at_checked(usize::from(len & 127))?;
+            rest = tail;
+            bytes
+                .iter()
+                .fold(0usize, |acc, b| (acc << 8) | usize::from(*b))
+        }
+        _ => return None,
+    };
+    let (value, tail) = rest.split_at_checked(size)?;
+    *input = tail;
+    Some(value)
+}
+
+pub fn cert_not_after_ms(pem: &str) -> Option<i64> {
+    let der = CertificateDer::from_pem_slice(pem.as_bytes()).ok()?;
+    let mut cert = der_value(&mut der.as_ref(), 0x30)?;
+    let mut tbs = der_value(&mut cert, 0x30)?;
+    if tbs.first() == Some(&0xa0) {
+        der_value(&mut tbs, 0xa0)?;
+    }
+    for tag in [2, 0x30, 0x30] {
+        der_value(&mut tbs, tag)?;
+    }
+    let mut validity = der_value(&mut tbs, 0x30)?;
+    let before = *validity.first()?;
+    if !matches!(before, 0x17 | 0x18) {
+        return None;
+    }
+    der_value(&mut validity, before)?;
+    let tag = *validity.first()?;
+    let bytes = der_value(&mut validity, tag)?.strip_suffix(b"Z")?;
+    if !validity.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let decimal = |part: &[u8]| part.iter().fold(0i32, |n, b| n * 10 + i32::from(b - b'0'));
+    let year = match (tag, bytes.len()) {
+        (0x17, 12) => {
+            let y = decimal(&bytes[..2]);
+            y + 1900 + i32::from(y < 50) * 100
+        }
+        (0x18, 14) => decimal(&bytes[..4]),
+        _ => return None,
+    };
+    let tail = &bytes[bytes.len() - 10..];
+    let pair = |i: usize| (tail[i] - b'0') * 10 + tail[i + 1] - b'0';
+    let date = time::Date::from_calendar_date(year, pair(0).try_into().ok()?, pair(2)).ok()?;
+    Some(
+        date.with_hms(pair(4), pair(6), pair(8))
+            .ok()?
+            .assume_utc()
+            .unix_timestamp()
+            * 1000,
+    )
+}
+
+#[derive(Debug)]
+pub(crate) struct NewBinding;
+impl std::fmt::Display for NewBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Device binding changed")
+    }
+}
+impl std::error::Error for NewBinding {}
+
 impl Profile {
+    pub fn needs_rotation(&self, now_ms: i64, threshold_days: i64) -> bool {
+        self.registration
+            .certificate
+            .as_deref()
+            .and_then(cert_not_after_ms)
+            .is_some_and(|expiry| {
+                expiry < now_ms.saturating_add(threshold_days.saturating_mul(86_400_000))
+            })
+    }
+
     pub fn load(home: &Path) -> Result<Self> {
         let profile: Self = serde_json::from_slice(&fs::read(home.join("device.json"))?)?;
         ensure!(
@@ -390,6 +549,18 @@ impl Profile {
     }
 
     pub async fn rotate(&self, home: &Path) -> Result<Registration> {
+        self.rotate_with(home, None).await
+    }
+
+    pub async fn rotate_with(
+        &self,
+        home: &Path,
+        rpc: Option<ControlClient<Channel>>,
+    ) -> Result<Registration> {
+        let mut rpc = match rpc {
+            Some(rpc) => rpc,
+            None => self.channel().await?,
+        };
         let keys = Keys::generate()?;
         let intent = Intent {
             data_key: keys.public.clone(),
@@ -398,7 +569,13 @@ impl Profile {
             rotation: self.registration.device.clone(),
             ..self.intent.clone()
         };
-        let challenge = self.remote.post("challenge", ()).await?;
+        let challenge = match rpc.challenge(wire::Empty {}).await {
+            Ok(reply) => serde_json::from_slice(&reply.into_inner().challenge_json)?,
+            Err(error) if error.code() == tonic::Code::Unimplemented => {
+                self.remote.post("challenge", ()).await?
+            }
+            Err(error) => return Err(error.into()),
+        };
         let proof = Proof::create(
             intent.clone(),
             String::new(),
@@ -406,7 +583,6 @@ impl Profile {
             &keys,
             Some(&self.keys),
         )?;
-        let mut rpc = self.channel().await?;
         let message = rpc
             .rotate(wire::Rotation {
                 proof_json: serde_json::to_vec(&proof)?,
@@ -508,12 +684,18 @@ pub async fn stream(
         ensure!(
             Some(&scope.tenant_id) == profile.intent.tenant.as_ref()
                 && reg.device.as_ref() == Some(&scope.device_id)
-                && reg.binding == scope.binding_ver
                 && reg.epoch == scope.recovery_epoch
                 && session.is_none_or(|s| s == scope.session_epoch),
             "Invalid scope"
         );
         let event = frame.event.context("Missing event")?;
+        if reg.binding < scope.binding_ver
+            && session.is_none()
+            && matches!(event, Received::Welcome(_))
+        {
+            return Err(NewBinding.into());
+        }
+        ensure!(reg.binding == scope.binding_ver, "Invalid binding");
         if let Received::Welcome(w) = event {
             // The initial join sends a probe. Start periodic probes one interval later.
             if session.is_none() {
@@ -521,7 +703,12 @@ pub async fn stream(
             }
             session = Some(scope.session_epoch);
             joined = Time::sample().tick;
-            let joins = state.write().welcome(&scope, &w.networks)?;
+            let joins = {
+                let mut nets = state.write();
+                let joins = nets.welcome(&scope, &w.networks)?;
+                nets.server_version = (!w.server_version.is_empty()).then_some(w.server_version);
+                joins
+            };
             install(&state.read(), w.tunnel_certificate.as_deref())?;
             for withdrawal in w.withdrawals {
                 ensure!(
@@ -555,12 +742,19 @@ pub async fn stream(
                 if discovery.is_some() {
                     capabilities.push("udp-discovery-v1".into());
                 }
+                #[cfg(feature = "wireguard")]
+                let wireguard_public_key = state.read().wireguard_public_key.clone();
                 send(
                     &tx,
                     &s,
                     Event::Resume(Resume {
                         last_applied_seq,
                         require_snapshot: true,
+                        #[cfg(feature = "wireguard")]
+                        wireguard_public_key,
+                        #[cfg(not(feature = "wireguard"))]
+                        wireguard_public_key: String::new(),
+                        client_version: env!("CARGO_PKG_VERSION").into(),
                         capabilities,
                     }),
                 )

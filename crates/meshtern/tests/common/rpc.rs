@@ -9,6 +9,10 @@ use tokio::net::TcpListener;
 
 impl Lab {
     pub async fn start(&self) -> Result<Remote> {
+        Ok(self.start_with_center().await?.0)
+    }
+
+    pub async fn start_with_center(&self) -> Result<(Remote, Center)> {
         control::configure_tls();
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let home = self._dir.path();
@@ -25,12 +29,15 @@ impl Lab {
             None,
             false,
         ));
-        tokio::spawn(control::listen(center, home.into(), listener));
-        Ok(Remote {
-            https,
-            grpc: url,
-            ca: std::fs::read_to_string(home.join("ca.pem"))?,
-        })
+        tokio::spawn(control::listen(center.clone(), home.into(), listener));
+        Ok((
+            Remote {
+                https,
+                grpc: url,
+                ca: std::fs::read_to_string(home.join("ca.pem"))?,
+            },
+            center,
+        ))
     }
 
     pub fn profile(&self, remote: &Remote, key: &str, name: &str) -> Result<Profile> {

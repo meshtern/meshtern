@@ -153,6 +153,8 @@ impl Desktop {
             config.listen,
             config.advertise,
             connected,
+            #[cfg(feature = "wireguard")]
+            None,
         )
         .await
     }

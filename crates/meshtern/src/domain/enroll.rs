@@ -264,6 +264,7 @@ struct Issued {
     id: String,
     cert: String,
     fingerprint: String,
+    not_after: i64,
 }
 
 fn signed(issuer: &Issuer, i: &Intent, device: String) -> Result<Issued> {
@@ -272,6 +273,9 @@ fn signed(issuer: &Issuer, i: &Intent, device: String) -> Result<Issued> {
         .map_err(|_| invalid("INVALID_CSR"))?;
     Ok(Issued {
         id: device,
+        not_after: crate::identity::cert_metadata(&cert)
+            .map_err(|_| crate::error::UNAVAILABLE)?
+            .not_after,
         cert,
         fingerprint,
     })
@@ -290,8 +294,8 @@ fn activate(
     if db.execute("UPDATE enrollment_key SET remaining=remaining-1 WHERE tenant=? AND digest=? AND remaining>0",
         params![t,hash])?!=1 {return Err(conflict("CREDENTIAL_USED"))}
     db.execute(
-        "INSERT INTO device(tenant,id,owner,name,os,version,data_key,csr,cert,fingerprint,endpoint,transports)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,(SELECT default_transports FROM settings WHERE tenant=?1))",
+        "INSERT INTO device(tenant,id,owner,name,os,version,data_key,csr,cert,fingerprint,cert_not_after,endpoint,transports)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,(SELECT default_transports FROM settings WHERE tenant=?1))",
         params![
             t,
             d,
@@ -303,6 +307,7 @@ fn activate(
             i.csr,
             issuer.cert,
             issuer.fingerprint,
+            issuer.not_after,
             i.endpoint.map(|addr| addr.to_string())
         ],
     )?;
@@ -360,6 +365,7 @@ pub fn register(store: &Store, ca: &Issuer, mut proof: Proof) -> Result<Registra
             params![i.tenant,i.request,hash,serde_json::to_string(i)?])?;
         if k.manual {
             audit(db,i.resolved_tenant(),&k.owner,"enrollment.requested",&i.request)?;
+            db.execute("INSERT INTO alerts VALUES(?,'device.pending',?)",params![i.tenant,i.request])?;
             return result(db,ca,store.epoch,i,None)
         }
         let d=activate(db,i,&hash,k,cert,"auto")?;
@@ -388,8 +394,8 @@ pub(crate) fn authorize_device(
         &format!(
             "SELECT d.tenant,t.rev,d.endpoint FROM device d JOIN tenant t ON t.id=d.tenant
         JOIN account a ON a.tenant=t.id AND a.id=d.owner
-        WHERE d.fingerprint=? AND d.status='active' AND t.status='active'
-        AND ({} OR (a.active=1 AND a.role!='auditor' AND (a.expires IS NULL OR a.expires>?)))",
+        WHERE (d.fingerprint=?1 OR (d.prev_fingerprint=?1 AND d.prev_expires>?2)) AND d.status='active' AND t.status='active'
+        AND ({} OR (a.active=1 AND a.role!='auditor' AND (a.expires IS NULL OR a.expires>?2)))",
             crate::satellites::INFRASTRUCTURE
         ),
         params![fingerprint, now()],
@@ -401,26 +407,49 @@ pub fn rotate(store: &Store, ca: &Issuer, proof: Proof, peer_cert: &str) -> Resu
     let i = &proof.intent;
     let device = i.rotation.as_deref().ok_or(MISSING)?;
     let tenant = i.tenant.as_deref().ok_or(MISSING)?;
-    let (old_csr,old_key):(String,String)=store.read(|db|Ok(db.query_row(
-        "SELECT csr,data_key FROM device WHERE tenant=? AND id=? AND fingerprint=? AND status='active'",
-        params![i.tenant,device,peer_cert],|r|Ok((r.get(0)?,r.get(1)?)))?))?;
-    if i.csr == old_csr || i.data_key == old_key {
+    let (old_csr, old_key, binding, reused): (String, String, u64, bool) = store.read(|db| {
+        Ok(db.query_row(
+            "SELECT iif(fingerprint=?3,csr,prev_csr),iif(fingerprint=?3,data_key,prev_data_key),
+                binding,csr=?5 OR data_key=?6
+         FROM device WHERE tenant=?1 AND id=?2 AND status='active'
+         AND (fingerprint=?3 OR (prev_fingerprint=?3 AND prev_expires>?4))",
+            params![tenant, device, peer_cert, now(), i.csr, i.data_key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?)
+    })?;
+    if reused || i.csr == old_csr || i.data_key == old_key {
         return Err(conflict("KEY_REUSE"));
     }
     ca.verify(&proof, Some((&old_csr, &old_key)))
         .map_err(|_| UNAUTHENTICATED)?;
     let cert = signed(ca, i, device.into())?;
     store.change(|db| {
-        consume_nonce(db,&proof,store.epoch)?;
+        consume_nonce(db, &proof, store.epoch)?;
         authorize_device(db, peer_cert)?;
         crate::store::changed(db.execute(
-            "UPDATE device SET csr=?,cert=?,fingerprint=?,data_key=?,binding=binding+1,session=session+1
-            WHERE tenant=? AND id=? AND fingerprint=? AND status='active'",
-            params![i.csr,cert.cert,cert.fingerprint,i.data_key,i.tenant,device,peer_cert],
+            "UPDATE device SET csr=?1,cert=?2,fingerprint=?3,data_key=?4,cert_not_after=?5,
+             prev_fingerprint=?6,prev_csr=?7,prev_data_key=?8,prev_expires=?9+86400000,
+             rotate_requested=0,binding=binding+1,session=session+1
+             WHERE tenant=?10 AND id=?11 AND binding=?12 AND status='active'
+             AND (fingerprint=?6 OR (prev_fingerprint=?6 AND prev_expires>?9))",
+            params![
+                i.csr,
+                cert.cert,
+                cert.fingerprint,
+                i.data_key,
+                cert.not_after,
+                peer_cert,
+                old_csr,
+                old_key,
+                now(),
+                tenant,
+                device,
+                binding
+            ],
         )?)?;
-        audit(db,tenant,device,"binding.rotated",device)?;
-        advance(db,tenant)?;
-        result(db,ca,store.epoch,i,Some(device.into()))
+        audit(db, tenant, device, "binding.rotated", device)?;
+        advance(db, tenant)?;
+        result(db, ca, store.epoch, i, Some(device.into()))
     })
 }
 
@@ -441,9 +470,17 @@ pub fn set_status(db: &Connection, a: &Actor, d: &str, status: &str) -> Result<(
         WHERE tenant=?2 AND id=?3 AND status!='deleted' AND (status!='revoked' OR ?1='deleted')",
         params![status,t,d])?!=1 {return Err(MISSING)}
     if matches!(status, "revoked" | "deleted") {
+        db.execute("UPDATE device SET prev_fingerprint=NULL,prev_expires=NULL,prev_csr=NULL,prev_data_key=NULL,
+            rotate_requested=0 WHERE tenant=? AND id=?",params![t,d])?;
         for member in network::memberships(db, t, d)? {
             network::leave(db, t, &member.network, d)?;
         }
+    }
+    if status == "revoked" {
+        db.execute(
+            "INSERT INTO alerts VALUES(?,'device.revoked',?)",
+            params![t, d],
+        )?;
     }
     advance(db, t)?;
     audit(db, t, &a.id, "device.status", &format!("{d}/{status}"))

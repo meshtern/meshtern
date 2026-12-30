@@ -6,7 +6,8 @@ pub use rules::{Resource, Rule, RuleTarget, Schedule, Selector, Via};
 pub use view::{
     Balance, BandwidthLimit, CandidateKind, DnsMapping, ExitControl, Grade, Grant, Inbound, Kind,
     Limit, MAX_LOCAL_ENDPOINTS, MAX_REFLECTED_ENDPOINTS, ObservedEndpoint, Outbound, Peer,
-    Protocol, RelayPath, Restrictions, Service, Transit, Transport, View, candidate_ip,
+    Protocol, RelayPath, Restrictions, Service, Transit, Transport, View, WireGuardGrant,
+    WireGuardPeerView, candidate_ip,
 };
 
 use crate::{
@@ -183,9 +184,7 @@ impl Compiled {
                 if !blocked(&v.local.device, &a.grant.resource) {
                     return true;
                 }
-                if let Some(path) = &a.grant.path {
-                    routes.insert(path.route.clone());
-                }
+                routes.extend(a.grant.relay_paths().map(|p| p.route.clone()));
                 false
             });
             v.incoming
@@ -209,6 +208,7 @@ pub struct Policy {
     pub generations: BTreeMap<String, String>,
     pub resources: BTreeMap<String, Resource>,
     members: BTreeMap<Target, Member>,
+    wireguard: BTreeMap<Target, (String, String)>,
     groups: BTreeMap<String, Group>,
     reserved: BTreeSet<IpNet>,
 }
@@ -225,15 +225,22 @@ impl Policy {
         let mut q = db.prepare_cached(&format!(
             "SELECT m.device,m.network,m.id,m.address,d.binding,d.data_key,d.endpoint,
             d.owner,a.groups_json,d.tags,d.compliant,d.os,d.version,a.expires,d.transports,d.subnet_router,
-            d.rx_bps,d.tx_bps,d.name,{infrastructure} FROM member m
+            d.rx_bps,d.tx_bps,d.name,{infrastructure},w.gateway,w.public_key FROM member m
             JOIN device d ON m.tenant=d.tenant AND m.device=d.id
             JOIN account a ON d.tenant=a.tenant AND d.owner=a.id
-            WHERE d.tenant=? AND d.status='active' AND ({infrastructure} OR (a.active=1 AND a.role!='auditor'))"
+            LEFT JOIN wireguard_peer w ON w.tenant=d.tenant AND w.device=d.id
+            WHERE (w.device IS NULL OR (w.network=m.network AND w.revoked_at IS NULL AND EXISTS(
+                SELECT 1 FROM device g JOIN member gm ON gm.tenant=g.tenant AND gm.device=g.id
+                WHERE g.tenant=w.tenant AND g.id=w.gateway AND gm.network=w.network AND g.status='active'
+                AND EXISTS(SELECT 1 FROM json_each(g.tags) WHERE value='gateway'))))
+            AND d.tenant=? AND d.status='active' AND ({infrastructure} OR (a.active=1 AND a.role!='auditor'))"
         ))?;
+        let mut wireguard = BTreeMap::new();
         let members = q
             .query_map([t], |r| {
                 let personal = !r.get::<_, bool>(19)?;
                 let peer = Peer {
+                    wireguard: false,
                     device: r.get(0)?,
                     network: r.get(1)?,
                     membership: r.get(2)?,
@@ -251,8 +258,12 @@ impl Policy {
                     nat_symmetric: false,
                     transports: json_column(r, 14)?,
                 };
+                let target = (peer.device.clone(), peer.network.clone());
+                if let Some(gateway) = r.get(20)? {
+                    wireguard.insert(target.clone(), (gateway, r.get(21)?));
+                }
                 Ok((
-                    (peer.device.clone(), peer.network.clone()),
+                    target,
                     Member {
                         peer,
                         name: r.get(18)?,
@@ -314,6 +325,7 @@ impl Policy {
             generations,
             resources,
             members,
+            wireguard,
             groups,
         })
     }

@@ -49,7 +49,11 @@ impl Candidates {
             .iter_mut()
             .map(|i| &mut i.grant)
             .chain(view.outgoing.iter_mut().map(|o| &mut o.grant))
+            .chain(&mut view.wireguard_routes)
         {
+            for path in &mut grant.candidates {
+                attach(&mut path.adjacent);
+            }
             if let Some(path) = &mut grant.path {
                 attach(&mut path.adjacent);
                 if path.required {

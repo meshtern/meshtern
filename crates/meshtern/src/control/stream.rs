@@ -103,6 +103,7 @@ impl Center {
                         networks: networks.clone(),
                         tunnel_certificate: tunnel_certificate.take(),
                         withdrawals: withdrawals.clone(),
+                        server_version: env!("CARGO_PKG_VERSION").into(),
                     }),
                 )
                 .await?;
@@ -135,6 +136,29 @@ impl Center {
                 };
                 match frame.event.ok_or(DENIED)? {
                     AgentEvent::Resume(resume) => {
+                        let version = &resume.client_version;
+                        if version.len() > 64 || !version.bytes().all(|b| (32..=126).contains(&b)) {
+                            return Err(DENIED);
+                        }
+                        if !resume.wireguard_public_key.is_empty() {
+                            self.report_wireguard_key(&s, &resume.wireguard_public_key)?;
+                        }
+                        if !version.is_empty() {
+                            self.store.write(|db| {
+                                db.execute(
+                                    "UPDATE device SET client_version=?1 WHERE tenant=?2 AND id=?3
+                                    AND binding=?4 AND session=?5 AND client_version IS NOT ?1",
+                                    params![
+                                        version,
+                                        s.tenant_id,
+                                        s.device_id,
+                                        s.binding_ver,
+                                        s.session_epoch
+                                    ],
+                                )?;
+                                Ok(())
+                            })?;
+                        }
                         discover.get_or_insert_with(|| {
                             let automatic =
                                 resume.capabilities.iter().any(|c| c == "udp-discovery-v1");

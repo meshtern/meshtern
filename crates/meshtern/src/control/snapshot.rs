@@ -76,10 +76,11 @@ impl Center {
         sub.use_reserved = !pending
             && sub.acknowledged
             && sub.seq < sub.reserved
-            && sub
-                .view
-                .as_ref()
-                .is_some_and(|old| old.incoming == view.incoming && old.transit == view.transit);
+            && sub.view.as_ref().is_some_and(|old| {
+                old.incoming == view.incoming
+                    && old.wireguard_peers == view.wireguard_peers
+                    && old.transit == view.transit
+            });
         let (seq, operations) = match sub.use_reserved {
             true => (sub.seq + 1, Vec::new()),
             false => {
@@ -93,7 +94,15 @@ impl Center {
                 (seq, operations)
             }
         };
+        let rotate_requested = self.store.read(|db| {
+            let mut query = db.prepare_cached(
+                "SELECT d.rotate_requested OR (s.auto_rotate_certs AND coalesce(d.cert_not_after<?3,0))
+                 FROM device d JOIN settings s USING(tenant) WHERE d.tenant=?1 AND d.id=?2"
+            )?;
+            Ok(query.query_row(params![s.tenant_id, s.device_id, at+30*86_400_000_i64], |r| r.get(0))?)
+        })?;
         Snapshot {
+            rotate_requested,
             scope: scope.clone(),
             seq,
             rev: catalog.rev,

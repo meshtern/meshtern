@@ -160,7 +160,7 @@ impl Node {
         at: Time,
     ) -> Option<()> {
         if let Some(route) = route {
-            let path = g.path.as_ref()?;
+            let path = g.relay_paths().find(|p| p.route == route)?;
             let hop = self
                 .relay
                 .get_mut(route)?
@@ -192,9 +192,7 @@ impl Node {
         let relayed = live_views(nets)
             .flat_map(|live| {
                 live.view
-                    .outgoing
-                    .iter()
-                    .map(|o| &o.grant)
+                    .transport_grants()
                     .chain(live.view.incoming.iter().map(|i| &i.grant))
             })
             .filter(|g| matches!(self.path(g, at), Some(Some(_))))
@@ -224,22 +222,22 @@ impl Node {
                 let permit = self.permits[&g.generation].clone();
                 self.send_business(g, route.as_deref(), body, &permit, end, at);
             }
-            for o in &live.view.outgoing {
-                let g = &o.grant;
-                let Some(path) = &g.path else { continue };
+            for g in live.view.transport_grants() {
                 let Some(end) = live.deadline(&g.limit, at) else {
                     continue;
                 };
-                if !self.healthy(&path.adjacent.device, at) {
-                    continue;
+                for path in g.relay_paths() {
+                    if !self.healthy(&path.adjacent.device, at) {
+                        continue;
+                    }
+                    let session = self.relay.entry(path.route.clone()).or_default();
+                    let probe = (path, &g.peer, end);
+                    if session.available(at.tick) {
+                        probes.push(probe);
+                        continue;
+                    }
+                    handshakes.push((session.last_tx, probe));
                 }
-                let session = self.relay.entry(path.route.clone()).or_default();
-                let probe = (path, &g.peer, end);
-                if session.available(at.tick) {
-                    probes.push(probe);
-                    continue;
-                }
-                handshakes.push((session.last_tx, probe));
             }
         }
         // Let live paths send heartbeats and receive replies between bursts of new handshakes.

@@ -78,12 +78,13 @@ fn affected(before: &Compiled, after: &Compiled) -> BTreeSet<Target> {
             |key| match (before.views.get(*key), after.views.get(*key)) {
                 (Some(old), Some(current)) => {
                     old.incoming != current.incoming
+                        || old.wireguard_peers != current.wireguard_peers
                         || old.bandwidth != current.bandwidth
                         || old.transit != current.transit
                         || old.local.transports != current.local.transports
                 }
                 (Some(v), None) | (None, Some(v)) => {
-                    !v.incoming.is_empty() || !v.transit.is_empty()
+                    !v.incoming.is_empty() || !v.transit.is_empty() || !v.wireguard_peers.is_empty()
                 }
                 _ => false,
             },
@@ -549,8 +550,22 @@ fn deliveries(
                 .iter()
                 .filter(|r| previous.is_none_or(|view| !view.transit.contains(r)))
                 .map(|r| &r.limit);
+            let wireguard = v.wireguard_peers.iter().flat_map(|peer| {
+                let retained = previous.and_then(|view| {
+                    view.wireguard_peers.iter().find(|p| {
+                        p.device == peer.device
+                            && p.address == peer.address
+                            && p.public_key == peer.public_key
+                    })
+                });
+                peer.outgoing
+                    .iter()
+                    .filter(move |g| retained.is_none_or(|p| !p.outgoing.contains(g)))
+                    .map(|g| &g.limit)
+            });
             incoming
                 .chain(transit)
+                .chain(wireguard)
                 .map(|limit| {
                     let bound = at + i64::from(limit.seconds) * 1000;
                     limit.end.map_or(bound, |end| end.min(bound))

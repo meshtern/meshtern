@@ -20,39 +20,113 @@ use crate::{
     store::{Store, advance, audit, digest, now},
     wire::{self, AgentFrame, CenterFrame, Scope, control_server::Control},
 };
+use anyhow::Context;
 use parking_lot::{Mutex, RwLock};
 use rusqlite::{Connection, OptionalExtension, params};
+use rustls::{
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    sign::CertifiedKey,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
+    path::Path,
     sync::Arc,
+    time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
+
+#[derive(Debug)]
+struct ServerKey(RwLock<Arc<CertifiedKey>>);
+
+impl rustls::server::ResolvesServerCert for ServerKey {
+    fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.read().clone())
+    }
+}
+
+fn server_key(root: &Path) -> anyhow::Result<Arc<CertifiedKey>> {
+    Ok(Arc::new(CertifiedKey::from_der(
+        vec![CertificateDer::from_pem_file(root.join("server.pem"))?],
+        PrivateKeyDer::from_pem_file(root.join("server.key"))?,
+        rustls::crypto::CryptoProvider::get_default().context("TLS not configured")?,
+    )?))
+}
+
+fn employee_device(db: &Connection, cert: &str) -> Result<network::EmployeeDevice> {
+    let current: String = db
+        .query_row(
+            "SELECT fingerprint FROM device WHERE status='active'
+        AND (fingerprint=?1 OR (prev_fingerprint=?1 AND prev_expires>?2))",
+            params![cert, now()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(DENIED)?;
+    network::employee_device(db, &current)
+}
 
 pub async fn listen(
     center: Center,
     root: std::path::PathBuf,
     socket: tokio::net::TcpListener,
 ) -> anyhow::Result<()> {
-    use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
-    let read = |name: &str| std::fs::read(root.join(name));
-    let tls = ServerTlsConfig::new()
-        .identity(Identity::from_pem(read("server.pem")?, read("server.key")?))
-        .client_ca_root(Certificate::from_pem(read("ca.pem")?));
+    use futures::StreamExt;
+    use tonic::transport::Server;
+    center.webhooks.start(&center.store);
+    let mut reload = center.tls_reload.subscribe();
+    let initial = center
+        .store
+        .read(|_| server_key(&root).map_err(|_| UNAVAILABLE))?;
+    let key = Arc::new(ServerKey(RwLock::new(initial)));
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_file(root.join("ca.pem"))?)?;
+    let provider = rustls::crypto::CryptoProvider::get_default().context("TLS not configured")?;
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()?;
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?
+        .with_client_cert_verifier(verifier)
+        .with_cert_resolver(key.clone());
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    // Tonic implements Connected for TlsStream<TcpStream>, including peer certificates.
+    let address = socket.local_addr()?;
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(socket)
+        .map(move |tcp| {
+            let acceptor = acceptor.clone();
+            async move {
+                let tcp = tcp?;
+                tcp.set_nodelay(true)?;
+                tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await?
+            }
+        })
+        .buffer_unordered(256);
     let discovery = center.discovery.clone();
-    let udp = tokio::net::UdpSocket::bind(socket.local_addr()?).await;
+    let udp = tokio::net::UdpSocket::bind(address).await;
     let service = wire::control_server::ControlServer::new(center.clone())
         .max_encoding_message_size(16 * 1024 * 1024);
     let server = Server::builder()
-        .tls_config(tls)?
         .add_service(service)
-        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(socket));
+        .serve_with_incoming(incoming);
     let server = async {
         tokio::select! {
             result = server => result,
             _ = center.sample_telemetry() => unreachable!(),
+            _ = async {
+                while reload.changed().await.is_ok() {
+                    match center.store.read(|_| server_key(&root).map_err(|_| UNAVAILABLE)) {
+                        Ok(next) => *key.0.write() = next,
+                        Err(error) => eprintln!("gRPC certificate reload failed: {error}"),
+                    }
+                }
+            } => unreachable!(),
+            _ = center.maintain_certificates() => unreachable!(),
             _ = center.maintain_audit() => unreachable!(),
             _ = center.mirror_presence(), if center.redis.is_some() => unreachable!(),
         }
@@ -115,6 +189,9 @@ type Sessions = BTreeMap<String, BTreeMap<String, Session>>;
 #[derive(Clone)]
 pub struct Center {
     pub store: Store,
+    pub(crate) webhooks: Arc<crate::domain::webhooks::Queue>,
+    pub(crate) auth_denied: Arc<Mutex<BTreeMap<String, std::sync::atomic::AtomicU64>>>,
+    pub(crate) tls_reload: watch::Sender<u64>,
     pub ca: Arc<Issuer>,
     pub trusted_proxies: Arc<[ipnet::IpNet]>,
     pub control_port: u16,
@@ -154,7 +231,8 @@ fn session_revision(db: &Connection, scope: &Scope) -> Result<Option<u64>> {
         THEN t.rev END
         FROM device d JOIN tenant t ON t.id=d.tenant JOIN account a ON a.tenant=t.id AND a.id=d.owner
         WHERE t.id=?1 AND d.id=?2 AND d.binding=?3 AND d.session=?4
-        AND d.status='active' AND t.status='active'",
+        AND d.status='active' AND t.status='active'
+        AND (d.prev_expires IS NULL OR d.prev_expires>?5)",
             crate::satellites::INFRASTRUCTURE
         ))?
         .query_row(
@@ -179,13 +257,14 @@ fn certificate<T>(request: &Request<T>) -> std::result::Result<String, Status> {
 fn inactive_certificate(db: &Connection, fingerprint: &str) -> Fault {
     match db
         .query_row(
-            "SELECT status FROM device WHERE fingerprint=?",
-            [fingerprint],
+            "SELECT status FROM device WHERE fingerprint=?1 OR (prev_fingerprint=?1 AND prev_expires>?2)",
+            params![fingerprint, now()],
             |row| row.get::<_, String>(0),
         )
         .optional()
     {
-        Ok(Some(status)) if matches!(status.as_str(), "disabled" | "active") => DENIED,
+        Ok(Some(status)) if status == "disabled" => Fault(DENIED.0, "DEVICE_DISABLED"),
+        Ok(Some(status)) if status == "active" => DENIED,
         Ok(_) => Fault(DENIED.0, "DEVICE_REVOKED"),
         Err(_) => UNAVAILABLE,
     }
@@ -204,8 +283,11 @@ fn status(err: Fault) -> Status {
 impl Center {
     pub fn new(store: Store, issuer: Issuer) -> Self {
         Self {
+            webhooks: Arc::new(crate::domain::webhooks::Queue::new(&store)),
+            auth_denied: Default::default(),
             store,
             ca: Arc::new(issuer),
+            tls_reload: watch::channel(0).0,
             trusted_proxies: Default::default(),
             control_port: 28444,
             public_grpc: None,
@@ -225,6 +307,98 @@ impl Center {
     pub fn with_redis(mut self, redis: Option<Arc<Redis>>) -> Self {
         self.redis = redis;
         self
+    }
+
+    pub(crate) fn server_metadata(&self) -> Result<crate::identity::CertMeta> {
+        let pem =
+            std::fs::read_to_string(self.store.home.join("server.pem")).map_err(|_| UNAVAILABLE)?;
+        crate::identity::cert_metadata(&pem).map_err(|_| UNAVAILABLE)
+    }
+
+    pub(crate) fn renew_server(
+        &self,
+        manual: Option<(&crate::auth::Actor, Vec<String>)>,
+    ) -> Result<crate::identity::CertMeta> {
+        self.store.write(|db| {
+            let current = self.server_metadata()?;
+            let (hosts, tenants, actor, action) = match manual {
+                Some((a, hosts)) => {
+                    if db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM tenant WHERE id!=?)",
+                        [&a.tenant],
+                        |r| r.get::<_, bool>(0),
+                    )? {
+                        return Err(crate::error::conflict("REISSUE_REQUIRES_SINGLE_TENANT"));
+                    }
+                    (
+                        hosts,
+                        vec![a.tenant.clone()],
+                        a.id.as_str(),
+                        "cert.server_reissued",
+                    )
+                }
+                None => {
+                    if current.days_remaining >= 30 {
+                        return Ok(current);
+                    }
+                    let mut query = db.prepare(
+                        "SELECT t.id, s.auto_rotate_certs FROM tenant t
+                         JOIN settings s ON t.id=s.tenant WHERE t.status='active'",
+                    )?;
+                    let tenants = query
+                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    if !tenants.is_empty() && !tenants.iter().any(|(_, enabled)| *enabled) {
+                        return Ok(current);
+                    }
+                    let ids = tenants.into_iter().map(|(id, _)| id).collect();
+                    (vec![], ids, "system", "cert.server_auto_renewed")
+                }
+            };
+            let hosts = match hosts.is_empty() {
+                true => current.sans,
+                false => hosts,
+            };
+            let meta = self
+                .ca
+                .reissue_server(&self.store.home, hosts)
+                .map_err(|e| match e.to_string().as_str() {
+                    "INVALID_HOSTS" => crate::error::invalid("INVALID_HOSTS"),
+                    _ => UNAVAILABLE,
+                })?;
+            self.tls_reload.send_modify(|v| *v += 1);
+            for tenant in tenants {
+                crate::store::audit_event(
+                    db,
+                    &tenant,
+                    actor,
+                    action,
+                    "server",
+                    "ok",
+                    &crate::store::audit_source_ip(),
+                    &serde_json::json!({"sans":meta.sans}),
+                )?;
+            }
+            Ok(meta)
+        })
+    }
+
+    async fn maintain_certificates(&self) {
+        let mut tick = tokio::time::interval(Duration::from_secs(12 * 3600));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if let Err(error) = self.renew_server(None) {
+                eprintln!("Server certificate renewal failed: {error}");
+                let _ = self.store.read(|db| {
+                    let mut query = db.prepare("SELECT id FROM tenant WHERE status='active'")?;
+                    for tenant in query.query_map([], |r| r.get::<_, String>(0))? {
+                        self.webhooks.emit(&tenant?, "cert.renew_failed", "server");
+                    }
+                    Ok(())
+                });
+            }
+        }
     }
 
     async fn maintain_audit(&self) {
@@ -414,14 +588,33 @@ impl Center {
         Ok(catalog)
     }
 
+    fn report_wireguard_key(&self, s: &Scope, key: &str) -> Result<()> {
+        crate::identity::wireguard_key(key).ok_or(DENIED)?;
+        self.store.change(|db| {
+            db.execute("INSERT INTO satellite_meta(tenant,device,updated_at,wireguard_public_key)
+                SELECT tenant,id,?1,?2 FROM device d WHERE tenant=?3 AND id=?4 AND binding=?5 AND session=?6
+                AND status='active' AND EXISTS(SELECT 1 FROM json_each(d.tags) WHERE value='gateway')
+                ON CONFLICT(tenant,device) DO UPDATE SET wireguard_public_key=excluded.wireguard_public_key,
+                updated_at=excluded.updated_at WHERE wireguard_public_key IS NOT excluded.wireguard_public_key",
+                params![now(),key,s.tenant_id,s.device_id,s.binding_ver,s.session_epoch])?;
+            Ok(())
+        })
+    }
+
     fn open(&self, cert: &str) -> Result<(Scope, String)> {
         self.limits.sync.take(cert.to_owned())?;
         let (scope, csr, concurrent, mut sessions) = self.store.write(|db| {
             let (s, csr) = db
                 .query_row(
-                    "UPDATE device SET session=session+1 WHERE fingerprint=? AND status='active'
-                RETURNING tenant,id,binding,session,csr",
-                    [cert],
+                    "UPDATE device SET session=session+1,
+                     rotate_requested=iif(fingerprint=?1,rotate_requested,1),
+                     prev_fingerprint=iif(fingerprint=?1,NULL,prev_fingerprint),
+                     prev_expires=iif(fingerprint=?1,NULL,prev_expires),
+                     prev_csr=iif(fingerprint=?1,NULL,prev_csr),
+                     prev_data_key=iif(fingerprint=?1,NULL,prev_data_key)
+                     WHERE status='active' AND (fingerprint=?1 OR (prev_fingerprint=?1 AND prev_expires>?2))
+                     RETURNING tenant,id,binding,session,coalesce(prev_csr,csr)",
+                    params![cert,now()],
                     |r| {
                         Ok((
                             Scope {
@@ -506,7 +699,7 @@ impl Control for Center {
             .map_err(status)?;
         self.store
             .read(|db| {
-                let device = network::employee_device(db, &cert)?;
+                let device = employee_device(db, &cert)?;
                 let current_network_id = device.member.map(|m| m.network).unwrap_or_default();
                 let networks = network::directory(db, &device.actor)?
                     .into_iter()
@@ -540,7 +733,7 @@ impl Control for Center {
         let current = self
             .store
             .read(|db| {
-                let device = network::employee_device(db, &cert)?;
+                let device = employee_device(db, &cert)?;
                 if device
                     .member
                     .as_ref()
@@ -555,7 +748,7 @@ impl Control for Center {
             Some(current) => current,
             None => self
                 .store
-                .change(|db| switch(db, network::employee_device(db, &cert)?))
+                .change(|db| switch(db, employee_device(db, &cert)?))
                 .map_err(status)?,
         };
         Ok(Response::new(wire::SwitchNetworkReply {
@@ -589,6 +782,26 @@ impl Control for Center {
             }
         });
         Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn challenge(
+        &self,
+        request: Request<wire::Empty>,
+    ) -> std::result::Result<Response<wire::ChallengeReply>, Status> {
+        let cert = certificate(&request)?;
+        self.limits.challenge.take(cert.clone()).map_err(status)?;
+        self.store
+            .read(|db| {
+                enroll::authorize_device(db, &cert)
+                    .optional()?
+                    .ok_or_else(|| inactive_certificate(db, &cert))
+            })
+            .map_err(status)?;
+        let challenge = enroll::challenge(&self.store, &self.ca).map_err(status)?;
+        Ok(Response::new(wire::ChallengeReply {
+            challenge_json: serde_json::to_vec(&challenge)
+                .map_err(|_| Status::internal("Encoding"))?,
+        }))
     }
 
     async fn rotate(
@@ -629,8 +842,9 @@ impl Control for Center {
                     return Ok(rev);
                 }
                 db.execute(
-                    "UPDATE device SET endpoint=? WHERE fingerprint=?",
-                    params![endpoint, cert],
+                    "UPDATE device SET endpoint=?1 WHERE status='active'
+                     AND (fingerprint=?2 OR (prev_fingerprint=?2 AND prev_expires>?3))",
+                    params![endpoint, cert, now()],
                 )?;
                 advance(db, &tenant)
             })

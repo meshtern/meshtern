@@ -3,6 +3,7 @@ package meshtern.control.v1;
 
 service Control {
   rpc Sync(stream AgentFrame) returns (stream CenterFrame);
+  rpc Challenge(Empty) returns (ChallengeReply);
   rpc Rotate(Rotation) returns (Registration);
   rpc Announce(Endpoint) returns (Accepted);
   rpc ListNetworks(Empty) returns (NetworkList);
@@ -22,6 +23,7 @@ message SwitchNetworkReply {
   string address = 3;
 }
 
+message ChallengeReply { bytes challenge_json = 1; }
 message Rotation { bytes proof_json = 1; }
 message Registration { bytes registration_json = 1; }
 message Endpoint { string socket = 1; }
@@ -59,6 +61,7 @@ message Welcome {
   repeated string networks = 1;
   optional string tunnel_certificate = 2;
   repeated Withdrawal withdrawals = 3;
+  string server_version = 4;
 }
 
 message Withdrawal {
@@ -71,6 +74,8 @@ message Resume {
   uint64 last_applied_seq = 1;
   repeated string capabilities = 2;
   bool require_snapshot = 3;
+  string client_version = 4;
+  string wireguard_public_key = 5;
 }
 
 message ViewUpdate {

@@ -80,7 +80,7 @@ impl Node {
         Some((live, &option.grant, path, end))
     }
 
-    fn transmit(
+    pub(in crate::engine) fn transmit(
         &mut self,
         g: &Grant,
         session: &Session,
@@ -115,7 +115,34 @@ impl Node {
         Some(())
     }
 
+    fn send_reply(
+        &mut self,
+        g: &Grant,
+        session: &mut Session,
+        packet: Packet,
+        end: i64,
+        at: Time,
+    ) -> Option<()> {
+        let healthy = match session.path.route.as_deref() {
+            None => self.healthy(&g.peer.device, at),
+            Some(route) => self.healthy_relays(g, at).any(|(id, _)| id == route),
+        };
+        if !healthy {
+            session.switch_route(self.path(g, at)?);
+        }
+        self.transmit(g, session, packet, true, end, at)
+    }
+
     pub fn outbound(&mut self, nets: &Networks, mut packet: Packet, at: Time) -> Option<()> {
+        #[cfg(feature = "wireguard")]
+        if self
+            .flows
+            .outgoing
+            .get(&packet.flow)
+            .is_some_and(|s| s.wireguard.is_some())
+        {
+            return None;
+        }
         let socket_source = packet.flow.src;
         if cfg!(windows) && !self.flows.replies.contains_key(&packet.flow) {
             if self.flows.protected(&packet.flow, at.tick) {
@@ -163,8 +190,16 @@ impl Node {
             let (g, end) = session.authorized(nets, true, at)?;
             packet.translate(session.original.dst, session.original.src)?;
             session.used = at.tick;
-            // The replacement relay may still be handshaking when the peer replies first.
-            let sent = self.transmit(g, &session, packet, true, end, at);
+            #[cfg(feature = "wireguard")]
+            if g.peer.wireguard {
+                let sent =
+                    self.wireguard
+                        .as_ref()?
+                        .reply(nets, &g.peer.device, &g.generation, packet, at);
+                self.flows.replies.insert(f, session);
+                return sent;
+            }
+            let sent = self.send_reply(g, &mut session, packet, end, at);
             self.flows.replies.insert(f, session);
             return sent;
         }
@@ -174,11 +209,8 @@ impl Node {
         if let Some(mut s) = self.flows.outgoing.remove(&f)
             && let Some((g, end)) = s.authorized(nets, false, at)
         {
-            let up = match &s.path.route {
-                None => self.healthy(&s.path.peer, at),
-                Some(r) => self.relay.get(r).is_some_and(|e| e.available(at.tick)),
-            };
-            if up && self.ready(g, at) {
+            if let Some(route) = self.choose(g, at) {
+                s.switch_route(route);
                 s.used = at.tick;
                 let sent = self.transmit(g, &s, packet, false, end, at);
                 self.flows.outgoing.insert(f, s);
@@ -201,7 +233,7 @@ impl Node {
         Some(())
     }
 
-    fn deliver(
+    pub(in crate::engine) fn deliver(
         &mut self,
         nets: &Networks,
         remote: &str,
@@ -217,16 +249,12 @@ impl Node {
                 return None;
             }
             let valid = live_views(nets).any(|live| {
-                live.view.outgoing.iter().any(|entry| {
-                    let g = &entry.grant;
+                live.view.transport_grants().any(|g| {
                     g.kind != Kind::Device
                         && g.generation == body.generation
                         && g.peer.device == remote
                         && live.valid(&g.limit, at)
-                        && match route {
-                            Some(r) => g.path.as_ref().is_some_and(|p| p.route == r),
-                            None => g.path.as_ref().is_none_or(|p| !p.required),
-                        }
+                        && g.allows_route(route)
                 })
             });
             if !valid {
@@ -248,10 +276,11 @@ impl Node {
             if s.id != body.flow
                 || s.path.peer != remote
                 || nets.by_id.get(&s.path.network)?.current.as_ref()?.resuming
-                || s.authorized(nets, false, at).is_none()
-                || s.path.generation != body.generation
-                || s.path.route.as_deref() != route
             {
+                return None;
+            }
+            let (g, _) = s.authorized(nets, false, at)?;
+            if !s.path.matches_grant(g, &body.generation, route) {
                 return None;
             }
             self.stats.receive(
@@ -262,6 +291,13 @@ impl Node {
             )?;
             s.restore_destination(&mut packet)?;
             s.used = at.tick;
+            #[cfg(feature = "wireguard")]
+            if let Some(device) = &s.wireguard {
+                return self
+                    .wireguard
+                    .as_ref()?
+                    .reply(nets, device, &body.generation, packet, at);
+            }
         }
         if !body.reply {
             let (live, entry) = live_views(nets).find_map(|l| {
@@ -274,10 +310,7 @@ impl Node {
                             && g.peer.device == remote
                             && g.peer.ip(f.src.is_ipv6()) == f.src
                             && covers(g, f)
-                            && match route {
-                                Some(r) => g.path.as_ref().is_some_and(|p| p.route == r),
-                                None => g.path.as_ref().is_none_or(|p| !p.required),
-                            }
+                            && g.allows_route(route)
                     })
                     .map(|i| (l, i))
             })?;
@@ -324,7 +357,6 @@ impl Node {
                     && s.path.peer == remote
                     && s.authorized(nets, true, at).is_some()
                     && s.path.generation == body.generation
-                    && s.path.route.as_deref() == route
             });
             if !same && !Session::starts(&packet) {
                 return None;
@@ -357,6 +389,9 @@ impl Node {
                 self.flows.replies.insert(reverse, session);
             }
             let session = self.flows.replies.get_mut(&reverse)?;
+            if session.path.route.as_deref() != route {
+                session.switch_route(route.map(str::to_owned));
+            }
             session.used = at.tick;
             #[cfg(windows)]
             if grant.kind == Kind::Subnet {
@@ -367,6 +402,10 @@ impl Node {
         }
         #[cfg(all(feature = "lab", debug_assertions))]
         self.local.observer.inbound.inspect(&packet.bytes);
+        #[cfg(all(test, feature = "center", feature = "wireguard", unix))]
+        if let Some(sink) = &self.tun_sink {
+            return sink.try_send(packet.bytes).ok();
+        }
         let sent = self
             .tun
             .dev
@@ -447,18 +486,12 @@ impl Node {
                 return Some(());
             }
             let grants = match hop.reverse {
-                true => live
-                    .view
-                    .outgoing
-                    .iter()
-                    .map(|o| &o.grant)
-                    .collect::<Vec<_>>(),
+                true => live.view.transport_grants().collect::<Vec<_>>(),
                 false => live.view.incoming.iter().map(|i| &i.grant).collect(),
             };
             let Some(g) = grants.into_iter().find(|g| {
-                g.path
-                    .as_ref()
-                    .is_some_and(|p| p.route == hop.route && p.adjacent.device == msg.peer)
+                g.relay_paths()
+                    .any(|p| p.route == hop.route && p.adjacent.device == msg.peer)
             }) else {
                 continue;
             };
@@ -487,6 +520,7 @@ impl Node {
                                 &hop.route,
                                 &Business {
                                     reply: true,
+                                    flow: business.flow,
                                     ..Default::default()
                                 },
                                 at.tick,
@@ -501,4 +535,117 @@ impl Node {
         }
         None
     }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn responder_push_fails_over_without_a_new_request_and_allows_in_flight_replies()
+-> anyhow::Result<()> {
+    use crate::{
+        engine::{
+            relay::EndToEnd,
+            streams::tests::{endpoint, linked_relay},
+        },
+        policy::{Limit, RelayPath},
+    };
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    crate::client::configure_tls();
+    let ca = rcgen::generate_simple_self_signed(vec!["localhost".into()])?
+        .cert
+        .pem();
+    let (client, source) = endpoint("client", &ca).await?;
+    let (server, mut target) = endpoint("server", &ca).await?;
+    target.address = [100, 64, 0, 2].into();
+    let (shared, _relay, mut received) = timeout(
+        Duration::from_secs(3),
+        linked_relay(server, target.clone(), &ca),
+    )
+    .await??;
+    let at = Time::sample();
+    let mut bytes = Vec::new();
+    etherparse::PacketBuilder::ipv4(target.address.octets(), source.address.octets(), 64)
+        .tcp(443, 50000, 1, 4096)
+        .ack(2)
+        .write(&mut bytes, b"push")?;
+    let packet = Packet::parse(bytes.clone()).unwrap();
+    let handshake = |route, tick| -> anyhow::Result<_> {
+        let mut initiator = EndToEnd::default();
+        let mut responder = EndToEnd::default();
+        let open = initiator
+            .poll(route, &client.private, &target, tick)?
+            .unwrap();
+        let accept = responder.accept(&open, &shared.node.lock().local.private, &source, tick)?;
+        initiator.finish(&accept, tick)?;
+        Ok((initiator, responder))
+    };
+    let (_, primary) = handshake("primary", at.tick - 3200)?;
+    let (mut initiator, backup) = handshake("backup", at.tick)?;
+    let mut session = Session::new(
+        packet.flow.reverse(),
+        Path {
+            network: "net".into(),
+            generation: "read".into(),
+            peer: source.device.clone(),
+            membership: source.membership.clone(),
+            binding: source.binding,
+            route: Some("primary".into()),
+        },
+        42,
+        at.tick,
+    );
+    let grant = {
+        let mut node = shared.node.lock();
+        let relay = |route: &str| RelayPath {
+            name: None,
+            route: route.into(),
+            adjacent: node.peers["relay"].clone(),
+            required: true,
+        };
+        let grant = Grant {
+            generation: "read".into(),
+            resource: "server".into(),
+            kind: Kind::Device,
+            destination: target.ip(false).into(),
+            services: Default::default(),
+            limit: Limit {
+                grade: Default::default(),
+                seconds: 300,
+                grace: 0,
+                end: None,
+            },
+            peer: source,
+            path: Some(relay("primary")),
+            candidates: vec![relay("backup")],
+            excluded: Default::default(),
+        };
+        node.stats.traffic.entry("net".into()).or_default();
+        node.relay.insert("primary".into(), primary);
+        assert!(
+            node.send_reply(&grant, &mut session, packet.clone(), at.tick + 3000, at)
+                .is_none()
+        );
+        node.relay.insert("backup".into(), backup);
+        node.send_reply(&grant, &mut session, packet, at.tick + 3000, at)
+            .unwrap();
+        grant
+    };
+    let hop = timeout(Duration::from_secs(2), received.recv())
+        .await?
+        .unwrap()
+        .hop;
+    assert_eq!(hop.route, "backup");
+    let reply = initiator.open(&hop, at.tick)?;
+    assert!(reply.reply);
+    assert_eq!(reply.flow, session.id);
+    assert_eq!(reply.packet, bytes);
+    assert_eq!(session.path.route.as_deref(), Some("backup"));
+    let accepts = |route| session.path.matches_grant(&grant, &reply.generation, route);
+    assert!(accepts(Some("primary")));
+    assert!(accepts(Some("backup")));
+    assert!(!accepts(Some("withdrawn")));
+    assert!(!accepts(None));
+    assert!(!session.path.matches_grant(&grant, "old", Some("primary")));
+    Ok(())
 }

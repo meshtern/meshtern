@@ -1,3 +1,5 @@
+#[cfg(all(test, feature = "center", feature = "wireguard", unix))]
+extern crate self as meshtern;
 #[cfg(feature = "center")]
 pub mod api;
 #[cfg(feature = "center")]

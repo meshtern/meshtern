@@ -79,6 +79,7 @@ pub fn write_file(path: &Path, data: impl AsRef<[u8]>) -> anyhow::Result<()> {
 struct Inner {
     db: Connection,
     fence: String,
+    alerts: Option<tokio::sync::mpsc::WeakSender<crate::domain::webhooks::Event>>,
 }
 
 #[cfg(feature = "center")]
@@ -221,13 +222,72 @@ impl Store {
         if version < 9 {
             tx.execute_batch(include_str!("policy_v9.sql"))?;
         }
+        if version < 10 {
+            for (table, column, definition) in [
+                ("device", "cert_not_after", "INTEGER"),
+                ("device", "prev_fingerprint", "TEXT"),
+                ("device", "prev_expires", "INTEGER"),
+                ("device", "prev_csr", "TEXT"),
+                ("device", "prev_data_key", "TEXT"),
+                ("device", "rotate_requested", "INTEGER NOT NULL DEFAULT 0"),
+                (
+                    "settings",
+                    "auto_rotate_certs",
+                    "INTEGER NOT NULL DEFAULT 1",
+                ),
+            ] {
+                if !tx.column_exists(None, table, column)? {
+                    tx.execute_batch(&format!(
+                        "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+                    ))?;
+                }
+            }
+            let mut devices = tx.prepare("SELECT rowid,cert FROM device")?;
+            let mut update = tx.prepare("UPDATE device SET cert_not_after=? WHERE rowid=?")?;
+            let mut rows = devices.query([])?;
+            while let Some(row) = rows.next()? {
+                let cert: String = row.get(1)?;
+                let meta = crate::identity::cert_metadata(&cert)?;
+                update.execute(params![meta.not_after, row.get::<_, i64>(0)?])?;
+            }
+        }
+        if version < 11 {
+            if !tx.column_exists(None, "device", "client_version")? {
+                tx.execute_batch("ALTER TABLE device ADD COLUMN client_version TEXT;")?;
+            }
+            if !tx.column_exists(None, "settings", "metrics_token_hash")? {
+                tx.execute_batch("ALTER TABLE settings ADD COLUMN metrics_token_hash TEXT;")?;
+            }
+        }
+        if version < 12 {
+            for column in ["wireguard_endpoint", "wireguard_public_key"] {
+                if !tx.column_exists(None, "satellite_meta", column)? {
+                    tx.execute_batch(&format!(
+                        "ALTER TABLE satellite_meta ADD COLUMN {column} TEXT"
+                    ))?;
+                }
+            }
+            tx.execute_batch(include_str!("schema.sql"))?;
+        }
+        tx.execute_batch("CREATE TEMP TABLE alerts(tenant TEXT, event TEXT, object TEXT)")?;
         tx.commit()?;
         Ok(Self {
-            inner: Arc::new(Mutex::new(Inner { db, fence })),
+            inner: Arc::new(Mutex::new(Inner {
+                db,
+                fence,
+                alerts: None,
+            })),
             epoch,
             home: home.into(),
             changed: watch::channel(0).0,
         })
+    }
+
+    pub(crate) fn subscribe_alerts(
+        &self,
+        tx: &tokio::sync::mpsc::Sender<crate::domain::webhooks::Event>,
+    ) {
+        self.inner.lock().alerts = Some(tx.downgrade());
     }
 
     fn disk_fence(&self) -> Result<String> {
@@ -279,6 +339,19 @@ impl Store {
             tx.commit()?;
             return Ok(value);
         }
+        // TEMP rows participate in rollback, including failed batches. Publish only after commit.
+        let alerts = {
+            tx.prepare_cached("DELETE FROM alerts RETURNING tenant,event,object")?
+                .query_map([], |row| {
+                    Ok(crate::domain::webhooks::Event {
+                        tenant: row.get(0)?,
+                        event: row.get(1)?,
+                        object: row.get(2)?,
+                        timestamp: now(),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
         // An older SQLite backup must never match the live deployment's write fence.
         let fence = secret();
         tx.execute("UPDATE authority SET fence=?", [&fence])?;
@@ -298,6 +371,11 @@ impl Store {
             return Err(error.into());
         }
         inner.fence = fence;
+        if let Some(tx) = inner.alerts.as_ref().and_then(|s| s.upgrade()) {
+            for alert in alerts {
+                let _ = tx.try_send(alert);
+            }
+        }
         self.changed.send_modify(|n| *n += 1);
         Ok(value)
     }
@@ -372,6 +450,9 @@ impl Store {
         let tx = restored.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if tx.table_exists(None, "mfa_challenge")? {
             tx.execute("DELETE FROM mfa_challenge", [])?;
+        }
+        if tx.column_exists(None, "device", "prev_fingerprint")? {
+            tx.execute_batch("UPDATE device SET prev_fingerprint=NULL,prev_expires=NULL,prev_csr=NULL,prev_data_key=NULL,rotate_requested=0")?;
         }
         tx.execute_batch(
             "DELETE FROM session; DELETE FROM challenge; DELETE FROM oidc_flow;

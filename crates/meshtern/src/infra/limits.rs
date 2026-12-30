@@ -23,6 +23,7 @@ pub(crate) struct Limits {
     pub me_auth: RateLimit<String>,
     pub passwords: Arc<Semaphore>,
     pub sync: RateLimit<String>,
+    pub challenge: RateLimit<String>,
     pub list_networks: RateLimit<String>,
     pub switch_network: RateLimit<String>,
 }
@@ -38,6 +39,7 @@ impl Default for Limits {
             me_auth: RateLimit::new(8, Duration::from_secs(10)),
             passwords: Arc::new(Semaphore::new(8)),
             sync: RateLimit::new(6, Duration::from_secs(2)),
+            challenge: RateLimit::new(6, Duration::from_secs(10)),
             list_networks: RateLimit::new(10, Duration::from_secs(2)),
             switch_network: RateLimit::new(3, Duration::from_secs(60)),
         }

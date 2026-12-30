@@ -187,11 +187,31 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor, settings: &Settings
         .collect::<Vec<_>>();
     let mut response = json!({"actor":a,"organization":organization,"scheduled_rules":active,"policy_rev":p.rev,"networks":networks,"accounts":accounts,
             "groups":groups,"devices":devices,"pending":pending,"rules":rules,"resources":resources,"edition":"community","tenant_limit":auth::COMMUNITY_TENANT_LIMIT});
+    response["version"] = json!(env!("CARGO_PKG_VERSION"));
     response["endpoints"] = settings.endpoints();
     response["endpoints"]["control_port"] = json!(c.control_port);
     response["settings"] = settings.defaults();
     let terminals = devices.iter().filter(|device| device["satellite"] == false);
+    response["ca_fingerprint"] = json!(
+        crate::identity::cert_metadata(&c.ca.ca_pem)
+            .map_err(|_| crate::error::UNAVAILABLE)?
+            .fingerprint
+    );
+    let expiring = devices
+        .iter()
+        .chain(&satellites)
+        .filter(|item| {
+            item["status"] == "active"
+                && item["cert_not_after"]
+                    .as_i64()
+                    .is_some_and(|expiry| expiry < timestamp + 30 * 86_400_000_i64)
+        })
+        .map(|item| item["id"].as_str().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
     response["summary"] = json!({
+        "outdated_devices":devices.iter().chain(&satellites).filter(|d|d["outdated"]==true)
+            .map(|d|d["id"].as_str().unwrap()).collect::<std::collections::BTreeSet<_>>().len(),
+        "expiring_certs":expiring.len()+usize::from(c.server_metadata()?.days_remaining<30),
         "satellites_total":satellites.len(),"satellites_online":satellites.iter().filter(|v|v["online"]==true).count(),
         "devices_total":terminals.clone().count(),"devices_online":terminals.filter(|v|v["online"]==true).count(),
         "pending_enrollments":pending.len(),"networks_total":networks.len(),"resources_total":resources.len(),"rules_total":rules.len()

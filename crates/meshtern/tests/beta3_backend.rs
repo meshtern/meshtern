@@ -925,6 +925,24 @@ async fn tenant_members_can_download_the_ca_and_only_admins_can_export_a_consist
     );
     assert_eq!(ca.text().await?, api.remote.ca);
     error(get("settings"), 403, "DENIED").await?;
+    error(get("settings/certificates"), 403, "DENIED").await?;
+    error(
+        api.http
+            .post(format!("{}/settings/certificates/server/reissue", api.base))
+            .bearer_auth(&token)
+            .json(&json!({})),
+        403,
+        "DENIED",
+    )
+    .await?;
+    error(
+        api.http
+            .post(format!("{}/devices/unknown/rotate", api.base))
+            .bearer_auth(&token),
+        403,
+        "DENIED",
+    )
+    .await?;
     error(get("telemetry"), 403, "DENIED").await?;
     error(backup(&token), 403, "DENIED").await?;
     error(
@@ -972,6 +990,15 @@ async fn tenant_members_can_download_the_ca_and_only_admins_can_export_a_consist
     response(api.update(json!({"organization":"Acme"}))).await?;
     let _other = Lab::organization(lab.store.clone(), lab._dir.clone(), "Other", "10.1.0.0/24")?;
     error(backup(&api.admin), 409, "BACKUP_REQUIRES_SINGLE_TENANT").await?;
+    error(
+        api.http
+            .post(format!("{}/settings/certificates/server/reissue", api.base))
+            .bearer_auth(&api.admin)
+            .json(&json!({})),
+        409,
+        "REISSUE_REQUIRES_SINGLE_TENANT",
+    )
+    .await?;
     Ok(())
 }
 
@@ -997,7 +1024,7 @@ fn upgrading_v6_preserves_settings_and_adds_v8_defaults_once() -> Result<()> {
     drop(lab.store);
     for _ in 0..2 {
         Store::open(lab._dir.path())?.read(|db| {
-            assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?, 9);
+            assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?, 12);
             assert!(db.column_exists(None, "device", "rx_bps")?);
             assert!(db.column_exists(None, "device", "tx_bps")?);
             for column in ["result", "source_ip", "detail_json"] {
@@ -1045,7 +1072,7 @@ fn upgrading_v5_preserves_device_transport_choice_membership_and_login() -> Resu
         store.read(|db| {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
-                9
+                12
             );
             assert!(db.table_exists(None, "mfa_challenge")?);
             let actor = auth::authenticate(db, &session.token, &lab.admin.tenant)?;
@@ -1077,5 +1104,521 @@ fn upgrading_v5_preserves_device_transport_choice_membership_and_login() -> Resu
             Ok(())
         })?;
     }
+    Ok(())
+}
+
+async fn tls_fingerprint(profile: &meshtern::client::Profile, url: &str) -> Result<String> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use sha2::{Digest, Sha256};
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_slice(
+        profile.remote.ca.as_bytes(),
+    )?)?;
+    let mut config = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::CryptoProvider::get_default()
+            .unwrap()
+            .clone(),
+    )
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_client_auth_cert(
+        vec![CertificateDer::from_pem_slice(
+            profile
+                .registration
+                .certificate
+                .as_ref()
+                .unwrap()
+                .as_bytes(),
+        )?],
+        PrivateKeyDer::from_pem_slice(profile.keys.control.as_bytes())?,
+    )?;
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let tcp =
+        tokio::net::TcpStream::connect(("127.0.0.1", reqwest::Url::parse(url)?.port().unwrap()))
+            .await?;
+    let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+        .connect("localhost".try_into()?, tcp)
+        .await?;
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(&tls.get_ref().1.peer_certificates().unwrap()[0])
+    ))
+}
+
+#[tokio::test]
+async fn live_https_and_grpc_reissue_preserves_existing_streams() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let profile = lab.profile(&api.remote, &lab.key(1, "setup")?, "client")?;
+    let expiry =
+        meshtern::client::cert_not_after_ms(profile.registration.certificate.as_ref().unwrap())
+            .unwrap();
+    assert!(!profile.needs_rotation(expiry - 30 * 86_400_000_i64, 30));
+    assert!(profile.needs_rotation(expiry - 100, 30));
+    let before = response(api.get("settings/certificates")).await?;
+    assert_eq!(before["auto_rotate_certs"], true);
+    assert_eq!(before["total_devices"], 1);
+    assert_eq!(before["expiring_devices"], json!([]));
+    assert_eq!(
+        response(api.update(json!({"auto_rotate_certs":false}))).await?["auto_rotate_certs"],
+        false
+    );
+    assert_eq!(
+        response(api.get("settings")).await?["auto_rotate_certs"],
+        false
+    );
+    let urls = [&api.remote.https, &api.remote.grpc];
+    for url in urls {
+        assert_eq!(
+            tls_fingerprint(&profile, url).await?,
+            before["server"]["fingerprint"]
+        );
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let mut stream = profile
+        .channel()
+        .await?
+        .sync(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await?
+        .into_inner();
+    let mut scope = stream.message().await?.unwrap().scope.unwrap();
+    let reissue = |body: Value| {
+        api.http
+            .post(format!("{}/settings/certificates/server/reissue", api.base))
+            .bearer_auth(&api.admin)
+            .json(&body)
+    };
+    error(reissue(json!({"hosts":["bad:host"]})), 400, "INVALID_HOSTS").await?;
+    let after = response(reissue(
+        json!({"hosts":[" localhost ","LOCALHOST","::1","127.0.0.1"]}),
+    ))
+    .await?;
+    assert_eq!(after["sans"], json!(["localhost", "::1", "127.0.0.1"]));
+    assert_ne!(after["fingerprint"], before["server"]["fingerprint"]);
+    for url in urls {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while tls_fingerprint(&profile, url).await? != after["fingerprint"] {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+    }
+    scope.network_id = lab.network.clone();
+    tx.send(meshtern::wire::AgentFrame {
+        scope: Some(scope),
+        event: Some(meshtern::wire::agent_frame::Event::Resume(
+            Default::default(),
+        )),
+    })
+    .await?;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), stream.message())
+            .await??
+            .is_some()
+    );
+    assert_eq!(response(reissue(json!({}))).await?["sans"], after["sans"]);
+    lab.store.change(|db|{
+        db.execute("UPDATE device SET cert_not_after=?",[now()+86_400_000])?;
+        assert_eq!(db.query_row("SELECT count(*) FROM audit WHERE action='cert.server_reissued' AND json_array_length(detail_json,'$.sans')=3",[],|r|r.get::<_,i64>(0))?,2);
+        Ok(())
+    })?;
+    let certificates = response(api.get("settings/certificates")).await?;
+    assert_eq!(certificates["auto_rotate_certs"], false);
+    assert_eq!(certificates["expiring_devices"][0]["name"], "client");
+    assert_eq!(certificates["expiring_devices"][0]["satellite"], false);
+    let inventory = response(api.get("inventory")).await?;
+    assert_eq!(inventory["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(inventory["ca_fingerprint"], before["ca"]["fingerprint"]);
+    assert_eq!(inventory["summary"]["expiring_certs"], 1);
+    assert_eq!(inventory["devices"][0]["rotate_requested"], false);
+    lab.store.change(|db| {
+        db.execute("UPDATE device SET tags='[\"relay\"]'", [])?;
+        Ok(())
+    })?;
+    let certificates = response(api.get("settings/certificates")).await?;
+    assert_eq!(certificates["expiring_devices"][0]["satellite"], true);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn online_engine_rotates_from_signed_request_and_reconnects() -> Result<()> {
+    use meshtern::{client::Profile, engine::mobile::Tunnel};
+    use tokio::time::{Duration, sleep, timeout};
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let profile = lab.profile(&api.remote, &lab.key(1, "setup")?, "mobile")?;
+    response(api.update(json!({"auto_rotate_certs":false}))).await?;
+    let device = profile.registration.device.as_deref().unwrap();
+    let home = tempfile::tempdir()?;
+    profile.save(home.path())?;
+    let mut tunnel = Tunnel::prepare(home.path(), Default::default()).await?;
+    let request = || {
+        api.http
+            .post(format!("{}/devices/{device}/rotate", api.base))
+            .bearer_auth(&api.admin)
+    };
+    for binding in [1, 2] {
+        timeout(Duration::from_secs(12), async {
+            loop {
+                let status = tunnel.execute(meshtern::engine::Action::Status).await?;
+                if status["control_online"] == true
+                    && Profile::load(home.path())?.registration.binding == binding
+                {
+                    assert_eq!(status["client_version"], env!("CARGO_PKG_VERSION"));
+                    assert_eq!(status["server_version"], env!("CARGO_PKG_VERSION"));
+                    assert_eq!(status["update_available"], false);
+                    assert_eq!(
+                        response(api.get("inventory")).await?["devices"][0]["client_version"],
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        if binding == 1 {
+            assert_eq!(
+                response(request()).await?,
+                json!({"ok":true,"rotate_requested":true})
+            );
+        }
+    }
+    tunnel.stop().await;
+    let operations = response(api.get("operations")).await?;
+    assert_eq!(operations[0]["summary"]["labels"], json!(["mobile"]));
+    lab.store.change(|db| {
+        assert!(db.query_row(
+            "SELECT prev_fingerprint IS NULL AND rotate_requested=0 AND binding=2 FROM device",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?);
+        meshtern::enroll::set_status(db, &lab.admin, device, "disabled")
+    })?;
+    error(request(), 409, "DEVICE_NOT_ACTIVE").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_renews_expiring_server_only_when_enabled() -> Result<()> {
+    use meshtern::identity::cert_metadata;
+    use std::fs;
+    for enabled in [false, true] {
+        let lab = Lab::new("100.64.0.0/24")?;
+        let home = lab._dir.path();
+        let issuer: Value = serde_json::from_slice(&fs::read(home.join("issuer.json"))?)?;
+        let key = rcgen::KeyPair::from_pem(issuer["ca"].as_str().unwrap())?;
+        let ca =
+            rcgen::CertificateParams::from_ca_cert_pem(&fs::read_to_string(home.join("ca.pem"))?)?
+                .self_signed(&key)?;
+        let server = rcgen::KeyPair::from_pem(&fs::read_to_string(home.join("server.key"))?)?;
+        let mut leaf = rcgen::CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()])?;
+        leaf.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(10);
+        let short = leaf.signed_by(&server, &ca, &key)?.pem();
+        fs::write(home.join("server.pem"), &short)?;
+        lab.store.change(|db| {
+            db.execute("UPDATE settings SET auto_rotate_certs=?", [enabled])?;
+            Ok(())
+        })?;
+        let api = Console::start(&lab).await?;
+        let profile = lab.profile(&api.remote, &lab.key(1, "setup")?, "renewal")?;
+        let mut rpc = profile.channel().await?;
+        rpc.announce(meshtern::wire::Endpoint {
+            socket: "127.0.0.1:23456".into(),
+        })
+        .await?;
+        let original = cert_metadata(&short)?;
+        let current = response(api.get("settings/certificates")).await?["server"].clone();
+        assert_eq!(current["fingerprint"] != original.fingerprint, enabled);
+        assert_eq!(current["sans"], json!(original.sans));
+        assert_eq!(current["days_remaining"].as_i64().unwrap() >= 360, enabled);
+        lab.store.read(|db| {
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM audit WHERE action='cert.server_auto_renewed'",
+                    [],
+                    |r| r.get::<_, u32>(0)
+                )?,
+                u32::from(enabled)
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn metrics_environment_token_requires_a_single_tenant() -> Result<()> {
+    const TOKEN: &str = "test-environment-token";
+    if std::env::var("MESHTERN_METRICS_TOKEN").as_deref() != Ok(TOKEN) {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "metrics_environment_token_requires_a_single_tenant",
+            ])
+            .env("MESHTERN_METRICS_TOKEN", TOKEN)
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let metrics = || {
+        api.http
+            .get(format!("{}/metrics", api.remote.https))
+            .bearer_auth(TOKEN)
+    };
+    metrics().send().await?.error_for_status()?;
+    response(
+        api.http
+            .post(format!("{}/settings/metrics/token", api.base))
+            .bearer_auth(&api.admin),
+    )
+    .await?;
+    let revoked = response(
+        api.http
+            .delete(format!("{}/settings/metrics/token", api.base))
+            .bearer_auth(&api.admin),
+    )
+    .await?;
+    assert_eq!(revoked, json!({"enabled":true}));
+    assert_eq!(revoked, response(api.get("settings/metrics")).await?);
+    metrics().send().await?.error_for_status()?;
+    Lab::organization(lab.store.clone(), lab._dir.clone(), "Other", "10.1.0.0/24")?;
+    error(metrics(), 401, "UNAUTHENTICATED").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn metrics_token_is_single_use_disclosure_and_tenant_scoped() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let other = Lab::organization(lab.store.clone(), lab._dir.clone(), "Other", "10.1.0.0/24")?;
+    other.register(&other.key(1, "setup")?, &Keys::generate()?, "other")?;
+    let api = Console::start(&lab).await?;
+    let metrics = || api.http.get(format!("{}/metrics", api.remote.https));
+    let rotate = || {
+        api.http
+            .post(format!("{}/settings/metrics/token", api.base))
+            .bearer_auth(&api.admin)
+    };
+    assert_eq!(
+        response(api.get("settings/metrics")).await?,
+        json!({"enabled":false})
+    );
+    error(metrics(), 401, "UNAUTHENTICATED").await?;
+    error(metrics().bearer_auth("wrong"), 401, "UNAUTHENTICATED").await?;
+    let first = response(rotate()).await?;
+    let token = first["token"].as_str().unwrap();
+    assert!(token.len() >= 40);
+    assert_eq!(
+        response(api.get("settings/metrics")).await?,
+        json!({"enabled":true})
+    );
+    error(metrics().bearer_auth("wrong"), 401, "UNAUTHENTICATED").await?;
+    let result = metrics()
+        .bearer_auth(token)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        result.headers()["content-type"],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    assert_eq!(result.headers()["cache-control"], "no-store");
+    let body = result.text().await?;
+    assert!(body.ends_with('\n'));
+    let mut lines = body.lines().peekable();
+    let mut families = std::collections::BTreeSet::new();
+    while let Some(help) = lines.next() {
+        let (name, description) = help
+            .strip_prefix("# HELP ")
+            .unwrap()
+            .split_once(' ')
+            .unwrap();
+        assert!(name.starts_with("meshtern_") && !description.is_empty());
+        assert!(families.insert(name), "duplicate declaration for {name}");
+        let kind = match name {
+            "meshtern_relay_rx_bytes_total"
+            | "meshtern_relay_tx_bytes_total"
+            | "meshtern_auth_denied_total" => "counter",
+            _ => "gauge",
+        };
+        assert_eq!(lines.next().unwrap(), format!("# TYPE {name} {kind}"));
+        let mut count = 0;
+        while let Some(sample) = lines.next_if(|line| !line.starts_with('#')) {
+            assert_eq!(sample.split(['{', ' ']).next(), Some(name));
+            assert!(
+                sample
+                    .rsplit_once(' ')
+                    .unwrap()
+                    .1
+                    .parse::<f64>()?
+                    .is_finite()
+            );
+            count += 1;
+        }
+        assert_eq!(
+            count,
+            if name == "meshtern_devices_total" {
+                3
+            } else {
+                1
+            }
+        );
+    }
+    assert_eq!(families.len(), 15);
+    assert!(body.contains("meshtern_devices_total{status=\"active\"} 0\n"));
+    assert!(body.contains(&format!(
+        "meshtern_build_info{{version=\"{}\"}} 1\n",
+        env!("CARGO_PKG_VERSION")
+    )));
+    for name in [
+        "devices_online",
+        "satellites_total",
+        "satellites_online",
+        "p2p_peers",
+        "relay_peers",
+        "p2p_ratio",
+        "relay_rx_bytes_total",
+        "relay_tx_bytes_total",
+        "policy_rev",
+        "policy_sync_pending_deliveries",
+        "policy_sync_failed_deliveries",
+        "auth_denied_total",
+        "cert_min_days_remaining",
+    ] {
+        assert!(families.contains(format!("meshtern_{name}").as_str()));
+    }
+    let next = response(rotate()).await?;
+    let new = next["token"].as_str().unwrap();
+    error(metrics().bearer_auth(token), 401, "UNAUTHENTICATED").await?;
+    metrics()
+        .bearer_auth(new)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        response(
+            api.http
+                .delete(format!("{}/settings/metrics/token", api.base))
+                .bearer_auth(&api.admin)
+        )
+        .await?,
+        json!({"enabled":false})
+    );
+    error(metrics().bearer_auth(new), 401, "UNAUTHENTICATED").await?;
+    lab.store.read(|db| {
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM audit WHERE action LIKE 'settings.metrics_token_%'",
+                [],
+                |r| r.get::<_, u64>(0)
+            )?,
+            3
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn webhook_crud_authorization_redaction_and_ssrf() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let api = Console::start(&lab).await?;
+    let url = format!("{}/webhooks", api.base);
+    let create = |body: &Value| api.http.post(&url).bearer_auth(&api.admin).json(body);
+    let mut input =
+        json!({"name":"ops","events":["device.pending"],"secret":"private-signing-key"});
+    for address in [
+        "http://169.254.169.254",
+        "http://[fe80::1]",
+        "https://user@example.com/",
+        "http://0.0.0.0",
+    ] {
+        input["url"] = json!(address);
+        error(create(&input), 400, "INVALID_WEBHOOK_URL").await?;
+    }
+    if std::env::var("MESHTERN_ALLOW_LOOPBACK_WEBHOOKS").as_deref() != Ok("1") {
+        input["url"] = json!("http://127.0.0.1");
+        error(create(&input), 400, "INVALID_WEBHOOK_URL").await?;
+    }
+    input["url"] = json!("https://localhost/test?token=secret-query");
+    let created = response(create(&input)).await?;
+    assert_eq!(created["has_secret"], true);
+    assert!(created.get("secret").is_none());
+    let item = format!("{url}/{}", created["id"].as_str().unwrap());
+    let list = response(api.get("webhooks")).await?;
+    assert_eq!(list["webhooks"][0], created);
+    assert!(!list.to_string().contains("private-signing-key"));
+    let operator = std::fs::read_to_string(lab._dir.path().join("operator.token"))?
+        .trim()
+        .to_owned();
+    let delegation = response(api.http.post(format!("{}/delegations",api.base)).bearer_auth(&api.admin)
+        .json(&json!({"operator":digest(&operator),"expires":now()+60_000,"scopes":[lab.network]}))).await?;
+    for request in [
+        api.http.get(&url),
+        api.http.post(&url).json(&input),
+        api.http.put(&item).json(&input),
+        api.http.delete(&item),
+        api.http.post(format!("{item}/test")),
+        api.http.get(format!("{}/settings/metrics", api.base)),
+        api.http
+            .post(format!("{}/settings/metrics/token", api.base)),
+    ] {
+        error(
+            request
+                .bearer_auth(&operator)
+                .header("x-meshtern-delegation", delegation["id"].as_str().unwrap()),
+            403,
+            "DENIED",
+        )
+        .await?;
+    }
+    input.as_object_mut().unwrap().remove("secret");
+    let update = |body: &Value| api.http.put(&item).bearer_auth(&api.admin).json(body);
+    assert_eq!(response(update(&input)).await?["has_secret"], true);
+    input["secret"] = json!("");
+    assert_eq!(response(update(&input)).await?["has_secret"], false);
+    if std::env::var("MESHTERN_ALLOW_LOOPBACK_WEBHOOKS").as_deref() != Ok("1") {
+        let result = response(
+            api.http
+                .post(format!("{item}/test"))
+                .bearer_auth(&api.admin),
+        )
+        .await?;
+        assert_eq!(
+            result,
+            json!({"ok":false,"status":null,"error":"blocked address"})
+        );
+    }
+    for _ in 1..20 {
+        response(create(&input)).await?;
+    }
+    error(create(&input), 409, "WEBHOOK_LIMIT").await?;
+    assert_eq!(
+        api.http
+            .delete(&item)
+            .bearer_auth(&api.admin)
+            .send()
+            .await?
+            .status(),
+        204
+    );
+    error(update(&input), 404, "RESOURCE_NOT_FOUND").await?;
+    lab.store.read(|db| {
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM audit WHERE action LIKE 'webhook.%' AND
+            (detail_json LIKE '%secret-query%' OR detail_json LIKE '%private-signing-key%')",
+                [],
+                |r| r.get::<_, u64>(0)
+            )?,
+            0
+        );
+        Ok(())
+    })?;
     Ok(())
 }

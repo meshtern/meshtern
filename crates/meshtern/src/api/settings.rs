@@ -4,12 +4,13 @@ use crate::{
     control::Center,
     domain::settings::Update,
     error::{DENIED, Fault, Result, UNAVAILABLE, conflict},
-    store::audit,
+    satellites::Capabilities,
+    store::{audit, digest, json_column, now, secret},
 };
 use axum::{
     Json,
     extract::State,
-    http::{HeaderName, header},
+    http::{HeaderMap, HeaderName, StatusCode, header},
 };
 
 pub(super) async fn get(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
@@ -24,6 +25,64 @@ pub(super) async fn put(
     Json(input): Json<Update>,
 ) -> Reply {
     c.update_settings(&a, input).map(Json)
+}
+
+pub(super) async fn certificates(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
+    a.require_global("settings:read")?;
+    let ca = crate::identity::cert_metadata(&c.ca.ca_pem).map_err(|_| UNAVAILABLE)?;
+    let auto_rotate_certs = c.tenant_settings(&a.tenant)?.auto_rotate_certs;
+    c.store.read(|db| {
+        let at = now();
+        let total_devices: u64 = db.query_row(
+            "SELECT count(*) FROM device WHERE tenant=? AND status='active'",
+            [&a.tenant],
+            |r| r.get(0),
+        )?;
+        let mut query = db.prepare_cached(
+            "SELECT d.id,d.name,d.cert_not_after,d.rotate_requested,d.tags,s.device IS NOT NULL
+             FROM device d LEFT JOIN satellite_meta s ON s.tenant=d.tenant AND s.device=d.id
+             WHERE d.tenant=? AND d.status='active' AND d.cert_not_after<?
+             ORDER BY d.cert_not_after,d.id LIMIT 50",
+        )?;
+        let devices = query.query_map(rusqlite::params![a.tenant, at + 30 * 86_400_000_i64], |r| {
+            let expiry: i64 = r.get(2)?;
+            let tags: Vec<String> = json_column(r, 4)?;
+            Ok(serde_json::json!({
+                "id": r.get::<_,String>(0)?,
+                "name": r.get::<_,String>(1)?,
+                "not_after": expiry,
+                "days_remaining": (expiry-at).div_euclid(86_400_000),
+                "rotate_requested": r.get::<_,bool>(3)?,
+                "satellite": r.get::<_,bool>(5)? || Capabilities::from_tags(&tags) != Capabilities::default(),
+            }))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Json(serde_json::json!({
+            "ca": ca,
+            "server": c.server_metadata()?,
+            "auto_rotate_certs": auto_rotate_certs,
+            "expiring_devices": devices,
+            "total_devices": total_devices,
+        })))
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Reissue {
+    hosts: Option<Vec<String>>,
+}
+
+pub(super) async fn reissue(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Json(input): Json<Reissue>,
+) -> Reply {
+    a.require_global("settings:admin")?;
+    let meta =
+        super::spawn_blocking(move || c.renew_server(Some((&a, input.hosts.unwrap_or_default()))))
+            .await
+            .map_err(|_| UNAVAILABLE)??;
+    Ok(Json(serde_json::json!(meta)))
 }
 
 type Download = Result<([(HeaderName, &'static str); 3], Vec<u8>)>;
@@ -87,4 +146,114 @@ pub(super) async fn backup(State(c): State<Center>, Tenant(a): Tenant) -> Downlo
         ],
         bytes,
     ))
+}
+
+fn env_token(db: &rusqlite::Connection) -> Result<Option<String>> {
+    let Some(token) = std::env::var("MESHTERN_METRICS_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let single: bool = db.query_row("SELECT count(*)=1 FROM tenant", [], |r| r.get(0))?;
+    Ok(single.then(|| digest(token)))
+}
+
+pub(super) async fn metrics_config(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
+    a.require_global("settings:read")?;
+    c.store.read(|db| {
+        let enabled: bool = db.query_row(
+            "SELECT metrics_token_hash IS NOT NULL FROM settings WHERE tenant=?",
+            [&a.tenant],
+            |r| r.get(0),
+        )?;
+        Ok(Json(
+            serde_json::json!({"enabled":enabled || env_token(db)?.is_some()}),
+        ))
+    })
+}
+
+pub(super) async fn rotate_metrics(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
+    a.require_global("settings:admin")?;
+    let token = secret();
+    c.store.change(|db| {
+        db.execute(
+            "UPDATE settings SET metrics_token_hash=? WHERE tenant=?",
+            rusqlite::params![digest(&token), a.tenant],
+        )?;
+        audit(
+            db,
+            &a.tenant,
+            &a.id,
+            "settings.metrics_token_rotated",
+            &a.tenant,
+        )
+    })?;
+    Ok(Json(serde_json::json!({"enabled":true,"token":token})))
+}
+
+pub(super) async fn revoke_metrics(State(c): State<Center>, Tenant(a): Tenant) -> Reply {
+    a.require_global("settings:admin")?;
+    c.store.change(|db| {
+        db.execute(
+            "UPDATE settings SET metrics_token_hash=NULL WHERE tenant=?",
+            [&a.tenant],
+        )?;
+        audit(
+            db,
+            &a.tenant,
+            &a.id,
+            "settings.metrics_token_revoked",
+            &a.tenant,
+        )?;
+        Ok(Json(
+            serde_json::json!({"enabled":env_token(db)?.is_some()}),
+        ))
+    })
+}
+
+pub(super) async fn metrics(
+    State(c): State<Center>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use subtle::ConstantTimeEq;
+    const UNAUTHENTICATED: Fault = Fault(StatusCode::UNAUTHORIZED, "UNAUTHENTICATED");
+    let result = c.store.read(|db| {
+        let token = crate::infra::bearer(&headers)
+            .filter(|t| !t.is_empty())
+            .ok_or(UNAUTHENTICATED)?;
+        let hash = digest(token);
+        let matches = |expected: &str| bool::from(hash.as_bytes().ct_eq(expected.as_bytes()));
+        let environment = env_token(db)?.as_deref().is_some_and(matches);
+        let mut statement = db.prepare_cached(
+            "SELECT s.tenant,s.metrics_token_hash FROM settings s
+            JOIN tenant t ON t.id=s.tenant WHERE t.status='active'",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut tenant = None;
+        while let Some(r) = rows.next()? {
+            let stored = r.get::<_, Option<String>>(1)?;
+            if stored.as_deref().is_some_and(matches) || environment {
+                tenant = Some(r.get::<_, String>(0)?);
+            }
+        }
+        c.prometheus(db, &tenant.ok_or(UNAUTHENTICATED)?)
+    });
+    let mut response = result
+        .map(|body| {
+            (
+                [(
+                    header::CONTENT_TYPE,
+                    "text/plain; version=0.0.4; charset=utf-8",
+                )],
+                body,
+            )
+        })
+        .into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
 }

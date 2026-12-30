@@ -43,6 +43,7 @@ impl Stream {
         let Received::Welcome(w) = frame.event.unwrap() else {
             anyhow::bail!("No welcome")
         };
+        assert_eq!(w.server_version, env!("CARGO_PKG_VERSION"));
         Ok(Self {
             tx,
             rx,
@@ -68,6 +69,7 @@ impl Stream {
             self.event(
                 n,
                 Event::Resume(Resume {
+                    client_version: "0.0.0-rc.1".into(),
                     last_applied_seq: *last.get(n).unwrap_or(&0),
                     ..Default::default()
                 }),
@@ -690,12 +692,19 @@ async fn telemetry_samples_only_visible_networks_and_current_control_sessions() 
                 active_peers: 4,
                 latency_ms: Some(17),
                 load_pct: 12,
-                relay_rx_bytes: 0,
-                relay_tx_bytes: 0,
+                relay_rx_bytes: 100,
+                relay_tx_bytes: 200,
                 qos_throttled: 0,
             }),
         ),
-        (&agent, None),
+        (
+            &agent,
+            Some(PeerSample {
+                relay_rx_bytes: 200,
+                relay_tx_bytes: 100,
+                ..Default::default()
+            }),
+        ),
     ] {
         let mut stream = Stream::connect(profile).await?;
         let view = stream
@@ -728,6 +737,35 @@ async fn telemetry_samples_only_visible_networks_and_current_control_sessions() 
         .error_for_status()?
         .json()
         .await?;
+    let metrics: Value = http
+        .post(format!("{base}/settings/metrics/token"))
+        .bearer_auth(&token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let text = http
+        .get(format!("{}/metrics", remote.https))
+        .bearer_auth(metrics["token"].as_str().unwrap())
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    assert!(text.contains("meshtern_relay_rx_bytes_total 100\n"));
+    assert!(text.contains("meshtern_relay_tx_bytes_total 200\n"));
+    assert!(text.contains("meshtern_p2p_ratio 0.75\n"));
+    assert_eq!(inventory["summary"]["outdated_devices"], 2);
+    for item in inventory["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(inventory["satellites"].as_array().unwrap())
+    {
+        assert_eq!(item["outdated"], true);
+        assert_eq!(item["client_version"], "0.0.0-rc.1");
+    }
     assert_eq!(inventory["telemetry"]["fleet"]["online_devices"], 1);
     assert_eq!(inventory["telemetry"]["fleet"]["online_satellites"], 1);
     assert_eq!(inventory["telemetry"]["satellites"][id]["latency_ms"], 17.0);
@@ -788,6 +826,32 @@ async fn telemetry_samples_only_visible_networks_and_current_control_sessions() 
         .await?;
     assert_eq!(refreshed["telemetry"]["satellites"][id]["online"], false);
     assert_eq!(refreshed["telemetry"]["fleet"]["online_devices"], 1);
+    lab.store.change(|db| {
+        meshtern::enroll::set_status(db, &lab.admin, id, "disabled")?;
+        meshtern::enroll::set_status(
+            db,
+            &lab.admin,
+            agent.registration.device.as_deref().unwrap(),
+            "revoked",
+        )
+    })?;
+    let inactive: Value = get("inventory")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(inactive["summary"]["outdated_devices"], 0);
+    assert_eq!(inactive["devices"].as_array().unwrap().len(), 2);
+    for item in inactive["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(inactive["satellites"].as_array().unwrap())
+    {
+        assert_eq!(item["client_version"], "0.0.0-rc.1");
+        assert_eq!(item["outdated"], false);
+    }
     Ok(())
 }
 
@@ -1680,5 +1744,575 @@ async fn direct_status_upgrades_tcp_to_udp_without_disconnect() -> Result<()> {
     assert!(idle.get("target_probe").is_none());
     client.stop().await;
     server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn grace_reconnect_retries_with_old_proof_then_revoke_invalidates_both_slots() -> Result<()> {
+    let (lab, original, _, _) = employee_fixture().await?;
+    let home = tempfile::tempdir()?;
+    original.rotate(home.path()).await?;
+    let lost = Profile::load(home.path())?;
+    let device = original.registration.device.as_deref().unwrap();
+    lab.store
+        .change(|db| meshtern::enroll::set_status(db, &lab.admin, device, "disabled"))?;
+    let error = Stream::connect(&original)
+        .await
+        .err()
+        .context("Disabled device connected")?;
+    let status = error
+        .downcast_ref::<tonic::Status>()
+        .context("Missing gRPC status")?;
+    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    assert_eq!(status.message(), "DEVICE_DISABLED");
+    lab.store
+        .change(|db| meshtern::enroll::set_status(db, &lab.admin, device, "active"))?;
+    let mut grace = Stream::connect(&original).await?;
+    original.list_networks().await?;
+    let update = grace.get(&BTreeMap::new()).await?;
+    let scope = Scope {
+        network_id: lab.network.clone(),
+        ..grace.scope.clone()
+    };
+    assert!(
+        meshtern::lease::Snapshot::verify(
+            &update[&lab.network],
+            &scope,
+            &original.registration.verify_key
+        )?
+        .rotate_requested
+    );
+    original.rotate(home.path()).await?;
+    let current = Profile::load(home.path())?;
+    assert!(Stream::connect(&lost).await.is_err());
+    let _stream = Stream::connect(&current).await?;
+    assert!(Stream::connect(&original).await.is_err());
+    lab.store.read(|db| {
+        assert!(db.query_row(
+            "SELECT prev_fingerprint IS NULL AND prev_expires IS NULL AND prev_csr IS NULL
+            AND prev_data_key IS NULL AND rotate_requested=0 FROM device",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?);
+        Ok(())
+    })?;
+    current.rotate(home.path()).await?;
+    let latest = Profile::load(home.path())?;
+    lab.store.change(|db| {
+        meshtern::enroll::set_status(
+            db,
+            &lab.admin,
+            current.registration.device.as_deref().unwrap(),
+            "revoked",
+        )
+    })?;
+    assert!(Stream::connect(&current).await.is_err());
+    assert!(Stream::connect(&latest).await.is_err());
+    assert!(current.list_networks().await.is_err());
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "engine"))]
+#[tokio::test]
+async fn online_engine_obeys_center_rotation_policy_with_a_short_lived_certificate() -> Result<()> {
+    use meshtern::engine::{Action, mobile::Tunnel};
+    use rcgen::{CertificateParams, CertificateSigningRequestParams, KeyPair};
+
+    let lab = Lab::new("10.12.0.0/24")?;
+    let mut remote = lab.start().await?;
+    // Rotation must use the existing mTLS channel even when HTTPS is unavailable.
+    remote.https = "https://127.0.0.1:0".into();
+    let mut profile = lab.profile(&remote, &lab.key(1, "setup")?, "short")?;
+    let issuer: Value =
+        serde_json::from_slice(&std::fs::read(lab._dir.path().join("issuer.json"))?)?;
+    let key = KeyPair::from_pem(issuer["ca"].as_str().unwrap())?;
+    let ca = CertificateParams::from_ca_cert_pem(&remote.ca)?.self_signed(&key)?;
+    let mut request = CertificateSigningRequestParams::from_pem(&profile.intent.csr)?;
+    request.params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(10);
+    let short = request.signed_by(&ca, &key)?;
+    let expiry = meshtern::identity::cert_metadata(&short.pem())?.not_after;
+    profile.registration.certificate = Some(short.pem());
+    assert!(profile.needs_rotation(now(), 30));
+    lab.store.change(|db| {
+        db.execute(
+            "UPDATE device SET cert=?,fingerprint=?,cert_not_after=?",
+            params![short.pem(), meshtern::store::digest(short.der()), expiry],
+        )?;
+        db.execute("UPDATE settings SET auto_rotate_certs=0", [])?;
+        Ok(())
+    })?;
+    let home = tempfile::tempdir()?;
+    profile.save(home.path())?;
+    let mut tunnel = Tunnel::prepare(home.path(), Default::default()).await?;
+    for binding in [1, 2] {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let status = tunnel.execute(Action::Status).await?;
+                if status["control_online"] == true
+                    && Profile::load(home.path())?.registration.binding == binding
+                {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await??;
+        if binding == 1 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(Profile::load(home.path())?.registration.binding, 1);
+            lab.store.change(|db| {
+                db.execute("UPDATE settings SET auto_rotate_certs=1", [])?;
+                Ok(())
+            })?;
+            tunnel.reconnect(Default::default());
+        }
+    }
+    tunnel.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_grace_cannot_open_or_rotate_and_automatic_hints_obey_settings() -> Result<()> {
+    let lab = Lab::new("10.12.0.0/24")?;
+    let remote = lab.start().await?;
+    let profile = lab.profile(&remote, &lab.key(1, "setup")?, "test")?;
+    for enabled in [false, true] {
+        lab.store.change(|db| {
+            db.execute("UPDATE device SET cert_not_after=?", [now() + 1000])?;
+            db.execute("UPDATE settings SET auto_rotate_certs=?", [enabled])?;
+            Ok(())
+        })?;
+        let mut stream = Stream::connect(&profile).await?;
+        let update = stream.get(&BTreeMap::new()).await?;
+        let scope = Scope {
+            network_id: lab.network.clone(),
+            ..stream.scope.clone()
+        };
+        assert_eq!(
+            meshtern::lease::Snapshot::verify(
+                &update[&lab.network],
+                &scope,
+                &profile.registration.verify_key
+            )?
+            .rotate_requested,
+            enabled
+        );
+    }
+    let home = tempfile::tempdir()?;
+    profile.rotate(home.path()).await?;
+    lab.store.write(|db| {
+        db.execute("UPDATE device SET prev_expires=?", [now()])?;
+        Ok(())
+    })?;
+    assert!(Stream::connect(&profile).await.is_err());
+    let before: i64 = lab
+        .store
+        .read(|db| Ok(db.query_row("SELECT count(*) FROM challenge", [], |r| r.get(0))?))?;
+    assert_eq!(
+        profile
+            .channel()
+            .await?
+            .challenge(meshtern::wire::Empty {})
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    let after: i64 = lab
+        .store
+        .read(|db| Ok(db.query_row("SELECT count(*) FROM challenge", [], |r| r.get(0))?))?;
+    assert_eq!(before, after);
+    assert!(profile.rotate(home.path()).await.is_err());
+    let _stream = Stream::connect(&Profile::load(home.path())?).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn webhook_receives_committed_transitions_without_following_redirects() -> Result<()> {
+    use axum::{
+        Router,
+        http::{HeaderMap, StatusCode},
+        response::Redirect,
+        routing::post,
+    };
+    use hmac::{Hmac, Mac};
+    use meshtern::{enroll, identity::Keys};
+    if std::env::var("MESHTERN_ALLOW_LOOPBACK_WEBHOOKS").as_deref() != Ok("1") {
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "webhook_receives_committed_transitions_without_following_redirects",
+                "--nocapture",
+            ])
+            .env("MESHTERN_ALLOW_LOOPBACK_WEBHOOKS", "1")
+            .status()?;
+        ensure!(child.success());
+        return Ok(());
+    }
+    let lab = Lab::new("100.64.0.0/24")?;
+    let (remote, center) = lab.start_with_center().await?;
+    let http = remote.http()?;
+    let token = lab
+        .store
+        .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?
+        .token;
+    let tenant = format!("{}/api/v1/tenants/{}", remote.https, lab.admin.tenant);
+    let base = format!("{tenant}/webhooks");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let destination = format!("http://{}", listener.local_addr()?);
+    let (tx, mut rx) = mpsc::channel(32);
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let router = Router::new()
+        .route(
+            "/redirect",
+            post(|| async { Redirect::temporary("/receive") }),
+        )
+        .route(
+            "/receive",
+            post(move |headers: HeaderMap, body: String| {
+                let tx = tx.clone();
+                let count = count.clone();
+                async move {
+                    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"secret").unwrap();
+                    mac.update(body.as_bytes());
+                    let signature = data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes());
+                    assert_eq!(
+                        headers["x-meshtern-signature-256"],
+                        format!("sha256={signature}")
+                    );
+                    let item: Value = serde_json::from_str(&body).unwrap();
+                    tx.send(item["event"].as_str().unwrap().to_owned())
+                        .await
+                        .unwrap();
+                    if item["event"] == "device.pending"
+                        && count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0
+                    {
+                        return StatusCode::SERVICE_UNAVAILABLE;
+                    }
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let input = |path: &str| {
+        json!({"url":format!("{destination}/{path}?token=hidden"),"name":"local","secret":"secret",
+        "events":["device.pending","device.revoked","satellite.offline","auth.failed_burst"]})
+    };
+    let hook: Value = http
+        .post(&base)
+        .bearer_auth(&token)
+        .json(&input("redirect"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let item = format!("{base}/{}", hook["id"].as_str().unwrap());
+    let test = async || -> Result<Value> {
+        Ok(http
+            .post(format!("{item}/test"))
+            .bearer_auth(&token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    };
+    assert_eq!(
+        test().await?,
+        json!({"ok":false,"status":307,"error":"HTTP error"})
+    );
+    assert!(rx.try_recv().is_err());
+    http.put(&item)
+        .bearer_auth(&token)
+        .json(&input("receive"))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(test().await?, json!({"ok":true,"status":204,"error":null}));
+    let list: Value = http
+        .get(&base)
+        .bearer_auth(&token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(list["webhooks"][0]["last_status"], 204);
+    assert!(list["webhooks"][0]["last_sent_at"].is_i64());
+    let mut expect = async |name: &str| -> Result<()> {
+        assert_eq!(
+            timeout(Duration::from_secs(5), rx.recv()).await?.unwrap(),
+            name
+        );
+        Ok(())
+    };
+    expect("webhook.test").await?;
+    let manual = lab.store.change(|db| {
+        enroll::issue_key(
+            db,
+            &lab.admin,
+            &enroll::KeyInput {
+                owner: lab.admin.id.clone(),
+                networks: [lab.network.clone()].into(),
+                kind: "setup".into(),
+                expires: Some(now() + 60_000),
+                uses: 1,
+                manual: true,
+            },
+        )
+    })?;
+    let keys = Keys::generate()?;
+    for _ in 0..2 {
+        assert_eq!(lab.register(&manual, &keys, "waiting")?.status, "pending");
+    }
+    expect("device.pending").await?;
+    expect("device.pending").await?;
+    let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    http.post(&base)
+        .bearer_auth(&token)
+        .json(
+            &json!({"name":"slow","url":format!("http://{}/", slow.local_addr()?),
+            "events":["satellite.offline"]}),
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+    let profile = lab.profile(&remote, &lab.key(1, "setup")?, "satellite")?;
+    let device = profile.registration.device.as_ref().unwrap();
+    lab.store.change(|db| {
+        db.execute("UPDATE device SET tags='[\"relay\"]' WHERE id=?", [device])?;
+        advance(db, &lab.admin.tenant)
+    })?;
+    let mut stream = Stream::connect(&profile).await?;
+    let update = stream
+        .get(&BTreeMap::new())
+        .await?
+        .remove(&lab.network)
+        .unwrap();
+    stream
+        .event(
+            &lab.network,
+            Event::Probe(Probe {
+                nonce: vec![1; 16],
+                last_applied_seq: update.view_seq,
+                ..Default::default()
+            }),
+        )
+        .await?;
+    let ack = timeout(Duration::from_secs(3), stream.rx.message())
+        .await??
+        .unwrap();
+    assert!(matches!(ack.event, Some(Received::Confirmation(_))));
+    center.record_telemetry()?;
+    let _replacement = Stream::connect(&profile).await?;
+    center.record_telemetry()?;
+    center.record_telemetry()?;
+    expect("satellite.offline").await?;
+    let (mut stalled, _) = timeout(Duration::from_secs(2), slow.accept()).await??;
+    let aborted: meshtern::error::Result<()> = lab.store.change(|db| {
+        enroll::set_status(db, &lab.admin, device, "revoked")?;
+        Err(meshtern::error::DENIED)
+    });
+    assert!(aborted.is_err());
+    for _ in 0..2 {
+        changes::submit(
+            &lab.store,
+            &lab.admin,
+            "revoke-once",
+            Mutation::Revoke(device.clone()),
+            now(),
+        )?;
+    }
+    // The next event must reach the healthy endpoint before the stalled request times out.
+    timeout(Duration::from_secs(2), expect("device.revoked")).await??;
+    tokio::io::AsyncWriteExt::write_all(&mut stalled, b"HTTP/1.1 204 No Content\r\n\r\n").await?;
+    http.put(format!("{tenant}/settings"))
+        .bearer_auth(&token)
+        .json(&json!({"captcha_mode":"always","login_rate_per_min":5}))
+        .send()
+        .await?
+        .error_for_status()?;
+    for i in 0..7 {
+        let result = http
+            .post(format!("{}/api/v1/login", remote.https))
+            .json(&json!({"login":"owner","password":"invalid"}))
+            .send()
+            .await?;
+        assert_eq!(result.status(), if i < 5 { 401 } else { 429 });
+    }
+    expect("auth.failed_burst").await?;
+    let metrics: Value = http
+        .post(format!("{tenant}/settings/metrics/token"))
+        .bearer_auth(&token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let body = http
+        .get(format!("{}/metrics", remote.https))
+        .bearer_auth(metrics["token"].as_str().unwrap())
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    assert!(body.contains("meshtern_auth_denied_total 7\n"));
+    assert!(
+        timeout(Duration::from_millis(300), rx.recv())
+            .await
+            .is_err()
+    );
+    server.abort();
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "engine"))]
+#[tokio::test]
+async fn two_warm_relays_fail_over_prefer_direct_and_withdraw_in_five_seconds() -> Result<()> {
+    use meshtern::engine::{Action, mobile::Tunnel};
+    let lab = Lab::new("100.78.1.0/24")?;
+    let mut remote = lab.start().await?;
+    remote.grpc = remote.grpc.replace("localhost", "127.0.0.1");
+    let key = lab.key(4, "setup")?;
+    let source = lab.profile(&remote, &key, "client")?;
+    let target = lab.profile(&remote, &key, "server")?;
+    let east = lab.profile(&remote, &key, "east")?;
+    let west = lab.profile(&remote, &key, "west")?;
+    lab.store.change(|db| {
+        db.execute(
+            r#"UPDATE device SET tags='["relay"]' WHERE name IN ('east','west')"#,
+            [],
+        )?;
+        db.execute(
+            r#"UPDATE device SET transports='["tcp"]' WHERE name='client'"#,
+            [],
+        )?;
+        db.execute(
+            r#"UPDATE device SET transports='["udp"]' WHERE name='server'"#,
+            [],
+        )?;
+        advance(db, &lab.admin.tenant)
+    })?;
+    let policy = |change: Value| -> Result<changes::Progress> {
+        let batch = serde_json::from_value(json!({"changes":[change]}))?;
+        let preview = lab
+            .store
+            .read(|db| changes::preview(db, &lab.admin, &batch))?;
+        Ok(changes::submit(
+            &lab.store,
+            &lab.admin,
+            &id(),
+            Mutation::Policy(batch, preview.base_policy_rev),
+            now(),
+        )?)
+    };
+    policy(
+        json!({"action":"put_rule","rule":{"id":"read","network":lab.network,
+        "target":{"kind":"device","device_id":target.registration.device,"network":lab.network,"name":"NAS"},
+        "subjects":{"devices":[source.registration.device]},"services":[{"protocol":"tcp","port":443}]}}),
+    )?;
+    let home = tempfile::tempdir()?;
+    let start = async |profile: &Profile| -> Result<Tunnel> {
+        let path = home.path().join(&profile.intent.name);
+        std::fs::create_dir(&path)?;
+        profile.save(&path)?;
+        Tunnel::prepare(&path, Default::default()).await
+    };
+    let mut east_node = start(&east).await?;
+    let mut west_node = start(&west).await?;
+    let mut server = start(&target).await?;
+    let mut client = start(&source).await?;
+    let forwarded = async |node: &mut Tunnel| -> Result<u64> {
+        Ok(
+            node.execute(Action::Diagnose { resource: None }).await?["relay_forwarded"]
+                .as_u64()
+                .unwrap(),
+        )
+    };
+    let pause = || tokio::time::sleep(Duration::from_millis(50));
+    let selected = timeout(Duration::from_secs(15), async {
+        loop {
+            let status = client.execute(Action::Status).await?;
+            let service = &status["services"][0];
+            if service["path"] == "relay"
+                && forwarded(&mut east_node).await? >= 4
+                && forwarded(&mut west_node).await? >= 4
+            {
+                assert!(service["latency_ms"].is_i64());
+                return Ok::<_, anyhow::Error>(service["relay_name"].as_str().unwrap().to_owned());
+            }
+            pause().await;
+        }
+    })
+    .await??;
+    let (primary, replacement) = match selected.as_str() {
+        "east" => (&mut east_node, "west"),
+        "west" => (&mut west_node, "east"),
+        _ => anyhow::bail!("unexpected relay name"),
+    };
+    primary.execute(Action::Disconnect).await?;
+    let wait_path = async |client: &mut Tunnel, path: &str, name: Option<&str>| -> Result<()> {
+        loop {
+            let status = client.execute(Action::Status).await?;
+            let service = &status["services"][0];
+            if service["path"] == path && service["relay_name"] == json!(name) {
+                return Ok(());
+            }
+            pause().await;
+        }
+    };
+    timeout(
+        Duration::from_secs(5),
+        wait_path(&mut client, "relay", Some(replacement)),
+    )
+    .await??;
+    primary.execute(Action::Connect).await?;
+    lab.store.change(|db| {
+        db.execute(
+            r#"UPDATE device SET transports='["udp","tcp"]' WHERE name='client'"#,
+            [],
+        )?;
+        advance(db, &lab.admin.tenant)
+    })?;
+    timeout(
+        Duration::from_secs(12),
+        wait_path(&mut client, "direct", None),
+    )
+    .await??;
+    let initial = [
+        forwarded(&mut east_node).await?,
+        forwarded(&mut west_node).await?,
+    ];
+    timeout(Duration::from_secs(12), async {
+        while forwarded(&mut east_node).await? <= initial[0]
+            || forwarded(&mut west_node).await? <= initial[1]
+        {
+            pause().await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    let start = tokio::time::Instant::now();
+    let revoke = policy(json!({"action":"remove_rule","rule_id":"read"}))?;
+    assert_eq!(revoke.required_executors, 3);
+    timeout(Duration::from_secs(5), async {
+        for node in [&mut client, &mut server, &mut east_node, &mut west_node] {
+            loop {
+                let report = node.execute(Action::Diagnose { resource: None }).await?;
+                if report["links"] == 0 && report["netcheck"]["relays"] == json!([]) {
+                    break;
+                }
+                pause().await;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert!(start.elapsed() <= Duration::from_secs(5));
+    for node in [client, server, east_node, west_node] {
+        node.stop().await;
+    }
     Ok(())
 }

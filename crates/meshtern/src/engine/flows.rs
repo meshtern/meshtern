@@ -28,7 +28,10 @@ pub fn service_deadline<'a>(
     }
     let mut deadline = live.deadline(&grant.limit, at)?;
     for g in grants.filter(|g| {
-        g.resource == grant.resource && g.peer.device == grant.peer.device && covers(g, f)
+        g.resource == grant.resource
+            && g.peer.device == grant.peer.device
+            && g.peer.membership == grant.peer.membership
+            && covers(g, f)
     }) {
         if g.limit.end.is_some_and(|end| end <= live.server_time(at)) {
             continue;
@@ -59,17 +62,14 @@ impl Path {
         self.matches_grant(g, &self.generation, self.route.as_deref())
     }
 
-    fn matches_grant(&self, g: &Grant, generation: &str, route: Option<&str>) -> bool {
-        g.generation == generation
-            && self.same_peer(g)
-            && match route {
-                Some(r) => g.path.as_ref().is_some_and(|p| p.route == r),
-                None => g.path.as_ref().is_none_or(|p| !p.required),
-            }
+    pub(super) fn matches_grant(&self, g: &Grant, generation: &str, route: Option<&str>) -> bool {
+        g.generation == generation && self.same_peer(g) && g.allows_route(route)
     }
 }
 
 pub struct Session {
+    #[cfg(feature = "wireguard")]
+    pub wireguard: Option<String>,
     #[cfg(windows)]
     pub(super) proxy: Option<super::proxy::Proxy>,
     pub original: Flow,
@@ -86,6 +86,8 @@ impl Session {
     pub fn new(original: Flow, path: Path, id: u64, tick: i64) -> Self {
         Self {
             original,
+            #[cfg(feature = "wireguard")]
+            wireguard: None,
             #[cfg(windows)]
             proxy: None,
             socket_source: original.src,
@@ -95,6 +97,13 @@ impl Session {
             used: tick,
             view_seq: 0,
             alternatives: Vec::new(),
+        }
+    }
+
+    pub fn switch_route(&mut self, route: Option<String>) {
+        if self.path.route != route {
+            self.path.route = route;
+            self.permit = Arc::new(());
         }
     }
 
@@ -136,9 +145,15 @@ impl Session {
         grants: impl Iterator<Item = &'a Grant> + Clone,
         at: Time,
     ) -> Option<(&'a Grant, i64)> {
-        if let Some(g) = grants.clone().find(|g| self.path.matches(g))
+        if let Some(g) = grants
+            .clone()
+            .find(|g| self.path.generation == g.generation && self.path.same_peer(g))
             && let Some(end) = service_deadline(live, grants.clone(), g, self.original, at)
         {
+            if !g.allows_route(self.path.route.as_deref()) {
+                // Retire queued packets now. The sender checks health before using this path.
+                self.switch_route(g.path.as_ref().map(|p| p.route.clone()));
+            }
             if self.view_seq != live.seq {
                 self.remember(live, grants, g, at);
             }
@@ -175,6 +190,20 @@ impl Session {
         let live = networks.by_id.get(&self.path.network)?.current.as_ref()?;
         if incoming {
             return self.grant(live, live.view.incoming.iter().map(|r| &r.grant), at);
+        }
+        #[cfg(feature = "wireguard")]
+        if let Some(device) = self.wireguard.as_deref() {
+            let peer = live
+                .view
+                .wireguard_peers
+                .iter()
+                .find(|p| p.device == device && self.original.src == p.address)?;
+            let routes = live
+                .view
+                .wireguard_routes
+                .iter()
+                .filter(|g| peer.outgoing.iter().any(|o| o.generation == g.generation));
+            return self.grant(live, routes, at);
         }
         self.grant(live, live.view.outgoing.iter().map(|r| &r.grant), at)
     }

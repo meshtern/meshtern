@@ -6,6 +6,8 @@ mod operations;
 mod self_service;
 mod sessions;
 mod settings;
+mod webhooks;
+mod wireguard;
 
 use crate::{
     auth::{self, Actor, Role},
@@ -46,7 +48,8 @@ pub async fn listen(
     plain_http: bool,
 ) -> anyhow::Result<()> {
     use axum_server::tls_rustls::{RustlsConfig, from_tcp_rustls};
-    let service = router(center)
+    let mut reload = center.tls_reload.subscribe();
+    let service = router(center.clone())
         .merge(console(web.as_deref())?)
         .layer(axum::Extension(sessions::Tls(!plain_http)))
         .into_make_service_with_connect_info::<SocketAddr>();
@@ -54,12 +57,35 @@ pub async fn listen(
         axum::serve(listener, service).await?;
         return Ok(());
     }
-    let config =
-        RustlsConfig::from_pem_file(home.join("server.pem"), home.join("server.key")).await?;
-    from_tcp_rustls(listener.into_std()?, config)?
-        .serve(service)
-        .await?;
-    Ok(())
+    // Startup may coincide with the first automatic renewal.
+    let read_pair = || {
+        center.store.read(|_| {
+            let read =
+                |name: &str| std::fs::read(home.join(name)).map_err(|_| crate::error::UNAVAILABLE);
+            Ok((read("server.pem")?, read("server.key")?))
+        })
+    };
+    let (cert, key) = read_pair()?;
+    let config = RustlsConfig::from_pem(cert, key).await?;
+    let server = from_tcp_rustls(listener.into_std()?, config.clone())?.serve(service);
+    let refresh = async {
+        while reload.changed().await.is_ok() {
+            let (cert, key) = match read_pair() {
+                Ok(pair) => pair,
+                Err(error) => {
+                    eprintln!("HTTPS certificate read failed: {error}");
+                    continue;
+                }
+            };
+            if let Err(error) = config.reload_from_pem(cert, key).await {
+                eprintln!("HTTPS certificate reload failed: {error}");
+            }
+        }
+    };
+    tokio::select! {
+        result = server => Ok(result?),
+        _ = refresh => unreachable!(),
+    }
 }
 
 fn console(directory: Option<&std::path::Path>) -> anyhow::Result<Router> {
@@ -218,7 +244,19 @@ async fn health(State(c): State<Center>) -> Reply {
 }
 
 pub fn router(c: Center) -> Router {
+    c.webhooks.start(&c.store);
     let tenant = Router::new()
+        .route("/webhooks", get(webhooks::list).post(webhooks::create))
+        .route(
+            "/webhooks/{id}",
+            put(webhooks::update).delete(webhooks::delete),
+        )
+        .route("/webhooks/{id}/test", post(webhooks::test))
+        .route("/settings/metrics", get(settings::metrics_config))
+        .route(
+            "/settings/metrics/token",
+            post(settings::rotate_metrics).delete(settings::revoke_metrics),
+        )
         .route("/roles", get(rbac::list).post(rbac::create))
         .route("/roles/{id}", put(rbac::update).delete(rbac::delete_role))
         .route("/roles/{id}/clone", post(rbac::clone_role))
@@ -244,6 +282,11 @@ pub fn router(c: Center) -> Router {
         .route("/inventory", get(inventory::inventory))
         .route("/telemetry", get(inventory::telemetry))
         .route("/settings", get(settings::get).put(settings::put))
+        .route("/settings/certificates", get(settings::certificates))
+        .route(
+            "/settings/certificates/server/reissue",
+            post(settings::reissue),
+        )
         .route("/settings/ca.pem", get(settings::ca))
         .route("/settings/backup", post(settings::backup))
         .route("/audit", get(admin::audit_log))
@@ -254,6 +297,12 @@ pub fn router(c: Center) -> Router {
         .route("/enrollments/{e}", delete(devices::reject))
         .route("/provider", put(admin::provider))
         .route("/accounts/batch", post(batch::accounts))
+        .route("/wireguard/peers", post(wireguard::create))
+        .route(
+            "/devices/{d}/wireguard",
+            get(wireguard::get).delete(wireguard::revoke),
+        )
+        .route("/devices/{d}/wireguard/rotate", post(wireguard::rotate))
         .route("/devices/batch", post(batch::devices))
         .route("/networks/batch", post(batch::networks))
         .route("/resources/batch", post(batch::resources))
@@ -270,6 +319,7 @@ pub fn router(c: Center) -> Router {
         .route("/devices/{d}/posture", put(devices::posture))
         .route("/devices/{d}/diagnostics", get(devices::diagnostics))
         .route("/devices/{d}/status", put(devices::set_status))
+        .route("/devices/{d}/rotate", post(devices::rotate))
         .route("/devices/{d}/revoke", post(devices::revoke))
         .route("/policy/preview", post(operations::preview))
         .route("/policy/changes", post(operations::submit))
@@ -299,5 +349,8 @@ pub fn router(c: Center) -> Router {
         .nest("/tenants/{t}", tenant)
         .route_layer(from_fn_with_state(c.clone(), sessions::source))
         .route("/health", get(health));
-    Router::new().nest("/api/v1", v1).with_state(c)
+    Router::new()
+        .route("/metrics", get(settings::metrics))
+        .nest("/api/v1", v1)
+        .with_state(c)
 }

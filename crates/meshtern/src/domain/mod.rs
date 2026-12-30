@@ -19,3 +19,7 @@ pub mod rbac;
 pub mod satellites;
 #[cfg(feature = "center")]
 pub(crate) mod settings;
+#[cfg(feature = "center")]
+pub(crate) mod webhooks;
+#[cfg(feature = "center")]
+pub(crate) mod wireguard;

@@ -127,6 +127,8 @@ pub fn candidate_ip(ip: IpAddr, reflected: bool) -> bool {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Peer {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wireguard: bool,
     pub device: String,
     pub network: String,
     pub membership: String,
@@ -219,12 +221,29 @@ pub struct Grant {
     pub limit: Limit,
     pub peer: Peer,
     pub path: Option<RelayPath>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<RelayPath>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub excluded: BTreeSet<IpNet>,
 }
 
+impl Grant {
+    pub fn relay_paths(&self) -> impl Iterator<Item = &RelayPath> {
+        self.path.iter().chain(&self.candidates)
+    }
+
+    pub fn allows_route(&self, route: Option<&str>) -> bool {
+        match route {
+            Some(route) => self.relay_paths().any(|p| p.route == route),
+            None => self.path.as_ref().is_none_or(|p| !p.required),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayPath {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub route: String,
     pub adjacent: Peer,
     pub required: bool,
@@ -290,7 +309,32 @@ impl BandwidthLimit {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireGuardGrant {
+    pub generation: String,
+    pub resource: String,
+    pub kind: Kind,
+    pub destination: IpNet,
+    pub services: BTreeSet<Service>,
+    pub limit: Limit,
+    pub peer: Option<Peer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireGuardPeerView {
+    pub device: String,
+    pub network: String,
+    pub address: Ipv4Addr,
+    pub public_key: String,
+    pub outgoing: Vec<WireGuardGrant>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct View {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wireguard_peers: Vec<WireGuardPeerView>,
+    // Proxy routes participate in overlay transport, never in the gateway's own route selection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wireguard_routes: Vec<Grant>,
     pub local: Peer,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub p2p_assistants: Vec<SocketAddr>,
@@ -313,12 +357,20 @@ impl View {
             || !self.enforced.is_empty()
     }
 
+    pub fn transport_grants(&self) -> impl Iterator<Item = &Grant> {
+        self.outgoing
+            .iter()
+            .map(|o| &o.grant)
+            .chain(&self.wireguard_routes)
+    }
+
     pub fn neighbors(&self) -> impl Iterator<Item = (&Peer, &Limit)> {
         let grants = self
             .incoming
             .iter()
             .map(|i| &i.grant)
-            .chain(self.outgoing.iter().map(|o| &o.grant));
+            .chain(self.transport_grants())
+            .filter(|g| !g.peer.wireguard);
         grants
             .flat_map(|g| {
                 let direct = g
@@ -326,10 +378,9 @@ impl View {
                     .as_ref()
                     .is_none_or(|path| !path.required)
                     .then_some(&g.peer);
-                let relay = g.path.as_ref().map(|path| &path.adjacent);
-                [direct, relay]
+                direct
                     .into_iter()
-                    .flatten()
+                    .chain(g.relay_paths().map(|p| &p.adjacent))
                     .map(|peer| (peer, &g.limit))
             })
             .chain(
@@ -350,6 +401,11 @@ impl View {
             )
             .chain(self.outgoing.iter().map(|a| &a.grant.limit))
             .chain(self.transit.iter().map(|a| &a.limit))
+            .chain(
+                self.wireguard_peers
+                    .iter()
+                    .flat_map(|p| p.outgoing.iter().map(|g| &g.limit)),
+            )
             .map(|l| i64::from(l.seconds) * 400)
             .min()
             .unwrap_or(120_000)

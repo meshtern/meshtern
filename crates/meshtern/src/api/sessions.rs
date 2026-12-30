@@ -240,21 +240,51 @@ pub(super) async fn login(
 ) -> Result<Response> {
     let tenant = auth::resolve_tenant(&c.store, input.tenant.take())?;
     let settings = c.runtime()?.get(&tenant).cloned().ok_or(UNAUTHENTICATED)?;
+    password_login(&c, &tenant, ip, tls, input, &settings)
+        .await
+        .inspect_err(|e| record_denial(&c, &tenant, ip, e.0))
+}
+
+fn record_denial(c: &Center, tenant: &str, ip: IpAddr, code: StatusCode) {
+    if !matches!(
+        code,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+    ) {
+        return;
+    }
+    c.auth_denied
+        .lock()
+        .entry(tenant.into())
+        .or_default()
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if code == RATE_LIMITED.0 {
+        c.webhooks.failed_burst(tenant, &ip.to_string());
+    }
+}
+
+async fn password_login(
+    c: &Center,
+    tenant: &str,
+    ip: IpAddr,
+    tls: Tls,
+    input: auth::Login,
+    settings: &crate::domain::settings::Settings,
+) -> Result<Response> {
     let source_ip = ip.to_string();
     if let Err(err) = c
         .limits
-        .take_login(&tenant, settings.login_rate_per_min, c.redis.as_deref())
+        .take_login(tenant, settings.login_rate_per_min, c.redis.as_deref())
         .await
     {
-        auth::record_login_lockout(&c.store, &tenant, &source_ip)?;
+        auth::record_login_lockout(&c.store, tenant, &source_ip)?;
         return Err(err);
     }
-    let keys = failure_keys(&tenant, ip, &input.login)?;
+    let keys = failure_keys(tenant, ip, &input.login)?;
     if settings.captcha_mode != "off"
         && (input.captcha_id.is_some()
             || keys
                 .iter()
-                .any(|key| c.captcha.lock().required(&settings, key)))
+                .any(|key| c.captcha.lock().required(settings, key)))
     {
         c.verify_captcha(input.captcha_id.as_deref(), input.captcha_answer.as_deref())
             .await?;
@@ -266,6 +296,7 @@ pub(super) async fn login(
         .try_acquire_owned()
         .map_err(|_| RATE_LIMITED)?;
     let store = c.store.clone();
+    let tenant = tenant.to_owned();
     let result = super::spawn_blocking(move || {
         let _permit = permit;
         auth::login_from(&store, &tenant, input, &source_ip)
@@ -281,10 +312,10 @@ pub(super) async fn login(
     }
     let response = result?;
     Ok(match response {
-        LoginResponse::SignedIn(session) => tls.signed_in(&c, *session).await,
+        LoginResponse::SignedIn(session) => tls.signed_in(c, *session).await,
         LoginResponse::Challenge { ref mfa_token, .. } => {
             if let Some(redis) = &c.redis {
-                cache_mfa(&c, redis, mfa_token).await;
+                cache_mfa(c, redis, mfa_token).await;
             }
             Json(response).into_response()
         }
@@ -308,7 +339,8 @@ pub(super) async fn login_mfa(
         .take_shared(ip, c.redis.as_deref(), "mfa", ip)
         .await?;
     let (tenant, owner, login) = consume_mfa(&c, &input.mfa_token).await?;
-    let result = auth::finish_mfa_from(&c.store, &tenant, &owner, &input.code, &ip.to_string());
+    let result = auth::finish_mfa_from(&c.store, &tenant, &owner, &input.code, &ip.to_string())
+        .inspect_err(|e| record_denial(&c, &tenant, ip, e.0));
     if c.tenant_settings(&tenant)?.captcha_mode == "on_failure" {
         c.captcha
             .lock()

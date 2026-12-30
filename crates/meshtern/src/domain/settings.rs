@@ -49,6 +49,7 @@ pub(crate) struct Settings {
     pub login_rate_per_min: u32,
     pub oidc_enabled: bool,
     audit_retention_days: u32,
+    pub auto_rotate_certs: bool,
     updated_at: i64,
 }
 
@@ -60,7 +61,7 @@ impl Center {
             "SELECT tenant,public_url,public_grpc,trusted_proxies,captcha_mode,captcha_threshold,
                     require_admin_mfa,min_password_len,session_ttl_hours,default_transports,
                     max_lease_secs,default_approval,default_language,oidc_enabled,updated_at,
-                    default_timezone,max_enrollment_key_ttl_secs,login_rate_per_min,audit_retention_days
+                    default_timezone,max_enrollment_key_ttl_secs,login_rate_per_min,audit_retention_days,auto_rotate_certs
              FROM settings",
         )?;
         let mut rows = query.query([])?;
@@ -97,6 +98,7 @@ impl Center {
                 max_enrollment_key_ttl_secs: row.get(16)?,
                 login_rate_per_min: row.get(17)?,
                 audit_retention_days: row.get(18)?,
+                auto_rotate_certs: row.get(19)?,
             };
             result.insert(row.get(0)?, Arc::new(settings));
         }
@@ -176,6 +178,7 @@ impl Settings {
             "login_rate_per_min": self.login_rate_per_min,
             "oidc_enabled": self.oidc_enabled,
             "audit_retention_days": self.audit_retention_days,
+            "auto_rotate_certs":self.auto_rotate_certs,
             "updated_at": self.updated_at,
         });
         for fields in [self.endpoints(), self.defaults()] {
@@ -211,6 +214,7 @@ pub(crate) struct Update {
     login_rate_per_min: Option<u32>,
     oidc_enabled: Option<bool>,
     audit_retention_days: Option<u32>,
+    auto_rotate_certs: Option<bool>,
 }
 
 fn endpoint_override<'de, D: serde::Deserializer<'de>>(
@@ -310,13 +314,14 @@ impl Update {
              max_enrollment_key_ttl_secs=coalesce(?,max_enrollment_key_ttl_secs),
              login_rate_per_min=coalesce(?,login_rate_per_min),
              audit_retention_days=coalesce(?,audit_retention_days),
+             auto_rotate_certs=coalesce(?,auto_rotate_certs),
              updated_at=? WHERE tenant=?",
             params![
                 self.public_url, self.public_grpc, proxies.as_deref().map(serde_json::to_string).transpose()?,
                 self.captcha_mode, self.captcha_threshold, self.require_admin_mfa, self.min_password_len,
                 self.session_ttl_hours, self.default_transports.map(|v| serde_json::to_string(&v)).transpose()?,
                 self.max_lease_secs, self.default_approval, self.default_language, self.oidc_enabled,
-                self.default_timezone, self.max_enrollment_key_ttl_secs, self.login_rate_per_min, self.audit_retention_days, now(), t,
+                self.default_timezone, self.max_enrollment_key_ttl_secs, self.login_rate_per_min, self.audit_retention_days, self.auto_rotate_certs, now(), t,
             ],
         )?;
         if let Some(days) = self.audit_retention_days {

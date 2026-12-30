@@ -83,6 +83,9 @@ pub(super) enum Command {
         listen: SocketAddr,
         #[arg(long)]
         advertise: Option<String>,
+        #[cfg(feature = "wireguard")]
+        #[arg(long, env = "MESHTERN_WG_LISTEN")]
+        wg_listen: Option<SocketAddr>,
     },
     /// Show local network and service status.
     #[cfg(feature = "engine")]
@@ -141,6 +144,8 @@ impl Command {
                 tun,
                 listen,
                 advertise,
+                #[cfg(feature = "wireguard")]
+                wg_listen,
             } => {
                 let advertise = match advertise {
                     Some(endpoint) => Some(
@@ -152,7 +157,15 @@ impl Command {
                     None => None,
                 };
                 let _guard = lock(&home)?;
-                engine::run(&home, &tun, listen, advertise).await
+                engine::run(
+                    &home,
+                    &tun,
+                    listen,
+                    advertise,
+                    #[cfg(feature = "wireguard")]
+                    wg_listen,
+                )
+                .await
             }
             #[cfg(feature = "engine")]
             Command::Status => print_json(engine::call(&home, Action::Status).await?),

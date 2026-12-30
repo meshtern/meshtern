@@ -269,7 +269,7 @@ pub(super) async fn serve(shared: Shared, local: Arc<Local>) -> Result<()> {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         client::configure_tls,
@@ -282,7 +282,7 @@ mod tests {
     use easytier_core::socket::udp::UdpSessionLayer;
     use tokio::{net::UdpSocket, sync::mpsc};
 
-    async fn endpoint(device: &str, ca: &str) -> Result<(Local, Peer)> {
+    pub(in crate::engine) async fn endpoint(device: &str, ca: &str) -> Result<(Local, Peer)> {
         let keys = noise().generate_keypair()?;
         let public = URL_SAFE_NO_PAD.encode(keys.public);
         let address = "127.0.0.1:0".parse::<SocketAddr>()?;
@@ -306,6 +306,7 @@ mod tests {
             observer: Default::default(),
         };
         let peer = Peer {
+            wireguard: false,
             device: device.into(),
             network: "net".into(),
             membership: device.into(),
@@ -324,6 +325,10 @@ mod tests {
 
     fn shared_node(server: Arc<Local>, source: Peer, tun: Interface) -> Shared {
         let mut node = Node {
+            #[cfg(feature = "wireguard")]
+            wireguard: None,
+            #[cfg(all(test, feature = "center", feature = "wireguard", unix))]
+            tun_sink: None,
             local: server.clone(),
             peers: Default::default(),
             tun,
@@ -337,6 +342,8 @@ mod tests {
             symmetric: Default::default(),
             links: Default::default(),
             relay: Default::default(),
+            selected_relays: Default::default(),
+            server_version: None,
             meters: Default::default(),
             permits: Default::default(),
             flows: Default::default(),
@@ -362,6 +369,87 @@ mod tests {
             node: Arc::new(parking_lot::Mutex::new(node)),
             reconnect: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn relay_rtt_matches_only_sealed_probe_replies_and_status_compares_versions() -> Result<()>
+    {
+        use crate::engine::{Action, ipc, relay::EndToEnd, transport::Business};
+        configure_tls();
+        let ca = rcgen::generate_simple_self_signed(vec!["localhost".into()])?
+            .cert
+            .pem();
+        let (a, source) = endpoint("source", &ca).await?;
+        let (b, target) = endpoint("target", &ca).await?;
+        let mut send = EndToEnd::default();
+        let mut recv = EndToEnd::default();
+        let open = send.poll("route", &a.private, &target, 100)?.unwrap();
+        let accept = recv.accept(&open, &b.private, &source, 110)?;
+        send.finish(&accept, 120)?;
+        assert_eq!(send.rtt_ms, Some(20));
+        let probe = send.poll("route", &a.private, &target, 1000)?.unwrap();
+        let body = recv.open(&probe, 1005)?;
+        let reply = |flow| Business {
+            reply: true,
+            flow,
+            ..Default::default()
+        };
+        let stale = recv.seal("route", &reply(999), 1006)?;
+        send.open(&stale, 1007)?;
+        assert_eq!(send.rtt_ms, Some(20));
+        let pong = recv.seal("route", &reply(body.flow), 1008)?;
+        assert!(send.poll("route", &a.private, &target, 1699)?.is_none());
+        let next = send.poll("route", &a.private, &target, 1700)?.unwrap();
+        send.open(&pong, 1900)?;
+        assert_eq!(send.rtt_ms, Some(900));
+        assert!(send.open(&pong, 1901).is_err());
+        let duplicate = recv.seal("route", &reply(body.flow), 1902)?;
+        send.open(&duplicate, 1903)?;
+        assert_eq!(send.rtt_ms, Some(900));
+        let next = recv.open(&next, 1904)?;
+        let pong = recv.seal("route", &reply(next.flow), 1905)?;
+        send.open(&pong, 1910)?;
+        assert_eq!(send.rtt_ms, Some(210));
+        let shared = shared_node(
+            Arc::new(a),
+            target,
+            Interface::vpn_service(Default::default()),
+        );
+        shared.node.lock().server_version = Some("999.0.0".into());
+        let status = ipc::execute(shared, Action::Status).await.unwrap();
+        assert_eq!(status["update_available"], true);
+        assert_eq!(status["server_version"], "999.0.0");
+        Ok(())
+    }
+
+    pub(in crate::engine) async fn linked_relay(
+        server: Local,
+        target: Peer,
+        ca: &str,
+    ) -> Result<(
+        Shared,
+        crate::engine::transport::Link,
+        mpsc::Receiver<crate::engine::transport::Incoming>,
+    )> {
+        use crate::engine::transport::Link;
+        let (relay, peer) = endpoint("relay", ca).await?;
+        let server = Arc::new(server);
+        let shared = shared_node(
+            server.clone(),
+            peer.clone(),
+            Interface::vpn_service(Default::default()),
+        );
+        let addr = target.endpoint.unwrap();
+        let stream = TcpStream::connect(addr).await?;
+        let (accepted, remote) = server.streams.listener.accept().await?;
+        let (local, ready) = tokio::try_join!(
+            server.authenticate(&peer, tcp(accepted), Transport::Tcp, false, remote),
+            relay.authenticate(&target, tcp(stream), Transport::Tcp, true, addr),
+        )?;
+        shared.node.lock().install_link(peer, local, false);
+        let (tx, rx) = mpsc::channel(4);
+        let link = Link::start(Arc::new(relay), target, ready, true, 1, tx);
+        Ok((shared, link, rx))
     }
 
     #[cfg(feature = "center")]

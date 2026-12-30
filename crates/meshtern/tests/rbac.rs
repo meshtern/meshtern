@@ -259,6 +259,16 @@ async fn account_and_role_scopes_limit_inventory_and_writes() -> Result<()> {
         scoped.get("satellites").await?["satellites"][0]["id"],
         devices[0]
     );
+    for device in &devices {
+        assert_eq!(
+            scoped
+                .request(Method::POST, &format!("devices/{device}/rotate"))
+                .send()
+                .await?
+                .status(),
+            403
+        );
+    }
     let posture = format!("devices/{}/posture", devices[0]);
     for (body, status) in [
         (json!({"compliant":true}), 200),

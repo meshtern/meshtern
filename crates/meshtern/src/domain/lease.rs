@@ -17,6 +17,8 @@ pub(crate) const PURPOSE: &str = "meshtern.control.v1.snapshot";
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rotate_requested: bool,
     pub scope: Scope,
     pub seq: u64,
     pub rev: u64,
@@ -104,6 +106,7 @@ impl Time {
 
 #[derive(Debug)]
 pub struct Live {
+    pub rotate_requested: bool,
     pub view: View,
     pub observed_endpoints: BTreeMap<String, ObservedEndpoint>,
     pub seq: u64,
@@ -272,6 +275,7 @@ impl Network {
         self.last_seq = s.seq;
         let initial_offset = offset.max(s.issued - at.tick);
         self.current = Some(Live {
+            rotate_requested: s.rotate_requested,
             view: s.view,
             observed_endpoints: s.observed_endpoints,
             seq: s.seq,
@@ -292,6 +296,9 @@ impl Network {
 
 #[derive(Default)]
 pub struct Networks {
+    #[cfg(feature = "wireguard")]
+    pub(crate) wireguard_public_key: String,
+    pub(crate) server_version: Option<String>,
     pub by_id: BTreeMap<String, Network>,
     pub session: u64,
 }

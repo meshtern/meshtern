@@ -97,7 +97,7 @@ fn summary(action: &str, detail: &Value, label: Option<String>) -> Value {
         result["labels"] = json!(label.into_iter().collect::<Vec<_>>());
         result["kind"] = json!(match action.split('.').next() {
             Some("policy") => "revoke",
-            Some("device" | "devices" | "satellite") => "device",
+            Some("device" | "devices" | "satellite" | "wireguard") => "device",
             Some("network" | "networks" | "member" | "address") => "network",
             Some("group" | "oidc") => "group",
             _ => "other",
@@ -228,7 +228,8 @@ pub(super) async fn recent(State(c): State<Center>, Tenant(a): Tenant) -> Reply 
                 "policy.changed" => detail["revoked_device"].as_str().map(device_name).transpose()?.flatten(),
                 "device.network_switched" if a.can_network(&object) => device_name(&r.get::<_,String>(8)?)?,
                 "device.status" => device_name(object.split('/').next().unwrap())?,
-                "device.posture" => device_name(&object)?,
+                "device.posture" | "device.rotate_requested" | "wireguard.created"
+                | "wireguard.rotated" | "wireguard.revoked" => device_name(&object)?,
                 event if event.starts_with("satellite.") => device_name(&object)?,
                 "devices.batch" => detail["ids"][0].as_str().map(device_name).transpose()?.flatten(),
                 "group.updated" if a.can("members:read") && a.can_group(&object) => Some(object),

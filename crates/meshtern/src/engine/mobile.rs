@@ -25,6 +25,8 @@ impl Tunnel {
                 listen,
                 None,
                 true,
+                #[cfg(feature = "wireguard")]
+                None,
             )
             .await?,
         ))

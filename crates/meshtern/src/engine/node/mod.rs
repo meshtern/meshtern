@@ -65,7 +65,54 @@ impl Counters {
     }
 }
 
+#[derive(Default)]
+pub(super) struct RelayChoice {
+    route: String,
+    challenger: Option<(String, i64)>,
+}
+
+impl RelayChoice {
+    fn update<'a>(&mut self, candidates: impl Iterator<Item = (&'a str, i64)>, tick: i64) {
+        let mut current = None;
+        let best = candidates
+            .inspect(|&(id, rtt)| {
+                if self.route == id {
+                    current = Some(rtt);
+                }
+            })
+            .min_by_key(|&(_, rtt)| rtt);
+        let Some((route, rtt)) = best else {
+            self.route.clear();
+            self.challenger = None;
+            return;
+        };
+        if let Some(previous) = current {
+            if rtt.saturating_add((previous / 4).max(20)) > previous {
+                self.challenger = None;
+                return;
+            }
+            match &self.challenger {
+                Some((id, since)) if id == route => {
+                    if tick - since < 3000 {
+                        return;
+                    }
+                }
+                _ => {
+                    self.challenger = Some((route.to_owned(), tick));
+                    return;
+                }
+            }
+        }
+        self.route = route.to_owned();
+        self.challenger = None;
+    }
+}
+
 pub struct Node {
+    #[cfg(all(test, feature = "center", feature = "wireguard", unix))]
+    pub(super) tun_sink: Option<mpsc::Sender<Vec<u8>>>,
+    #[cfg(feature = "wireguard")]
+    pub(super) wireguard: Option<super::wireguard::Ingress>,
     #[cfg(windows)]
     pub(super) proxy_replies: mpsc::Sender<super::proxy::Reply>,
     pub session: u64,
@@ -81,6 +128,8 @@ pub struct Node {
     pub(super) symmetric: HashSet<String>,
     pub links: HashMap<String, Link>,
     pub relay: HashMap<String, EndToEnd>,
+    pub(super) selected_relays: HashMap<String, RelayChoice>,
+    pub(super) server_version: Option<String>,
     pub meters: HashMap<String, Meter>,
     pub permits: HashMap<String, Arc<()>>,
     pub flows: Flows,
@@ -188,16 +237,30 @@ impl Node {
         if g.path.as_ref().is_none_or(|p| !p.required) && self.healthy(&g.peer.device, at) {
             return Some(None);
         }
-        let path = g.path.as_ref()?;
-        if self.healthy(&path.adjacent.device, at)
-            && self
-                .relay
-                .get(&path.route)
-                .is_some_and(|e| e.available(at.tick))
-        {
-            return Some(Some(path.route.clone()));
-        }
-        None
+        let selected = g
+            .relay_paths()
+            .find_map(|p| self.selected_relays.get(&p.route));
+        self.healthy_relays(g, at)
+            .min_by_key(|&(route, rtt)| (selected.is_none_or(|s| s.route != route), rtt))
+            .map(|(route, _)| Some(route.to_owned()))
+    }
+
+    fn healthy_relays<'a>(
+        &'a self,
+        g: &'a Grant,
+        at: Time,
+    ) -> impl Iterator<Item = (&'a str, i64)> {
+        g.relay_paths().filter_map(move |p| {
+            let session = self.relay.get(&p.route)?;
+            let link = self.links.get(&p.adjacent.device)?;
+            if !link.available(at) || !session.available(at.tick) {
+                return None;
+            }
+            let rtt = session
+                .rtt_ms
+                .unwrap_or_else(|| link.latency.load(Ordering::Relaxed).max(0));
+            Some((p.route.as_str(), rtt))
+        })
     }
 
     pub fn exit_active(&self, live: &Live, a: &Outbound) -> bool {
@@ -220,6 +283,11 @@ impl Node {
 
     pub fn reconcile(&mut self, nets: &Networks, at: Time) -> Result<()> {
         self.session = nets.session;
+        #[cfg(feature = "wireguard")]
+        if let Some(ingress) = &mut self.wireguard {
+            ingress.reconcile(nets, at, self.connected);
+        }
+        self.server_version.clone_from(&nets.server_version);
         // Memberships share a device limit. During rollout use the newest signed revision.
         let bandwidth = installed_views(nets)
             .max_by_key(|live| live.rev)
@@ -358,6 +426,7 @@ impl Node {
             self.links.clear();
             self.permits.clear();
             self.relay.clear();
+            self.selected_relays.clear();
             self.peers.clear();
             self.ambiguous.clear();
             self.dials.clear();
@@ -399,7 +468,7 @@ impl Node {
                 .incoming
                 .iter()
                 .map(|i| &i.grant)
-                .chain(view.outgoing.iter().map(|o| &o.grant))
+                .chain(view.transport_grants())
             {
                 if !live.valid(&g.limit, at) {
                     continue;
@@ -407,9 +476,7 @@ impl Node {
                 if g.kind != Kind::Device {
                     permits.insert(g.generation.clone());
                 }
-                if let Some(path) = &g.path {
-                    permits.insert(path.route.clone());
-                }
+                permits.extend(g.relay_paths().map(|p| p.route.clone()));
             }
             for i in &view.incoming {
                 if !live.valid(&i.grant.limit, at) {
@@ -445,6 +512,29 @@ impl Node {
             !pending.answer.is_closed() && permits.contains(&pending.generation)
         });
         self.relay.retain(|key, _| permits.contains(key));
+        let mut selected = std::mem::take(&mut self.selected_relays);
+        for live in live_views(nets) {
+            for g in live
+                .view
+                .transport_grants()
+                .chain(live.view.incoming.iter().map(|i| &i.grant))
+            {
+                let Some(first) = &g.path else { continue };
+                if !permits.contains(&first.route)
+                    || g.allows_route(None) && self.healthy(&g.peer.device, at)
+                {
+                    continue;
+                }
+                let mut choice = g
+                    .relay_paths()
+                    .find_map(|p| selected.remove(&p.route))
+                    .unwrap_or_default();
+                choice.update(self.healthy_relays(g, at), at.tick);
+                if !choice.route.is_empty() {
+                    self.selected_relays.insert(choice.route.clone(), choice);
+                }
+            }
+        }
         self.reports.retain(|k, reports| {
             reports.retain(|_, (_, seen)| at.tick - *seen < 2400);
             permits.contains(k) && !reports.is_empty()
@@ -508,7 +598,34 @@ impl Node {
 
 #[cfg(test)]
 mod tests {
-    use super::Counters;
+    use super::{Counters, RelayChoice};
+
+    #[test]
+    fn fastest_route_failover_and_stable_improvement() {
+        let mut choice = RelayChoice::default();
+        let mut select = |tick, a, b| {
+            choice.update(
+                [("a", a), ("b", b)]
+                    .into_iter()
+                    .filter(|(_, rtt)| *rtt >= 0),
+                tick,
+            );
+            choice.route.clone()
+        };
+        assert_eq!(select(0, 120, 100), "b");
+        assert_eq!(select(100, 76, 100), "b");
+        assert_eq!(select(4000, 76, 100), "b");
+        assert_eq!(select(4100, 75, 100), "b");
+        assert_eq!(select(7099, 75, 100), "b");
+        assert_eq!(select(7100, 75, 100), "a");
+        assert_eq!(select(7200, 50, 31), "a");
+        assert_eq!(select(11000, 50, 31), "a");
+        assert_eq!(select(11100, 50, 30), "a");
+        assert_eq!(select(13100, 50, 31), "a");
+        assert_eq!(select(14100, 50, 30), "a");
+        assert_eq!(select(14101, -1, 95), "b");
+        assert_eq!(select(14102, -1, -1), "");
+    }
 
     #[test]
     fn device_buckets_are_shared_but_samples_are_network_scoped() {

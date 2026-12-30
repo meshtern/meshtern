@@ -21,6 +21,8 @@ mod stun;
 mod transport;
 #[cfg(windows)]
 mod windows;
+#[cfg(feature = "wireguard")]
+mod wireguard;
 
 pub use ipc::{Action, call};
 
@@ -174,12 +176,18 @@ async fn discover(
 
 async fn control(
     shared: Shared,
-    profile: Profile,
+    profile: &Profile,
     socket: Arc<Socket>,
     advertise: Option<SocketAddr>,
-    mut host: ControlHost,
+    host: &mut ControlHost,
     mut first_peer: Option<SocketAddr>,
-) {
+    retry: &mut tokio::time::Instant,
+) -> Result<Profile> {
+    let home = host
+        .file
+        .parent()
+        .context("Missing profile directory")?
+        .to_owned();
     let mut announced = None;
     let mut refresh = false;
     loop {
@@ -225,7 +233,7 @@ async fn control(
                 }
             };
 
-            let mut rpc = routes::channel(&profile, Some(uplink)).await?;
+            let mut rpc = routes::channel(profile, Some(uplink)).await?;
             refresh = false;
             if host.url.domain().is_some() && host.verified != Some(grpc) {
                 let data = serde_json::to_vec(&(&host.authority, grpc))?;
@@ -244,9 +252,10 @@ async fn control(
             let discovery = (advertise.is_none() && profile.intent.endpoint.is_none())
                 .then_some((&socket.udp, socket.destination(grpc)));
             let reports = Mutex::new(Endpoints::default());
+            let (rotate, mut requested) = tokio::sync::watch::channel(false);
             let stream = client::stream(
-                rpc,
-                &profile,
+                rpc.clone(),
+                profile,
                 &shared.state,
                 discovery,
                 |live, at, probe| {
@@ -275,6 +284,11 @@ async fn control(
                     if let Some(pem) = certificate {
                         node.local.streams.configure(pem, &profile.keys.control)?;
                     }
+                    rotate.send_replace(nets.by_id.values().any(|n| {
+                        n.current
+                            .as_ref()
+                            .is_some_and(|v| v.rotate_requested && !v.resuming)
+                    }));
                     node.reconcile(nets, Time::sample())?;
                     node.last_error = None;
                     Ok(())
@@ -282,12 +296,23 @@ async fn control(
             );
             let stream = async {
                 tokio::select! {
-                    result = stream => result,
+                    result = stream => {
+                        if result.as_ref().is_err_and(|err| err.is::<client::NewBinding>()) {
+                            // A grace certificate must recover its binding before accepting views.
+                            tokio::time::sleep_until(*retry).await;
+                            return Ok(());
+                        }
+                        result
+                    }
+                    result = async {
+                        tokio::time::sleep_until(*retry).await;
+                        requested.wait_for(|due| *due).await.map(|_| ())
+                    } => result.map_err(Into::into),
                     _ = discover(&shared, &socket, address, &reports) => unreachable!(),
                 }
             };
             #[cfg(windows)]
-            {
+            let stream = async {
                 tokio::select! {
                     result = stream => result,
                     result = async {
@@ -300,9 +325,9 @@ async fn control(
                         }
                     } => result
                 }
-            }
-            #[cfg(not(windows))]
-            stream.await
+            };
+            stream.await?;
+            Ok::<_, anyhow::Error>(rpc)
         };
         let attempt = tokio::select! {
             result = attempt => result,
@@ -316,6 +341,16 @@ async fn control(
                 continue;
             }
         };
+        if let Ok(rpc) = attempt {
+            let rotation = profile.rotate_with(&home, Some(rpc));
+            let result = tokio::time::timeout(Duration::from_secs(30), rotation).await;
+            *retry = tokio::time::Instant::now() + Duration::from_secs(60);
+            if matches!(result, Ok(Ok(_))) {
+                return Profile::load(&home);
+            }
+            eprintln!("Device certificate rotation failed, retrying in one minute");
+            continue;
+        }
         let revoked = attempt.as_ref().is_err_and(|err| {
             err.downcast_ref::<tonic::Status>().is_some_and(|status| {
                 status.code() == tonic::Code::PermissionDenied
@@ -390,12 +425,69 @@ impl Instance {
     }
 }
 
+async fn replace_binding(shared: &Shared, profile: &Profile, address: SocketAddr) -> Result<()> {
+    let private = URL_SAFE_NO_PAD.decode(&profile.keys.data)?;
+    let dual_stack = shared.node.lock().local.socket.dual_stack;
+    let bind = |address| {
+        streams::Streams::bind(
+            address,
+            dual_stack,
+            &profile.remote.ca,
+            &profile.keys.public,
+        )
+    };
+    // Release the previous TCP listener before rebinding its advertised port.
+    let temporary = bind(SocketAddr::new(address.ip(), 0)).await?;
+    {
+        let mut nets = shared.state.write();
+        let mut node = shared.node.lock();
+        nets.by_id.clear();
+        node.update_peers(Default::default());
+        node.relay.clear();
+        node.permits.clear();
+        let socket = node.local.socket.clone();
+        node.local = Arc::new(Local {
+            tenant: node.local.tenant.clone(),
+            device: node.local.device.clone(),
+            binding: profile.registration.binding,
+            private,
+            udp_hint: transport::udp_hint(&profile.keys.public),
+            layer: UdpSessionLayer::new(socket.clone()),
+            socket,
+            state: shared.state.clone(),
+            streams: temporary,
+            #[cfg(all(feature = "lab", debug_assertions))]
+            observer: Default::default(),
+        });
+    }
+    loop {
+        match bind(address).await {
+            Ok(streams) => {
+                let mut node = shared.node.lock();
+                Arc::get_mut(&mut node.local)
+                    .context("Binding in use")?
+                    .streams = streams;
+                return Ok(());
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse) =>
+            {
+                sleep(Duration::from_millis(250)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 async fn start(
     home: &Path,
     open: impl FnOnce() -> Result<routes::Interface>,
     mut listen: SocketAddr,
     advertise: Option<SocketAddr>,
     connected: bool,
+    #[cfg(feature = "wireguard")] wg_listen: Option<SocketAddr>,
 ) -> Result<Instance> {
     let profile = Profile::load(home)?;
     let preference_file = home.join("exit.json");
@@ -452,6 +544,11 @@ async fn start(
         admission: Default::default(),
     });
     let state = State::default();
+    #[cfg(feature = "wireguard")]
+    let gateway = match wg_listen {
+        Some(addr) => Some(wireguard::WireGuardGateway::bind(home, addr, &state).await?),
+        None => None,
+    };
     let local = Arc::new(Local {
         tenant: profile
             .intent
@@ -502,11 +599,15 @@ async fn start(
     let node = Arc::new(Mutex::new(Node {
         #[cfg(windows)]
         proxy_replies,
+        #[cfg(feature = "wireguard")]
+        wireguard: gateway.as_ref().map(|g| g.ingress()),
+        #[cfg(all(test, feature = "center", feature = "wireguard", unix))]
+        tun_sink: None,
         session: 0,
         resolver,
         dns_available: vpn_service || dns.is_some(),
         requests: Default::default(),
-        local: local.clone(),
+        local,
         tun,
         incoming,
         peers: Default::default(),
@@ -515,6 +616,8 @@ async fn start(
         symmetric: Default::default(),
         links: Default::default(),
         relay: Default::default(),
+        selected_relays: Default::default(),
+        server_version: None,
         meters: Default::default(),
         permits: Default::default(),
         flows: Default::default(),
@@ -540,8 +643,10 @@ async fn start(
         reconnect: Default::default(),
     };
     let mut workers = JoinSet::new();
-    workers.spawn(transport::serve(shared.clone(), local.clone()));
-    workers.spawn(streams::serve(shared.clone(), local.clone()));
+    #[cfg(feature = "wireguard")]
+    if let Some(gateway) = gateway {
+        workers.spawn(gateway.run(shared.clone()));
+    }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if !vpn_service {
         workers.spawn(gateway::monitor(shared.clone(), name.clone()));
@@ -567,8 +672,28 @@ async fn start(
     }
     let controller = shared.clone();
     workers.spawn(async move {
-        control(controller, profile, socket, advertise, host, first_peer).await;
-        Ok(())
+        let mut profile = profile;
+        let mut host = host;
+        let mut first_peer = first_peer;
+        let mut retry = tokio::time::Instant::now();
+        loop {
+            let local = controller.node.lock().local.clone();
+            let session = control(
+                controller.clone(),
+                &profile,
+                socket.clone(),
+                advertise,
+                &mut host,
+                first_peer.take(),
+                &mut retry,
+            );
+            profile = tokio::select! {
+                result = transport::serve(controller.clone(), local.clone()) => return result,
+                result = streams::serve(controller.clone(), local) => return result,
+                next = session => next?,
+            };
+            replace_binding(&controller, &profile, address).await?;
+        }
     });
     eprintln!("MeshTern agent {name} UDP/TCP/WSS {address}");
     let resolver = shared.clone();
@@ -586,7 +711,7 @@ async fn start(
                     let at = Time::sample();
                     let enabled = node.connected && node::live_views(&nets)
                         .any(|live| live.online(at) && live.view.p2p_stun_enabled);
-                    local.socket.stun.enabled.store(enabled, Ordering::Relaxed);
+                    node.local.socket.stun.enabled.store(enabled, Ordering::Relaxed);
                     if let Err(error) = node.tick(&nets, at, &resolver) {
                         if node.last_error.as_deref() != Some("network_installation_failed") {
                             eprintln!("Network installation failed: {error:#}");
@@ -639,6 +764,7 @@ pub async fn run(
     name: &str,
     listen: SocketAddr,
     advertise: Option<SocketAddr>,
+    #[cfg(feature = "wireguard")] wg_listen: Option<SocketAddr>,
 ) -> Result<()> {
     let mut agent = start(
         home,
@@ -646,6 +772,8 @@ pub async fn run(
         listen,
         advertise,
         true,
+        #[cfg(feature = "wireguard")]
+        wg_listen,
     )
     .await?;
     let server = ipc::open(home).await?;

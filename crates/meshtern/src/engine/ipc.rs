@@ -187,9 +187,27 @@ fn chosen_link<'a>(
 ) -> Option<&'a super::transport::Link> {
     let peer = match choice.as_ref()? {
         None => &g.peer,
-        Some(_) => &g.path.as_ref()?.adjacent,
+        Some(route) => &g.relay_paths().find(|p| &p.route == route)?.adjacent,
     };
     node.links.get(&peer.device)
+}
+
+fn relay_name<'a>(
+    target: &'a crate::policy::Outbound,
+    choice: &Option<Option<String>>,
+) -> Option<&'a str> {
+    let route = choice.as_ref()?.as_ref()?;
+    let path = target.grant.relay_paths().find(|p| &p.route == route)?;
+    path.name.as_deref().or(target.relay_name.as_deref())
+}
+
+fn latency(node: &Node, g: &Grant, choice: &Option<Option<String>>) -> Option<i64> {
+    if let Some(Some(route)) = choice
+        && let Some(ms) = node.relay.get(route)?.rtt_ms
+    {
+        return Some(ms);
+    }
+    chosen_link(node, g, choice).map(|l| l.latency.load(Ordering::Relaxed).max(0))
 }
 
 fn status(node: &Node, nets: &Networks, at: Time) -> Value {
@@ -223,7 +241,7 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
                 continue;
             }
             let link = chosen_link(node, g, &choice);
-            let latency = link.map(|l| l.latency.load(Ordering::Relaxed));
+            let latency = latency(node, g, &choice);
             let transport = link.map(|l| l.protocol);
             let direct_kind = link
                 .filter(|_| matches!(choice, Some(None)))
@@ -238,14 +256,16 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
                 .count();
             services.insert(key,json!({"id":g.resource,"name":target.name,"kind":g.kind,
                 "same_owner":target.same_owner,
-                "relay_name":target.relay_name.as_deref().filter(|_| path == "relay"),
+                "relay_name":relay_name(target,&choice),
                 "healthy_executors":healthy,
                 "names":target.names,"address":g.destination,"services":g.services,"reachable":choice.is_some(),
                 "path":path,"direct_kind":direct_kind,"transport":transport,"latency_ms":latency,"active":node.exit_active(live,target),"mandatory":target.mandatory}));
         }
     }
     let online = networks.iter().any(|v| v["online"] == true);
-    json!({"connected":node.connected,"denied":node.stats.denied,"control_online":online,"tenant":node.local.tenant,
+    json!({"client_version":env!("CARGO_PKG_VERSION"),"server_version":node.server_version,
+        "update_available":node.server_version.as_deref().is_some_and(|v|crate::client::is_older_version(env!("CARGO_PKG_VERSION"),v)),
+        "connected":node.connected,"denied":node.stats.denied,"control_online":online,"tenant":node.local.tenant,
         "bandwidth":{"rx_bps":node.stats.rx.rate,"tx_bps":node.stats.tx.rate},
         "qos_throttled":node.stats.qos_throttled(),
         "device":node.local.device,"networks":networks,"services":services.into_values().collect::<Vec<_>>(),
@@ -330,8 +350,8 @@ fn target_probe(
             summary["status"] = json!(status);
             summary["target_probe"] = json!({"name":target.name,"address":addr,"path":path,
                 "direct_kind":link.filter(|_|path=="direct").map(|l|l.direct_kind),
-                "relay_name":target.relay_name.as_deref().filter(|_|path=="relay"),
-                "transport":link.map(|l|l.protocol),"tunnel_rtt_ms":link.map(|l|l.latency.load(Ordering::Relaxed).max(0)),
+                "relay_name":relay_name(target,&choice),
+                "transport":link.map(|l|l.protocol),"tunnel_rtt_ms":latency(node,g,&choice),
                 "local_transports":live.view.local.transports,"peer_transports":g.peer.transports,
                 "tcp_probe":null,"reason":reason});
             if choice.is_none() {
@@ -408,11 +428,11 @@ fn diagnostics(node: &Node, nets: &Networks, resource: Option<&str>, at: Time) -
                     })
                     .cloned();
             }
-            if let Some(path) = &g.path {
+            for path in g.relay_paths() {
                 let id = &path.adjacent.device;
                 relays.entry(id).or_insert_with(|| {
                     let link = node.links.get(id).filter(|l|l.available(at));
-                    json!({"id":id,"name":target.relay_name.as_deref().unwrap_or(id),"reachable":link.is_some(),
+                    json!({"id":id,"name":path.name.as_deref().or(target.relay_name.as_deref()).unwrap_or(id),"reachable":link.is_some(),
                         "latency_ms":link.map(|l|l.latency.load(Ordering::Relaxed).max(0)),
                         "transport":link.map(|l|l.protocol)})
                 });

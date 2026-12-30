@@ -441,7 +441,7 @@ fn mapped_ipv6_prefix_cannot_cover_the_local_virtual_address() -> Result<()> {
 #[test]
 fn rules_without_via_prefer_an_addressable_relay_and_keep_direct_access() -> Result<()> {
     let lab = Lab::new("100.70.0.0/24")?;
-    let key = lab.key(4, "setup")?;
+    let key = lab.key(11, "setup")?;
     let register = |name: &str| -> Result<String> {
         Ok(lab
             .register(&key, &Keys::generate()?, name)?
@@ -501,7 +501,13 @@ fn rules_without_via_prefer_an_addressable_relay_and_keep_direct_access() -> Res
     assert!(!path.required);
     assert_eq!(path.adjacent.device, second);
     assert_eq!(incoming.path, outgoing.path);
-    assert!(compiled.views[&view(&first)].transit.is_empty());
+    assert_eq!(outgoing.candidates.len(), 1);
+    let backup = &outgoing.candidates[0];
+    assert_eq!(backup.adjacent.device, first);
+    assert_ne!(backup.route, path.route);
+    assert_eq!(incoming.candidates[0].route, backup.route);
+    assert_eq!(compiled.views[&view(&first)].transit[0].route, backup.route);
+    assert_eq!(compiled.views[&view(&source)].neighbors().count(), 3);
     let transit = &compiled.views[&view(&second)].transit;
     assert_eq!(transit.len(), 1);
     assert_eq!(transit[0].route, path.route);
@@ -535,7 +541,41 @@ fn rules_without_via_prefer_an_addressable_relay_and_keep_direct_access() -> Res
     })?;
     let tied = compile()?;
     assert_eq!(tied.views[&view(&first)].transit.len(), 1);
-    assert!(tied.views[&view(&second)].transit.is_empty());
+    assert_eq!(tied.views[&view(&second)].transit[0].route, path.route);
+    assert_eq!(
+        tied.views[&view(&source)].outgoing[0]
+            .grant
+            .path
+            .as_ref()
+            .unwrap()
+            .adjacent
+            .device,
+        first
+    );
+    let mut eligible = vec![first, second];
+    for i in 0..7 {
+        eligible.push(register(&format!("extra-{i}"))?);
+    }
+    eligible.sort();
+    lab.store.change(|db| {
+        db.execute(r#"UPDATE device SET tags='["relay"]'"#, [])?;
+        Ok(())
+    })?;
+    let capped = compile()?;
+    let routes = capped.views[&view(&source)].outgoing[0]
+        .grant
+        .relay_paths()
+        .map(|p| p.adjacent.device.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(routes, eligible[..8]);
+    assert_eq!(
+        capped
+            .views
+            .values()
+            .map(|v| v.transit.len())
+            .sum::<usize>(),
+        8
+    );
     Ok(())
 }
 
@@ -915,6 +955,8 @@ fn cross_network_bidirectional_paths_reverse_hops_and_keep_mapping_on_the_target
     assert_eq!(reverse.grant.destination.addr(), client.local.ip(false));
     assert_eq!(reverse.grant.resource, format!("device:{net}:{source}"));
     assert_eq!(reverse.grant.limit.seconds, 60);
+    assert!(forward.grant.candidates.is_empty());
+    assert!(reverse.grant.candidates.is_empty());
     assert_eq!(forward.relay_name.as_deref(), Some("first"));
     assert_eq!(reverse.relay_name.as_deref(), Some("last"));
     assert_ne!(

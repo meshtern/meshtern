@@ -17,13 +17,14 @@ path = "src/agent.rs"
 required-features = ["engine"]
 
 [features]
-default = ["center", "engine"]
+default = ["center", "engine", "wireguard"]
+wireguard = ["engine", "easytier-core/wireguard"]
 console = ["center"]
 lab = ["center", "engine"]
 center = [
     "dep:argon2", "dep:axum", "dep:axum-server", "dep:chrono", "dep:chrono-tz",
     "dep:data-encoding", "dep:hmac", "dep:jsonwebtoken", "dep:rusqlite", "dep:semver",
-    "dep:sha1", "dep:tempfile", "dep:windows-service", "rcgen/x509-parser",
+    "dep:sha1", "dep:tempfile", "dep:windows-service", "rcgen/x509-parser", "dep:tokio-rustls", "dep:futures",
     "tokio/full", "tokio-stream/net", "tonic/router", "tonic/server",
 ]
 engine = [
@@ -42,6 +43,7 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 chrono-tz = { version = "0.10", features = ["serde"], optional = true }
 clap = { version = "4", features = ["derive", "env"] }
+curve25519-dalek = { version = "5", default-features = false }
 data-encoding = { version = "2", optional = true }
 easytier-core = { git = "https://github.com/meshtern/easytier.git", rev = "061c97cda8d963b2fa295630e665214b3071bf4c", default-features = false, features = ["chacha20"], optional = true }
 etherparse = { version = "0.19", optional = true }
@@ -56,7 +58,7 @@ jsonwebtoken = { version = "9", optional = true }
 parking_lot = "0.12"
 prost = "0.14"
 rand = "0.8"
-rcgen = "0.13"
+rcgen = { version = "0.13", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots"] }
 ring = "0.17"
 rusqlite = { version = "0.37", features = ["bundled", "backup"], optional = true }
@@ -94,6 +96,8 @@ rustix = { version = "1", features = ["time"] }
 tokio = { version = "1", features = ["process"] }
 
 [dev-dependencies]
+boringtun = "0.7.1"
+rcgen = "0.13"
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
 
 [target.'cfg(windows)'.dependencies]

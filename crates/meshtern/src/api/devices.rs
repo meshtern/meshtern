@@ -24,6 +24,48 @@ pub(super) async fn challenge(State(c): State<Center>) -> Reply {
     Ok(Json(json!(enroll::challenge(&c.store, &c.ca)?)))
 }
 
+pub(super) async fn rotate(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((t, d)): Path<(String, String)>,
+) -> Reply {
+    a.require("devices:admin")?;
+    c.store.change(|db| {
+        let target = satellites::target(db, &a, &d)?;
+        if target.satellite {
+            a.require("satellites:admin")?;
+        }
+        if target.status != "active" {
+            return Err(crate::error::conflict("DEVICE_NOT_ACTIVE"));
+        }
+        db.execute(
+            "UPDATE device SET rotate_requested=1 WHERE tenant=? AND id=?",
+            params![t, d],
+        )?;
+        let rev = advance(db, &t)?;
+        audit(db, &t, &a.id, "device.rotate_requested", &d)?;
+        // A pending delivery forces an immediate signed snapshot even if policy is unchanged.
+        let op = crate::store::id();
+        db.execute(
+            "INSERT INTO operation VALUES(?1,?2,?3,?2,?4,?5,?6)",
+            params![
+                t,
+                op,
+                a.id,
+                format!("audit:{}", db.last_insert_rowid()),
+                rev,
+                now()
+            ],
+        )?;
+        db.execute(
+            "INSERT INTO delivery(tenant,operation,device,network)
+            SELECT tenant,?1,device,network FROM member WHERE tenant=?2 AND device=?3",
+            params![op, t, d],
+        )?;
+        Ok(Json(json!({"ok":true,"rotate_requested":true})))
+    })
+}
+
 pub(super) async fn diagnostics(
     State(c): State<Center>,
     Tenant(a): Tenant,
@@ -76,7 +118,7 @@ pub(super) async fn diagnostics(
         let online = device["status"]=="active" && device["online"]==true;
         let compliant = device["compliant"]==1;
         let check = |id:&str,(status,code):(&str,&str)|json!({"id":id,"status":status,"code":code});
-        let checks = [
+        let mut checks = vec![
             check("control",match device["status"].as_str() {
                 Some("disabled") => ("warn","disabled"),
                 Some("revoked") => ("fail","revoked"),
@@ -101,6 +143,9 @@ pub(super) async fn diagnostics(
                 false => ("warn","non_compliant"),
             }),
         ];
+        if device["wireguard"] == true {
+            checks.retain(|check| check["id"] == "compliance");
+        }
         let last = device["last_seen"].as_i64();
         Ok(Json(json!({"device_id":d,"name":device["name"],"status":device["status"],
             "online":online,"last_seen":last,"last_seen_age_ms":last.map(|at|(now()-at).max(0)),
@@ -342,6 +387,9 @@ pub(super) async fn posture(
             }
         }
         let caps = satellites::Capabilities::from_tags(input.tags.as_ref().unwrap_or(&target.tags));
+        if target.os == "wireguard" && caps != satellites::Capabilities::default() {
+            return Err(invalid("INVALID_TAG"));
+        }
         let edits_posture = input.tags.is_some()
             || input.transports.is_some()
             || input.compliant.is_some()
