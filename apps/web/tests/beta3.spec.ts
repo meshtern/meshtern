@@ -166,6 +166,44 @@ test("offline captcha follows policy and server challenges, and refreshes the SV
   await expect(page.locator("main input")).toHaveCount(3);
 });
 
+test("appearance follows the OS, persists and syncs between settings, the account drawer and the header", async ({ center, page }) => {
+  await center.seed();
+  await page.emulateMedia({ colorScheme: "dark" });
+  await center.signIn(page);
+  const root = page.locator("html");
+  const general = page.getByRole("main").getByRole("region", { name: "外观" });
+  await expect(root).toHaveAttribute("data-theme", "light");
+  await expect(root).toHaveAttribute("data-accent", "teal");
+  await page.getByRole("navigation").getByText("设置").click();
+  await general.getByRole("button", { name: "跟随系统" }).click();
+  await expect(root).toHaveAttribute("data-theme", "dark");
+  await general.getByRole("button", { name: "琥珀" }).click();
+  await expect(root).toHaveAttribute("data-accent", "amber");
+  await page.reload();
+  await expect(root).toHaveAttribute("data-accent", "amber");
+  await expect(root).toHaveAttribute("data-theme", "dark");
+  await page.emulateMedia({ colorScheme: "light" });
+  await expect(root).toHaveAttribute("data-theme", "light");
+  await page.getByRole("button", { name: "林晨", exact: true }).click();
+  await page.getByRole("menuitem", { name: "个人设置" }).click();
+  const sheet = page.getByRole("dialog", { name: "个人设置" });
+  await expect(sheet.getByRole("button", { name: "琥珀", pressed: true })).toBeVisible();
+  await expect(sheet.getByRole("button", { name: "跟随系统", pressed: true })).toBeVisible();
+  await sheet.getByRole("button", { name: "海蓝" }).click();
+  await sheet.getByRole("button", { name: "深色" }).click();
+  await page.keyboard.press("Escape");
+  await expect(root).toHaveAttribute("data-theme", "dark");
+  await expect(root).toHaveAttribute("data-accent", "blue");
+  await expect(general.getByRole("button", { name: "海蓝", pressed: true })).toBeVisible();
+  await expect(general.getByRole("button", { name: "深色", pressed: true })).toBeVisible();
+  await page.getByRole("button", { name: "浅色模式" }).click();
+  await expect(general.getByRole("button", { name: "浅色", pressed: true })).toBeVisible();
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.reload();
+  await expect(root).toHaveAttribute("data-theme", "light");
+  await expect(root).toHaveAttribute("data-accent", "blue");
+});
+
 test("organization settings persist, OIDC maps groups, and CA and live backup files download", async ({ center, page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await center.seed();
@@ -179,7 +217,7 @@ test("organization settings persist, OIDC maps groups, and CA and live backup fi
     await page.getByText("设置已保存").locator("..").getByRole("button", { name: "关闭通知" }).click();
   };
   const settings = () => center.scoped<Settings>("GET", "/settings");
-  await expect(page.getByRole("tab")).toHaveText(["常规", "安全与登录", "网络默认", "身份认证（OIDC / SSO）", "证书与运维"]);
+  await expect(page.getByRole("tab")).toHaveText(["常规", "安全与登录", "网络默认", "身份认证（OIDC / SSO）", "证书与运维", "告警与监控"]);
   await page.getByLabel("组织名称").fill("星云科技研发中心");
   await page.getByLabel("对外管理地址").fill("https://console.example.com");
   await page.getByLabel("对外控制流地址").fill("https://stream.example.com:3002");
@@ -279,9 +317,8 @@ test("organization settings persist, OIDC maps groups, and CA and live backup fi
   await modal.getByRole("checkbox", { name: "限定每周时段" }).check();
   await expect(modal.getByLabel("时区")).toHaveValue("Asia/Shanghai");
   await page.keyboard.press("Escape");
-  await nav.getByText("设备", { exact: true }).click();
-  await page.getByRole("button", { name: "添加设备" }).click();
-  await page.getByRole("menuitem", { name: "部署边缘节点" }).click();
+  await nav.getByText("边缘节点", { exact: true }).click();
+  await page.getByRole("button", { name: "部署边缘节点" }).click();
   await expect(modal.getByText(/一次性边缘节点入网密钥，有效期为 300 秒/)).toBeVisible();
 });
 
@@ -290,8 +327,8 @@ test("member tabs separate group settings and enrollment keys from pending devic
   await center.enroll(center.principal, "审批终端", true);
   await center.signIn(page);
   const nav = page.getByRole("navigation");
-  await nav.getByText("成员", { exact: true }).click();
-  await expect(page.getByRole("tab")).toHaveText(["成员", "成员组", "角色与权限", "入网密钥"]);
+  await nav.getByText("团队与权限", { exact: true }).click();
+  await expect(page.getByRole("tab")).toHaveText(["成员", "成员组", "角色", "令牌模板"]);
   await page.getByRole("tab", { name: "成员组" }).click();
   await page.getByRole("button", { name: "新建成员组" }).click();
   const dialog = page.getByRole("dialog");
@@ -302,7 +339,7 @@ test("member tabs separate group settings and enrollment keys from pending devic
   const row = page.getByRole("row").filter({ hasText: "质控组" });
   await expect(row).toContainText("人工审批");
   await expect(row).toContainText("研发网络");
-  await page.getByRole("tab", { name: "入网密钥" }).click();
+  await page.getByRole("navigation").getByRole("button", { name: "入网密钥", exact: true }).click();
   await expect(page.getByRole("button", { name: "新建成员组" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "签发入网密钥" })).toBeVisible();
   await expect(page.getByText("审批终端")).toHaveCount(0);
@@ -366,6 +403,21 @@ test("a Windows or Linux subnet router can publish a subnet and appear in DNS", 
   await expect(page.getByRole("alert")).toContainText("正在代理子网");
   await expect(dialog).toHaveCount(1);
   await expect(toggle).toBeChecked();
+  await page.keyboard.press("Escape");
+  await nav.getByRole("button", { name: "子网与出口" }).click();
+  await expect(page).toHaveURL(/#\/routes$/);
+  await page.getByRole("button", { name: "添加路由" }).click();
+  await page.getByRole("menuitem", { name: "互联网出口" }).click();
+  await expect(dialog.getByRole("checkbox", { name: /强制/ })).toBeVisible();
+  await page.keyboard.press("Escape");
+  const route = page.getByRole("row").filter({ hasText: "办公子网" });
+  await expect(route).toContainText("192.168.34.0/24");
+  await expect(route).toContainText("笔记本");
+  await route.getByRole("button", { name: "删除 办公子网" }).click();
+  await expect(page.getByRole("dialog", { name: "预览删除影响" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await route.getByRole("button", { name: "编辑" }).click();
+  await expect(dialog.getByLabel("实际网段")).toHaveValue("192.168.34.0/24");
 });
 
 test("devices, networks, MagicDNS records and members paginate, combine filters and reset page on search", async ({ center, page }) => {
@@ -402,9 +454,10 @@ test("devices, networks, MagicDNS records and members paginate, combine filters 
   }
   await nav.getByText("设备", { exact: true }).click();
   await paginate(12);
-  await chooseOption(page, "状态", "离线");
+  await page.getByRole("button", { name: "离线", exact: true }).click();
   await expect(previous).toBeDisabled();
   await chooseOption(page, "网络", "研发网络");
+  await page.getByRole("button", { name: "筛选" }).click();
   await page.getByRole("combobox", { name: "协议" }).click();
   await expect(page.getByRole("option")).toHaveText(["全部协议", "UDP", "TCP"]);
   await page.getByRole("option", { name: "UDP" }).click();
@@ -426,7 +479,7 @@ test("devices, networks, MagicDNS records and members paginate, combine filters 
   await expect(rows).toHaveCount(6);
   await expect(rows.first()).toContainText(".mesh");
   await expect(rows.first()).not.toContainText(`.${center.network}.mesh`);
-  await nav.getByText("成员", { exact: true }).click();
+  await nav.getByText("团队与权限", { exact: true }).click();
   await page.getByRole("tab", { name: "成员", exact: true }).click();
   await paginate(12);
   await chooseOption(page, "角色", "成员");
@@ -471,8 +524,7 @@ test("historical SVG series preserve missing edge node samples and support keybo
   await expect(chart.getByRole("tooltip")).toContainText("P2P 直连4");
   await chart.press("ArrowLeft");
   await expect(chart.getByRole("tooltip")).toContainText("P2P 直连3");
-  await page.getByRole("navigation").getByText("设备").click();
-  await page.getByRole("tab", { name: "边缘节点" }).click();
+  await page.getByRole("navigation").getByRole("button", { name: "边缘节点", exact: true }).click();
   await page.getByRole("row").filter({ hasText: device.name }).click();
   const satellite = page.getByRole("img", { name: "延迟与负载" });
   await expect(satellite.locator("g[stroke-width='1.5'] > path").first()).toHaveAttribute("d", /^M.*L.*M.*L/);

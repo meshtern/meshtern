@@ -5,7 +5,7 @@ import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useState, type ReactNode } from "react";
 import {
-  ArrowLeftRight, Ellipsis, Globe, Router, Server, Waypoints,
+  ArrowLeftRight, Ellipsis, Globe, Plus, Router, Server, Waypoints,
 } from "lucide-react";
 import { enrollmentUrls, protocols, type DeployPlan, type Device, type Satellite } from "@/lib/api";
 import { NodeServices } from "./resources";
@@ -20,7 +20,7 @@ import { ListTable } from "@/components/shared/list-table";
 import { ProgressStrip, TelemetryChart } from "@/components/shared/charts";
 import { Tabs } from "@/components/ui/tabs";
 import { statusText } from "@/i18n";
-import { ActionForm, dateTime, Empty, Modal, useBandwidth, useBoard, useText, value } from "@/components/shared/ui";
+import { ActionForm, dateTime, Empty, Modal, useBandwidth, type NodeTarget, useBoard, useText, value } from "@/components/shared/ui";
 
 const capabilities = ["relay", "p2p", "gateway", "exit"] as const;
 const defaults = { relay: true, p2p: true, gateway: false, exit: false };
@@ -32,7 +32,7 @@ export function ClientVersion({ node }: { node: Pick<Device, "version" | "client
   return <span className="inline-flex flex-wrap items-center gap-1.5 tabular-nums">
     <Badge translate="no" className={layout.tag}>{node.client_version ?? node.version}</Badge>
     {node.outdated === true && <Badge className="max-w-full bg-(--status-warn)/12 whitespace-normal text-foreground">
-      {t("updateAvailable")} · {data.version}
+      ↑ {t("updateAvailable")} · {data.version}
     </Badge>}
   </span>;
 }
@@ -244,10 +244,10 @@ export function EdgePanel({ node, close }: { node: Satellite; close: () => void 
   </Sheet>;
 }
 
-export function EdgeNodes() {
-  const { data } = useBoard();
+export function EdgeNodes({ initialId = "", clearTarget }: NodeTarget) {
+  const { data, canDeploy, deploy } = useBoard();
   const t = useText();
-  const [selected, select] = useState("");
+  const [selected, select] = useState(initialId);
   const nodes = data.satellites;
   const current = nodes.find(node => node.id === selected);
   const counters = [
@@ -257,6 +257,10 @@ export function EdgeNodes() {
     [t("gatewaysExits"), nodes.filter(n => n.capabilities.gateway || n.capabilities.exit).length],
   ] as const;
   return <>
+    <div className={layout.pageTitle}>
+      <h1>{t("satellites")}</h1><Badge>{nodes.length}</Badge>
+      {canDeploy && <Button className="ml-auto" onClick={deploy}><Plus />{t("deploySatellite")}</Button>}
+    </div>
     <div className="mb-4 flex flex-wrap gap-x-5 gap-y-1 text-sm text-secondary-foreground tabular-nums">
       {counters.map(([label, count]) => <span key={label}>{label} <strong>{count}</strong></span>)}
     </div>
@@ -293,6 +297,9 @@ export function EdgeNodes() {
           aria-label={t("nodeDetails", { name: node.name })}><Ellipsis /></Button></td>
       </tr>}
     </ListTable>
-    {current && <EdgePanel node={current} close={() => select("")} />}
+    {current && <EdgePanel node={current} close={() => {
+      select("");
+      if (initialId) clearTarget?.();
+    }} />}
   </>;
 }

@@ -51,8 +51,9 @@ test("device summary, quick search, edge node capabilities and scoped deployment
   await expect(page.locator("main [data-slot=card] img[alt=MeshTern]")).toBeVisible();
   if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "login-light.png") });
   await center.signIn(page);
-  await expect(page.locator("nav button")).toHaveText(["总览", "设备", "网络", "DNS", "访问控制", "成员", "审计日志", "设置"]);
-  await expect(page.getByRole("tab")).toHaveText(["全部", "边缘节点", "待审批 · 3"]);
+  await expect(page.locator("nav button")).toHaveText(["总览", "设备", "边缘节点", "入网密钥", "网络", "子网与出口", "DNS", "访问控制", "团队与权限", "审计日志", "设置"]);
+  await expect(page.getByRole("tab")).toHaveText(["全部", "待审批 · 3"]);
+  await expect(page.getByRole("row").filter({ hasText: "GitLab" })).toHaveCount(0);
   await page.getByRole("button", { name: "同步状态" }).click();
   await expect(page.getByRole("dialog", { name: "近期变更" })).toContainText(/#\d+/);
   await page.keyboard.press("Escape");
@@ -78,11 +79,12 @@ test("device summary, quick search, edge node capabilities and scoped deployment
   if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "dashboard-light.png") });
   await page.getByRole("button", { name: "深色模式" }).click();
   await page.getByRole("button", { name: "English" }).click();
-  await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
+  await expect(page.locator("nav button")).toHaveText(["Overview", "Devices", "Edge nodes", "Setup keys", "Networks", "Network routes", "DNS", "Access control", "Team", "Activity", "Settings"]);
   if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "dashboard-dark.png") });
   for (const width of [390, 320]) {
     await page.setViewportSize({ width, height: 844 });
-    await expect(page.getByRole("navigation").getByRole("button", { name: "Dashboard" })).toHaveAttribute("aria-current", "page");
+    await expect(page.getByRole("navigation").getByRole("button", { name: "Overview" })).toHaveAttribute("aria-current", "page");
     expect(await page.locator("[data-slot=inset]").evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
   }
   await page.getByRole("button", { name: "中文" }).click();
@@ -100,8 +102,7 @@ test("device summary, quick search, edge node capabilities and scoped deployment
   await page.getByRole("dialog").getByRole("combobox").fill("DNS");
   await page.keyboard.press("Enter");
   await expect(page.getByRole("heading", { name: "DNS", exact: true })).toBeVisible();
-  await page.getByRole("navigation").getByText("设备").click();
-  await page.getByRole("tab", { name: "边缘节点" }).click();
+  await page.getByRole("navigation").getByRole("button", { name: "边缘节点", exact: true }).click();
   const row = page.getByRole("row").filter({ hasText: "GitLab" });
   await expect(row).toContainText("中转");
   await expect(page.getByRole("button", { name: /提升/ })).toHaveCount(0);
@@ -153,8 +154,7 @@ test("device summary, quick search, edge node capabilities and scoped deployment
     ? "请先为引用此边缘节点的网络服务更换执行节点" : "请先从生效的中转路径移除此边缘节点");
   await page.keyboard.press("Escape");
   await page.keyboard.press("Escape");
-  await page.getByRole("button", { name: "添加设备" }).click();
-  await page.getByRole("menuitem", { name: "部署边缘节点" }).click();
+  await page.getByRole("button", { name: "部署边缘节点" }).click();
   await expect(dialog.getByRole("checkbox", { name: "WSS" })).toHaveCount(0);
   await expect(dialog.getByRole("checkbox")).toHaveCount(2);
   await expect(dialog.getByText(/仅限此网络和节点的一次性边缘节点入网密钥，有效期为 1 小时/)).toBeVisible();
@@ -185,19 +185,19 @@ test("device summary, quick search, edge node capabilities and scoped deployment
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "深色模式" }).click();
   await page.getByRole("button", { name: "English" }).click();
-  await expect(page.getByRole("heading", { name: "Devices", exact: true })).toBeVisible();
-  await expect(page.getByRole("tab", { name: "Edge nodes" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("heading", { name: "Edge nodes", exact: true })).toBeVisible();
+  await expect(page.getByRole("navigation").getByRole("button", { name: "Edge nodes", exact: true })).toHaveAttribute("aria-current", "page");
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await page.getByRole("button", { name: "中文" }).click();
   await page.mouse.move(0, 0);
   if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "edges-dark.png") });
-  await page.getByRole("navigation").getByText("成员", { exact: true }).click();
-  await page.getByRole("tab", { name: "角色与权限" }).click();
+  await page.getByRole("navigation").getByText("团队与权限", { exact: true }).click();
+  await page.getByRole("tab", { name: "角色", exact: true }).click();
   await expect(page.getByText("功能权限矩阵")).toBeVisible();
   await page.reload();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
-  await expect(page.getByRole("heading", { name: "成员", exact: true })).toBeVisible();
-  await expect(page).toHaveURL(/#\/members$/);
+  await expect(page.getByRole("heading", { name: "团队与权限", exact: true })).toBeVisible();
+  await expect(page).toHaveURL(/#\/people$/);
   await expect(page.getByRole("button", { name: "登录", exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "浅色模式" }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
@@ -207,8 +207,8 @@ test("role matrix, scoped member reassignment, session invalidation and token pr
   await center.seed();
   const previous = await center.token("测试员工");
   await center.signIn(page);
-  await page.getByRole("navigation").getByText("成员", { exact: true }).click();
-  await page.getByRole("tab", { name: "角色与权限" }).click();
+  await page.getByRole("navigation").getByText("团队与权限", { exact: true }).click();
+  await page.getByRole("tab", { name: "角色", exact: true }).click();
   const read = page.getByRole("checkbox", { name: "边缘节点 · 查看" });
   await expect(read).toBeDisabled();
   await page.getByRole("button", { name: "新建自定义角色" }).click();
@@ -235,8 +235,8 @@ test("role matrix, scoped member reassignment, session invalidation and token pr
     headers: { Authorization: "Bearer " + previous },
   });
   expect(me.status()).toBe(401);
-  await page.getByRole("tab", { name: "角色与权限" }).click();
-  await page.getByText("API Token 模板", { exact: true }).click();
+  await page.getByRole("tab", { name: "角色", exact: true }).click();
+  await page.getByRole("tab", { name: "令牌模板" }).click();
   await page.getByRole("button", { name: "新建模板" }).click();
   await dialog.getByLabel("模板名称").fill("只读边缘节点");
   await dialog.getByRole("checkbox", { name: "边缘节点 · 查看" }).click();
@@ -252,15 +252,16 @@ test("role matrix, scoped member reassignment, session invalidation and token pr
   await page.getByRole("button", { name: "林晨", exact: true }).click();
   await page.getByRole("menuitem", { name: "退出账号" }).click();
   await expect(page.getByRole("heading", { name: "星云科技" })).toBeVisible();
-  await center.signIn(page, "测试员工");
-  await expect(page.getByRole("navigation").getByText("成员")).toHaveCount(0);
+  await center.signIn(page, "测试员工", "总览");
+  await expect(page.getByRole("navigation").getByRole("button", { name: "设备", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("navigation").getByText("团队与权限")).toHaveCount(0);
   await page.keyboard.press("Control+k");
   await page.getByRole("dialog").getByRole("combobox").fill("总览");
   await page.keyboard.press("Enter");
   await expect(page.getByRole("heading", { name: "边缘节点状态" })).toBeVisible();
   await expect(page.getByText(/在线设备|待审批入网|访问规则/)).toHaveCount(0);
   await page.getByRole("button", { name: "查看全部" }).click();
-  await expect(page.getByRole("tab", { name: "边缘节点" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("navigation").getByRole("button", { name: "边缘节点", exact: true })).toHaveAttribute("aria-current", "page");
   await expect(page.getByRole("button", { name: "部署边缘节点" })).toHaveCount(0);
   await page.getByRole("row").filter({ hasText: "只读中继" }).click();
   await dialog.getByRole("tab", { name: "部署与运维" }).click();
@@ -275,7 +276,7 @@ test("group administrator scopes stay separate and admission issues an enrollmen
   });
   await center.signIn(page);
   const nav = page.getByRole("navigation");
-  await nav.getByText("成员", { exact: true }).click();
+  await nav.getByText("团队与权限", { exact: true }).click();
   await page.getByRole("tab", { name: "成员", exact: true }).click();
   await page.getByRole("row").filter({ hasText: "组长" }).getByRole("button", { name: "编辑" }).click();
   const dialog = page.getByRole("dialog");
@@ -286,7 +287,7 @@ test("group administrator scopes stay separate and admission issues an enrollmen
   await expect(groups.getByLabel("研发组")).toBeChecked();
   await expect(groups.getByRole("checkbox")).toHaveCount(3);
   await page.keyboard.press("Escape");
-  await page.getByRole("tab", { name: "入网密钥" }).click();
+  await page.getByRole("navigation").getByRole("button", { name: "入网密钥", exact: true }).click();
   await page.getByRole("button", { name: "签发入网密钥" }).click();
   await dialog.getByLabel("研发网络").check();
   await dialog.getByRole("button", { name: "生成密钥" }).click();
@@ -304,7 +305,7 @@ test("edge node sheet manages networks, status and identity", async ({ center, p
   const node = await center.enroll(center.principal, "华南中继");
   await center.scoped("PUT", `/devices/${node.device}/posture`, { compliant: true, tags: ["relay"] });
   await center.signIn(page);
-  await page.getByRole("tab", { name: "边缘节点" }).click();
+  await page.getByRole("navigation").getByRole("button", { name: "边缘节点", exact: true }).click();
   const row = page.getByRole("row").filter({ hasText: "华南中继" });
   const sheet = page.getByRole("dialog", { name: "华南中继" });
   async function openOperations() {
@@ -421,13 +422,13 @@ test("address copy, hash navigation, dashboard shortcuts and global search open 
   await expect(dialog).toHaveCount(0);
   await page.getByRole("navigation").getByText("总览").click();
   await page.getByRole("button", { name: /在线边缘节点/ }).click();
-  await expect(page).toHaveURL(/#\/devices\?tab=edges$/);
+  await expect(page).toHaveURL(/#\/edges$/);
   await page.reload();
-  await expect(page.getByRole("tab", { name: "边缘节点" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("navigation").getByRole("button", { name: "边缘节点", exact: true })).toHaveAttribute("aria-current", "page");
   await page.goBack();
   await expect(page.getByRole("heading", { name: "总览" })).toBeVisible();
   await page.goForward();
-  await expect(page.getByRole("tab", { name: "边缘节点" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("navigation").getByRole("button", { name: "边缘节点", exact: true })).toHaveAttribute("aria-current", "page");
   const search = async (term: string) => {
     await page.keyboard.press("Meta+k");
     await dialog.getByRole("combobox").fill(term);
@@ -450,4 +451,36 @@ test("address copy, hash navigation, dashboard shortcuts and global search open 
   await expect(page.locator("[data-slot=policy][data-state=expanded]")).toContainText("代码托管");
   await page.reload();
   await expect(page.getByRole("heading", { name: "访问控制" })).toBeVisible();
+});
+
+test("device filters survive navigation, a deep link opens its device, and mobile rows fit", async ({ center, page }) => {
+  await center.seed();
+  await center.signIn(page);
+  await page.getByRole("button", { name: "离线", exact: true }).click();
+  await chooseOption(page, "每页条数", "25 条/页");
+  await page.getByRole("tab", { name: /待审批/ }).click();
+  await expect(page).toHaveURL(/#\/devices\?status=offline&size=25&tab=pending$/);
+  await page.reload();
+  await expect(page.getByRole("tab", { name: /待审批/ })).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("tab", { name: "全部", exact: true }).click();
+  await page.getByRole("navigation").getByRole("button", { name: "入网密钥", exact: true }).click();
+  await expect(page).toHaveURL(/#\/keys$/);
+  await page.reload();
+  await expect(page.getByRole("navigation").getByRole("button", { name: "入网密钥", exact: true })).toHaveAttribute("aria-current", "page");
+  await page.goBack();
+  await expect(page.getByRole("button", { name: "离线", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("combobox", { name: "每页条数" })).toHaveText("25 条/页");
+  await page.getByRole("searchbox").fill("app1.mesh");
+  await expect(page.locator("tbody tr")).toHaveCount(1);
+  await expect(page.locator("tbody tr")).toContainText("GitLab");
+  const device = (await center.inventory()).devices.find(device => device.name === "笔记本")!;
+  await page.goto(center.url + "/#devices/" + device.id);
+  await expect(page.getByRole("dialog")).toContainText(device.id);
+  await page.keyboard.press("Escape");
+  await expect(page).toHaveURL(/#\/devices$/);
+  for (const width of [320, 390, 768, 1440, 1920]) {
+    await page.setViewportSize({ width, height: 900 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+    expect(await page.locator("[data-slot=inset]").evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+  }
 });

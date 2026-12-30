@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Sheet } from "@/components/ui/sheet";
 import { Tabs } from "@/components/ui/tabs";
+import { AppearanceControls } from "./appearance";
 import { CopyValue } from "./auth";
 import * as layout from "./layout";
 import { Action, ActionForm, Alert, dateTime, errorText, useBoard, useText, value } from "./ui";
@@ -140,6 +141,14 @@ function Sessions({ profile, saved }: AccountActionProps) {
 }
 
 export function AccountSettings({ close }: { close: () => void }) {
+  const { data } = useBoard();
+  const t = useText();
+  return <Sheet title={t("accountSettings")} close={close}>
+    {data.actor.role === "support" ? <AppearanceControls /> : <AccountDetails />}
+  </Sheet>;
+}
+
+function AccountDetails() {
   const { request, notify } = useBoard();
   const t = useText();
   const [profile, setProfile] = useState<AccountProfile>();
@@ -162,16 +171,14 @@ export function AccountSettings({ close }: { close: () => void }) {
     });
     return () => controller.abort();
   }, [request, version, t]);
-  return <Sheet title={t("accountSettings")} close={close}>
-    {error ? <>
+  return error ? <>
       <Alert message={error} />
       <Button variant="outline" onClick={reload}>{t("retry")}</Button>
     </> : profile ? <Tabs label={t("accountSettings")} initialTab={tab} onChange={setTab} items={[
-      { id: "profile", label: t("profileAccess"), content: <ProfileAccess profile={profile} /> },
+      { id: "profile", label: t("profileAccess"), content: <><ProfileAccess profile={profile} /><AppearanceControls /></> },
       ...(profile.has_password ? [{ id: "password", label: t("password"),
         content: <PasswordForm profile={profile} saved={saved} /> }] : []),
       { id: "totp", label: "2FA", content: <TwoFactor profile={profile} saved={saved} /> },
       { id: "sessions", label: t("activeSessions"), content: <Sessions profile={profile} saved={saved} /> },
-    ]} /> : <p aria-busy="true">{t("connecting")}</p>}
-  </Sheet>;
+    ]} /> : <p aria-busy="true">{t("connecting")}</p>;
 }

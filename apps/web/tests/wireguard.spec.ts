@@ -57,6 +57,7 @@ test("edge endpoint, offline WireGuard provisioning, rotation and revocation", a
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "深色模式" }).click();
   await page.getByRole("button", { name: "English" }).click();
+  await page.getByRole("navigation").getByText("Edge nodes").click();
   await page.getByText(gateway.name, { exact: true }).click();
   const edge = page.getByRole("dialog", { name: gateway.name });
   await edge.getByRole("tab", { name: "Capabilities & protocols" }).click();
@@ -69,6 +70,7 @@ test("edge endpoint, offline WireGuard provisioning, rotation and revocation", a
   await expect(edge.getByText(endpoint, { exact: true })).toBeVisible();
   await page.keyboard.press("Escape");
 
+  await page.getByRole("navigation").getByText("Devices").click();
   await page.getByRole("button", { name: "Add device" }).click();
   await page.getByRole("menuitem", { name: "WireGuard client" }).click();
   const form = page.getByRole("dialog", { name: "WireGuard client" });

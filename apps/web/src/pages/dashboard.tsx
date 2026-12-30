@@ -107,15 +107,15 @@ export function Dashboard() {
     <RecentDeliveries limit={5} split={splitHistory} />
   </Card>;
   const metrics = [
-    { Icon: Laptop, label: t("onlineDevices"), destination: "devices", tint: "bg-ok/12 text-ok",
+    { Icon: Laptop, label: t("onlineDevices"), destination: "devices", tint: "bg-brand-soft text-brand",
       value: can("devices:read") && countFormat.format(s.devices_online), total: s.devices_total,
       ratio: s.devices_total && s.devices_online / s.devices_total },
-    { Icon: Server, label: t("onlineSatellites"), destination: "edges", tint: "bg-indigo-500/10 text-indigo-600 in-data-[theme=dark]:text-indigo-400",
+    { Icon: Server, label: t("onlineSatellites"), destination: "edges", tint: "bg-muted text-secondary-foreground",
       value: can("satellites:read") && countFormat.format(s.satellites_online), total: s.satellites_total,
       ratio: s.satellites_total && s.satellites_online / s.satellites_total },
-    { Icon: ShieldCheck, label: t("accessRules"), destination: "policies", tint: "bg-amber-500/10 text-amber-600 in-data-[theme=dark]:text-amber-400",
+    { Icon: ShieldCheck, label: t("accessRules"), destination: "policies", tint: "bg-brand-soft text-brand",
       value: can("policies:read") && countFormat.format(s.rules_total), total: undefined, ratio: undefined },
-    { Icon: Waypoints, label: t("directRate"), destination: "devices", tint: "bg-ok/12 text-ok",
+    { Icon: Waypoints, label: t("directRate"), destination: can("devices:read") ? "devices" : "edges", tint: "bg-brand-soft text-brand",
       value: data.telemetry && rateFormat.format(data.telemetry.fleet.p2p_ratio), total: undefined, ratio: data.telemetry?.fleet.p2p_ratio },
   ] as const;
   return <>
@@ -135,13 +135,18 @@ export function Dashboard() {
     {outdated > 0 && <div role="status"
       className="mb-4 flex items-center justify-between gap-2 rounded-md bg-(--status-warn)/10 px-4 py-1.5 tabular-nums">
       {t(outdated === 1 ? "oneOutdatedDevice" : "outdatedDevices", { count: outdated, version: data.version })}
-      <Button variant="link" size="sm" onClick={() => show("devices")}>{t("devices")}<ArrowUpRight /></Button>
+      <div className={layout.row}>
+        {can("devices:read") && data.devices.some(node => !node.satellite && node.outdated) &&
+          <Button variant="link" size="sm" onClick={() => show("devices")}>{t("devices")}<ArrowUpRight /></Button>}
+        {showEdges && data.satellites.some(node => node.outdated) &&
+          <Button variant="link" size="sm" onClick={() => show("edges")}>{t("satellites")}<ArrowUpRight /></Button>}
+      </div>
     </div>}
     <div className="mb-5 grid gap-4 tabular-nums max-lg:grid-cols-2 lg:auto-cols-fr lg:grid-flow-col">
       {metrics.map(({ Icon, label, value, total, destination, tint, ratio }) => value &&
         <div key={label} className="relative grid min-w-0 only:col-span-full motion-safe:transition-transform motion-safe:hover:-translate-y-0.5 active:scale-[0.99]">
           <button type="button" onClick={() => show(destination)} data-slot="card"
-            className="flex min-w-0 flex-col gap-2 rounded-lg border bg-card px-5 pt-4 pb-8 text-left shadow-xs motion-safe:transition-colors hover:border-border-hover hover:bg-muted/40 active:bg-muted max-sm:px-3">
+            className="flex min-w-0 flex-col gap-2 rounded-lg border bg-card px-5 pt-4 pb-8 text-left shadow-xs motion-safe:transition-colors hover:border-primary/45 hover:bg-brand-soft/40 active:bg-muted max-sm:px-3">
             <span className="flex w-full items-center justify-between gap-2 font-medium wrap-anywhere max-sm:flex-col-reverse max-sm:items-start">
               {label}<span className={cn("grid size-9 shrink-0 place-items-center rounded-lg", tint)}><Icon className="size-5" /></span>
             </span>
@@ -150,9 +155,9 @@ export function Dashboard() {
               {total !== undefined && <span className="ml-1 text-base text-secondary-foreground"> / {countFormat.format(total)}</span>}
             </span>
           </button>
-          <div className="pointer-events-none absolute inset-x-5 bottom-4 h-1 rounded-full bg-muted max-sm:inset-x-3">
-            {ratio !== undefined && <ProgressStrip percent={ratio * 100} />}
-          </div>
+          {ratio !== undefined && <div className="pointer-events-none absolute inset-x-5 bottom-4 h-1 rounded-full bg-muted max-sm:inset-x-3">
+            <ProgressStrip percent={ratio * 100} />
+          </div>}
         </div>)}
     </div>
     <div className={cn("grid grid-cols-1 items-start gap-5 lg:grid-cols-2", data.telemetry && "xl:grid-cols-12")}>

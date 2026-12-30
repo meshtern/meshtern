@@ -1,6 +1,6 @@
 import * as layout from "./layout";
 import { useState, type ReactNode } from "react";
-import { ChevronLeft, ChevronRight } from "lucide-react";
+import { ChevronLeft, ChevronRight, SlidersHorizontal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Failure, type Network, type Progress } from "@/lib/api";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -18,10 +18,14 @@ interface ListProps<T> {
     label: string;
     all: string;
     options: { id: string; name: string }[];
+    advanced?: boolean;
     matches: (item: T, value: string) => boolean;
   }[];
   empty: string;
   action?: ReactNode;
+  tableClassName?: string;
+  quickFilters?: (reset: () => void) => ReactNode;
+  pageSize?: number;
   batch?: {
     label: (item: T) => string;
     selectable?: (item: T) => boolean;
@@ -30,11 +34,12 @@ interface ListProps<T> {
   children: (item: T, checkbox: ReactNode, checked: boolean) => ReactNode;
 }
 
-const pageSize = 10;
-
-export function ListTable<T extends { id: string }>({ items, headers, searchLabel, search, filters, empty, action, batch, children }: ListProps<T>) {
+export function ListTable<T extends { id: string }>({
+  items, headers, searchLabel, search, filters, empty, tableClassName, quickFilters, pageSize = 10, action, batch, children,
+}: ListProps<T>) {
   const t = useText();
   const [query, setQuery] = useState("");
+  const [advanced, setAdvanced] = useState(false);
   const [filtersInUse, setFiltersInUse] = useState<string[]>([]);
   const [page, setPage] = useState(1);
   const [checked, check] = useState<string[]>([]);
@@ -55,23 +60,31 @@ export function ListTable<T extends { id: string }>({ items, headers, searchLabe
     setPage(next);
   }
 
-  return <>
-    <div data-slot="toolbar" className={layout.toolbar}>
-      <Query label={searchLabel} value={query} change={text => { setQuery(text); changePage(1); }} />
-      {filters.map((filter, i) => <Select key={filter.label} aria-label={filter.label}
+  const controls = (extra: boolean) => filters.map((filter, i) => !!filter.advanced === extra &&
+      <Select key={filter.label} aria-label={filter.label}
         className="w-auto max-w-full sm:max-w-56" options={filter.options} clearLabel={filter.all}
         value={filtersInUse[i] ?? ""} onValueChange={value => {
           const next = [...filtersInUse];
           next[i] = value;
           setFiltersInUse(next);
           changePage(1);
-        }} />)}
+        }} />);
+
+  return <>
+    <div data-slot="toolbar" className={layout.toolbar}>
+      <Query label={searchLabel} value={query} change={text => { setQuery(text); changePage(1); }} />
+      {quickFilters?.(() => changePage(1))}
+      {controls(false)}
+      {filters.some(filter => filter.advanced) && <Button variant="outline" size="icon" aria-label={t("filter")}
+        aria-expanded={advanced} aria-pressed={filters.some((filter, i) => filter.advanced && !!filtersInUse[i])}
+        onClick={() => setAdvanced(!advanced)}><SlidersHorizontal /></Button>}
       {action}
     </div>
+    {advanced && <div className={layout.filterBar}>{controls(true)}</div>}
     {batch && selection.length > 0 && <div key={JSON.stringify(selection.map(item => item.id))}>
       {batch.toolbar(selection, clear)}
     </div>}
-    <Table aria-label={searchLabel}>
+    <Table className={tableClassName} aria-label={searchLabel}>
       <thead><tr>
         {batch && <th scope="col" className="w-10">
           <Checkbox aria-label={t("batch.selectPage")} disabled={!eligible.length}

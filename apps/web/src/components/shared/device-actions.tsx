@@ -14,25 +14,31 @@ import { Action, ActionForm, Empty, changedProtocols, dateTime, list, Modal, use
 
 const identityPattern = /^tag:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
-export function VirtualAddresses({ device }: { device: Device | Satellite }) {
+export function VirtualAddresses({ device, aliases }: {
+  device: Device | Satellite; aliases?: Map<string, Set<string>>;
+}) {
   const copy = useCopy();
   const [copied, setCopied] = useState("");
   const timer = useRef<number>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
   return device.memberships.length ? device.memberships.map(member => {
     const done = copied === member.id;
-    return <Action key={member.id} className="group my-0.5 flex h-auto items-center gap-1.5 bg-primary/5 py-1 text-foreground tabular-nums hover:bg-primary/10 has-[>svg]:px-2" variant="ghost"
-      onClick={event => event.stopPropagation()} run={async () => {
-        await copy(member.address);
-        setCopied(member.id);
-        clearTimeout(timer.current);
-        timer.current = window.setTimeout(() => setCopied(""), 1400);
-      }}>
-      <code>{member.address}</code>
-      {done
-        ? <Check className="size-3.5 text-ok motion-safe:animate-[check-pop_.14s_cubic-bezier(.22,1,.36,1)]" />
-        : <Copy className="size-3 opacity-60 motion-safe:transition-opacity motion-safe:duration-150 group-hover:opacity-100 group-focus-visible:opacity-100" />}
-    </Action>;
+    const names = aliases?.get(member.network);
+    return <div key={member.id}>
+      {names?.size ? <span className="block text-[13px] font-medium">{Array.from(names).join(", ")}</span> : null}
+      <Action className="group my-0.5 flex h-auto items-center gap-1.5 bg-primary/5 py-1 text-foreground tabular-nums hover:bg-primary/10 has-[>svg]:px-2" variant="ghost"
+        onClick={event => event.stopPropagation()} run={async () => {
+          await copy(member.address);
+          setCopied(member.id);
+          clearTimeout(timer.current);
+          timer.current = window.setTimeout(() => setCopied(""), 1400);
+        }}>
+        <code>{member.address}</code>
+        {done
+          ? <Check className="size-3.5 text-ok motion-safe:animate-[check-pop_.14s_cubic-bezier(.22,1,.36,1)]" />
+          : <Copy className="size-3 opacity-60 motion-safe:transition-opacity motion-safe:duration-150 group-hover:opacity-100 group-focus-visible:opacity-100" />}
+      </Action>
+    </div>;
   }) : "—";
 }
 
@@ -225,7 +231,7 @@ export function Pending({ compact = false }: { compact?: boolean }) {
   const t = useText();
   if (!data.pending.length) return <Empty title={t("noDevicesAwaitingApproval")}>
     <small className="max-w-md">{t("pendingApprovalHint")}</small>
-    {can("members:read") && <Button variant="link" size="sm" onClick={() => show("members")}>{t("openMembers")}</Button>}
+    {can("members:read") && <Button variant="link" size="sm" onClick={() => show("people")}>{t("openMembers")}</Button>}
   </Empty>;
   return <div className={layout.records}>
     {data.pending.slice(0, compact ? 5 : undefined).map(item => {

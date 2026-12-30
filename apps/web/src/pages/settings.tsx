@@ -5,18 +5,19 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useEffect, useState, type ReactNode } from "react";
-import { Activity, BellRing, Clock3, Copy, DatabaseBackup, Download, KeyRound, Plus, ShieldCheck, type LucideIcon } from "lucide-react";
+import { Activity, BellRing, Building2, Fingerprint, Network, LockKeyhole, Clock3, Copy, DatabaseBackup, Download, KeyRound, Plus, ShieldCheck, type LucideIcon } from "lucide-react";
 import {
   protocols, type CertMeta, type CertificateStatus, type Settings as ApiSettings,
   type MetricsConfig, type Webhook, type WebhookTestResult,
 } from "@/lib/api";
+import { AppearanceControls } from "@/components/shared/appearance";
 import { CopyValue, useCopy } from "@/components/shared/auth";
 import { certificateLifetime, useRotateCertificate } from "@/components/shared/device-actions";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Tabs } from "@/components/ui/tabs";
+import * as Tabs from "@radix-ui/react-tabs";
 import { approvalOptions } from "./groups";
 import {
   Action, ActionForm, ActionSwitch, Alert, changedProtocols, Checks, dateTime, Empty, errorText, list, localDate, Modal,
@@ -127,7 +128,7 @@ function SettingsForm({ title, description, children, run }: {
   const { can } = useBoard();
   const t = useText();
   const writable = can("settings:write", true);
-  return <Card className="overflow-hidden p-0 max-sm:p-0
+  return <Card className="w-full overflow-hidden p-0 max-sm:p-0
     [&_form>[role=alert]]:mx-4 [&_form>[role=alert]]:mt-0 sm:[&_form>[role=alert]]:mx-6">
     <header className="space-y-1 border-b px-4 py-5 sm:px-6">
       <h2 className="m-0">{title}</h2>
@@ -137,7 +138,7 @@ function SettingsForm({ title, description, children, run }: {
       footerClassName="mt-0 border-t bg-muted/50 px-4 py-3.5 sm:px-6" run={run}>
       <fieldset disabled={!writable} className="divide-y px-4 sm:px-6
         [&_[data-slot=select-trigger]]:w-52 [&_[data-slot=select-trigger]]:max-w-full [&_input[type=number]]:w-28
-        min-[761px]:[&_input:not([type=number])]:max-w-sm min-[761px]:[&_textarea]:max-w-sm">
+        [&_input:not([type=number])]:max-w-md [&_textarea]:max-w-md">
         {children}
       </fieldset>
     </ActionForm>
@@ -145,7 +146,7 @@ function SettingsForm({ title, description, children, run }: {
 }
 
 function Setting({ children }: { children: ReactNode }) {
-  return <Label className="flex-row flex-wrap items-center justify-between gap-x-6 gap-y-2 py-3
+  return <Label className="flex-row flex-wrap items-center justify-between gap-x-6 gap-y-2 py-3 sm:grid sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] sm:[&>:is(input,button,textarea)]:justify-self-end
     has-[textarea]:items-start has-[textarea]:py-4 has-[[role=switch]]:flex-nowrap has-[[role=switch]]:py-4
     [&_small]:mt-1 [&_small]:font-normal">{children}</Label>;
 }
@@ -412,7 +413,7 @@ function WebhookAlerts() {
     {feedback}
     {result?.webhooks.length === 0 && <small>{t("noWebhooks")}</small>}
     <div className={layout.records}>
-      {result?.webhooks.map(hook => <article key={hook.id} className={layout.record}>
+      {result?.webhooks.map(hook => <article key={hook.id} className={layout.record + " grid grid-cols-1 gap-2"}>
         <div className={layout.grow + " space-y-1"}>
           <div className={layout.row}>
             <strong translate="no">{hook.name}</strong>
@@ -511,7 +512,7 @@ function Maintenance({ config, save }: MaintenanceProps) {
       </div>
       <CopyValue text={data.actor.tenant} />
     </Card>
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+    <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
       <Certificates config={config} save={save} />
       {admin && <Card className={layout.row + " sm:p-6"}>
         <span className={layout.iconTile}><DatabaseBackup /></span>
@@ -521,17 +522,20 @@ function Maintenance({ config, save }: MaintenanceProps) {
         </Action>
       </Card>}
     </div>
-    <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
-      <WebhookAlerts />
-      <MetricsCard />
-    </div>
     <SupportGrants />
   </div>;
 }
 
 export function OrganizationSettings() {
-  const { request, refresh, can, notify } = useBoard();
+  const { request, refresh, can, notify, query, setQuery } = useBoard();
   const t = useText();
+  const [desktop, setDesktop] = useState(() => matchMedia("(min-width: 64rem)").matches);
+  useEffect(() => {
+    const media = matchMedia("(min-width: 64rem)");
+    const update = () => setDesktop(media.matches);
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
   const [config, setConfig] = useState<Settings>();
   const [error, setError] = useState("");
   const [provider, configure] = useState(false);
@@ -543,7 +547,7 @@ export function OrganizationSettings() {
   }, [request, t]);
 
   const heading = <div className={layout.pageTitle}><h1>{t("settings")}</h1></div>;
-  if (!config) return <div className="mx-auto max-w-5xl">
+  if (!config) return <div>
     {heading}{error ? <Alert message={error} /> : <p role="status">{t("connecting")}</p>}
   </div>;
   const save = async (changes: Partial<Settings>) => {
@@ -667,14 +671,33 @@ export function OrganizationSettings() {
     }} />}
   </Card>;
 
-  return <div className="mx-auto max-w-5xl">
+  const sections = [
+    { id: "general", label: t("general"), icon: Building2, content: <>{general}<AppearanceControls /></> },
+    { id: "security", label: t("securityAndLogin"), icon: LockKeyhole, content: security },
+    { id: "network", label: t("networkDefaults"), icon: Network, content: network },
+    { id: "identity", label: t("identityProvider"), icon: Fingerprint, content: identity },
+    { id: "certificates", label: t("certificatesAndOperations"), icon: ShieldCheck, content: <Maintenance config={config} save={save} /> },
+    { id: "alerts", label: t("alertsAndMonitoring"), icon: BellRing, content:
+      <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
+        <WebhookAlerts />
+        <MetricsCard />
+      </div> },
+  ];
+  const active = sections.find(section => section.id === query.get("tab")) ?? sections[0];
+  return <>
     {heading}
-    <Tabs label={t("settings")} items={[
-      { id: "general", label: t("general"), content: general },
-      { id: "security", label: t("securityAndLogin"), content: security },
-      { id: "network", label: t("networkDefaults"), content: network },
-      { id: "identity", label: t("identityProvider"), content: identity },
-      { id: "maintenance", label: t("certificatesAndOperations"), content: <Maintenance config={config} save={save} /> },
-    ]} />
-  </div>;
+    <Tabs.Root orientation={desktop ? "vertical" : "horizontal"} value={active.id}
+      onValueChange={id => setQuery("tab", id === "general" ? "" : id)}
+      className="items-start lg:grid lg:grid-cols-[224px_minmax(0,1fr)] lg:gap-8">
+      <Tabs.List aria-label={t("settings")} className="mb-5 flex gap-1 overflow-x-auto overscroll-x-contain border-b pb-2 lg:sticky lg:top-20 lg:flex-col lg:border-none">
+        {sections.map(({ id, label, icon: Icon }) => <Tabs.Trigger key={id} value={id}
+          className="flex min-h-10 shrink-0 items-center gap-2.5 rounded-lg px-3 text-left font-medium text-secondary-foreground
+            hover:bg-muted focus-visible:outline-offset-[-2px] data-[state=active]:bg-sidebar-active data-[state=active]:text-brand max-lg:whitespace-nowrap">
+          <Icon />{label}
+        </Tabs.Trigger>)}
+      </Tabs.List>
+      {sections.map(section => <Tabs.Content key={section.id} value={section.id}
+        className="w-full min-w-0 rounded-lg focus-visible:outline-offset-2">{section.content}</Tabs.Content>)}
+    </Tabs.Root>
+  </>;
 }

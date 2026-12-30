@@ -23,7 +23,7 @@ function nextRuleName(rules: Rule[], prefix: string) {
   }
 }
 
-function formatMinute(offset: number) {
+export function formatMinute(offset: number) {
   return new Date(offset * 60000).toISOString().slice(11, 16);
 }
 

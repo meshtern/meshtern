@@ -1,13 +1,15 @@
 import * as layout from "@/components/shared/layout";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { DropdownMenu } from "@/components/ui/dropdown";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { useState } from "react";
-import { Plus, Server, Trash2 } from "lucide-react";
+import { ChevronDown, Globe2, Plus, Router, Server, Trash2 } from "lucide-react";
 import { BatchActions, ListTable } from "@/components/shared/list-table";
-import type { Device, Resource, Satellite } from "@/lib/api";
+import type { Device, Inventory, Resource, Satellite } from "@/lib/api";
 import {
   Action, ActionForm, Checks, list, Modal, OrderedDevices, useBoard, useText, value,
 } from "@/components/shared/ui";
@@ -135,17 +137,73 @@ export function NodeServices({ node }: { node: Device | Satellite }) {
   </div>;
 }
 
-export function Dns() {
+export function NetworkRoutes() {
+  const { data, can, show, preview } = useBoard();
   const t = useText();
-  const { data, show, preview, can } = useBoard();
-  const [editor, edit] = useState<Resource | "new">();
-  const writable = can("resources:write") && !!data.networks.length;
-  const upstreams = data.resources.filter(item => item.kind === "dns");
+  const [editor, edit] = useState<Resource | "subnet" | "exit">();
+  const writable = can("resources:write") && data.networks.length > 0;
+  const nodes = new Map([...data.devices, ...data.satellites].map(node => [node.id, node]));
   const networks = new Map(data.networks.map(net => [net.id, net.name]));
+  const routes = data.resources.filter(item => item.kind !== "dns");
+  return <>
+    <div className={layout.pageTitle}>
+      <h1>{t("routes")}</h1><Badge>{routes.length}</Badge>
+      {writable && <div className="ml-auto">
+        <DropdownMenu variant="default" label={t("addRoute")} trigger={<><Plus />{t("addRoute")}<ChevronDown /></>}>
+          <Button variant="ghost" role="menuitem" tabIndex={-1} onClick={() => edit("subnet")}><Router />{t("subnetRoute")}</Button>
+          <Button variant="ghost" role="menuitem" tabIndex={-1} onClick={() => edit("exit")}><Globe2 />{t("internetExit")}</Button>
+        </DropdownMenu>
+      </div>}
+      {!data.networks.length && can("networks:read") && can("networks:write", true) && <Button className="ml-auto" onClick={() => show("networks")}>
+        <Plus />{t("createANetwork")}
+      </Button>}
+    </div>
+    <ListTable items={routes} empty={t("noRoutes")} searchLabel={t("findADeviceServiceOrResource")}
+      search={route => [route.name, route.backend, route.mapped, ...route.executors.map(id => nodes.get(id)?.name)].join(" ")}
+      filters={[{ label: t("network"), all: t("allNetworks"), options: data.networks,
+        matches: (route, network) => route.network === network }]}
+      headers={[t("resourceName"), t("lanPrefix"), t("mappedPrefix"), t("executors"), t("actions")]}>
+      {route => {
+        const rule = data.rules.find(rule => "id" in rule.target && rule.target.id === route.id);
+        return <tr key={route.id}>
+          <td><div className={layout.identity}>
+            <span className={layout.iconTile}>{route.kind === "exit" ? <Globe2 /> : <Router />}</span>
+            <div><strong>{route.name}</strong>
+              <small>{networks.get(route.network)} · {t(route.kind === "exit" ? "internetExit" : "subnetRoute")}</small>
+              {route.mandatory && <Badge className="bg-(--status-warn)/15">{t("failClosed")}</Badge>}
+            </div>
+          </div></td>
+          <td><code>{route.backend ?? "—"}</code></td>
+          <td><code>{route.mapped ?? "—"}</code></td>
+          <td>{route.executors.map(id => {
+            const node = nodes.get(id);
+            const online = node?.status === "active" && node.online;
+            return <div key={id} className="flex items-center gap-2">
+              {node && <span role="img" aria-label={t(online ? "online" : "offline")} className={layout.statusDot(online)} />}
+              {node?.name ?? id}
+            </div>;
+          })}</td>
+          <td><div className={layout.row}>
+            {writable && <Button size="sm" variant="outline" onClick={() => edit(route)}>{t("write")}</Button>}
+            {can("policies:read") && <Button size="sm" variant="link" onClick={() => show("policies", rule?.id)}>{t("policies")}</Button>}
+            {can("resources:admin") && <Action variant="ghost" size="icon" aria-label={t("deletePrefix") + route.name}
+              run={() => preview([{ action: "remove_resource", resource_id: route.id }], t("previewDeletion"))}>
+              <Trash2 />
+            </Action>}
+          </div></td>
+        </tr>;
+      }}
+    </ListTable>
+    {editor && <ServiceEditor kind={typeof editor === "string" ? editor : editor.kind}
+      item={typeof editor === "string" ? undefined : editor} close={() => edit(undefined)} />}
+  </>;
+}
+
+export function deviceAliases(data: Inventory) {
   const devices = new Map([...data.devices, ...data.satellites].map(node => [node.id, node.name]));
   const internalCanonical = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.mesh$/i;
   const shortLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-  const aliases = data.rules.flatMap(rule => {
+  return data.rules.flatMap(rule => {
     const target = rule.target;
     if (target.kind !== "device") return [];
     const deviceName = devices.get(target.device_id) || "";
@@ -155,10 +213,21 @@ export function Dns() {
       ...(target.names ?? []).filter(name => !internalCanonical.test(name)),
     ]));
     return [{
-      id: rule.id, name: target.name || deviceName || target.device_id,
+      id: rule.id, device: target.device_id, name: target.name || deviceName || target.device_id,
       network: target.network, names,
     }];
   });
+}
+
+export function Dns() {
+  const t = useText();
+  const { data, show, preview, can } = useBoard();
+  const [editor, edit] = useState<Resource | "new">();
+  const writable = can("resources:write") && !!data.networks.length;
+  const upstreams = data.resources.filter(item => item.kind === "dns");
+  const networks = new Map(data.networks.map(net => [net.id, net.name]));
+  const devices = new Map([...data.devices, ...data.satellites].map(node => [node.id, node.name]));
+  const aliases = deviceAliases(data);
   return <>
     <div className={layout.pageTitle}>
       <h1>{t("dns")}</h1>
@@ -166,8 +235,8 @@ export function Dns() {
         <Button className="ml-auto" onClick={() => data.networks.length ? edit("new") : show("networks")}>
           <Plus />{data.networks.length ? t("addDns") : t("createANetwork")}</Button>}
     </div>
-    {can("policies:read") && <details className={layout.details + " mb-5"}>
-      <summary className={layout.summary}>MagicDNS · .mesh</summary>
+    {can("policies:read") && <details className="mb-5 min-w-0 rounded-lg border bg-card px-4 py-2 shadow-xs open:pb-4">
+      <summary className="py-2 font-semibold hover:text-brand">MagicDNS · .mesh</summary>
       <p className="mb-4">{t("magicHint")}</p>
       <ListTable items={aliases} empty={t("noAliases")} searchLabel={t("findAlias")}
         search={item => [item.name, item.id, ...item.names].join(" ")}

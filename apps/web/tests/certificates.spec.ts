@@ -102,8 +102,7 @@ test("Linux installation passes the enrollment key to the installer and pins the
   const { version, ca_fingerprint } = await center.inventory();
   expect(version).toMatch(/^\d+\.\d+\.\d+/);
   expect(ca_fingerprint).toMatch(/^[a-f0-9]{64}$/i);
-  await page.getByRole("navigation").getByText("成员", { exact: true }).click();
-  await page.getByRole("tab", { name: "入网密钥" }).click();
+  await page.getByRole("navigation").getByRole("button", { name: "入网密钥", exact: true }).click();
   await page.getByRole("button", { name: "签发入网密钥" }).click();
   const dialog = page.getByRole("dialog", { name: "签发入网密钥" });
   await dialog.getByLabel("研发网络").check();

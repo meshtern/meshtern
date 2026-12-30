@@ -7,9 +7,9 @@ import { DatabaseSync } from "node:sqlite";
 import type { Webhook } from "@/lib/api";
 import { chooseOption, expect, test } from "./center";
 
-async function maintenance(page: Page) {
+async function alerts(page: Page) {
   await page.getByRole("navigation").getByText("设置", { exact: true }).click();
-  await page.getByRole("tab", { name: "证书与运维" }).click();
+  await page.getByRole("tab", { name: "告警与监控" }).click();
 }
 
 test.beforeEach(async ({ center }) => {
@@ -36,7 +36,7 @@ test.describe("webhook delivery", () => {
       const hooks = async () => (await center.scoped<{ webhooks: Webhook[] }>("GET", "/webhooks")).webhooks;
       await center.signIn(page);
       await page.route("**/webhooks", route => route.fulfill({ status: 503 }), { times: 1 });
-      await maintenance(page);
+      await alerts(page);
       const card = page.getByRole("region", { name: "Webhook 告警" });
       await card.getByRole("button", { name: "重试" }).click();
       await card.getByRole("button", { name: "添加 Webhook" }).click();
@@ -109,7 +109,7 @@ test("settings readers see subscriptions and metrics status without URLs or admi
   await center.scoped("POST", "/settings/metrics/token");
   await center.signIn(page, "观察员");
   const response = page.waitForResponse(res => res.url().endsWith("/webhooks"));
-  await maintenance(page);
+  await alerts(page);
   expect((await (await response).json()).webhooks[0].url).toBeNull();
   const hooks = page.getByRole("region", { name: "Webhook 告警" });
   await expect(hooks).toContainText("On call");
@@ -127,7 +127,7 @@ test("Prometheus credentials are shown once and rotation and revocation require 
     headers: token ? { Authorization: "Bearer " + token } : {},
   });
   await center.signIn(page);
-  await maintenance(page);
+  await alerts(page);
   const card = page.getByRole("region", { name: "Prometheus /metrics" });
   const modal = page.getByRole("dialog");
   await card.getByRole("button", { name: "生成令牌" }).click();
@@ -151,7 +151,7 @@ test("Prometheus credentials are shown once and rotation and revocation require 
   expect(await metrics.text()).toContain("meshtern_devices_total");
   expect((await scrape()).status()).toBe(401);
   await page.reload();
-  await page.getByRole("tab", { name: "证书与运维" }).click();
+  await page.getByRole("tab", { name: "告警与监控" }).click();
   await expect(card).toContainText("已启用");
   await expect(codes).toHaveCount(0);
   await card.getByRole("button", { name: "轮换令牌" }).click();
@@ -179,14 +179,15 @@ test("inventory drives update notices in the dashboard, device and edge node vie
     update.run("0.0.1-beta.1");
     await center.signIn(page);
     await page.getByRole("button", { name: "English" }).click();
-    const dashboard = page.getByRole("navigation").getByText("Dashboard");
+    const dashboard = page.getByRole("navigation").getByText("Overview");
     await dashboard.click();
     const notice = page.getByRole("status").filter({ hasText: "can update to MeshTern" });
     await expect(notice).toContainText(`2 devices can update to MeshTern ${version}`);
+    await expect(notice.getByRole("button", { name: "Edge nodes" })).toBeVisible();
     await notice.getByRole("button", { name: "Devices" }).click();
     const badge = `Update available · ${version}`;
     for (const name of ["笔记本", "北京 NAS"]) {
-      if (name === "北京 NAS") await page.getByRole("tab", { name: "Edge nodes" }).click();
+      if (name === "北京 NAS") await page.getByRole("navigation").getByRole("button", { name: "Edge nodes", exact: true }).click();
       const row = page.getByRole("row").filter({ hasText: name });
       await expect(row).toContainText("0.0.1-beta.1");
       await expect(row).toContainText(badge);
@@ -199,15 +200,15 @@ test("inventory drives update notices in the dashboard, device and edge node vie
     update.run(version);
     await dashboard.click();
     await page.reload();
-    await expect(page.getByRole("heading", { name: "Dashboard", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Overview", exact: true })).toBeVisible();
     await expect(notice).toHaveCount(0);
     await page.getByRole("navigation").getByText("Devices", { exact: true }).click();
     const current = page.getByRole("row").filter({ hasText: "笔记本" });
     await expect(current).toContainText(version);
-    await expect(page.getByText(/Update available/)).toHaveCount(0);
+    await expect(page.getByText(/Update available/).and(page.locator(":not(button)"))).toHaveCount(0);
     await current.getByText("Details").click();
     await expect(page.getByRole("dialog").locator("dl")).toContainText(version);
-    await expect(page.getByText(/Update available/)).toHaveCount(0);
+    await expect(page.getByText(/Update available/).and(page.locator(":not(button)"))).toHaveCount(0);
   } finally {
     db.close();
   }

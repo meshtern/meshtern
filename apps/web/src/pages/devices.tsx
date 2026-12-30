@@ -7,19 +7,19 @@ import { BatchActions, ListTable } from "@/components/shared/list-table";
 import { Badge } from "@/components/ui/badge";
 import { Sheet } from "@/components/ui/sheet";
 import { DeviceSummary } from "./dashboard";
-import { NodeServices } from "./resources";
+import { deviceAliases, NodeServices } from "./resources";
 import { Explain } from "./policies";
 import { Tabs } from "@/components/ui/tabs";
-import { ClientVersion, EdgeNodes, EdgePanel, EdgeVitals, Online } from "./satellites";
+import { ClientVersion, Online } from "./satellites";
 import { receiptReason, statusText } from "@/i18n";
 import { DropdownMenu } from "@/components/ui/dropdown";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
-  ChevronDown, CircleCheck, CircleX, Download, KeyRound, Laptop, Server, Network as NetworkIcon,
+  ChevronDown, CircleCheck, CircleX, Download, KeyRound, Laptop, Network as NetworkIcon,
   Monitor, PanelsTopLeft, Plus, QrCode, RefreshCw, Shield, Smartphone, SquareTerminal, TabletSmartphone, TriangleAlert,
 } from "lucide-react";
-import { enrollmentUrls, isWireGuard, protocols, type Device, type DeviceDiagnostics, type Network, type Progress, type Satellite } from "@/lib/api";
-import { Action, ActionForm, ActionSwitch, Alert, dateTime, errorText, Modal, useBandwidth, useBoard, useText, value } from "@/components/shared/ui";
+import { enrollmentUrls, isWireGuard, protocols, type Device, type DeviceDiagnostics, type Network, type Progress } from "@/lib/api";
+import { Action, ActionForm, ActionSwitch, Alert, dateTime, errorText, Modal, type NodeTarget, Segments, useBandwidth, useBoard, useText, value } from "@/components/shared/ui";
 import { CertificateExpiry, DeviceActions, DevicePosture, IdentityTags, Pending, VirtualAddresses } from "@/components/shared/device-actions";
 import { CopyValue } from "@/components/shared/auth";
 import { Qr } from "@/components/shared/qr";
@@ -193,40 +193,37 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
   </Sheet>;
 }
 
-export function Devices({ initialTab, initialId }: { initialTab?: string; initialId?: string }) {
-  const { data, can, canEnroll, enroll, canDeploy, deploy, show } = useBoard();
+export function Devices({ initialId, clearTarget }: NodeTarget) {
+  const { data, can, canEnroll, enroll, query, setQuery } = useBoard();
   const [connecting, setConnecting] = useState(false);
   const [provisioning, setProvisioning] = useState(false);
   const t = useText();
-  const filters = [{ id: "all", label: t("allDevices"), content: <DeviceTable initialId={initialId} /> }];
-  if (can("satellites:read")) filters.push({ id: "edges", label: t("satellites"), content: <EdgeNodes /> });
-  if (can("devices:read")) filters.push({
-    id: "pending", label: t("pendingDevices") + " · " + data.pending.length, content: <Pending />,
-  });
   const addItems = [
     { id: "connect", icon: QrCode, label: t("connectClient"), run: () => setConnecting(true) },
     ...(canEnroll ? [{ id: "enroll", icon: KeyRound, label: t("enrollDevices"), run: enroll }] : []),
     ...(can("devices:admin") ? [{ id: "wireguard", icon: Shield, label: t("wireguardClient"), run: () => setProvisioning(true) }] : []),
-    ...(canDeploy ? [{ id: "deploy", icon: Server, label: t("deploySatellite"), run: deploy }] : []),
   ];
+  const add = addItems.length === 1
+    ? <Button onClick={addItems[0].run}><QrCode />{addItems[0].label}</Button>
+    : <DropdownMenu variant="default" className="group" label={t("addDevice")}
+      trigger={<><Plus />{t("addDevice")}<ChevronDown className="motion-safe:transition-transform motion-safe:duration-150 group-aria-expanded:rotate-180" /></>}>
+      {addItems.map(({ id, icon: Icon, label, run }) =>
+        <Button key={id} role="menuitem" tabIndex={-1} variant="ghost" onClick={run}><Icon />{label}</Button>)}
+    </DropdownMenu>;
+  const tab = query.get("tab") ?? "all";
   return <>
     <div className={layout.pageTitle}>
-      <h1>{t("devices")}</h1><Badge>{data.summary.devices_total + data.summary.satellites_total}</Badge>
-      <div className={layout.row + " ml-auto"}>
-        {addItems.length === 1
-          ? <Button onClick={addItems[0].run}><QrCode />{addItems[0].label}</Button>
-          : <DropdownMenu variant="default" className="group" label={t("addDevice")}
-            trigger={<><Plus />{t("addDevice")}<ChevronDown className="motion-safe:transition-transform motion-safe:duration-150 group-aria-expanded:rotate-180" /></>}>
-            {addItems.map(({ id, icon: Icon, label, run }) =>
-              <Button key={id} role="menuitem" tabIndex={-1} variant="ghost" onClick={run}><Icon />{label}</Button>)}
-          </DropdownMenu>}
-      </div>
+      <h1>{t("devices")}</h1><Badge>{data.summary.devices_total}</Badge>
+      {tab === "pending" && <div className="ml-auto">{add}</div>}
     </div>
     {connecting && <ConnectClient close={() => setConnecting(false)} />}
     {provisioning && <ProvisionWireGuard close={() => setProvisioning(false)} />}
-    <DeviceSummary />
-    <Tabs items={filters} label={t("devices")} initialTab={initialTab === "devices" ? "all" : initialTab}
-      onChange={tab => show(tab === "edges" || tab === "pending" ? tab : "devices")} />
+    {tab === "all" && <DeviceSummary />}
+    <Tabs label={t("devices")} initialTab={tab} onChange={id => setQuery("tab", id === "all" ? "" : id)}
+      items={[
+        { id: "all", label: t("allDevices"), content: <DeviceTable initialId={initialId} clearTarget={clearTarget} add={add} /> },
+        { id: "pending", label: t("pendingDevices") + " · " + data.pending.length, content: <Pending /> },
+      ]} />
   </>;
 }
 
@@ -252,77 +249,119 @@ function ProtocolBadges({ transports }: { transports: string[] }) {
   </div>;
 }
 
-function DeviceTable({ initialId = "" }: { initialId?: string }) {
-  const { data, can } = useBoard();
+function DeviceTable({ initialId = "", clearTarget, add }: NodeTarget & { add: ReactNode }) {
+  const { data, can, refresh, query, setQuery } = useBoard();
   const t = useText();
   const [selected, select] = useState(initialId);
   const manage = can("devices:admin");
   const membership = can("networks:write") && data.networks.length > 0;
-  const devices = [...data.devices.filter(device => !device.satellite), ...data.satellites];
+  const devices = data.devices.filter(device => !device.satellite);
+  const status = query.get("status") ?? "";
+  const pageSize = Number(query.get("size") ?? 10);
+  const [issues, setIssues] = useState<string[]>([]);
+  const quick = [
+    { label: "WireGuard", id: "wg", matches: isWireGuard },
+    { label: t("updateAvailable"), id: "update", matches: (node: Device) => node.outdated },
+    { label: t("noncompliant"), id: "compliance", matches: (node: Device) => !node.compliant },
+  ];
+  const online = (node: Device) => node.status === "active" && node.online;
+  const filtered = devices.filter(node =>
+    (!status || online(node) === (status === "online")) &&
+    quick.every(item => !issues.includes(item.id) || item.matches(node)));
+  const aliases = new Map<string, Map<string, Set<string>>>();
+  for (const item of deviceAliases(data)) {
+    const networks = aliases.get(item.device) ?? new Map<string, Set<string>>();
+    const names = networks.get(item.network) ?? new Set<string>();
+    for (const name of item.names) if (name.endsWith(".mesh")) names.add(name);
+    networks.set(item.network, names);
+    aliases.set(item.device, networks);
+  }
   const current = devices.find(device => device.id === selected);
+  function close() {
+    select("");
+    if (initialId) clearTarget?.();
+  }
   const owners = new Map(data.accounts.map(account => [account.id, account.login]));
   return <>
-    <ListTable items={devices} empty={t("emptyDeviceSearch")} searchLabel={t("findADeviceMemberOrAddress")}
+    <ListTable items={filtered} empty={devices.length ? t("noMatches") : t("emptyDeviceSearch")}
+      tableClassName="max-md:block max-md:[&_thead]:block max-md:[&_tbody]:block max-md:[&_th]:h-9
+        max-md:[&_th:not(:has(button))]:sr-only max-md:[&_tr]:grid max-md:[&_tr]:grid-cols-[minmax(0,1fr)_auto]
+        max-md:[&_td]:min-w-0 max-md:[&_td]:px-3 max-md:[&_td]:py-1.5 max-md:[&_tr]:py-1"
+      searchLabel={t("findADeviceMemberOrAddress")} pageSize={pageSize}
+      quickFilters={reset => <>
+        <Segments label={t("status")} value={status} change={id => { setQuery("status", id); reset(); }}
+          options={[{ id: "", label: t("allDevices") }, { id: "online", label: t("online") }, { id: "offline", label: t("offline") }]} />
+        {quick.map(({ id, label, matches }) => {
+          const count = devices.filter(matches).length;
+          const pressed = issues.includes(id);
+          return <Button key={id} size="sm" variant="outline" aria-pressed={pressed}
+            className="rounded-full px-2.5 shadow-none aria-pressed:border-primary/40 aria-pressed:bg-brand-soft aria-pressed:text-brand"
+            onClick={() => { setIssues(pressed ? issues.filter(item => item !== id) : [...issues, id]); reset(); }}>
+            {label}{id !== "wg" && count > 0 && <span className="text-xs">{count}</span>}
+          </Button>;
+        })}
+      </>}
+      action={<>
+        <Select className="w-auto px-2" aria-label={t("pageSize")} value={String(pageSize)}
+          options={["10", "25", "50"].map(id => ({ id, name: t("perPage", { count: id }) }))}
+          onValueChange={size => setQuery("size", size === "10" ? "" : size)} />
+        <Action variant="outline" size="icon" aria-label={t("refresh")} run={refresh}><RefreshCw /></Action>
+        <div className="ml-auto">{add}</div>
+      </>}
       batch={can("devices:write") && (manage || membership) && {
         label: device => device.name,
-        selectable: device => !("capabilities" in device) && device.status !== "revoked",
+        selectable: device => device.status !== "revoked",
         toolbar: (rows, clear) => {
           const networks = membership ? data.networks : [];
-          const member = (device: Device | Satellite, network: Network) => device.memberships.some(m => m.network === network.id);
+          const member = (device: Device, network: Network) => device.memberships.some(m => m.network === network.id);
           const join = networks.filter(net => rows.every(device => device.status === "active" && !member(device, net)));
           const leave = networks.filter(net => rows.every(device => member(device, net)));
           return <BatchActions entity="devices" rows={rows} clear={clear} join={join} leave={leave}
             actions={manage ? ["enable", "disable", "revoke"] : []} />;
         },
       }}
-      search={device => [device.name, device.os, device.id, "owner" in device ? owners.get(device.owner) : device.region, ...device.tags,
-        ...device.memberships.map(member => member.address)].join(" ")}
-      headers={[t("device"), t("account"), t("virtualAddress"), t("protocol"), t("status"), t("actions")]}
+      search={device => [device.name, device.os, device.id, owners.get(device.owner), ...device.tags,
+        ...device.memberships.flatMap(member => [member.address, ...(aliases.get(device.id)?.get(member.network) ?? [])])].join(" ")}
+      headers={[t("device"), t("virtualAddress"), t("tagsAndProtocols"), t("versionAndOs"), t("actions")]}
       filters={[
-        { label: t("status"), all: t("allStatuses"),
-          options: ["online", "offline", "disabled", "revoked"].map(id => ({ id, name: statusText(t, id) })),
-          matches: (device, state) => device.status === "active"
-            ? (device.online ? "online" : "offline") === state : device.status === state },
-        { label: t("os"), all: t("allSystems"),
+        { advanced: true, label: t("status"), all: t("allStatuses"),
+          options: ["disabled", "revoked"].map(id => ({ id, name: statusText(t, id) })),
+          matches: (device, state) => device.status === state },
+        { advanced: true, label: t("os"), all: t("allSystems"),
           options: Array.from(new Set(devices.map(d => d.os)), id => ({ id, name: id })),
           matches: (device, os) => device.os === os },
         { label: t("network"), all: t("allNetworks"), options: data.networks,
           matches: (device, network) => device.memberships.some(m => m.network === network) },
-        { label: t("protocol"), all: t("allProtocols"), options: protocols.map(id => ({ id, name: id.toUpperCase() })),
+        { advanced: true, label: t("protocol"), all: t("allProtocols"), options: protocols.map(id => ({ id, name: id.toUpperCase() })),
           matches: (device, protocol) => device.transports.some(item => item === protocol) },
       ]}>
       {(device, checkbox, checked) => <tr key={device.id} aria-selected={checked || selected === device.id}
-        className="aria-[selected=false]:hover:bg-muted/50" onClick={() => select(device.id)}>
+        className="aria-[selected=false]:hover:bg-muted/50 max-md:[&>td:has([role=checkbox])]:justify-self-end" onClick={() => select(device.id)}>
         {checkbox}
-        <td><div className={layout.identity + " min-w-44"}>
-          <span className={layout.iconTile}>
-            {"capabilities" in device ? <Server aria-label={t("satellites")} />
-              : isWireGuard(device) ? <Shield /> : <PlatformIcon os={device.os} />}
+        <td className="max-md:col-start-1 max-md:row-start-1"><div className={layout.identity + " md:min-w-44"}>
+          <span className={layout.iconTile + " relative size-9"}>
+            {isWireGuard(device) ? <Shield /> : <PlatformIcon os={device.os} />}
+            <span className={layout.statusDot(online(device)) + " absolute -right-0.5 -bottom-0.5 ring-2 ring-card"}
+              role="img" aria-label={statusText(t, device.status === "active" ? device.online ? "online" : "offline" : device.status)} />
           </span>
           <div className="min-w-0"><strong translate="no">{device.name}</strong>
-            <small className="mt-1">{isWireGuard(device) ? <Badge className={layout.tag}>WireGuard</Badge>
-              : <>{device.os} · <ClientVersion node={device} /></>}</small>
-            {device.subnet_router && <Badge className={layout.tag}>{t("subnetRouter")}</Badge>}
+            <small className="mt-0.5">{owners.get(device.owner) ?? t("infrastructure")}</small>
+            {device.status !== "active" && <Badge>{statusText(t, device.status)}</Badge>}
           </div>
         </div></td>
-        <td>{"owner" in device
-          ? device.tags.some(tag => tag.startsWith("tag:")) ? t("infrastructure") : owners.get(device.owner) ?? "—"
-          : t("satellites")}
-          {"region" in device && <small>{device.region}</small>}
-          <small className="mt-1 flex flex-wrap gap-1 empty:hidden">{device.tags
-            .filter(tag => "owner" in device || tag.startsWith("tag:"))
-            .map(tag => <Badge className={layout.tag} key={tag}>{tag}</Badge>)}</small></td>
-        <td translate="no"><VirtualAddresses device={device} /></td>
-        <td translate="no"><ProtocolBadges transports={device.transports} /></td>
-        <td><div className="flex flex-col items-start gap-1">
-          <Online node={device} />{"capabilities" in device && <EdgeVitals node={device} />}
+        <td translate="no" className="max-md:col-span-2">
+          <VirtualAddresses device={device} aliases={aliases.get(device.id)} />
+        </td>
+        <td className="max-md:col-span-2"><div className="flex max-w-72 flex-wrap items-center gap-1.5">
+          {isWireGuard(device) ? <Badge className={layout.tag}>WireGuard</Badge> : <ProtocolBadges transports={device.transports} />}
+          {device.subnet_router && <Badge className={layout.tag}>{t("subnetRouter")}</Badge>}
+          {device.tags.map(tag => <Badge className={layout.tag} key={tag}>{tag}</Badge>)}
         </div></td>
+        <td className="max-md:col-start-1"><ClientVersion node={device} /><small className="mt-0.5">{device.os}</small></td>
         <td><Button variant="outline" size="sm" onClick={event => { event.stopPropagation(); select(device.id); }}>{t("details")}</Button></td>
       </tr>}
     </ListTable>
-    {current && ("capabilities" in current
-      ? <EdgePanel key={current.id} node={current} close={() => select("")} />
-      : <DevicePanel key={current.id} device={current} close={() => select("")} />)}
+    {current && <DevicePanel key={current.id} device={current} close={close} />}
   </>;
 }
 
@@ -422,13 +461,7 @@ export function Networks({ initialId = "" }: { initialId?: string }) {
     ].filter(Boolean);
     if (dependencies.length) blockers.set(net.id, dependencies);
   }
-  return <>
-    <div className={layout.pageTitle}>
-      <h1>{t("networks")}</h1><Badge>{data.networks.length}</Badge>
-      {can("networks:write", true) && <Button className="ml-auto" onClick={() => select("new")}>
-        <Plus />{t("newNetwork")}</Button>}
-    </div>
-    <ListTable items={data.networks} searchLabel={t("findNetworks")} empty={t("noNetworks")}
+  const pools = <ListTable items={data.networks} searchLabel={t("findNetworks")} empty={t("noNetworks")}
       batch={batch && {
         label: net => net.name,
         selectable: net => !blockers.has(net.id),
@@ -450,7 +483,14 @@ export function Networks({ initialId = "" }: { initialId?: string }) {
         <td>{counts.get(net.id) ?? 0}</td>
         <td><Button size="sm" variant="outline">{t("addressPools")}</Button></td>
       </tr>}
-    </ListTable>
+    </ListTable>;
+  return <>
+    <div className={layout.pageTitle}>
+      <h1>{t("networks")}</h1><Badge>{data.networks.length}</Badge>
+      {can("networks:write", true) && <Button className="ml-auto" onClick={() => select("new")}>
+        <Plus />{t("newNetwork")}</Button>}
+    </div>
+    {pools}
     {selected && <NetworkPanel blockers={blockers.get(selected)} network={data.networks.find(item => item.id === selected)} close={() => select("")} />}
   </>;
 }

@@ -92,10 +92,9 @@ function Trend({ points, labels, title, range, children, latency, throughput }: 
   const max = Math.max(1, ...points.map(p => Math.max(p.first ?? 0, latency ? 0 : p.second ?? 0)));
   const ceiling = Math.ceil(max / 4) * 4;
   const lines = [
-    { key: "first", stroke: "stroke-ok", fill: "fill-ok", color: "var(--status-ok)", opacity: 0.18,
+    { key: "first", stroke: "stroke-p2p", fill: "fill-p2p", color: "var(--chart-p2p)", opacity: 0.18,
       dash: undefined, limit: ceiling, suffix: latency ? "\u00a0ms" : "" },
-    { key: "second", stroke: "stroke-indigo-500 in-data-[theme=dark]:stroke-indigo-400",
-      fill: "fill-indigo-500 in-data-[theme=dark]:fill-indigo-400", color: "currentColor", opacity: 0.10,
+    { key: "second", stroke: "stroke-relay", fill: "fill-relay", color: "var(--chart-relay)", opacity: 0.10,
       dash: "5 3", limit: latency ? 100 : ceiling, suffix: latency ? "%" : "" },
   ] as const;
   const left = throughput ? 86 : latency ? 55 : 40;
@@ -159,7 +158,7 @@ function Trend({ points, labels, title, range, children, latency, throughput }: 
         if (event.key === "ArrowLeft") setCursor(Math.max(0, (cursor ?? points.length) - 1));
         if (event.key === "ArrowRight") setCursor(Math.min(points.length - 1, (cursor ?? -1) + 1));
       }}>
-      <defs className="text-indigo-500 in-data-[theme=dark]:text-indigo-400">
+      <defs>
         {series.map(line => <linearGradient key={line.key} id={line.id} x1="0" y1="0" x2="0" y2="1">
           <stop stopColor={line.color} stopOpacity={line.opacity} />
           <stop offset="1" stopColor={line.color} stopOpacity="0" />

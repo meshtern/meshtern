@@ -1,3 +1,4 @@
+import { en } from "@/i18n/en-US";
 import { lifetimes, type Change, type Rule } from "./api";
 
 function strings(value: unknown): value is string[] {
@@ -18,39 +19,106 @@ function validTarget(target: Rule["target"]) {
   }
 }
 
-function validRule(rule: Rule) {
+type RuleError = Extract<keyof typeof en, `jsonError${string}`>;
+export type RuleDiagnosis = { ok: true; rules: Rule[] } | {
+  ok: false; kind: "syntax" | "structure" | "rule"; code: RuleError; detail: string;
+  line?: number; column?: number; ruleIndex?: number; ruleId?: string;
+};
+
+function ruleError(rule: Rule): RuleError | undefined {
   const { subjects, target, services, schedule, via } = rule;
-  if (typeof rule.id !== "string" || !rule.id.trim() || typeof rule.network !== "string") return false;
-  if (!validTarget(target) || typeof rule.disabled !== "boolean" || typeof rule.bidirectional !== "boolean" ||
-    (rule.bidirectional && "id" in target)) return false;
-  if (typeof rule.grade !== "string" || !Object.hasOwn(lifetimes, rule.grade)) return false;
-  if (rule.host !== null && typeof rule.host !== "string") return false;
-  if (!Number.isSafeInteger(rule.grace_seconds) || (rule.lease_seconds !== null && !Number.isSafeInteger(rule.lease_seconds))) return false;
-  if (![rule.starts, rule.expires].every(n => n === null || Number.isSafeInteger(n) && Math.abs(n) < 8640000000000000)) return false;
-  return [subjects.devices, subjects.users, subjects.tags, subjects.systems, subjects.all_groups, subjects.any_groups].every(strings) &&
-    typeof subjects.compliant === "boolean" && (subjects.minimum_version === null || typeof subjects.minimum_version === "string") &&
-    services.length > 0 && services.every(item => ["tcp", "udp", "icmp", "icmpv6"].includes(item.protocol) &&
-      Number.isInteger(item.port) && (item.last === null || Number.isInteger(item.last))) &&
-    (schedule === null || typeof schedule.zone === "string" && Array.isArray(schedule.days) && schedule.days.every(Number.isInteger) &&
-      [schedule.start_minute, schedule.end_minute].every(n => Number.isInteger(n) && n >= 0 && n <= 1440)) &&
-    (via === null || strings(via.hops) && typeof via.required === "boolean" &&
-      [via.max_hops, via.bytes_per_second, via.quota_bytes].every(Number.isSafeInteger));
+  if (typeof rule.disabled !== "boolean") return "jsonErrorDisabled";
+  if (typeof rule.bidirectional !== "boolean") return "jsonErrorDirection";
+  if (rule.bidirectional && "id" in target) return "jsonErrorResourceDirection";
+  if (typeof rule.grade !== "string" || !Object.hasOwn(lifetimes, rule.grade)) return "jsonErrorGrade";
+  if (rule.host !== null && typeof rule.host !== "string") return "jsonErrorHost";
+  if (!Number.isSafeInteger(rule.grace_seconds)) return "jsonErrorGrace";
+  if (rule.lease_seconds !== null && !Number.isSafeInteger(rule.lease_seconds)) return "jsonErrorLease";
+  if (![rule.starts, rule.expires].every(n => n === null || Number.isSafeInteger(n) && Math.abs(n) < 8640000000000000))
+    return "jsonErrorDates";
+  if (![subjects.devices, subjects.users, subjects.tags, subjects.systems, subjects.all_groups, subjects.any_groups].every(strings) ||
+    typeof subjects.compliant !== "boolean" || (subjects.minimum_version !== null && typeof subjects.minimum_version !== "string"))
+    return "jsonErrorSubjects";
+  if (!services.every(item => ["tcp", "udp", "icmp", "icmpv6"].includes(item.protocol) &&
+    Number.isInteger(item.port) && (item.last === null || Number.isInteger(item.last)))) return "jsonErrorService";
+  if (schedule !== null && !(typeof schedule.zone === "string" && Array.isArray(schedule.days) && schedule.days.every(Number.isInteger) &&
+    [schedule.start_minute, schedule.end_minute].every(n => Number.isInteger(n) && n >= 0 && n <= 1440))) return "jsonErrorSchedule";
+  if (via !== null && !(strings(via.hops) && typeof via.required === "boolean" &&
+    [via.max_hops, via.bytes_per_second, via.quota_bytes].every(Number.isSafeInteger))) return "jsonErrorVia";
 }
 
-export function parseRules(text: string): Rule[] | undefined {
+function position(text: string, offset: number) {
+  const lines = text.slice(0, offset).split(/\r\n?|\n/);
+  return { line: lines.length, column: lines[lines.length - 1].length + 1 };
+}
+
+// Only count direct entries of rules[] and their own id keys, skipping nested target IDs.
+function locateRule(text: string, ruleIndex?: number, ruleId?: string) {
+  let depth = 0;
+  let index = 0;
+  for (const token of text.matchAll(/"(?:\\.|[^"\\])*"|[^\s]/g)) {
+    const value = token[0];
+    if (depth === 2 && value === ",") index++;
+    if (depth === 2 && index === ruleIndex && value !== "," && value !== "]") return position(text, token.index).line;
+    if (depth === 3 && ruleId !== undefined && value.startsWith('"') && JSON.parse(value) === "id") {
+      const match = /^\s*:\s*("(?:\\.|[^"\\])*")/.exec(text.slice(token.index + value.length));
+      if (match && JSON.parse(match[1]) === ruleId) return position(text, token.index).line;
+    }
+    if (value === "{" || value === "[") depth++;
+    if (value === "}" || value === "]") depth--;
+  }
+}
+
+export function findRuleLine(text: string, ruleId: string): number | undefined {
+  return locateRule(text, undefined, ruleId);
+}
+
+function syntaxPosition(text: string, message: string) {
+  const location = /line (\d+) column (\d+)/i.exec(message);
+  if (location) return { line: Number(location[1]), column: Number(location[2]) };
+  const offset = /position (\d+)/i.exec(message);
+  if (offset) return position(text, Number(offset[1]));
+  if (/end of JSON input/i.test(message)) return position(text, text.length);
+  // V8 sometimes returns only a short excerpt around the unexpected token.
+  const excerpt = /^Unexpected token '(.)', (?:\.\.\.)?"(.*)"(?:\.\.\.)? is not valid JSON$/s.exec(message);
+  if (!excerpt) return;
+  const start = text.indexOf(excerpt[2]);
+  // A clipped prefix preserves the ten code units immediately before the error.
+  if (start > 0 && start === text.lastIndexOf(excerpt[2]) && excerpt[2][10] === excerpt[1])
+    return position(text, start + 10);
+  const token = excerpt[2].indexOf(excerpt[1]);
+  if (start >= 0 && start === text.lastIndexOf(excerpt[2]) && token >= 0 && token === excerpt[2].lastIndexOf(excerpt[1]))
+    return position(text, start + token);
+}
+
+export function diagnoseRules(text: string): RuleDiagnosis {
   let document: unknown;
   try {
     document = JSON.parse(text);
-  } catch {
-    return;
+  } catch (error) {
+    const message = error instanceof SyntaxError ? error.message : en.jsonErrorSyntax;
+    return { ok: false, kind: "syntax", code: "jsonErrorSyntax", ...syntaxPosition(text, message),
+      detail: message.replace(/ at (?:position|line) \d+.*$|, (?:\.\.\.)?".*is not valid JSON$/is, "") };
   }
   if (!document || typeof document !== "object" || !("rules" in document) ||
-    Object.keys(document).length !== 1 || !Array.isArray(document.rules)) return;
+    Object.keys(document).length !== 1 || !Array.isArray(document.rules)) {
+    return { ok: false, kind: "structure", code: "jsonErrorStructure", detail: en.jsonErrorStructure };
+  }
   const rules: Rule[] = [];
   const ids = new Set<string>();
-  for (const input of document.rules) {
-    if (!input || typeof input !== "object" || "resource" in input || !Array.isArray(input.services) ||
-      !input.subjects || typeof input.subjects !== "object" || Array.isArray(input.subjects)) return;
+  for (const [ruleIndex, input] of document.rules.entries()) {
+    const fail = (code: RuleError): RuleDiagnosis => ({
+      ok: false, kind: "rule", code, detail: en[code], ruleIndex, line: locateRule(text, ruleIndex),
+      ruleId: typeof input?.id === "string" ? input.id : undefined,
+    });
+    if (!input || typeof input !== "object" || Array.isArray(input)) return fail("jsonErrorRule");
+    if (typeof input.id !== "string" || !input.id.trim()) return fail("jsonErrorId");
+    if (ids.has(input.id)) return fail("jsonErrorDuplicate");
+    if ("resource" in input) return fail("jsonErrorResource");
+    if (typeof input.network !== "string") return fail("jsonErrorNetwork");
+    if (!validTarget(input.target)) return fail("jsonErrorTarget");
+    if (!input.subjects || typeof input.subjects !== "object" || Array.isArray(input.subjects)) return fail("jsonErrorSubjects");
+    if (!Array.isArray(input.services) || !input.services.length) return fail("jsonErrorServices");
     const rule: Rule = {
       disabled: false, bidirectional: false, host: null, grade: "ordinary", lease_seconds: null, grace_seconds: 0,
       starts: null, expires: null, schedule: null, ...input,
@@ -62,11 +130,17 @@ export function parseRules(text: string): Rule[] | undefined {
       services: input.services.map((item: Partial<Rule["services"][number]>) => ({ last: null, ...item })),
       via: input.via === undefined || input.via === null ? null : { required: false, ...input.via },
     };
-    if (!validRule(rule) || ids.has(rule.id)) return;
+    const issue = ruleError(rule);
+    if (issue) return fail(issue);
     ids.add(rule.id);
     rules.push(rule);
   }
-  return rules;
+  return { ok: true, rules };
+}
+
+export function parseRules(text: string): Rule[] | undefined {
+  const result = diagnoseRules(text);
+  return result.ok ? result.rules : undefined;
 }
 
 function canonical(rule: Rule) {

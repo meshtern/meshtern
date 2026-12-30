@@ -6,7 +6,8 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Action, ActionForm, Alert, errorText, ThemeButton, useText, value } from "./ui";
+import { Action, ActionForm, Alert, errorText, useText, value } from "./ui";
+import { ThemeButton } from "./appearance";
 
 export function SignIn({ enter, language, message }: {
   enter: (tenant: string) => Promise<void>; language: () => void; message: string;

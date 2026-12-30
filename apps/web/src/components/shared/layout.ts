@@ -1,9 +1,9 @@
 export const row = "flex flex-wrap items-center gap-2.5";
 export const grow = "min-w-0 flex-[1_1_120px] wrap-anywhere";
-export const iconTile = "grid size-8 shrink-0 place-items-center rounded-lg bg-muted/70 text-secondary-foreground";
+export const iconTile = "grid size-8 shrink-0 place-items-center rounded-lg bg-brand-soft text-brand";
 export const identity = "flex items-center gap-2.5";
-export const tag = "max-w-full border-border/60 bg-primary/5 wrap-anywhere whitespace-normal tabular-nums";
-export const pageTitle = `${row} mb-3 min-[961px]:mb-5.5`;
+export const tag = "max-w-full border-border bg-muted/60 text-secondary-foreground wrap-anywhere whitespace-normal tabular-nums";
+export const pageTitle = `${row} mb-4 min-h-9 lg:mb-5`;
 export const filterBar = `${row} mb-4`;
 export const toolbar = `${filterBar} max-[961px]:mb-3`;
 export const notice = `${row} mt-3 mb-5 rounded-md bg-muted p-3 wrap-anywhere text-secondary-foreground`;
@@ -25,8 +25,8 @@ export const record = [
 ].join(" ");
 
 export const tabs = [
-  "inline-flex w-fit max-w-full flex-wrap items-center gap-1 rounded-lg bg-muted p-1",
-  "[&>button[aria-pressed=true]]:bg-card [&>button[aria-pressed=true]]:shadow-xs",
+  "inline-flex w-fit max-w-full flex-wrap items-center gap-0.5 rounded-lg border bg-muted/70 p-0.5",
+  "[&>button[aria-pressed=true]]:bg-card [&>button[aria-pressed=true]]:text-brand [&>button[aria-pressed=true]]:shadow-xs",
 ].join(" ");
 
 export function statusDot(online: boolean) {

@@ -13,7 +13,6 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { BatchActions, ListTable } from "@/components/shared/list-table";
 import { Table } from "@/components/ui/table";
 import { Groups } from "./groups";
-import { Admission } from "./people";
 import { Tabs } from "@/components/ui/tabs";
 
 function roleName(t: Text, role: Role) {
@@ -320,23 +319,17 @@ function Profiles() {
 }
 
 export function Rbac() {
-  const { data, can, canEnroll } = useBoard();
+  const { data, can } = useBoard();
   const t = useText();
   const items = [];
   if (data.roles && can("members:read")) items.push({ id: "members", label: t("members"), content: <Members roles={data.roles} /> });
   if (can("members:read") || data.groups.length) items.push({ id: "groups", label: t("groups"), content: <Groups /> });
-  if (data.roles || can("settings:read")) items.push({
-    id: "roles", label: t("rbac"), content: <>
-      {data.roles && <Roles roles={data.roles} />}
-      {(can("members:read") || can("settings:read")) && <details className={layout.details + " mt-4"}>
-        <summary className={layout.summary}>{t("apiTokenProfiles")}</summary>
-        <Profiles />
-      </details>}
-    </>,
+  if (data.roles) items.push({ id: "roles", label: t("role"), content: <Roles roles={data.roles} /> });
+  if (can("members:read") || can("settings:read")) items.push({
+    id: "profiles", label: t("apiTokenProfiles"), content: <Profiles />,
   });
-  if (canEnroll || data.credentials) items.push({ id: "keys", label: t("enrollmentKeys"), content: <Admission /> });
   return <>
-    <div className={layout.pageTitle}><h1>{t("members")}</h1></div>
-    <Tabs items={items} label={t("members")} />
+    <div className={layout.pageTitle}><h1>{t("team")}</h1></div>
+    <Tabs items={items} label={t("team")} />
   </>;
 }

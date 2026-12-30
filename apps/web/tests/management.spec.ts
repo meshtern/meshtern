@@ -85,7 +85,7 @@ test("bandwidth edits preserve untouched directions and clear device overrides",
   const dialog = page.getByRole("dialog");
   const rx = dialog.getByLabel("下行限速 (Mbps)");
   const tx = dialog.getByLabel("上行限速 (Mbps)");
-  await nav.getByText("成员", { exact: true }).click();
+  await nav.getByText("团队与权限", { exact: true }).click();
   await page.getByRole("tab", { name: "成员组" }).click();
   await page.getByRole("row").filter({ hasText: "研发组" }).getByText("编辑").click();
   await rx.fill("2.5");
@@ -328,7 +328,7 @@ test("a stale policy preview requires fresh consent before submission", async ({
   await center.seed();
   await center.signIn(page);
   await page.getByRole("navigation").getByText("访问控制").click();
-  await page.getByRole("button", { name: "编辑策略" }).click();
+  await page.locator("[data-slot=policy][data-state=expanded]").getByRole("button", { name: "编辑策略" }).click();
   const modal = page.getByRole("dialog");
   await modal.getByLabel("端口或类型").fill("8443");
   await modal.getByRole("button", { name: "保存并生效" }).click();
@@ -364,8 +364,8 @@ test("an administrator approves one pending device and rejects another", async (
   await pending.getByRole("button", { name: "通过" }).click();
   await expect(pending).toHaveCount(0);
   await expect(page.getByRole("tabpanel")).toContainText("需要审批的入网密钥");
-  await page.getByRole("button", { name: "前往成员" }).click();
-  await expect(page).toHaveURL(/#\/members$/);
+  await page.getByRole("button", { name: "前往团队与权限" }).click();
+  await expect(page).toHaveURL(/#\/people$/);
   await dashboard.click();
   await expect(page.getByRole("heading", { name: "边缘节点状态" })).toBeVisible();
   await expect(card).toHaveCount(0);
@@ -399,7 +399,7 @@ test("network templates create explicit editable rules and default to deny", asy
     ]));
   }
   await page.getByRole("navigation").getByText("访问控制").click();
-  await page.getByRole("button", { name: "编辑策略" }).click();
+  await page.locator("[data-slot=policy][data-state=expanded]").getByRole("button", { name: "编辑策略" }).click();
   await expect(dialog.getByRole("combobox", { name: "访问目标" })).toContainText("同网互通");
   await expect(dialog.getByLabel("端口或类型")).toHaveCount(4);
 });
@@ -409,6 +409,7 @@ test("editing identity tags preserves edge node capabilities", async ({ center, 
   const node = await center.enroll(center.principal, "独立中继");
   await center.scoped("PUT", `/devices/${node.device}/posture`, { tags: ["relay", "p2p"] });
   await center.signIn(page);
+  await page.getByRole("navigation").getByText("边缘节点").click();
   for (const tag of ["tag:office", ""]) {
     await page.getByRole("row").filter({ hasText: "独立中继" }).getByRole("button", { name: "详情" }).click();
     const panel = page.getByRole("dialog", { name: "独立中继" });

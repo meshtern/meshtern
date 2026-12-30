@@ -1,69 +1,86 @@
 import * as layout from "@/components/shared/layout";
 import { Button } from "@/components/ui/button";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  Bell, ChevronDown, CircleHelp, Globe2, Laptop, LayoutDashboard, Server, LogOut,
-  Network, PanelLeft, RefreshCw, ScrollText, Search, Settings, ShieldCheck,
+  Bell, ChevronDown, CircleHelp, Globe2, KeyRound, Laptop, LayoutDashboard, LogOut,
+  Network, PanelLeft, RefreshCw, Route, ScrollText, Search, Server, Settings, ShieldCheck,
   UserCog, UsersRound,
 } from "lucide-react";
 import { client, deviceLabel, Failure, type Inventory, type Progress, type Request } from "@/lib/api";
-import { Action, Alert, applyTheme, Brand, errorText, Language, Modal, ThemeButton, useText, Workspace, type Destination, type Page } from "@/components/shared/ui";
+import { Action, Alert, Brand, errorText, Language, Modal, useText, Workspace, type Destination, type Page } from "@/components/shared/ui";
 import { translator } from "@/i18n";
 import { cn } from "@/components/ui/cn";
 import { DropdownMenu } from "@/components/ui/dropdown";
 import { Sheet } from "@/components/ui/sheet";
 import { ToastProvider, useNotify } from "@/components/ui/toast";
 import { Command } from "@/components/ui/command";
+import { AppearanceProvider, applyAppearance, ThemeButton } from "@/components/shared/appearance";
 import { SignIn } from "@/components/shared/auth";
 import { AccountSettings } from "@/components/shared/account-settings";
 import { ReviewDialog, Operation, submitReview, type Review } from "@/components/shared/changes";
 import { Policies } from "@/pages/policies";
 import { RuleEditor } from "@/components/shared/rule-editor";
-import { Dns } from "@/pages/resources";
+import { Dns, NetworkRoutes } from "@/pages/resources";
 import { Dashboard, RecentDeliveries } from "@/pages/dashboard";
 import { Devices, Networks } from "@/pages/devices";
-import { IssueKey } from "@/pages/people";
+import { Admission, IssueKey } from "@/pages/people";
 import { AuditLog, OrganizationSettings } from "@/pages/settings";
-import { DeploySatellite } from "@/pages/satellites";
+import { DeploySatellite, EdgeNodes } from "@/pages/satellites";
 import { Rbac } from "@/pages/rbac";
 import "./style.css";
 
 const pages = {
-  dashboard: [LayoutDashboard, Dashboard],
-  devices: [Laptop, Devices],
-  networks: [Network, Networks],
-  dns: [Server, Dns],
-  policies: [ShieldCheck, Policies],
-  members: [UsersRound, Rbac],
-  audit: [ScrollText, AuditLog],
-  settings: [Settings, OrganizationSettings],
+  dashboard: [LayoutDashboard, Dashboard, "dashboard"],
+  devices: [Laptop, Devices, "devices"],
+  edges: [Server, EdgeNodes, "satellites"],
+  keys: [KeyRound, Admission, "enrollmentKeys"],
+  networks: [Network, Networks, "networks"],
+  routes: [Route, NetworkRoutes, "routes"],
+  resources: [Globe2, Dns, "dns"],
+  policies: [ShieldCheck, Policies, "policies"],
+  people: [UsersRound, Rbac, "team"],
+  audit: [ScrollText, AuditLog, "audit"],
+  settings: [Settings, OrganizationSettings, "settings"],
 } as const;
 
 const groups = [
   ["overview", ["dashboard"]],
-  ["network", ["devices", "networks", "dns"]],
-  ["security", ["policies", "members"]],
+  ["nodes", ["devices", "edges", "keys"]],
+  ["networking", ["networks", "routes", "resources"]],
+  ["security", ["policies", "people"]],
   ["system", ["audit", "settings"]],
 ] as const;
 
-function destination(): Destination {
-  const [page, query] = location.hash.slice(2).split("?");
-  const tab = new URLSearchParams(query).get("tab");
-  if (page === "devices" && (tab === "edges" || tab === "pending")) return tab;
-  return Object.hasOwn(pages, page) ? page as Page : "devices";
+function readRoute() {
+  const [path, search] = location.hash.replace(/^#\/?/, "").split("?");
+  const [name, id] = path.split("/");
+  const query = new URLSearchParams(search);
+  const tab = query.get("tab");
+  if (!id && (name === "devices" && (tab === "edges" || tab === "keys") ||
+      name === "networks" && tab === "routes")) {
+    return { page: tab, query: new URLSearchParams(), id: "" } as const;
+  }
+  const key = name === "dns" ? "resources" : name === "members" ? "people" : name;
+  const page = Object.hasOwn(pages, key) ? key as Page : "devices";
+  if (page === "devices") {
+    if (id || tab !== "pending") query.delete("tab");
+    if (!["online", "offline"].includes(query.get("status") ?? "")) query.delete("status");
+    if (!["25", "50"].includes(query.get("size") ?? "")) query.delete("size");
+  }
+  return { page, query, id: page === "devices" || page === "edges" ? id ?? "" : "" };
 }
 
-function route(page: Destination) {
-  return page === "edges" || page === "pending" ? "#/devices?tab=" + page : "#/" + page;
+function route(page: Page, query: URLSearchParams, id = "") {
+  return "#/" + page + (id ? "/" + id : "") + (query.size ? "?" + query : "");
 }
 
 function Console({ data, request, refresh, language, signOut }: {
   data: Inventory; request: Request; refresh: () => Promise<void>; language: () => void; signOut: () => Promise<void>;
 }) {
-  const [selected, setPage] = useState(destination);
+  const [selected, setPage] = useState(readRoute);
   const position = useRef<number>(history.state?.position ?? 0);
-  const [target, setTarget] = useState({ id: "", sequence: 0 });
+  const [target, setTarget] = useState({ id: selected.id, sequence: 0 });
   const [draftDirty, setDraftDirty] = useState(false);
   const notify = useNotify();
   const [collapsed, collapse] = useState(() => window.innerWidth < 960);
@@ -91,33 +108,38 @@ function Console({ data, request, refresh, language, signOut }: {
     (!scopes.groups.length || !!actor.groups.length && actor.groups.every(group => scopes.groups.includes(group)));
   const visible = {
     dashboard: can("devices:read") || can("satellites:read") || can("policies:read"),
-    devices: can("devices:read") || can("satellites:read") || canDeploy,
-    networks: can("networks:read"), dns: can("resources:read") || can("policies:read"),
+    devices: can("devices:read"),
+    edges: can("satellites:read"),
+    keys: canEnroll || can("devices:read") && !!data.credentials,
+    networks: can("networks:read"),
+    routes: can("resources:read"),
+    resources: can("resources:read") || can("policies:read"),
     policies: can("policies:read"),
-    members: !!data.roles || can("settings:read") || data.groups.length > 0 || canEnroll || !!data.credentials,
+    people: !!data.roles || can("settings:read") || data.groups.length > 0 || can("members:read"),
     audit: can("audit:read", true), settings: can("settings:read", true),
   };
   const available = (Object.keys(pages) as Page[]).filter(key => visible[key]);
-  const requested = selected === "edges" || selected === "pending" ? "devices" : selected;
+  const requested = selected.page === "devices" && selected.id && visible.edges &&
+    data.satellites.some(node => node.id === selected.id) ? "edges" : selected.page;
   const page = visible[requested] ? requested : available[0] ?? "devices";
+  const NodePage = page === "edges" ? EdgeNodes : Devices;
   const Content = pages[page][1];
   const close = () => open("");
-  const current = page !== requested || selected === "edges" && !can("satellites:read") ||
-    selected === "pending" && !can("devices:read") ? page : selected;
+  const current = route(page, selected.query, page === requested ? selected.id : "");
   const canLeave = useCallback(() => !draftDirty || window.confirm(t("discardPolicyDraft")), [draftDirty, t]);
-  const show = useCallback((next: Destination, id = "") => {
-    if (next !== "policies" && !canLeave()) {
-      if (location.hash === route(current)) return;
-      // Undo a cancelled Back/Forward without overwriting the destination entry.
-      const delta = position.current - history.state?.position;
-      if (delta) return history.go(delta);
-      history.replaceState({ position: position.current }, "", route(current));
-      return;
-    }
-    if (location.hash !== route(next)) {
-      history.pushState({ position: position.current + 1 }, "", route(next));
-    }
-    position.current = history.state?.position ?? position.current + 1;
+  function push(hash: string) {
+    if (hash === location.hash) return;
+    history.pushState({ position: ++position.current }, "", hash);
+  }
+  function setQuery(key: "tab" | "status" | "size", value: string) {
+    const query = new URLSearchParams(selected.query);
+    if (!value) query.delete(key);
+    if (value) query.set(key, value);
+    push(route(page, query));
+    setPage({ page, query, id: "" });
+    if (target.id) setTarget({ ...target, id: "" });
+  }
+  const navigate = useCallback((next: ReturnType<typeof readRoute>, id = next.id) => {
     open("");
     setReview(undefined);
     setProgress(undefined);
@@ -125,22 +147,38 @@ function Console({ data, request, refresh, language, signOut }: {
     setTarget(previous => ({ id, sequence: previous.sequence + 1 }));
     document.querySelector("[data-slot=inset]")?.scrollTo(0, 0);
     if (innerWidth <= 760) collapse(true);
-  }, [canLeave, current]);
-  useEffect(() => {
-    history.replaceState({ position: position.current }, "", route(current));
-    const navigate = () => {
-      if (location.hash !== route(current)) show(destination());
-    };
-    window.addEventListener("hashchange", navigate);
-    return () => window.removeEventListener("hashchange", navigate);
-  }, [current, show]);
+  }, []);
+  function show(next: Destination, id = "") {
+    if (next !== "policies" && !canLeave()) return;
+    push(next === "pending" ? "#/devices?tab=pending" : "#/" + next);
+    navigate(readRoute(), id);
+  }
+  useLayoutEffect(() => {
+    if (location.hash !== current || history.state?.position !== position.current) {
+      history.replaceState({ position: position.current }, "", current);
+    }
+    function restore() {
+      if (location.hash === current) return;
+      const next = readRoute();
+      if (next.page !== "policies" && !canLeave()) {
+        const delta = position.current - history.state?.position;
+        if (delta) return history.go(delta);
+        history.replaceState({ position: position.current }, "", current);
+        return;
+      }
+      position.current = history.state?.position ?? position.current + 1;
+      navigate(next);
+    }
+    window.addEventListener("hashchange", restore);
+    return () => window.removeEventListener("hashchange", restore);
+  }, [current, navigate, canLeave]);
   async function logout() {
     if (!canLeave()) return;
     await signOut();
     history.replaceState(null, "", location.pathname + location.search);
   }
   useEffect(() => {
-    document.title = t(page) + " · MeshTern";
+    document.title = t(pages[page][2]) + " · MeshTern";
   }, [page, t]);
   useEffect(() => {
     function search(event: KeyboardEvent) {
@@ -174,7 +212,7 @@ function Console({ data, request, refresh, language, signOut }: {
     }
   }
   return <Workspace.Provider value={{
-    data, request, refresh, show, track, notify, showSync, submit, setDraftDirty, can, delegated, canDeploy, canEnroll,
+    data, request, refresh, show, query: selected.query, setQuery, track, notify, showSync, submit, setDraftDirty, can, delegated, canDeploy, canEnroll,
     deploy: () => open("deploy"), enroll: () => open("enroll"), newPolicy: () => open("policy"),
     preview: async (changes, title, mode, applied) => {
       const result = await request<Review["result"]>("/policy/preview", { body: { changes } });
@@ -196,13 +234,13 @@ function Console({ data, request, refresh, language, signOut }: {
       document.getElementById("main")?.focus();
     }}>{t("skipToContent")}</a>
     <div className={cn(
-      "grid h-dvh grid-cols-[48px_minmax(0,1fr)] py-2.5 pr-2.5 min-[1480px]:[body:has([data-slot=sheet])_&]:pr-[430px]",
-      "max-[761px]:pt-[max(4px,env(safe-area-inset-top))] max-[761px]:pr-1 max-[761px]:pb-[max(4px,env(safe-area-inset-bottom))]",
+      "grid h-dvh grid-cols-[48px_minmax(0,1fr)] min-[1480px]:[body:has([data-slot=sheet])_&]:pr-[420px]",
+      "pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]",
       collapsed ? "min-[761px]:grid-cols-[64px_minmax(0,1fr)]" : "min-[761px]:grid-cols-[224px_minmax(0,1fr)]",
     )}>
       <aside className={cn(
-        "flex flex-col overflow-y-auto overscroll-contain px-1 min-[761px]:px-3",
-        !collapsed && "max-[761px]:fixed max-[761px]:inset-y-0 max-[761px]:left-0 max-[761px]:z-3 max-[761px]:w-56 max-[761px]:border-r max-[761px]:bg-shell",
+        "flex flex-col overflow-y-auto overscroll-contain border-r bg-shell px-1 min-[761px]:px-3",
+        !collapsed && "max-[761px]:fixed max-[761px]:inset-y-0 max-[761px]:left-0 max-[761px]:z-3 max-[761px]:w-56",
       )}>
         <Brand collapsed={collapsed} />
         <nav aria-label={t("management")}>
@@ -212,26 +250,26 @@ function Console({ data, request, refresh, language, signOut }: {
               if (!visible[key]) return null;
               const Icon = pages[key][0];
               return <Button key={key} variant="ghost"
-                className={cn("relative mb-0.5 h-10 w-full justify-start gap-3 rounded-lg border border-transparent hover:bg-muted aria-[current=page]:border-border aria-[current=page]:bg-sidebar-active aria-[current=page]:text-foreground aria-[current=page]:shadow-xs",
-                  "aria-[current=page]:before:absolute aria-[current=page]:before:left-0 aria-[current=page]:before:h-4 aria-[current=page]:before:w-0.5 aria-[current=page]:before:rounded-full aria-[current=page]:before:bg-ok",
+                className={cn("relative mb-0.5 h-10 w-full justify-start gap-3 rounded-lg border border-transparent hover:bg-muted aria-[current=page]:border-primary/15 aria-[current=page]:bg-sidebar-active aria-[current=page]:text-brand aria-[current=page]:shadow-xs",
+                  "aria-[current=page]:before:absolute aria-[current=page]:before:left-0 aria-[current=page]:before:h-5 aria-[current=page]:before:w-0.75 aria-[current=page]:before:rounded-full aria-[current=page]:before:bg-primary",
                   collapsed && "justify-center px-0 has-[>svg]:px-0")}
-                title={t(key)} aria-label={t(key)} aria-current={key === page ? "page" : undefined}
-                onClick={() => show(key)}><Icon />{!collapsed && <span>{t(key)}</span>}</Button>;
+                title={t(pages[key][2])} aria-label={t(pages[key][2])} aria-current={key === page ? "page" : undefined}
+                onClick={() => show(key)}><Icon />{!collapsed && <span>{t(pages[key][2])}</span>}</Button>;
             })}
           </section>)}
         </nav>
         {!collapsed && <small className="mt-auto px-[11px] pb-1.5 text-[12px] font-medium">{t("communityEdition")}</small>}
       </aside>
-      <section data-slot="inset" className="col-start-2 min-w-0 overflow-auto overscroll-contain scroll-pt-16 rounded-xl border bg-background">
+      <section data-slot="inset" className="col-start-2 min-w-0 overflow-auto overscroll-contain scroll-pt-16 bg-background">
         <header className={cn(
-          "sticky top-0 z-2 flex h-13 items-center gap-0.5 border-b bg-background px-1.5 min-[761px]:gap-1.5 min-[761px]:px-4",
+          "sticky top-0 z-2 flex h-14 items-center gap-0.5 border-b bg-background/95 px-1.5 min-[761px]:gap-1.5 min-[761px]:px-4",
           !collapsed && "max-[761px]:pointer-events-none max-[761px]:z-4 max-[761px]:bg-transparent max-[761px]:[&>:not(:first-child)]:invisible",
         )}>
           <Button variant="ghost" size="icon" aria-label={t("toggleSidebar")} aria-expanded={!collapsed}
             className={cn(!collapsed && "max-[761px]:pointer-events-auto max-[761px]:fixed max-[761px]:top-2 max-[761px]:left-[180px]")}
             onClick={() => collapse(!collapsed)}><PanelLeft /></Button>
           <div className="ml-1 hidden min-w-0 items-center gap-2.5 border-l pl-3.5 text-secondary-foreground min-[761px]:flex">
-            <span className="truncate">{data.organization}</span> / <strong className="whitespace-nowrap text-foreground">{t(page)}</strong>
+            <span className="truncate">{data.organization}</span> / <strong className="whitespace-nowrap text-foreground">{t(pages[page][2])}</strong>
           </div>
           <Button variant="outline" size="sm" onClick={() => open("search")} aria-label={t("quickSearch")}
             className="ml-auto bg-muted text-secondary-foreground min-[1161px]:mr-2 min-[1161px]:w-64 min-[1161px]:justify-start
@@ -246,26 +284,30 @@ function Console({ data, request, refresh, language, signOut }: {
           <Button variant="ghost" size="icon" aria-label={t("syncStatus")} onClick={() => open("history")}><Bell /></Button>
           <DropdownMenu className="group has-[>svg]:px-1.5" label={actor.login}
             trigger={<>
-              <span className="grid size-7 place-items-center rounded-full bg-foreground text-card">{actor.login.slice(0, 1).toUpperCase()}</span>
+              <span className="grid size-7 place-items-center rounded-full bg-brand-soft font-semibold text-brand ring-1 ring-primary/20">{actor.login.slice(0, 1).toUpperCase()}</span>
               <ChevronDown className="max-[761px]:hidden motion-safe:transition-transform motion-safe:duration-150 group-aria-expanded:rotate-180" />
             </>}>
             <small className="max-w-60 border-b px-3 py-2">{actor.login}</small>
-            {actor.role !== "support" && <Button role="menuitem" tabIndex={-1} variant="ghost" onClick={() => open("account")}>
+            <Button role="menuitem" tabIndex={-1} variant="ghost" onClick={() => open("account")}>
               <UserCog />{t("accountSettings")}
-            </Button>}
+            </Button>
             <Action role="menuitem" tabIndex={-1} variant="ghost" run={refresh}><RefreshCw />{t("refreshData")}</Action>
             <Button role="menuitem" tabIndex={-1} variant="ghost" onClick={() => open("help")}><CircleHelp />{t("help")}</Button>
             <Action role="menuitem" tabIndex={-1} variant="ghost" run={logout}><LogOut />{t("signOut")}</Action>
           </DropdownMenu>
         </header>
         <main id="main" tabIndex={-1}
-          className="m-auto max-w-[1680px] p-3 focus-visible:-outline-offset-3 min-[761px]:p-[clamp(18px,2vw,36px)] max-[761px]:[&_h1]:text-[21px]">
+          className="max-w-[1680px] p-3 focus-visible:-outline-offset-3 min-[761px]:p-[clamp(18px,2vw,36px)] max-[761px]:[&_h1]:text-[21px]">
           {actor.role === "support" && <div data-slot="notice" className={layout.notice}>
             {t("delegatedSupport")} · {data.organization}
             <Action variant="link" size="sm" run={logout}>{t("endSession")}</Action>
           </div>}
           <div key={page} className="motion-safe:animate-[enter-step_.15s_ease-out]">
-            {page === "devices" ? <Devices key={target.id ? target.sequence : 0} initialTab={current} initialId={target.id} />
+            {page === "devices" || page === "edges" ? <NodePage key={target.id ? target.sequence : 0} initialId={target.id}
+                clearTarget={() => {
+                  setTarget({ ...target, id: "" });
+                  setPage({ ...selected, id: "" });
+                }} />
               : page === "networks" ? <Networks key={target.sequence} initialId={target.id} />
               : page === "policies" ? <Policies target={target} /> : <Content />}
           </div>
@@ -274,14 +316,14 @@ function Console({ data, request, refresh, language, signOut }: {
     </div>
     {panel === "search" && <Command close={close} groups={[
       { heading: t("pages"), items: available.map(key => ({
-        id: key, label: t(key), icon: pages[key][0], run: () => show(key),
+        id: key, label: t(pages[key][2]), icon: pages[key][0], run: () => show(key),
       })) },
       { heading: t("devicesAndEdges"), items: [
         ...data.devices.filter(device => can("devices:read") && !device.satellite),
         ...(can("satellites:read") ? data.satellites : []),
       ].map(node => ({
         id: node.id, label: deviceLabel(node), keywords: [node.os, ...node.tags],
-        icon: "capabilities" in node ? Server : Laptop, run: () => show("devices", node.id),
+        icon: "capabilities" in node ? Server : Laptop, run: () => show("capabilities" in node ? "edges" : "devices", node.id),
       })) },
       { heading: t("networks"), items: visible.networks ? data.networks.map(network => ({
         id: network.id, label: network.name, keywords: network.pools.map(pool => pool.cidr),
@@ -298,7 +340,7 @@ function Console({ data, request, refresh, language, signOut }: {
       <p>{t("grantHint")}</p>
       <p>{t("graphHint")}</p>
     </Modal>}
-    {panel === "account" && actor.role !== "support" && <AccountSettings close={close} />}
+    {panel === "account" && <AccountSettings close={close} />}
     {panel === "history" && <Sheet title={t("recentChanges")} close={close}>
       <RecentDeliveries />
     </Sheet>}
@@ -310,7 +352,7 @@ function Console({ data, request, refresh, language, signOut }: {
   </Workspace.Provider>;
 }
 
-applyTheme(localStorage.theme ?? "light");
+const appearance = applyAppearance();
 
 function App() {
   const [zh, setChinese] = useState(() => (localStorage.getItem("language") ?? navigator.languages[0]).startsWith("zh"));
@@ -399,4 +441,6 @@ function App() {
   </Language.Provider>;
 }
 
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(document.getElementById("root")!).render(
+  <AppearanceProvider initial={appearance}><App /></AppearanceProvider>,
+);

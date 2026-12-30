@@ -3,7 +3,7 @@ import {
   createContext, useContext, useState,
   type FormEvent, type ReactNode,
 } from "react";
-import { ArrowDown, ArrowUp, LoaderCircle, Moon, Search, Sun, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, LoaderCircle, Search, Trash2 } from "lucide-react";
 import { protocols, type Bandwidth, type Change, type Device, type Inventory, type Request, type Progress } from "@/lib/api";
 
 import type { Review } from "./changes";
@@ -23,8 +23,10 @@ export { Modal, Alert, useText, errorText };
 export { Language, type Text } from "@/i18n";
 export { Empty } from "@/components/ui/empty";
 
-export type Page = "dashboard" | "devices" | "networks" | "dns" | "policies" | "members" | "audit" | "settings";
-export type Destination = Page | "edges" | "pending";
+export type Page = "dashboard" | "devices" | "edges" | "keys" | "networks" | "routes" | "resources" |
+  "policies" | "people" | "audit" | "settings";
+export type Destination = Page | "pending";
+export type NodeTarget = { initialId?: string; clearTarget?: () => void };
 
 interface Board {
   data: Inventory;
@@ -37,7 +39,9 @@ interface Board {
   enroll: () => void;
   newPolicy: () => void;
   refresh: () => Promise<void>;
-  show: (page: Destination) => void;
+  show: (page: Destination, id?: string) => void;
+  query: URLSearchParams;
+  setQuery: (key: "tab" | "status" | "size", value: string) => void;
   notify: ReturnType<typeof useNotify>;
   submit: (review: Review) => Promise<void>;
   showSync: (result: Progress) => void;
@@ -51,29 +55,11 @@ export const useBoard = () => useContext(Workspace);
 
 export function Brand({ collapsed }: { collapsed: boolean }) {
   return <span translate="no" className={cn(
-    "flex h-13 shrink-0 items-center",
+    "flex h-14 shrink-0 items-center",
     collapsed ? "justify-center" : "gap-[9px] pl-[9px] text-[21px] font-semibold tracking-[-.04em]",
   )}>
     <img alt="" src="/tern.svg" width="34" height="34" />{!collapsed && "MeshTern"}
   </span>;
-}
-
-export function applyTheme(theme: string) {
-  const root = document.documentElement;
-  root.dataset.theme = theme;
-  document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')!.content =
-    getComputedStyle(root).getPropertyValue("--surface-shell").trim();
-}
-
-export function ThemeButton() {
-  const t = useText();
-  const [dark, setDark] = useState(() => localStorage.theme === "dark");
-  return <Button variant="ghost" size="icon" aria-label={dark ? t("lightMode") : t("darkMode")}
-    onClick={() => {
-      localStorage.theme = dark ? "light" : "dark";
-      applyTheme(localStorage.theme);
-      setDark(!dark);
-    }}>{dark ? <Sun /> : <Moon />}</Button>;
 }
 
 export function ActionForm({ run, children, label, cancel, danger = false, disabled = false, previewLabel, footerClassName }: {
@@ -147,6 +133,18 @@ export function ActionSwitch({ label, checked, disabled, run }: {
         setBusy(false);
       }
     }} />;
+}
+
+export function Segments({ label, options, value, change }: {
+  label: string;
+  options: { id: string; label: string }[];
+  value: string;
+  change: (id: string) => void;
+}) {
+  return <div role="group" aria-label={label} className={layout.tabs}>
+    {options.map(option => <Button key={option.id} variant="ghost" size="sm" className="h-7.5 px-2.5"
+      aria-pressed={value === option.id} onClick={() => change(option.id)}>{option.label}</Button>)}
+  </div>;
 }
 
 export function Query({ value, change, label }: {

@@ -55,7 +55,7 @@ export function AuditLog() {
         <Download />{t(`auditV2.${format}`)}
       </Action>)}
     </div>
-    <div data-slot="toolbar" className={layout.toolbar}>
+    <div data-slot="toolbar" className={layout.toolbar + " rounded-lg border bg-card p-3 shadow-xs"}>
       <Query label={t("auditV2.search")} value={filters.q} change={text => update("q", text)} />
       <Select className="w-auto max-w-[min(100%,16rem)]" aria-label={t("timeRange")} value={filters.range}
         options={[{ id: "all", name: t("auditV2.all") }, ...ranges]} onValueChange={v => update("range", v)} />

@@ -61,15 +61,15 @@ export function IssueKey({ close }: { close: () => void }) {
 }
 
 export function Admission() {
-  const { data, request, refresh, can, canEnroll } = useBoard();
+  const { data, request, refresh, can, canEnroll, enroll } = useBoard();
   const t = useText();
-  const [issuing, issue] = useState(false);
   const networkNames = (ids: string[]) => ids.map(id => data.networks.find(net => net.id === id)?.name ?? id).join(", ");
   return <>
     <div className={layout.pageTitle}>
-      {canEnroll && <Button className="ml-auto" onClick={() => issue(true)}>
-        <KeyRound />{t("issueEnrollmentKey")}</Button>}
+      <h1>{t("enrollmentKeys")}</h1>
+      {canEnroll && <Button className="ml-auto" onClick={enroll}><KeyRound />{t("issueEnrollmentKey")}</Button>}
     </div>
+    {!data.credentials && <Empty title={t("keyInventoryScope")} />}
     {data.credentials && <>
       <div className={layout.records + " rounded-lg border bg-card shadow-xs"}>
         {data.credentials.map(item => {
@@ -90,6 +90,5 @@ export function Admission() {
         {!data.credentials.length && <Empty title={t("noEnrollmentKeys")} />}
       </div>
     </>}
-    {issuing && <IssueKey close={() => issue(false)} />}
   </>;
 }

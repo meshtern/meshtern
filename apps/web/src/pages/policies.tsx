@@ -7,20 +7,20 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
+import { PolicyJsonWorkbench } from "@/components/shared/policy-json";
 import { Tabs } from "@/components/ui/tabs";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AppWindow, ArrowLeftRight, ArrowRight, ChevronDown, ChevronRight, Ellipsis, FileCode2, Filter,
   Globe2, Layers3, List, Pause, Play, Plus, Router, Server, SquareTerminal, Trash2, UsersRound, Waypoints,
 } from "lucide-react";
-import { deviceLabel, deviceTargets, downloadBlob, lifetimes, serviceText, type Device, type Inventory, type Rule, type Target } from "@/lib/api";
-import { parseRules, ruleChanges } from "@/lib/rules";
-import { Action, ActionForm, Alert, dateTime, Empty, value, Query, useBoard, useText, type Text } from "@/components/shared/ui";
+import { deviceLabel, deviceTargets, lifetimes, serviceText, type Device, type Inventory, type Rule, type Target } from "@/lib/api";
+import { diagnoseRules, ruleChanges, type RuleDiagnosis } from "@/lib/rules";
+import { Action, ActionForm, ActionSwitch, Alert, dateTime, Empty, value, Query, Segments, useBoard, useText, type Text } from "@/components/shared/ui";
 import { AccessPath } from "@/components/shared/illustration";
-import { RuleEditor } from "@/components/shared/rule-editor";
+import { formatMinute, RuleEditor } from "@/components/shared/rule-editor";
 
-function sourceText(rule: Rule, data: Inventory, t: Text) {
+function sourcePills(rule: Rule, data: Inventory, t: Text) {
   const match = rule.subjects;
   const expressions = [
     match.all_groups.join(" + "),
@@ -34,16 +34,19 @@ function sourceText(rule: Rule, data: Inventory, t: Text) {
     match.minimum_version ? "≥ " + match.minimum_version : "",
     match.compliant ? t("compliant") : "",
   ].filter(Boolean);
-  return expressions.join(" · ") || t("allMembers");
+  return expressions.length ? expressions : [t("allMembers")];
 }
 
 function describeTarget(target: Target, data: Inventory, t: Text) {
   const kind = target.kind;
-  if ("id" in target) return { kind, id: kind + ":" + target.id, name: data.resources.find(r => r.id === target.id)?.name ?? target.id };
+  if ("id" in target) {
+    const resource = data.resources.find(item => item.id === target.id);
+    return { kind, id: kind + ":" + target.id, name: resource?.name ?? target.id, address: resource?.mapped ?? resource?.backend };
+  }
   if (target.kind === "device") {
     const device = data.devices.find(item => item.id === target.device_id);
-    const name = device ? deviceLabel({ ...device, name: target.name || device.name }, target.network) : target.name || target.device_id;
-    return { kind, id: `device:${target.network}:${target.device_id}`, name };
+    const address = device?.memberships.find(member => member.network === target.network)?.address;
+    return { kind, id: `device:${target.network}:${target.device_id}`, name: target.name || device?.name || target.device_id, address };
   }
   if (target.kind === "tag") return { kind, id: target.tag, name: target.tag };
   return { kind, id: kind, name: t(target.kind) };
@@ -90,7 +93,7 @@ function Graph({ rows, inspect }: { rows: Row[]; inspect: (row: Row) => void }) 
       <title>{name}</title>
       <rect width="226" height="54" y="-27" rx="8" className={cn(
         "stroke-[1.2] motion-safe:transition-colors group-hover:stroke-primary group-hover:stroke-2 group-focus-visible:stroke-primary group-focus-visible:stroke-2",
-        subtitle !== undefined ? "fill-indigo-500/5 stroke-indigo-500/50" : "fill-muted/60 stroke-border",
+        subtitle !== undefined ? "fill-brand-soft stroke-primary/50" : "fill-muted/60 stroke-border",
         focus === id && "stroke-primary stroke-2",
       )} />
       <text className="fill-foreground text-[15px]" x="113" y={subtitle ? -2 : 5}>{name.length > 15 ? name.slice(0, 14) + "…" : name}</text>
@@ -182,7 +185,8 @@ export function Policies({ target }: { target?: { id: string; sequence: number }
   const [previewing, setPreviewing] = useState(false);
   const writable = delegated || can("policies:write");
   const text = draft?.text ?? JSON.stringify({ rules: data.rules }, null, 2);
-  const rules = useMemo(() => draft ? parseRules(draft.text) : data.rules, [draft, data.rules]);
+  const diagnosis = useMemo<RuleDiagnosis>(() => draft ? diagnoseRules(draft.text) : { ok: true, rules: data.rules }, [draft, data.rules]);
+  const rules = diagnosis.ok ? diagnosis.rules : undefined;
   const changes = useMemo(() => draft && rules ? ruleChanges(draft.base, rules) : [], [draft, rules]);
   const dirty = !rules || changes.length > 0;
   useEffect(() => {
@@ -204,42 +208,29 @@ export function Policies({ target }: { target?: { id: string; sequence: number }
   function save(rules: Rule[]) {
     edit(JSON.stringify({ rules }, null, 2));
   }
-  const actions = draft && <div className={layout.row + " mb-4"}>
-    {rules ? <span className={layout.grow}>{t("draftSummary", { writes: changes.length - deletes, deletes })}</span>
-      : <Alert message={t("invalidJson")} />}
-    <Button variant="outline" onClick={() => setDraft(undefined)}>{t("discardDraft")}</Button>
-    {canSubmit && <Action disabled={!changes.length} run={() => {
+  const actions = draft && <>
+    <Button variant="outline" size="sm" onClick={() => setDraft(undefined)}>{t("discardDraft")}</Button>
+    {canSubmit ? <Action size="sm" variant="default" disabled={!changes.length} run={() => {
       setPreviewing(true);
       return preview(changes, t("previewPolicyChanges"), undefined, () => setDraft(undefined))
         .finally(() => setPreviewing(false));
-    }}>
-      {t("previewImpact")}
-    </Action>}
-    {!canSubmit && <Alert message={t("errorDenied")} />}
-    {draft.rev !== data.policy_rev && <Alert message={t("draftOutdated")} />}
-  </div>;
-  const json = <>
-    <div data-slot="toolbar" className={layout.toolbar}>
-      {writable && <Label className="min-w-0">{t("importJson")}
-        <Input type="file" accept=".json,application/json" onChange={async event => {
-          const file = event.target.files?.[0];
-          if (file) edit(await file.text());
-        }} />
-      </Label>}
-      <Button variant="outline" className="ml-auto" disabled={!rules} onClick={() => {
-        downloadBlob(new Blob([text], { type: "application/json" }), "meshtern-policy.json");
-      }}>{t("exportJson")}</Button>
-    </div>
-    {actions}
-    <Textarea className="min-h-[50dvh] font-mono text-sm" value={text} readOnly={!writable}
-      aria-label={t("jsonPolicy")} onChange={event => edit(event.target.value)} />
+    }}>{t("previewImpact")}</Action> : <Alert message={t("errorDenied")} />}
   </>;
+  const json = <PolicyJsonWorkbench text={text} edit={edit} diagnosis={diagnosis} writable={writable}
+    draft={draft} modified={modified} actions={actions} describe={rule => ({
+      source: sourcePills(rule, data, t).join(" · "), target: describeTarget(rule.target, data, t).name,
+    })} />;
   return <>
-    <h1 className="mb-3">{t("policies")}</h1>
+    <div className={layout.pageTitle}><h1>{t("policies")}</h1><Badge>{data.rules.length}</Badge></div>
     <fieldset disabled={previewing}><Tabs key={target?.sequence} label={t("policies")}
       initialTab={rules ? "visual" : "json"} items={[
       { id: "visual", label: t("visualRules"), content: <>
-        {actions}
+        {draft && <div className={layout.row + " mb-4"}>
+          {rules ? <span className={layout.grow}>{t("draftSummary", { writes: changes.length - deletes, deletes })}</span>
+            : <Alert message={t("invalidJson")} />}
+          {actions}
+          {draft.rev !== data.policy_rev && <Alert message={t("draftOutdated")} />}
+        </div>}
         {rules && <VisualRules initialRule={target?.id} rules={rules} save={save} drafting={!!draft} modified={modified} />}
       </> },
       { id: "json", label: t("jsonPolicy"), content: json },
@@ -255,11 +246,12 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
   const { data, preview, show, delegated, can } = useBoard();
   const t = useText();
   const [expanded, expand] = useState<string | null>(initialRule || null);
-  const match = useRef<HTMLElement>(null);
+  const match = useRef<HTMLTableSectionElement>(null);
   useEffect(() => { match.current?.scrollIntoView({ block: "center" }); }, [initialRule]);
   const [query, search] = useState("");
   const [filter, filters] = useState(false);
   const [network, setNetwork] = useState("");
+  const [enabled, setEnabled] = useState("");
   const [state, setState] = useState("");
   const [graph, setGraph] = useState(false);
   const [batch, setBatch] = useState(false);
@@ -276,16 +268,18 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
     const inScope = (can("policies:write", true) || !dynamic && !rule.bidirectional) && (!scoped || groups.length > 0 &&
       groups.every(group => data.groups.some(item => item.name === group) && !actor.groups.includes(group)) &&
       !rule.subjects.users.length && !rule.subjects.devices.length && !rule.via);
+    const sources = sourcePills(rule, data, t);
     return {
       rule, allowed: writable && inScope, removable: removable && inScope,
-      source: sourceText(rule, data, t), target: describeTarget(rule.target, data, t),
+      sources, source: sources.join(" · "), target: describeTarget(rule.target, data, t),
       service: rule.services.map(serviceText).join(", "), active: !modified.has(rule.id) && scheduled.has(rule.id),
     };
   }).filter(row => {
+    if (enabled && enabled !== (row.rule.disabled ? "disabled" : "enabled")) return false;
     if (network && row.rule.network !== network) return false;
     if (state && modified.has(row.rule.id)) return false;
     if (state && state !== (row.active ? "active" : row.rule.disabled ? "paused" : "outside")) return false;
-    return [row.rule.id, row.source, row.target.name, row.rule.host, row.service]
+    return [row.rule.id, row.source, row.target.name, row.target.address, row.rule.host, row.service]
       .join(" ").toLowerCase().includes(query.trim().toLowerCase());
   });
   const expandedId = expanded ?? rows[0]?.rule.id;
@@ -318,13 +312,15 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
   }
   return <>
     <div data-slot="toolbar" className={layout.toolbar}>
+      <Query value={query} change={search} label={t("findPoliciesGroupsOrResources")} />
+      <Segments label={t("status")} value={enabled} change={id => { setEnabled(id); setState(""); }}
+        options={[{ id: "", label: t("allDevices") }, { id: "enabled", label: t("enabled") }, { id: "disabled", label: t("disabled") }]} />
       <div className={layout.tabs}>
         <Button variant="ghost" size="sm" aria-pressed={!graph} onClick={() => setGraph(false)}><List />{t("list")}</Button>
         <Button variant="ghost" size="sm" aria-pressed={graph} onClick={() => { select(false); setGraph(true); }}>
           <Waypoints />{t("graph")}
         </Button>
       </div>
-      <Query value={query} change={search} label={t("findPoliciesGroupsOrResources")} />
       <Button variant="outline" onClick={() => filters(!filter)} aria-expanded={filter} aria-pressed={!!(network || state)}>
         <Filter />{t("filter")}</Button>
       {writable && <Button variant="outline" onClick={() => select(!batch)} aria-pressed={batch}>
@@ -336,12 +332,12 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
     {filter && <div className={layout.filterBar}>
       <Select className="w-auto max-w-[min(100%,16rem)]" aria-label={t("policyNetwork")} options={data.networks}
         value={network} clearLabel={t("allNetworks")} onValueChange={setNetwork} />
-      <Select className="w-auto max-w-[min(100%,16rem)]" aria-label={t("status")} value={state} onValueChange={setState}
+      <Select className="w-auto max-w-[min(100%,16rem)]" aria-label={t("status")} value={state} onValueChange={value => { setEnabled(""); setState(value); }}
         clearLabel={t("allStatuses")} options={[
           { id: "active", name: t("active") }, { id: "outside", name: t("outsideSchedule") },
           { id: "paused", name: t("disabled") },
         ]} />
-      <Button variant="link" size="sm" onClick={() => { setNetwork(""); setState(""); search(""); }}>{t("reset")}</Button>
+      <Button variant="link" size="sm" onClick={() => { setNetwork(""); setState(""); setEnabled(""); search(""); }}>{t("reset")}</Button>
     </div>}
     {batch && <div className={layout.filterBar}>
       <Label className="min-h-7.5"><Checkbox disabled={!editable.length}
@@ -364,72 +360,94 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
       expand(row.rule.id);
       setGraph(false);
     }} />}
-    {!graph && <div className="grid grid-cols-[100%] gap-2.5">
+    {!graph && rows.length > 0 && <table aria-label={t("visualRules")}
+      className="w-full border-separate border-spacing-0 rounded-lg border bg-card text-left shadow-xs
+        [&_th]:h-10 [&_th]:bg-muted/70 [&_th]:px-3 [&_th]:text-[13px] [&_th]:font-medium [&_th]:whitespace-nowrap [&_th]:text-secondary-foreground
+        [&_th:first-child]:rounded-tl-lg [&_th:last-child]:rounded-tr-lg [&_td]:min-w-0 [&_td]:px-3 [&_td]:py-3
+        max-xl:block max-xl:[&_tbody]:block max-xl:[&_td]:p-1 xl:[&_td]:border-t">
+      <thead className="max-xl:sr-only"><tr>
+        {[t("ruleColumn"), t("enable"), t("sourcesColumn"), t("directionColumn"), t("targetColumn"), t("servicesColumn"), t("actions")]
+          .map(label => <th key={label} scope="col">{label}</th>)}
+      </tr></thead>
       {rows.map(row => {
-        const { rule, source, target, service, allowed } = row;
+        const { rule, source, target, allowed } = row;
         const seconds = Math.min(rule.lease_seconds ?? lifetimes[rule.grade], data.settings.max_lease_secs);
         const opened = rule.id === expandedId && !batch;
         const networkName = data.networks.find(item => item.id === rule.network)?.name;
-        return <article ref={initialRule === rule.id ? match : undefined} key={rule.id}
+        const schedule = rule.schedule;
+        const hint = [
+          schedule && `${formatMinute(schedule.start_minute)}–${formatMinute(schedule.end_minute)} ${schedule.zone}`,
+          rule.expires ? t("expires") + " " + dateTime(rule.expires) : rule.starts && t("validFrom") + " " + dateTime(rule.starts),
+        ].filter(Boolean).join(" · ");
+        return <tbody ref={initialRule === rule.id ? match : undefined} key={rule.id}
           data-slot="policy" data-state={opened ? "expanded" : "collapsed"}
-          className={cn(policyCard,
-            "motion-safe:transition-[border-color,box-shadow] motion-safe:duration-150 motion-safe:ease-[ease] hover:border-border-hover",
-            "nth-[n+51]:not-has-[[role=menu]]:[content-visibility:auto] nth-[n+51]:not-has-[[role=menu]]:[contain-intrinsic-block-size:auto_64px]",
-          )}>
-          <header className={cn(
-            "flex items-center gap-1 p-[5px] min-[761px]:gap-2.5 min-[761px]:px-3.5 min-[761px]:py-2",
-            opened && "rounded-t-lg border-b bg-muted/40 max-[961px]:flex-wrap",
-          )}>
-            {batch && <Checkbox checked={checked.includes(rule.id)} disabled={!allowed} aria-label={rule.id}
-              onCheckedChange={on => check(on
-                ? [...checked, rule.id] : checked.filter(id => id !== rule.id))} />}
-            <Button variant="ghost" data-slot="summary"
-              className="h-auto min-h-9 min-w-0 flex-1 justify-start gap-2 px-1 py-2 text-left whitespace-normal" aria-expanded={opened}
-              onClick={() => {
-                if (batch && !allowed) return;
-                if (batch) {
-                  check(checked.includes(rule.id) ? checked.filter(id => id !== rule.id) : [...checked, rule.id]);
-                  return;
-                }
-                expand(opened ? "" : rule.id);
-              }}>
-              {!batch && (opened ? <ChevronDown /> : <ChevronRight />)}
-              <span className={layout.statusDot(row.active)} title={active(row)} role="img" aria-label={active(row)} />
-              <strong className={cn("truncate", !opened && "min-[761px]:w-[21%]")} title={rule.id}>{rule.id}</strong>
-              {!opened && <span className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] gap-3.5 text-secondary-foreground
-                max-[761px]:w-full max-[761px]:text-[.85em] min-[761px]:w-[42%]">
-                <span className="flex items-center gap-2 [&>span]:truncate" title={source}>
-                  <span className="grid size-7 shrink-0 place-items-center rounded-md bg-indigo-500/10 text-indigo-600 in-data-[theme=dark]:text-indigo-400 max-md:hidden"><UsersRound /></span>
-                  <span>{source}</span></span>
-                {rule.bidirectional ? <ArrowLeftRight /> : <ArrowRight />}
-                <span className="flex items-center gap-2.5 [&>span]:truncate" title={target.name}><TargetIcon target={target} rule={rule} />
-                  <span>{target.name}</span></span>
-              </span>}
-              <span title={service} className="truncate rounded border bg-muted/50 px-1.5 py-0.5 font-mono text-xs text-secondary-foreground">{service}</span>
-              {!row.active && <span className="text-secondary-foreground max-[761px]:text-[.9em]">{active(row)}</span>}
-            </Button>
-            {opened && allowed && <div className="flex items-center gap-2.5 max-[761px]:order-2 max-[761px]:basis-full
-              max-[761px]:flex-wrap max-[761px]:justify-around max-[761px]:gap-1">
-              {!drafting && <Action variant="link" size="sm" run={() => change([row], rule.disabled ? "resume" : "pause", true)}>
-                {t("previewImpact")}</Action>}
-              <Button variant="link" size="sm" onClick={() => edit(rule)}>{t("editPolicy")}</Button>
-            </div>}
-            {!batch && <DropdownMenu size="icon" label={t("moreActions") + rule.id} trigger={<Ellipsis />}>
-              <Button role="menuitem" tabIndex={-1} variant="ghost" onClick={() => edit(rule)}>
-                {allowed ? t("editPolicy") : t("viewDetails")}
+          className="max-xl:border-t max-xl:p-1.5">
+          <tr className="hover:bg-muted/45 max-xl:grid max-sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] sm:max-xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_auto] max-xl:items-center">
+            <td className="max-sm:col-span-2 sm:max-xl:col-span-3"><div className="flex items-center gap-2">
+              {batch && <Checkbox checked={checked.includes(rule.id)} disabled={!allowed} aria-label={rule.id}
+                onCheckedChange={on => check(on
+                  ? [...checked, rule.id] : checked.filter(id => id !== rule.id))} />}
+              <Button variant="ghost" data-slot="summary"
+                className="h-auto min-h-9 min-w-0 shrink justify-start gap-2 py-1 text-left whitespace-normal has-[>svg]:px-0 hover:text-brand" aria-expanded={opened}
+                onClick={() => {
+                  if (batch && !allowed) return;
+                  if (batch) {
+                    check(checked.includes(rule.id) ? checked.filter(id => id !== rule.id) : [...checked, rule.id]);
+                    return;
+                  }
+                  expand(opened ? "" : rule.id);
+                }}>
+                {!batch && (opened ? <ChevronDown /> : <ChevronRight />)}
+                <span className={layout.statusDot(row.active)} title={active(row)} role="img" aria-label={active(row)} />
+                <span>
+                  <strong className="text-foreground">{rule.id}</strong>
+                  {!row.active && <small>{active(row)}</small>}
+                  {hint && <small className="text-xs">{hint}</small>}
+                </span>
               </Button>
-              {allowed && !drafting && <Action role="menuitem" tabIndex={-1} variant="ghost"
-                run={() => change([row], rule.disabled ? "resume" : "pause", true)}>{t("previewImpact")}</Action>}
-              {allowed && <Action role="menuitem" tabIndex={-1} variant="ghost"
-                run={() => change([row], rule.disabled ? "resume" : "pause")}>
-                {rule.disabled ? <Play /> : <Pause />}
-                {rule.disabled ? t("enablePolicy") : t("disablePolicy")}
-              </Action>}
-              {row.removable && <Action role="menuitem" tabIndex={-1} variant="ghost" className="text-danger hover:text-danger"
-                run={() => change([row], "delete")}><Trash2 />{t("deletePolicy")}</Action>}
-            </DropdownMenu>}
-          </header>
-          {opened && <div className="grid grid-cols-[100%] p-5 motion-safe:animate-[expand-in_.16s_cubic-bezier(.22,1,.36,1)]
+            </div></td>
+            <td className="max-xl:justify-self-end">
+              <ActionSwitch label={(rule.disabled ? t("enablePolicy") : t("disablePolicy")) + " " + rule.id}
+                checked={!rule.disabled} disabled={batch || !allowed}
+                run={next => change([row], next ? "resume" : "pause")} />
+            </td>
+            <td><div className="flex flex-wrap gap-1">
+              {row.sources.map((part, index) => <Badge key={index} className={layout.tag + " gap-1.5"}>
+                <UsersRound className="size-3.5" />{part}
+              </Badge>)}
+            </div></td>
+            <td><span className="inline-flex rounded-full bg-brand-soft px-2 py-1 text-brand"
+              role="img" aria-label={rule.bidirectional ? t("bidirectional") : t("oneWay")}>
+              {rule.bidirectional ? <ArrowLeftRight /> : <ArrowRight />}
+            </span></td>
+            <td className="sm:max-xl:col-span-2"><div className="flex items-center gap-2">
+              <span className={layout.iconTile + " max-sm:hidden"}><TargetIcon target={target} rule={rule} /></span>
+              <span className="min-w-0 font-medium">{target.name}
+                {target.address && <small className="font-mono text-xs">{target.address}</small>}
+              </span>
+            </div></td>
+            <td className="max-sm:col-span-2"><div className="flex flex-wrap gap-1">
+              {rule.services.map((item, index) => <Badge key={index} className={layout.tag + " font-mono"}>{serviceText(item)}</Badge>)}
+            </div></td>
+            <td className="max-xl:justify-self-end sm:max-xl:col-start-5 sm:max-xl:row-start-1"><div className="flex items-center gap-1">
+              {!batch && allowed && <Button variant="outline" size="sm" aria-label={t("editPolicy")} onClick={() => edit(rule)}>{t("write")}</Button>}
+              {!batch && <DropdownMenu size="icon" label={t("moreActions") + rule.id} trigger={<Ellipsis />}>
+                <Button role="menuitem" tabIndex={-1} variant="ghost" onClick={() => edit(rule)}>
+                  {allowed ? t("editPolicy") : t("viewDetails")}
+                </Button>
+                {allowed && !drafting && <Action role="menuitem" tabIndex={-1} variant="ghost"
+                  run={() => change([row], rule.disabled ? "resume" : "pause", true)}>{t("previewImpact")}</Action>}
+                {allowed && <Action role="menuitem" tabIndex={-1} variant="ghost"
+                  run={() => change([row], rule.disabled ? "resume" : "pause")}>
+                  {rule.disabled ? <Play /> : <Pause />}
+                  {rule.disabled ? t("enablePolicy") : t("disablePolicy")}
+                </Action>}
+                {row.removable && <Action role="menuitem" tabIndex={-1} variant="ghost" className="text-danger hover:text-danger"
+                  run={() => change([row], "delete")}><Trash2 />{t("deletePolicy")}</Action>}
+              </DropdownMenu>}
+            </div></td>
+          </tr>
+          {opened && <tr className="max-xl:block"><td colSpan={7} className="bg-muted/25 max-xl:block"><div className="grid grid-cols-[100%] p-2 motion-safe:animate-[expand-in_.16s_cubic-bezier(.22,1,.36,1)]
             min-[961px]:grid-cols-[minmax(0,1fr)_minmax(210px,30%)]">
             <AccessPath source={source} target={target.name} bidirectional={rule.bidirectional} />
             <dl className="grid grid-cols-[auto_1fr] gap-x-4.5 gap-y-1.5 max-[961px]:pt-3 min-[961px]:border-l min-[961px]:pl-6">
@@ -445,10 +463,10 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
               {rule.via && <><dt>{t("relayPath")}</dt>
                 <dd><Badge className={layout.tag}>{rule.via.hops.length} {t("hopS")}</Badge></dd></>}
             </dl>
-          </div>}
-        </article>;
+          </div></td></tr>}
+        </tbody>;
       })}
-    </div>}
+    </table>}
     {editing && <RuleEditor rules={rules} saveDraft={drafting ? rule => {
       save(editing === "new" ? [rule, ...rules] : rules.map(item => item.id === rule.id ? rule : item));
       expand(rule.id);

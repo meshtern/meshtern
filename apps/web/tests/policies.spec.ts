@@ -62,10 +62,10 @@ test("zoom keeps English and Chinese navigation, paths and policy actions distin
       expect(await page.evaluate(() => [innerWidth, devicePixelRatio])).toEqual([width, scale]);
       const issues = await page.evaluate(() => {
         const errors: string[] = [];
-        if (document.querySelector("[data-slot=policy][data-state=expanded] header")!.getBoundingClientRect().bottom > innerHeight)
+        if (document.querySelector("[data-slot=policy][data-state=expanded] tr:first-child")!.getBoundingClientRect().bottom > innerHeight)
           errors.push("first policy below fold");
         if (document.documentElement.scrollWidth > window.innerWidth) errors.push("page overflow");
-        for (const selector of ["nav button", "[data-slot=toolbar] > *", "[data-slot=policy][data-state=expanded] header button", "[data-slot=caption]"]) {
+        for (const selector of ["nav button", "[data-slot=toolbar] > *", "[data-slot=policy][data-state=expanded] tr:first-child button", "[data-slot=caption]"]) {
           const items = Array.from(document.querySelectorAll<HTMLElement>(selector));
           const boxes = items.map(item => item.getBoundingClientRect());
           for (const [i, box] of boxes.entries()) {
@@ -143,7 +143,13 @@ test("T33 auditor sees policy details and audit events without edit actions", as
   await page.getByRole("menuitem", { name: "查看详情" }).click();
   await expect(page.getByLabel("策略名称")).toBeDisabled();
   await page.keyboard.press("Escape");
-  await page.getByRole("navigation").getByRole("button", { name: "审计" }).click();
+  await page.getByRole("tab", { name: "JSON 策略" }).click();
+  await expect(page.getByRole("textbox", { name: "JSON 策略" })).not.toBeEditable();
+  await expect(page.getByRole("button", { name: "格式化" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "导入 JSON" })).toHaveCount(0);
+  await page.getByRole("button", { name: "字段参考" }).click();
+  await expect(page.getByRole("button", { name: "插入示例规则" })).toHaveCount(0);
+  await page.getByRole("navigation").getByRole("button", { name: "审计日志", exact: true }).click();
   await expect(page.getByText("policy.changed").first()).toBeVisible();
   const token = await center.token("审计员");
   const response = await center.api.post(center.base + "/tenants/" + center.tenant + "/policy/preview", {
@@ -151,6 +157,89 @@ test("T33 auditor sees policy details and audit events without edit actions", as
     data: { changes: [{ action: "remove_rule", rule_id: "研发文件共享" }] },
   });
   expect(response.status()).toBe(403);
+});
+
+test("JSON workbench diagnoses, formats and navigates a shared draft", async ({ center, page }) => {
+  await center.seed();
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("访问控制").click();
+  await page.getByRole("tab", { name: "JSON 策略" }).click();
+  const card = page.locator("[data-slot=policy-json]");
+  const editor = card.getByRole("textbox", { name: "JSON 策略" });
+  const numbers = card.locator("[data-slot=line-numbers] > div");
+  const button = (name: string) => card.getByRole("button", { name, exact: true });
+  const original = await editor.inputValue();
+  const initial: { rules: Rule[] } = JSON.parse(original);
+  await expect(numbers).toHaveCount(original.split("\n").length);
+  await expect(numbers.first()).toHaveText("1");
+  await expect(card).toContainText("5 条规则 · rev #");
+  for (const label of ["格式化", "复制", "导入 JSON", "导出 JSON", "规则大纲", "字段参考"]) {
+    await expect(button(label)).toBeVisible();
+  }
+  await expect(card.locator('input[type="file"]')).toHaveClass("sr-only");
+  await expect(card.locator("[style], style")).toHaveCount(0);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await button("复制").click();
+  await expect(button("已复制")).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(original);
+
+  const error = card.getByRole("alert");
+  await editor.fill('{\n  "rules": [\n    }\n  ]\n}');
+  await expect(error).toContainText("第 3 行 · 第 5 列");
+  await expect(numbers.nth(2)).toHaveClass(/text-danger/);
+  await expect(button("格式化")).toBeDisabled();
+  await expect(button("导出 JSON")).toBeDisabled();
+  await editor.fill('{"rules":[],"other":true}');
+  await expect(error).toContainText("顶层对象");
+  const rule = JSON.stringify(initial.rules[0]);
+  await editor.fill('{"rules":[\n' + rule + ',\n' + rule + '\n]}');
+  await expect(error).toContainText("第 3 行 · 第 2 条规则 · 研发文件共享");
+  await expect(error).toContainText("不能重复");
+  await editor.fill(JSON.stringify({ rules: [{ ...initial.rules[0], services: [] }] }, null, 2));
+  await expect(error).toContainText("研发文件共享");
+  await expect(error).toContainText("services 必须是非空数组");
+
+  await editor.fill(JSON.stringify(initial));
+  await button("格式化").click();
+  await expect(editor).toHaveValue(original);
+  await card.getByRole("button", { name: /代码托管/ }).press("Enter");
+  const selected = () => editor.evaluate((el: HTMLTextAreaElement) => el.value.slice(el.selectionStart, el.selectionEnd));
+  await expect(editor).toBeFocused();
+  expect(await selected()).toContain('"id": "代码托管"');
+  await expect.poll(() => editor.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+  await expect.poll(() => card.evaluate(el => el.querySelector("textarea")!.scrollTop -
+    el.querySelector("[data-slot=line-numbers]")!.scrollTop)).toBe(0);
+  await button("字段参考").click();
+  await expect(card.getByText("lease_seconds", { exact: true })).toBeVisible();
+  await button("插入示例规则").click();
+  await expect.poll(selected).toContain('"id": "example-rule-1"');
+  expect(JSON.parse(await editor.inputValue()).rules.at(-1)).toMatchObject({
+    id: "example-rule-1", disabled: true, network: center.network, target: { kind: "mesh" },
+    services: [{ protocol: "tcp", port: 443, last: null }],
+  });
+  await expect(button("预览影响")).toBeEnabled();
+  await expect(card).toContainText("+1 / ~0 / -0");
+  await expect(card.locator("[style], style")).toHaveCount(0);
+  await button("放弃草稿").click();
+  await expect(editor).toHaveValue(original);
+  await expect(button("预览影响")).toHaveCount(0);
+
+  const dataTransfer = await page.evaluateHandle(() => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(['{"rules":[]}'], "empty.json", { type: "application/json" }));
+    return transfer;
+  });
+  await editor.dispatchEvent("dragover", { dataTransfer });
+  await editor.dispatchEvent("drop", { dataTransfer });
+  await expect(editor).toHaveValue('{"rules":[]}');
+  await expect(card.getByText("已删除", { exact: true })).toHaveCount(5);
+  for (const width of [320, 390, 768, 1024, 1279, 1280, 1440, 1920]) {
+    await page.setViewportSize({ width, height: 900 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+    expect(await card.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+  }
+  await button("放弃草稿").click();
+  await expect(editor).toHaveValue(original);
 });
 
 test("visual and JSON drafts share one preview and commit exactly the reviewed batch", async ({ center, page }) => {
@@ -402,4 +491,24 @@ test("a stale silent preview stops and requires fresh consent", async ({ center,
   await expect(page.getByText("规则已生效")).toBeVisible();
   await expect(dialog).toHaveCount(0);
   await expect(page.locator("[data-slot=policy]").filter({ hasText: "并发修改" })).toHaveCount(1);
+});
+
+test("the inline policy switch confirms a loss of access and directly applies a safe reactivation", async ({ center, page }) => {
+  await center.seed();
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("访问控制").click();
+  const toggle = page.getByRole("switch", { name: /研发文件共享/ });
+  const modal = page.getByRole("dialog");
+  await toggle.click();
+  await expect(modal).toContainText("收回");
+  expect((await center.inventory()).rules.find(rule => rule.id === "研发文件共享")?.disabled).toBe(false);
+  await modal.getByRole("button", { name: "确认提交" }).click();
+  await expect(toggle).not.toBeChecked();
+  await page.getByRole("button", { name: "已停用", exact: true }).click();
+  await expect(page.locator("[data-slot=policy]")).toHaveCount(1);
+  await toggle.click();
+  await expect(page.locator("[data-slot=policy]")).toHaveCount(0);
+  await expect(modal).toHaveCount(0);
+  await page.getByRole("button", { name: "已启用", exact: true }).click();
+  await expect(toggle).toBeChecked();
 });
