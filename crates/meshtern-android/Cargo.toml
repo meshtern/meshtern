@@ -1,6 +1,6 @@
 [package]
 name = "meshtern-android"
-version = "0.0.1-rc.3"
+version = "0.0.1-rc.5"
 edition = "2024"
 publish = false
 

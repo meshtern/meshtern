@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=meshtern-agent
-PKG_VERSION:=0.0.1-rc.3
+PKG_VERSION:=0.0.1-rc.5
 PKG_RELEASE:=1
 PKG_LICENSE:=AGPL-3.0-only LGPL-3.0-only
 
