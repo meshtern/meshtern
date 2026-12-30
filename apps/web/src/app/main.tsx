@@ -7,7 +7,7 @@ import {
   Network, PanelLeft, RefreshCw, Route, ScrollText, Search, Server, Settings, ShieldCheck,
   UserCog, UsersRound,
 } from "lucide-react";
-import { client, deviceLabel, Failure, type Inventory, type Progress, type Request } from "@/lib/api";
+import { client, deviceLabel, Failure, type Change, type Preview, type Inventory, type Progress, type Request } from "@/lib/api";
 import { Action, Alert, Brand, errorText, Language, Modal, useText, Workspace, type Destination, type Page } from "@/components/shared/ui";
 import { translator } from "@/i18n";
 import { cn } from "@/components/ui/cn";
@@ -18,7 +18,7 @@ import { Command } from "@/components/ui/command";
 import { AppearanceProvider, applyAppearance, ThemeButton } from "@/components/shared/appearance";
 import { SignIn } from "@/components/shared/auth";
 import { AccountSettings } from "@/components/shared/account-settings";
-import { ReviewDialog, Operation, submitReview, type Review } from "@/components/shared/changes";
+import { DeleteChanges, Operation } from "@/components/shared/changes";
 import { Policies } from "@/pages/policies";
 import { RuleEditor } from "@/components/shared/rule-editor";
 import { Dns, NetworkRoutes } from "@/pages/resources";
@@ -91,7 +91,7 @@ function Console({ data, request, refresh, language, signOut }: {
     return () => compact.removeEventListener("change", adapt);
   }, []);
   const [panel, open] = useState("");
-  const [review, setReview] = useState<Review>();
+  const [deletion, setDeletion] = useState<{ changes: Change[]; applied?: () => void }>();
   const [progress, setProgress] = useState<Progress>();
   const t = useText();
   const actor = data.actor;
@@ -141,7 +141,7 @@ function Console({ data, request, refresh, language, signOut }: {
   }
   const navigate = useCallback((next: ReturnType<typeof readRoute>, id = next.id) => {
     open("");
-    setReview(undefined);
+    setDeletion(undefined);
     setProgress(undefined);
     setPage(next);
     setTarget(previous => ({ id, sequence: previous.sequence + 1 }));
@@ -196,38 +196,40 @@ function Console({ data, request, refresh, language, signOut }: {
     setProgress(operation);
   }
   async function track(operation: Progress, message = t("changesSaved")) {
-    setReview(undefined);
+    setDeletion(undefined);
     await refresh();
     notify(message, operation.required_executors > 0 ? {
       action: { label: t("viewSync"), run: () => showSync(operation) },
     } : undefined);
   }
-  async function submit(review: Review) {
+  const canPublishPolicies = delegated || can("policies:write") && can("policies:deploy");
+  async function submit(changes: Change[], applied?: () => void) {
     try {
-      const operation = await submitReview(request, review);
-      review.applied?.();
-      await track(operation, review.changes.every(item => item.action.endsWith("rule")) ? t("policySaved") : t("servicesSaved"));
+      const { base_policy_rev, conflicts } = await request<Preview>("/policy/preview", { body: { changes } });
+      if (conflicts.length) {
+        const nodes = new Map([...data.devices, ...data.satellites].map(node => [node.id, node.name]));
+        throw new Failure(409, "CONFLICTING_EXITS", conflicts.map(id => nodes.get(id) ?? id).join(", "));
+      }
+      if (base_policy_rev !== data.policy_rev) throw new Failure(409, "STALE_PREVIEW");
+      const operation = await request<Progress>("/policy/changes", {
+        key: crypto.randomUUID(), revision: base_policy_rev, body: { base_policy_rev, changes },
+      });
+      applied?.();
+      await track(operation, changes.every(item => item.action.endsWith("rule")) ? t("policySaved") : t("servicesSaved"));
     } catch (error) {
-      if (!(error instanceof Failure) || error.message !== "STALE_PREVIEW") throw error;
-      setReview({ ...review, stale: true });
+      if (error instanceof Failure && error.message === "STALE_PREVIEW") await refresh();
+      throw error;
     }
   }
   return <Workspace.Provider value={{
-    data, request, refresh, show, query: selected.query, setQuery, track, notify, showSync, submit, setDraftDirty, can, delegated, canDeploy, canEnroll,
+    data, request, refresh, show, query: selected.query, setQuery, track, notify, showSync, canPublishPolicies, setDraftDirty, can, delegated, canDeploy, canEnroll,
     deploy: () => open("deploy"), enroll: () => open("enroll"), newPolicy: () => open("policy"),
-    preview: async (changes, title, mode, applied) => {
-      const result = await request<Review["result"]>("/policy/preview", { body: { changes } });
-      const outdated = result.base_policy_rev !== data.policy_rev;
-      if (outdated) await refresh();
-      const deploy = changes.every(change =>
-        can(change.action.endsWith("rule") ? "policies:deploy" : "resources:deploy"));
-      const review = { result, changes, title, applied, inspect: mode === "inspect" || !(delegated || deploy), key: crypto.randomUUID() };
-      const destructive = changes.some(change => change.action.startsWith("remove_") ||
-        change.action === "put_rule" && change.rule.disabled);
-      if (mode === "apply" && deploy && !outdated && !destructive && !result.lost.length && !result.conflicts.length) {
-        return submit(review);
+    applyChanges: async (changes, applied) => {
+      if (changes.some(change => change.action.startsWith("remove_"))) {
+        setDeletion({ changes, applied });
+        return;
       }
-      setReview(review);
+      await submit(changes, applied);
     },
   }}>
     <a className="fixed -top-[8em] left-[1em] z-4 bg-card p-3 focus:top-[1em]" href="#main" onClick={event => {
@@ -347,8 +349,9 @@ function Console({ data, request, refresh, language, signOut }: {
     </Sheet>}
     {panel === "deploy" && <DeploySatellite close={close} />}
     {panel === "enroll" && <IssueKey close={close} />}
-    {panel === "policy" && <RuleEditor close={close} readOnly={false} />}
-    {review && <ReviewDialog key={review.key} review={review} close={() => setReview(undefined)} />}
+    {panel === "policy" && canPublishPolicies && <RuleEditor close={close} readOnly={false} />}
+    {deletion && <DeleteChanges changes={deletion.changes} close={() => setDeletion(undefined)}
+      confirm={() => submit(deletion.changes, deletion.applied)} />}
     {progress && <Operation key={progress.operation_id} initial={progress} close={() => setProgress(undefined)} />}
   </Workspace.Provider>;
 }

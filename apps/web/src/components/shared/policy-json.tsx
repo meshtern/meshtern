@@ -207,7 +207,7 @@ export function PolicyJsonWorkbench({ text, edit, diagnosis, writable, draft, mo
           <span className="font-mono">JSON · UTF-8</span>
           {!writable && <Badge>{t("readOnly")}</Badge>}
         </div>
-        {draft && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
+        {writable && draft && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
       </div>
     </div>
     <aside className="flex min-w-0 flex-col border-t bg-muted/15 xl:border-t-0 xl:border-l">

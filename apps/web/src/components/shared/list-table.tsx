@@ -126,7 +126,7 @@ export function BatchActions({ entity, rows, actions, clear, join, leave }: {
   leave?: Network[];
 }) {
   const t = useText();
-  const { request, data, track, preview } = useBoard();
+  const { request, data, track, applyChanges } = useBoard();
   const [action, choose] = useState<BatchAction>();
   const [conflict, setConflict] = useState(false);
   const labels = {
@@ -162,8 +162,7 @@ export function BatchActions({ entity, rows, actions, clear, join, leave }: {
     {available.map(key => {
       if (entity === "resources" && key === "delete") {
         return <Action key={key} size="sm" className="text-danger" run={() =>
-          preview(rows.map(row => ({ action: "remove_resource", resource_id: row.id })),
-            t("previewDeletion"), undefined, clear)}>{labels[key]}</Action>;
+          applyChanges(rows.map(row => ({ action: "remove_resource", resource_id: row.id })), clear)}>{labels[key]}</Action>;
       }
       return <Button key={key} size="sm" variant="outline" className={danger(key) ? "text-danger" : ""}
         onClick={() => { setConflict(false); choose(key); }}>{labels[key]}</Button>;

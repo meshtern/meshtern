@@ -5,7 +5,7 @@ export function Tabs({ items, label, initialTab, onChange }: {
   label: string;
   initialTab?: string;
   onChange?: (tab: string) => void;
-  items: { id: string; label: string; content: ReactNode }[];
+  items: { id: string; label: ReactNode; content: ReactNode }[];
 }) {
   return <Root.Root onValueChange={onChange} value={onChange ? initialTab : undefined}
     defaultValue={items.find(item => item.id === initialTab)?.id ?? items[0].id} className="min-w-0">

@@ -51,7 +51,7 @@ test("device summary, quick search, edge node capabilities and scoped deployment
   await expect(page.locator("main [data-slot=card] img[alt=MeshTern]")).toBeVisible();
   if (shots) await page.screenshot({ animations: "disabled", path: join(shots, "login-light.png") });
   await center.signIn(page);
-  await expect(page.locator("nav button")).toHaveText(["总览", "设备", "边缘节点", "入网密钥", "网络", "子网与出口", "DNS", "访问控制", "团队与权限", "审计日志", "设置"]);
+  await expect(page.locator("nav button")).toHaveText(["总览", "设备", "边缘节点", "入网密钥", "虚拟网络", "子网与出口", "DNS", "访问控制", "团队与权限", "审计日志", "设置"]);
   await expect(page.getByRole("tab")).toHaveText(["全部", "待审批 · 3"]);
   await expect(page.getByRole("row").filter({ hasText: "GitLab" })).toHaveCount(0);
   await page.getByRole("button", { name: "同步状态" }).click();

@@ -6,10 +6,11 @@ import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
+import { allTraffic } from "@/lib/rules";
 import { version } from "../../../package.json";
 import { deviceLabel, deviceTargets, Failure, lifetimes, type Rule, type Service, type Target } from "@/lib/api";
 import {
-  ActionForm, bytesPerMbps, Checks, Empty, list, localDate, Modal, number, OrderedDevices, time, useBoard, useText, value,
+  ActionForm, bytesPerMbps, Checks, Empty, list, localDate, Modal, number, OrderedDevices, Segments, time, useBoard, useText, value,
 } from "./ui";
 
 const bytesPerGiB = 2 ** 30;
@@ -40,11 +41,10 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
   rules?: Rule[]; saveDraft?: (rule: Rule) => void;
   existing?: Rule; close: () => void; readOnly: boolean;
 }) {
-  const { data, preview, show, delegated, can } = useBoard();
+  const { data, applyChanges, show, delegated, can } = useBoard();
   const t = useText();
   const admin = !delegated && !data.actor.resource_scopes.groups.length;
   const [name, setName] = useState(existing?.id);
-  const publish = can("policies:deploy");
   const match = existing?.subjects;
   const initial = existing?.target;
   const [target, setTarget] = useState<Target | undefined>(initial);
@@ -53,25 +53,40 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
   const [services, setServices] = useState(() => serviceRows(
     existing?.services ?? [{ protocol: "tcp", port: 443, last: null }]));
   const presets: [string, Service[]][] = [
-    ["Ping (ICMP)", [{ protocol: "icmp", port: 8, last: null }, { protocol: "icmpv6", port: 128, last: null }]],
+    [t("allTraffic"), allTraffic],
+    ["Ping", [{ protocol: "icmp", port: 8, last: null }, { protocol: "icmpv6", port: 128, last: null }]],
     ["SSH (22)", [{ protocol: "tcp", port: 22, last: null }]],
-    ["RDP (3389)", [{ protocol: "tcp", port: 3389, last: null }]],
-    ["HTTP/S (80, 443)", [{ protocol: "tcp", port: 80, last: null }, { protocol: "tcp", port: 443, last: null }]],
-    ["SMB (445)", [{ protocol: "tcp", port: 445, last: null }]],
-    [t("allTcpUdp"), [{ protocol: "tcp", port: 1, last: 65535 }, { protocol: "udp", port: 1, last: 65535 }]],
+    ["HTTP/S", [{ protocol: "tcp", port: 80, last: null }, { protocol: "tcp", port: 443, last: null }]],
+    ["RDP", [{ protocol: "tcp", port: 3389, last: null }]],
+    ["SMB", [{ protocol: "tcp", port: 445, last: null }]],
   ];
   const [grade, setGrade] = useState(existing?.grade ?? "ordinary");
   const leaseLimit = Math.min(lifetimes[grade], data.settings.max_lease_secs);
   const [scheduled, schedule] = useState(!!existing?.schedule);
   const [relay, setRelay] = useState(!!existing?.via);
   const [hops, setHops] = useState(existing?.via?.hops ?? []);
-  const [all, setAll] = useState(match ? !match.any_groups.length && !match.all_groups.length : admin);
-  const members = data.devices.filter(item => item.memberships.some(member => member.network === network));
+  const hasGroups = !!(match?.any_groups.length || match?.all_groups.length);
+  const combined = hasGroups && !!match?.devices.length;
+  const [source, setSource] = useState(match?.devices.length ? "devices" : hasGroups || !admin && !existing ? "groups" : "all");
+  const [devices, setDevices] = useState(match?.devices ?? []);
+  const nodes = new Map([...data.devices, ...data.satellites].map(node => [node.id, node.name]));
+  function excludedNode(destination?: Target) {
+    if (destination?.kind === "device") return destination.device_id;
+    if (!destination || !("id" in destination)) return;
+    const resource = data.resources.find(item => item.id === destination.id);
+    return resource?.executors.length === 1 ? resource.executors[0] : undefined;
+  }
+  const excluded = excludedNode(target);
+  const members = data.devices.filter(item => item.id !== excluded &&
+    (item.status === "active" && item.memberships.some(member => member.network === network) ||
+      existing?.subjects.devices.includes(item.id)));
   const destinations = [
     ...deviceTargets(data),
     ...data.resources.map(item => ({
       id: item.kind + ":" + item.id,
-      name: item.name + " · " + (data.networks.find(n => n.id === item.network)?.name ?? item.network),
+      name: item.name + " · " + (item.backend ?? item.mapped) + " (" +
+        item.executors.map(id => nodes.get(id) ?? id).join(", ") + ")" +
+        (item.network === network ? "" : " · " + (data.networks.find(net => net.id === item.network)?.name ?? item.network)),
       badge: t(item.kind === "subnet" ? "subnetRoute" : item.kind === "dns" ? "dns" : "internetExit"),
       target: { kind: item.kind, id: item.id },
     })),
@@ -106,7 +121,9 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
   async function save(form: FormData) {
     const selectedGroups = form.getAll("groups").map(String);
     const requiredGroups = form.getAll("required").map(String);
-    if (!all && !selectedGroups.length && !requiredGroups.length) throw new Failure(400, "SELECT_GROUP");
+    if (source === "groups" && !selectedGroups.length && !requiredGroups.length) throw new Failure(400, "SELECT_GROUP");
+    const selectedDevices = form.getAll("devices").map(String);
+    if (source === "devices" && !selectedDevices.length) throw new Failure(400, "SELECT_DEVICE");
     if (!target) return;
     if (!existing && (rules ?? data.rules).some(rule => rule.id === value(form, "id"))) {
       throw new Failure(400, "DUPLICATE_RULE");
@@ -125,7 +142,7 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
         all_groups: requiredGroups,
         any_groups: selectedGroups,
         users: form.getAll("users").map(String),
-        devices: form.getAll("devices").map(String),
+        devices: selectedDevices,
         tags: list(form, "tags"),
         systems: list(form, "systems"),
         minimum_version: value(form, "minimum") || null,
@@ -154,14 +171,13 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
       } : null,
     };
     if (saveDraft) saveDraft(rule);
-    if (!saveDraft) await preview([{ action: "put_rule", rule }], t("previewPolicyChanges"),
-      publish && !form.has("preview") ? "apply" : undefined);
+    if (!saveDraft) await applyChanges([{ action: "put_rule", rule }]);
     close();
   }
+  const card = "grid min-w-0 grid-cols-[100%] gap-3 rounded-lg border bg-muted/25 p-4";
   return <Modal title={title} close={close} wide>
     <ActionForm run={save} cancel={close} disabled={readOnly || !target}
-      previewLabel={!readOnly && !saveDraft && publish ? t("previewImpact") : undefined}
-      label={readOnly ? t("readOnly") : saveDraft ? t("saveDraft") : publish ? t("saveAndApply") : t("previewImpact")}>
+      label={readOnly ? t("readOnly") : saveDraft ? t("saveDraft") : t("saveAndApply")}>
       <fieldset className={layout.fields} disabled={readOnly}>
         <div className={layout.split}>
           <Label>{t("policyName")}
@@ -174,68 +190,93 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
                 event.currentTarget.setCustomValidity(invalid ? t("policyNameLimit") : duplicate ? t("policyAlreadyExists") : "");
               }} />
           </Label>
-          <Label>{t("sourceNetwork")}
+          <Label>{t("policyNetwork")}
             <Select required name="network" value={network} options={data.networks} onValueChange={id => {
               selectNetwork(id);
               setHops([]);
+              setDevices([]);
             }} />
           </Label>
         </div>
-        <Label>{t("destination")}
-          <Select required name="target" value={selected ?? ""} onValueChange={id => {
-            const next = targets.find(item => item.id === id)!.target;
-            setTarget(next);
-            if (next.kind === "dns") setServices(serviceRows([
-              { protocol: "udp", port: 53, last: null }, { protocol: "tcp", port: 53, last: null },
-            ]));
-          }} placeholder={t("chooseAResource")} options={targets} />
-        </Label>
-        {target?.kind === "tag" && <Label>{t("identityTags")}
-          <Input required name="targetTag" placeholder="tag:nas" defaultValue={target.tag} />
-        </Label>}
-        {target?.kind === "device" && <details className={layout.details} key={selected} open={!!(target.names?.length || target.mapped)}>
-          <summary className={layout.summary}>MagicDNS · {t("mappedPrefix")}</summary>
-          <Label>{t("aliases")}<Input name="aliases" defaultValue={target.names?.join(", ")} placeholder="nas.mesh" /></Label>
-          <Label>{t("mappedPrefix")}<Input name="mapped" defaultValue={target.mapped ?? ""} placeholder={t("deviceAddressByDefault")} /></Label>
-        </details>}
-        {target && !("id" in target) && (global || readOnly) && <Label className="min-h-7.5">
-          <Checkbox name="bidirectional" defaultChecked={existing?.bidirectional} />
-          {t("bidirectional")}
-        </Label>}
-        {subnet && <Label>{t("limitToOneLanHost")}
-          <Input key={selected} name="host" defaultValue={initial?.kind === "subnet" && initial.id === subnet.id ? existing?.host ?? "" : ""}
-            placeholder={t("entireSubnet", { name: subnet.backend! })} />
-        </Label>}
-        <fieldset className={layout.fields + " empty:hidden"}>
-          {(admin || readOnly) && <Label className="min-h-7.5">
-            <Checkbox checked={all} onCheckedChange={on => setAll(on === true)} />
-            {t("allGroups")}
-          </Label>}
-          {!all && <Checks title={t("anyOfTheseGroups")} name="groups" options={groups} selected={match?.any_groups} />}
-        </fieldset>
-        <details className={layout.details} open={!!(match?.all_groups.length || match?.tags.length || match?.users.length || match?.devices.length || match?.systems.length || match?.compliant || match?.minimum_version)}>
-          <summary className={layout.summary}>{t("userAndDeviceConditions")}</summary>
-          {!all && <Checks title={t("allOfTheseGroups")} name="required" options={groups} selected={match?.all_groups} />}
-          {(admin || readOnly) && <>
-            <Checks title={t("specificMembers")} name="users" selected={match?.users}
-              options={data.accounts.map(user => ({ id: user.id, name: user.login }))} />
-            <Checks title={t("specificDevices")} name="devices"
-              options={members.map(device => ({ id: device.id, name: deviceLabel(device, network) }))} selected={match?.devices} />
+        <section className={card}>
+          <h3>① {t("sourceStep")}</h3>
+          {(admin || readOnly) && <div data-edit className="[&>div]:w-full [&_button]:flex-1">
+            <Segments label={t("sourcesColumn")} value={source} change={setSource} options={[
+              { id: "all", label: t("allSourceDevices") }, { id: "groups", label: t("byGroup") },
+              { id: "devices", label: t("specificDevices") },
+            ]} />
+          </div>}
+          {source === "groups" && <Checks title={t("anyOfTheseGroups")} name="groups" options={groups} selected={match?.any_groups} />}
+          {source === "devices" && <>
+            <div className="grid max-h-48 gap-2 overflow-y-auto overscroll-contain sm:grid-cols-2">
+              {members.map(device => <Label key={device.id}
+                className="rounded-md border bg-card px-3 py-2 tabular-nums hover:border-primary has-checked:border-primary has-checked:bg-brand-soft">
+                <Checkbox name="devices" value={device.id} checked={devices.includes(device.id)}
+                  onCheckedChange={on => setDevices(on ? [...devices, device.id] : devices.filter(id => id !== device.id))} />
+                {deviceLabel(device, network)}
+              </Label>)}
+              {!members.length && <small>{t("noOptions")}</small>}
+            </div>
+            {excluded && <small className="text-muted-foreground">{t("excludedNode", { name: nodes.get(excluded) ?? excluded })}</small>}
           </>}
-          <div className={layout.split}>
-            <Label>{t("requiredTags")}
-              <Input name="tags" defaultValue={match?.tags.join(", ")} placeholder="managed, office" /></Label>
-            <Label>{t("operatingSystems")}
-              <Input name="systems" defaultValue={match?.systems.join(", ")} placeholder="windows, linux" /></Label>
-            <Label>{t("minimumVersion")}
-              <Input name="minimum" defaultValue={match?.minimum_version ?? ""} placeholder={version} /></Label>
-            <Label className="min-h-7.5"><Checkbox name="compliant" defaultChecked={match?.compliant} />
-              {t("compliantDevicesOnly")}</Label>
-          </div>
-        </details>
-        <div className="grid grid-cols-[100%] gap-2">
+          <details className="min-w-0 open:grid open:gap-3" open={!!(match?.all_groups.length || match?.tags.length ||
+            match?.users.length || match?.systems.length || match?.compliant || match?.minimum_version || combined)}>
+            <summary className={layout.summary}>{t("userAndDeviceConditions")}</summary>
+            {source === "devices" && combined &&
+              <Checks title={t("anyOfTheseGroups")} name="groups" options={groups} selected={match?.any_groups} />}
+            {(source === "groups" || source === "devices" && combined) &&
+              <Checks title={t("allOfTheseGroups")} name="required" options={groups} selected={match?.all_groups} />}
+            {(admin || readOnly) && <Checks title={t("specificMembers")} name="users" selected={match?.users}
+              options={data.accounts.map(user => ({ id: user.id, name: user.login }))} />}
+            <div className={layout.split}>
+              <Label>{t("requiredTags")}
+                <Input name="tags" defaultValue={match?.tags.join(", ")} placeholder="managed, office" /></Label>
+              <Label>{t("operatingSystems")}
+                <Input name="systems" defaultValue={match?.systems.join(", ")} placeholder="windows, linux" /></Label>
+              <Label>{t("minimumVersion")}
+                <Input name="minimum" defaultValue={match?.minimum_version ?? ""} placeholder={version} /></Label>
+              <Label className="min-h-7.5"><Checkbox name="compliant" defaultChecked={match?.compliant} />
+                {t("compliantDevicesOnly")}</Label>
+            </div>
+          </details>
+        </section>
+        <section className={card}>
+          <h3>② {t("destination")}</h3>
+          <Label>{t("targetColumn")}
+            <Select required name="target" value={selected ?? ""} onValueChange={id => {
+              const next = targets.find(item => item.id === id)!.target;
+              setTarget(next);
+              const exclude = excludedNode(next);
+              setDevices(devices.filter(device => device !== exclude));
+              if (next.kind === "dns") setServices(serviceRows([
+                { protocol: "udp", port: 53, last: null }, { protocol: "tcp", port: 53, last: null },
+              ]));
+            }} placeholder={t("chooseAResource")} options={targets} />
+          </Label>
+          {target?.kind === "tag" && <Label>{t("identityTags")}
+            <Input required name="targetTag" placeholder="tag:nas" defaultValue={target.tag} />
+          </Label>}
+          {target?.kind === "device" && <details className={layout.details} key={selected} open={!!(target.names?.length || target.mapped)}>
+            <summary className={layout.summary}>MagicDNS · {t("mappedPrefix")}</summary>
+            <Label>{t("aliases")}<Input name="aliases" defaultValue={target.names?.join(", ")} placeholder="nas.mesh" /></Label>
+            <Label>{t("mappedPrefix")}<Input name="mapped" defaultValue={target.mapped ?? ""} placeholder={t("deviceAddressByDefault")} /></Label>
+          </details>}
+          {target && !("id" in target) && (global || readOnly) && <Label className="min-h-7.5">
+            <Checkbox name="bidirectional" defaultChecked={existing?.bidirectional} />
+            {t("bidirectional")}
+          </Label>}
+          {subnet && <Label>{t("limitToOneLanHost")}
+            <Input key={selected} name="host" defaultValue={initial?.kind === "subnet" && initial.id === subnet.id ? existing?.host ?? "" : ""}
+              placeholder={t("entireSubnet", { name: subnet.backend! })} />
+          </Label>}
+        </section>
+        <section className={card}>
+          <h3>③ {t("servicesStep")}</h3>
           {!readOnly && target?.kind !== "dns" && <div className="flex flex-wrap gap-2 tabular-nums">
             {presets.map(([label, items]) => <Button key={label} data-edit variant="outline" size="sm"
+              className="flex-1 aria-pressed:border-primary aria-pressed:bg-brand-soft aria-pressed:text-brand"
+              aria-pressed={items.length === services.length && items.every((item, i) =>
+                item.protocol === services[i].protocol && item.port === services[i].port && item.last === services[i].last)}
               onClick={() => setServices(serviceRows(items))}>{label}</Button>)}
           </div>}
           {services.map(item => <div key={item.key} className="grid grid-cols-2 items-end gap-2.5 min-[761px]:grid-cols-[repeat(3,minmax(0,1fr))_auto]">
@@ -250,7 +291,9 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
                 onChange={event => setServices(services.map(entry => entry === item
                   ? { ...entry, port: Number(event.target.value) } : entry))} /></Label>
             <Label>{t("rangeEnd")}
-              <Input type="number" min={0} max={65535} name={"last" + item.key} defaultValue={item.last ?? ""} /></Label>
+              <Input type="number" min={0} max={65535} name={"last" + item.key} defaultValue={item.last ?? ""}
+                onChange={event => setServices(services.map(entry => entry === item
+                  ? { ...entry, last: event.target.value ? Number(event.target.value) : null } : entry))} /></Label>
             <Button data-edit variant="ghost" size="icon" aria-label={t("removeService")}
               disabled={services.length === 1} onClick={() => setServices(services.filter(entry => entry !== item))}>
               <Trash2 />
@@ -260,67 +303,69 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
             setServices([...services, { key: crypto.randomUUID(), protocol: "tcp", port: 80, last: null }])}>
             <Plus />{t("addService")}
           </Button>
+        </section>
+        <div className="grid items-start gap-2 sm:grid-cols-[minmax(0,1fr)_auto]">
+          <details className="min-w-0 open:col-span-full open:grid open:gap-4" open={!!existing?.schedule || !!existing?.via}>
+            <summary className={layout.summary}>{t("leaseScheduleAndRelays")}</summary>
+            <div className={layout.split}>
+              <Label>{t("sensitivity")}
+                <Select name="grade" value={grade} onValueChange={value => setGrade(value as Rule["grade"])}
+                  options={Object.keys(lifetimes).map(id => ({ id, name: t(id as Rule["grade"]) }))} />
+              </Label>
+              <Label>{t("leaseSeconds")}
+                <Input name="lease" type="number" min={1} max={leaseLimit} key={grade}
+                  defaultValue={existing?.grade === grade ? existing.lease_seconds ?? "" : ""}
+                  placeholder={String(leaseLimit)} /></Label>
+              <Label>{t("validFrom")}
+                <Input name="start" type="datetime-local" step="0.001" defaultValue={localDate(existing?.starts, "millisecond")} /></Label>
+              <Label>{t("validUntil")}
+                <Input name="end" type="datetime-local" step="0.001" defaultValue={localDate(existing?.expires, "millisecond")} /></Label>
+              <Label>{t("graceSeconds")}
+                <Input name="grace" type="number" min={0} max={2} required defaultValue={existing?.grace_seconds ?? 0} /></Label>
+            </div>
+            <Label className="min-h-7.5"><Checkbox checked={scheduled} onCheckedChange={on => schedule(on === true)} />
+              {t("limitWeeklyHours")}</Label>
+            {scheduled && <>
+              <Checks title={t("days")} name="days"
+                options={t("monTueWedThuFriSatSun").split(" ")
+                  .map((name, index) => ({ id: String(index + 1), name }))}
+                selected={(existing?.schedule?.days ?? [1, 2, 3, 4, 5]).map(String)} />
+              <Label>{t("timeZone")}<Input name="zone" required
+                defaultValue={existing?.schedule?.zone ?? data.settings.default_timezone} /></Label>
+              <div className={layout.split}>
+                <Label>{t("start")}<Input type="time" name="from" required
+                  defaultValue={formatMinute(existing?.schedule?.start_minute ?? 540)} /></Label>
+                <Label>{t("end")}<Input type="time" name="until" required
+                  defaultValue={formatMinute(existing?.schedule?.end_minute ?? 1080)} /></Label>
+              </div>
+            </>}
+            {(admin || readOnly) && <Label className="min-h-7.5">
+              <Checkbox checked={relay} onCheckedChange={on => setRelay(on === true)} />
+              {t("configureRelayPath")}
+            </Label>}
+            {relay && <>
+              <OrderedDevices selected={hops} select={setHops} title={t("addARelaySatellite")}
+                placeholder={t("chooseARelaySatellite")}
+                members={data.satellites.filter(node => node.capabilities.relay && node.status === "active" &&
+                  node.memberships.some(member => member.network === network))
+                  .map(node => ({ id: node.id, name: deviceLabel(node, network) }))} />
+              <div className={layout.split}>
+                <Label>{t("maximumHops")}
+                  <Input type="number" name="hops" min={Math.max(1, hops.length)} max={255} required defaultValue={existing?.via?.max_hops ?? 2} /></Label>
+                <Label>{t("relayRate")}
+                  <Input type="number" name="rate" step="any" min={1 / bytesPerMbps} required
+                    defaultValue={(existing?.via?.bytes_per_second ?? 1_048_576) / bytesPerMbps} /></Label>
+                <Label>{t("relayQuota")}
+                  <Input type="number" name="quota" step="any" min={1 / bytesPerGiB} required
+                    defaultValue={existing?.via ? existing.via.quota_bytes / bytesPerGiB : 1} /></Label>
+                <Label className="min-h-7.5"><Checkbox name="required_path" defaultChecked={existing?.via?.required} />
+                  {t("requireRelay")}</Label>
+              </div>
+            </>}
+          </details>
+          <Label className="min-h-7.5"><Checkbox name="enabled" defaultChecked={!existing?.disabled} />
+            {t("enableAfterSave")}</Label>
         </div>
-        <details className={layout.details} open={!!existing?.schedule || !!existing?.via}>
-          <summary className={layout.summary}>{t("leaseScheduleAndRelays")}</summary>
-          <div className={layout.split}>
-            <Label>{t("sensitivity")}
-              <Select name="grade" value={grade} onValueChange={value => setGrade(value as Rule["grade"])}
-                options={Object.keys(lifetimes).map(id => ({ id, name: t(id as Rule["grade"]) }))} />
-            </Label>
-            <Label>{t("leaseSeconds")}
-              <Input name="lease" type="number" min={1} max={leaseLimit} key={grade}
-                defaultValue={existing?.grade === grade ? existing.lease_seconds ?? "" : ""}
-                placeholder={String(leaseLimit)} /></Label>
-            <Label>{t("validFrom")}
-              <Input name="start" type="datetime-local" step="0.001" defaultValue={localDate(existing?.starts, "millisecond")} /></Label>
-            <Label>{t("validUntil")}
-              <Input name="end" type="datetime-local" step="0.001" defaultValue={localDate(existing?.expires, "millisecond")} /></Label>
-            <Label>{t("graceSeconds")}
-              <Input name="grace" type="number" min={0} max={2} required defaultValue={existing?.grace_seconds ?? 0} /></Label>
-          </div>
-          <Label className="min-h-7.5"><Checkbox checked={scheduled} onCheckedChange={on => schedule(on === true)} />
-            {t("limitWeeklyHours")}</Label>
-          {scheduled && <>
-            <Checks title={t("days")} name="days"
-              options={t("monTueWedThuFriSatSun").split(" ")
-                .map((name, index) => ({ id: String(index + 1), name }))}
-              selected={(existing?.schedule?.days ?? [1, 2, 3, 4, 5]).map(String)} />
-            <Label>{t("timeZone")}<Input name="zone" required
-              defaultValue={existing?.schedule?.zone ?? data.settings.default_timezone} /></Label>
-            <div className={layout.split}>
-              <Label>{t("start")}<Input type="time" name="from" required
-                defaultValue={formatMinute(existing?.schedule?.start_minute ?? 540)} /></Label>
-              <Label>{t("end")}<Input type="time" name="until" required
-                defaultValue={formatMinute(existing?.schedule?.end_minute ?? 1080)} /></Label>
-            </div>
-          </>}
-          {(admin || readOnly) && <Label className="min-h-7.5">
-            <Checkbox checked={relay} onCheckedChange={on => setRelay(on === true)} />
-            {t("configureRelayPath")}
-          </Label>}
-          {relay && <>
-            <OrderedDevices selected={hops} select={setHops} title={t("addARelaySatellite")}
-              placeholder={t("chooseARelaySatellite")}
-              members={data.satellites.filter(node => node.capabilities.relay && node.status === "active" &&
-                node.memberships.some(member => member.network === network))
-                .map(node => ({ id: node.id, name: deviceLabel(node, network) }))} />
-            <div className={layout.split}>
-              <Label>{t("maximumHops")}
-                <Input type="number" name="hops" min={Math.max(1, hops.length)} max={255} required defaultValue={existing?.via?.max_hops ?? 2} /></Label>
-              <Label>{t("relayRate")}
-                <Input type="number" name="rate" step="any" min={1 / bytesPerMbps} required
-                  defaultValue={(existing?.via?.bytes_per_second ?? 1_048_576) / bytesPerMbps} /></Label>
-              <Label>{t("relayQuota")}
-                <Input type="number" name="quota" step="any" min={1 / bytesPerGiB} required
-                  defaultValue={existing?.via ? existing.via.quota_bytes / bytesPerGiB : 1} /></Label>
-              <Label className="min-h-7.5"><Checkbox name="required_path" defaultChecked={existing?.via?.required} />
-                {t("requireRelay")}</Label>
-            </div>
-          </>}
-        </details>
-        <Label className="min-h-7.5"><Checkbox name="enabled" defaultChecked={!existing?.disabled} />
-          {t("enablePolicy")}</Label>
       </fieldset>
     </ActionForm>
   </Modal>;

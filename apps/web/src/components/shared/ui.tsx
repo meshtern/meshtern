@@ -6,7 +6,6 @@ import {
 import { ArrowDown, ArrowUp, LoaderCircle, Search, Trash2 } from "lucide-react";
 import { protocols, type Bandwidth, type Change, type Device, type Inventory, type Request, type Progress } from "@/lib/api";
 
-import type { Review } from "./changes";
 import { useNotify } from "@/components/ui/toast";
 import { useText, errorText } from "@/i18n";
 import { Dialog as Modal } from "@/components/ui/dialog";
@@ -43,10 +42,10 @@ interface Board {
   query: URLSearchParams;
   setQuery: (key: "tab" | "status" | "size", value: string) => void;
   notify: ReturnType<typeof useNotify>;
-  submit: (review: Review) => Promise<void>;
+  canPublishPolicies: boolean;
   showSync: (result: Progress) => void;
   setDraftDirty: (dirty: boolean) => void;
-  preview: (changes: Change[], title: string, mode?: "inspect" | "apply", applied?: () => void) => Promise<void>;
+  applyChanges: (changes: Change[], applied?: () => void) => Promise<void>;
   track: (result: Progress, message?: string) => Promise<void>;
 }
 
@@ -62,16 +61,16 @@ export function Brand({ collapsed }: { collapsed: boolean }) {
   </span>;
 }
 
-export function ActionForm({ run, children, label, cancel, danger = false, disabled = false, previewLabel, footerClassName }: {
+export function ActionForm({ run, children, label, cancel, danger = false, disabled = false, inline, footerClassName }: {
   run: (values: FormData) => Promise<void>; children?: ReactNode; label: string;
-  cancel?: () => void; danger?: boolean; disabled?: boolean; previewLabel?: string; footerClassName?: string;
+  cancel?: () => void; danger?: boolean; disabled?: boolean; inline?: boolean; footerClassName?: string;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const t = useText();
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || disabled) return;
     setBusy(true);
     setError("");
     try {
@@ -83,11 +82,11 @@ export function ActionForm({ run, children, label, cancel, danger = false, disab
     }
   }
   return (
-    <form onSubmit={submit} aria-busy={busy}>
+    <form onSubmit={submit} aria-busy={busy} className={inline
+      ? "grid grid-cols-[minmax(0,1fr)_auto] items-end gap-x-2 [&>[role=alert]]:order-last [&>[role=alert]]:col-span-full" : undefined}>
       <fieldset disabled={busy} className={layout.fields}>{children}</fieldset>
       <Alert message={error} focusOnError />
-      <div data-slot="form-foot" className={cn(layout.formFoot, footerClassName)}>
-        {previewLabel && <Button variant="ghost" type="submit" name="preview" disabled={busy || disabled}>{previewLabel}</Button>}
+      <div data-slot={inline ? undefined : "form-foot"} className={cn(layout.formFoot, inline && "mt-0", footerClassName)}>
         {cancel && <Button variant="outline" onClick={cancel}>{t("cancel")}</Button>}
         <Button type="submit" variant={danger ? "destructive" : "default"} aria-busy={busy} disabled={busy || disabled}>
           {busy && <LoaderCircle className="motion-safe:animate-[rotate_1.05s_linear_infinite]" />}{label}

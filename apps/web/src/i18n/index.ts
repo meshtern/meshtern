@@ -50,6 +50,9 @@ const errors: Record<string, MessageKey> = {
   INVALID_FORCED_EXIT: "errorInvalidForcedExit",
   RATE_LIMITED: "errorRateLimited",
   INVALID_TAG: "errorInvalidTag",
+  NAME_TAKEN: "errorNameTaken",
+  SELECT_DEVICE: "errorSelectDevice",
+  CONFLICTING_EXITS: "conflictingExits",
   INVALID_NAME: "errorInvalidName",
   SELECT_GROUP: "errorSelectGroup",
   PASSWORD_LENGTH: "errorPasswordLength",
@@ -134,7 +137,7 @@ const errors: Record<string, MessageKey> = {
 
 export function errorText(t: Text, error: unknown) {
   if (!(error instanceof Failure)) return t("couldNotReachTheControlCenter");
-  return t(errors[error.message] ?? "unknownError");
+  return t(errors[error.message] ?? "unknownError") + error.detail;
 }
 
 const statuses: Record<string, MessageKey> = {

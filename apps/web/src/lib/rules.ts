@@ -1,5 +1,12 @@
 import { en } from "@/i18n/en-US";
-import { lifetimes, type Change, type Rule } from "./api";
+import { lifetimes, type Change, type Rule, type Service } from "./api";
+
+export const allTraffic: Service[] = [
+  { protocol: "tcp", port: 1, last: 65535 },
+  { protocol: "udp", port: 1, last: 65535 },
+  { protocol: "icmp", port: 0, last: 255 },
+  { protocol: "icmpv6", port: 0, last: 255 },
+];
 
 function strings(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(item => typeof item === "string");

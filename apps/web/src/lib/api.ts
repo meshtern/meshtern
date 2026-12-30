@@ -12,8 +12,6 @@ export interface Actor {
 
 export interface BootstrapStatus {
   public_url: string | null;
-  public_grpc: string | null;
-  ca_pem: string | null;
   initialized: boolean;
   suspended: boolean;
   organization: string | null;
@@ -514,7 +512,7 @@ export interface Session {
 }
 
 export class Failure extends Error {
-  constructor(readonly status: number, code: string) {
+  constructor(readonly status: number, code: string, readonly detail = "") {
     super(code);
   }
 }

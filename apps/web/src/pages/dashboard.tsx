@@ -94,7 +94,7 @@ export function RecentDeliveries({ limit, split }: { limit?: number; split?: boo
 }
 
 export function Dashboard() {
-  const { data, can, show, deploy, enroll, newPolicy, canDeploy, canEnroll, delegated } = useBoard();
+  const { data, can, show, deploy, enroll, newPolicy, canDeploy, canEnroll, canPublishPolicies } = useBoard();
   const t = useText();
   const s = data.summary;
   const expiring = s.expiring_certs ?? 0;
@@ -122,7 +122,7 @@ export function Dashboard() {
     <div className={layout.pageTitle}>
       <h1>{t("dashboard")}</h1>
       <div className={layout.row + " ml-auto"}>
-        {(can("policies:write") || delegated) && <Button variant="outline" onClick={newPolicy}><ShieldCheck />{t("newPolicy")}</Button>}
+        {canPublishPolicies && <Button variant="outline" onClick={newPolicy}><ShieldCheck />{t("newPolicy")}</Button>}
         {canEnroll && <Button variant="outline" onClick={enroll}><UserPlus />{t("enrollDevices")}</Button>}
         {canDeploy && <Button onClick={deploy}><Plus />{t("deploySatellite")}</Button>}
       </div>
@@ -194,12 +194,12 @@ export function Dashboard() {
 }
 
 export function DeviceSummary() {
-  const { data, can, show, newPolicy, delegated } = useBoard();
+  const { data, can, show, newPolicy, canPublishPolicies } = useBoard();
   const t = useText();
   const s = data.summary;
   const preference = `onboarding.dismissed.${data.actor.tenant}.${data.actor.id}`;
   const [dismissed, dismiss] = useState(() => localStorage.getItem(preference) === "1");
-  const onboarding = !dismissed && s.networks_total > 0 && !s.satellites_online && (can("policies:write") || delegated);
+  const onboarding = !dismissed && s.networks_total > 0 && !s.satellites_online && canPublishPolicies;
   return <>
     {!s.networks_total && can("networks:read") && can("networks:write", true) &&
       <div data-slot="notice" className={layout.notice}>{t("firstNetworkHint")}

@@ -1,85 +1,28 @@
 import * as layout from "./layout";
 import { Sheet } from "@/components/ui/sheet";
-import { Button } from "@/components/ui/button";
 import { receiptReason, statusText } from "@/i18n";
 import { useEffect, useState } from "react";
-import { CircleCheck, Clock3, RefreshCcw } from "lucide-react";
-import { deviceLabel, deviceTargets, type Change, type Preview, type Progress, type Request, serviceText } from "@/lib/api";
-import { Action, ActionForm, Alert, dateTime, Empty, errorText, Modal, Query, useBoard, useText } from "./ui";
+import { CircleCheck, Clock3 } from "lucide-react";
+import type { Change, Progress } from "@/lib/api";
+import { ActionForm, Alert, dateTime, Empty, errorText, Modal, Query, useBoard, useText } from "./ui";
 
-export interface Review {
-  changes: Change[];
-  title: string;
-  inspect: boolean;
-  stale?: boolean;
-  result: Preview;
-  key: string;
-  applied?: () => void;
-}
-
-export function submitReview(request: Request, review: Review) {
-  const revision = review.result.base_policy_rev;
-  return request<Progress>("/policy/changes", {
-    key: review.key, revision, body: { base_policy_rev: revision, changes: review.changes },
-  });
-}
-
-export function ReviewDialog({ review, close }: { review: Review; close: () => void }) {
-  const { data, submit, preview } = useBoard();
+export function DeleteChanges({ changes, close, confirm }: {
+  changes: Change[]; close: () => void; confirm: () => Promise<void>;
+}) {
   const t = useText();
-  const { result, inspect, changes } = review;
-  const outdated = review.stale || result.base_policy_rev !== data.policy_rev;
-  const [tab, setTab] = useState<"lost" | "gained" | "retained">(result.lost.length ? "lost" : "gained");
-  const [query, setQuery] = useState("");
-  const devices = new Map(data.devices.map(device => [device.id, deviceLabel(device)]));
-  const resources = new Map(data.resources.map(resource => [resource.id, resource.name]));
-  const networks = new Map(data.networks.map(item => [item.id, item.name]));
-  for (const target of deviceTargets(data)) resources.set(target.id, target.name);
-  for (const change of changes) {
-    if (change.action === "put_resource") resources.set(change.resource.id, change.resource.name);
-  }
-  const visible = result[tab].filter(row =>
-    [devices.get(row.source), row.source, resources.get(row.resource), row.destination, serviceText(row.service)]
-      .join(" ").toLowerCase().includes(query.toLowerCase()));
-  const categories = {
-    gained: t("granted"), lost: t("removed"), retained: t("retained"),
-  };
-  return <Modal title={review.title} close={close} wide>
-    <p>{changes.map(change => {
-      switch (change.action) {
-        case "put_rule": return change.rule.id;
-        case "put_resource": return change.resource.name;
-        case "remove_rule": return change.rule_id;
-        case "remove_resource": return resources.get(change.resource_id);
-      }
-    }).join(" / ")}</p>
-    <div className={layout.tabs}>
-      {(["gained", "lost", "retained"] as const).map(key =>
-        <Button variant="ghost" size="sm" key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>
-          {categories[key]} {result[key].length}
-        </Button>)}
-    </div>
-    <Query label={t("findADeviceServiceOrResource")} value={query} change={setQuery} />
-    <div className={layout.compactRecords}>
-      {visible.map(row => <article className={layout.record} key={JSON.stringify(row)}>
-        <div className={layout.grow}>{devices.get(row.source) ?? row.source}<small>{networks.get(row.network)}</small></div>
-        <div className={layout.grow}>{resources.get(row.resource) ?? row.resource}<small>{row.destination}</small></div>
-        <span>{serviceText(row.service)}</span>
-      </article>)}
-      {!visible.length && <Empty title={t("noMatchingGrants")} />}
-    </div>
-    <small>{t("scopedGrants")} ·
-      {t("requiredConfirmations")}{result.required_executors}</small>
-    {result.conflicts.length > 0 && <Alert message={t("conflictingExits") +
-      result.conflicts.map(id => devices.get(id) ?? id).join(", ")} />}
-    {outdated && <Alert message={t("previewOutdated")} />}
-    <div data-slot="form-foot" className={layout.formFoot}>
-      <Action run={() => preview(changes, review.title, inspect ? "inspect" : undefined, review.applied)}><RefreshCcw />{t("refreshPreview")}</Action>
-      {inspect ? <Button variant="outline" onClick={close}>{t("close")}</Button>
-        : <ActionForm footerClassName="mt-0" run={() => submit(review)} disabled={outdated}
-          danger={changes.some(item => item.action.startsWith("remove_"))}
-          label={t("confirmChanges")} />}
-    </div>
+  const { data } = useBoard();
+  const resources = new Map(data.resources.map(item => [item.id, item]));
+  const names = changes.flatMap(change => {
+    if (change.action === "remove_rule") return [change.rule_id];
+    if (change.action !== "remove_resource") return [];
+    return [resources.get(change.resource_id)?.name ?? change.resource_id];
+  });
+  const policy = changes.some(change => change.action === "remove_rule");
+  const dns = changes.some(change => change.action === "remove_resource" && resources.get(change.resource_id)?.kind === "dns");
+  return <Modal title={t(policy ? "deletePolicy" : dns ? "deleteNameserver" : "deleteRoute")} close={close}>
+    <ActionForm run={confirm} cancel={close} danger label={t("confirmDelete")}>
+      <p className="wrap-anywhere">{t("deleteAccessWarning", { names: names.join(", ") })}</p>
+    </ActionForm>
   </Modal>;
 }
 

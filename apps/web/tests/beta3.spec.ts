@@ -356,7 +356,7 @@ test("organization settings persist, OIDC maps groups, and CA and live backup fi
   const nav = page.getByRole("navigation");
   await nav.getByText("访问控制").click();
   await page.getByRole("button", { name: "新建策略" }).click();
-  await modal.getByText("租约、时间和中继").click();
+  await modal.getByText("高级选项（租约时长、每周生效时段、指定中继路径）").click();
   await modal.getByRole("checkbox", { name: "限定每周时段" }).check();
   await expect(modal.getByLabel("时区")).toHaveValue("Asia/Shanghai");
   await page.keyboard.press("Escape");
@@ -414,8 +414,8 @@ test("a Windows or Linux subnet router can publish a subnet and appear in DNS", 
   await page.keyboard.press("Escape");
   await expect(row).toContainText("子网代理");
   await nav.getByText("DNS", { exact: true }).click();
-  await page.getByRole("button", { name: "添加 DNS 上游" }).click();
-  await dialog.getByRole("combobox", { name: "添加网关" }).click();
+  await page.getByRole("button", { name: "添加域名服务器" }).click();
+  await dialog.getByRole("combobox", { name: "转发节点" }).click();
   const options = dialog.getByRole("option");
   await expect(options).toHaveCount(gateway.os === "linux" ? 2 : 1);
   await expect(options.filter({ hasText: laptop.name })).toContainText("设备");
@@ -428,16 +428,15 @@ test("a Windows or Linux subnet router can publish a subnet and appear in DNS", 
   await dialog.getByRole("tab", { name: "配置与限速" }).click();
   await dialog.getByRole("button", { name: "子网路由" }).click();
   const editor = page.getByRole("dialog", { name: "新建网络服务" });
-  await editor.getByLabel("服务名称").fill("办公子网");
+  await editor.getByLabel("路由名称").fill("办公子网");
   await expect(editor.getByRole("listitem")).toContainText("笔记本");
   if (gateway.os === "linux") {
-    await editor.getByRole("combobox", { name: "添加网关" }).click();
+    await editor.getByRole("combobox", { name: "转发节点" }).click();
     await expect(editor.getByRole("option").filter({ hasText: gateway.name })).toContainText("边缘节点");
     await page.keyboard.press("Escape");
   }
-  await dialog.getByLabel("实际网段").fill("192.168.34.0/24");
-  await dialog.getByRole("button", { name: "预览影响" }).click();
-  await dialog.getByRole("button", { name: "确认提交" }).click();
+  await dialog.getByLabel("目标网段").fill("192.168.34.0/24");
+  await dialog.getByRole("button", { name: "保存并生效" }).click();
   await expect.poll(async () => (await center.inventory()).resources.find(r => r.name === "办公子网"))
     .toMatchObject({ executors: [laptop.id], kind: "subnet" });
   await expect(dialog.getByText("网络服务已更新")).toBeVisible();
@@ -451,16 +450,17 @@ test("a Windows or Linux subnet router can publish a subnet and appear in DNS", 
   await expect(page).toHaveURL(/#\/routes$/);
   await page.getByRole("button", { name: "添加路由" }).click();
   await page.getByRole("menuitem", { name: "互联网出口" }).click();
+  await dialog.getByText("高级路由设置").click();
   await expect(dialog.getByRole("checkbox", { name: /强制/ })).toBeVisible();
   await page.keyboard.press("Escape");
   const route = page.getByRole("row").filter({ hasText: "办公子网" });
   await expect(route).toContainText("192.168.34.0/24");
   await expect(route).toContainText("笔记本");
   await route.getByRole("button", { name: "删除 办公子网" }).click();
-  await expect(page.getByRole("dialog", { name: "预览删除影响" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "删除路由" })).toBeVisible();
   await page.keyboard.press("Escape");
   await route.getByRole("button", { name: "编辑" }).click();
-  await expect(dialog.getByLabel("实际网段")).toHaveValue("192.168.34.0/24");
+  await expect(dialog.getByLabel("目标网段")).toHaveValue("192.168.34.0/24");
 });
 
 test("devices, networks, MagicDNS records and members paginate, combine filters and reset page on search", async ({ center, page }) => {
@@ -506,18 +506,18 @@ test("devices, networks, MagicDNS records and members paginate, combine filters 
   await page.getByRole("option", { name: "UDP" }).click();
   await page.getByRole("searchbox").fill("分区终端");
   await expect(rows).toHaveCount(6);
-  await nav.getByRole("button", { name: "网络", exact: true }).click();
+  await nav.getByRole("button", { name: "虚拟网络", exact: true }).click();
   await paginate(11);
   await chooseOption(page, "设备", "暂无设备");
   await chooseOption(page, "成员组", "设计组");
   await expect(rows).toHaveCount(1);
   await expect(rows).toContainText("100.79.0.0/24");
   await nav.getByText("DNS", { exact: true }).click();
-  await page.getByText("MagicDNS · .mesh").click();
-  await paginate(11);
-  await page.getByRole("searchbox", { name: "查找设备、域名或策略" }).fill("分区策略");
+  await page.getByRole("tab", { name: /内网域名/ }).click();
+  await paginate(12);
+  await page.getByRole("searchbox", { name: "搜索设备、域名或虚拟 IP" }).fill("zone-");
   await expect(previous).toBeDisabled();
-  await page.locator("details").filter({ hasText: "MagicDNS" }).getByRole("combobox", { name: "网络" }).click();
+  await page.getByRole("combobox", { name: "网络" }).click();
   await page.getByRole("option", { name: "研发网络", exact: true }).click();
   await expect(rows).toHaveCount(6);
   await expect(rows.first()).toContainText(".mesh");

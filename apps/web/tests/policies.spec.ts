@@ -96,7 +96,7 @@ test("zoom keeps English and Chinese navigation, paths and policy actions distin
   }
 });
 
-test("T33 group administrators can preview and submit only delegated batches", async ({ center, page }) => {
+test("T33 group administrators can directly submit only delegated batches", async ({ center, page }) => {
   await center.seed(true);
   await center.scoped("POST", "/accounts", {
     role: "group_admin", scope: [center.network, "研发组"], login: "组长", password: center.password,
@@ -112,10 +112,6 @@ test("T33 group administrators can preview and submit only delegated batches", a
   await page.getByRole("checkbox", { name: "全选" }).check();
   await expect(page.locator("[data-slot=policy] [role=checkbox][aria-checked=true]")).toHaveCount(2);
   await page.getByRole("button", { name: "停用", exact: true }).click();
-  await expect(page.getByRole("dialog")).toContainText("收回 4");
-  await expect(page.getByRole("dialog")).toContainText("北京 NAS");
-  expect((await center.inventory()).rules.every(rule => !rule.disabled)).toBe(true);
-  await page.getByRole("button", { name: "确认提交" }).click();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.getByRole("button", { name: "查看同步" }).click();
   await expect(page.getByRole("dialog", { name: "同步状态" })).toContainText("同步中");
@@ -227,12 +223,12 @@ test("JSON workbench diagnoses, formats and navigates a shared draft", async ({ 
     id: "example-rule-1", disabled: true, network: center.network, target: { kind: "mesh" },
     services: [{ protocol: "tcp", port: 443, last: null }],
   });
-  await expect(button("预览影响")).toBeEnabled();
+  await expect(button("保存并生效")).toBeEnabled();
   await expect(card).toContainText("+1 / ~0 / -0");
   await expect(card.locator("[style], style")).toHaveCount(0);
   await button("放弃草稿").click();
   await expect(editor).toHaveValue(original);
-  await expect(button("预览影响")).toHaveCount(0);
+  await expect(button("保存并生效")).toHaveCount(0);
 
   const dataTransfer = await page.evaluateHandle(() => {
     const transfer = new DataTransfer();
@@ -252,7 +248,7 @@ test("JSON workbench diagnoses, formats and navigates a shared draft", async ({ 
   await expect(editor).toHaveValue(original);
 });
 
-test("visual and JSON drafts share one preview and commit exactly the reviewed batch", async ({ center, page }) => {
+test("visual and JSON drafts confirm only deletions and commit the exact batch", async ({ center, page }) => {
   await center.seed();
   await center.signIn(page);
   await page.getByRole("navigation").getByText("访问控制").click();
@@ -266,17 +262,16 @@ test("visual and JSON drafts share one preview and commit exactly the reviewed b
     delete rule.target.mapped;
   }
   await json.fill(JSON.stringify(initial));
-  await expect(page.getByRole("button", { name: "预览影响" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "保存并生效" })).toBeDisabled();
   initial.rules[0].disabled = true;
   await json.fill(JSON.stringify(initial));
   await page.getByRole("tab", { name: "可视化规则" }).click();
   await page.getByRole("button", { name: "新建策略" }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("策略名称").fill("存储访问");
-  await chooseOption(dialog, "访问目标", "按标签");
+  await chooseOption(dialog, "目标", "按标签");
   await dialog.getByLabel("身份标签").fill("tag:nas");
   await dialog.getByLabel("双向互访").check();
-  await dialog.getByLabel("不限成员组").check();
   await dialog.getByRole("button", { name: "保存到草稿" }).click();
   await expect(page.locator("[data-slot=policy][data-state=expanded]")).toContainText("tag:nas");
   await page.getByRole("tab", { name: "JSON 策略" }).click();
@@ -287,7 +282,7 @@ test("visual and JSON drafts share one preview and commit exactly the reviewed b
   expect(JSON.parse(readFileSync(await (await download).path(), "utf8"))).toEqual(document);
   await json.fill("{");
   await expect(page.getByRole("alert")).toContainText("JSON");
-  await expect(page.getByRole("button", { name: "预览影响" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "保存并生效" })).toBeDisabled();
   await json.fill(JSON.stringify({ rules: [document.rules[0], document.rules[0]] }));
   await expect(page.getByRole("alert")).toContainText("不能重复");
   document.rules[0].services[0].port = 8443;
@@ -307,15 +302,16 @@ test("visual and JSON drafts share one preview and commit exactly the reviewed b
   await dialog.getByRole("button", { name: "保存到草稿" }).click();
   document.rules[0].services[0].port = 9443;
   const preview = page.waitForRequest(req => req.url().endsWith("/policy/preview"));
-  await page.getByRole("button", { name: "预览影响" }).click();
+  await page.getByRole("button", { name: "保存并生效" }).click();
+  await expect(dialog).toContainText(removed.id);
+  await expect(dialog).toContainText("对应访问将立即断开");
+  expect((await center.inventory()).rules.map(rule => rule.id)).not.toContain("存储访问");
+  const submit = page.waitForRequest(req => req.url().endsWith("/policy/changes"));
+  await dialog.getByRole("button", { name: "确认删除" }).click();
   const batch: Change[] = (await preview).postDataJSON().changes;
   expect(batch).toHaveLength(3);
   expect(batch).toContainEqual({ action: "put_rule", rule: document.rules[0] });
   expect(batch).toContainEqual({ action: "remove_rule", rule_id: removed.id });
-  await expect(dialog).toContainText("存储访问");
-  expect((await center.inventory()).rules.map(rule => rule.id)).not.toContain("存储访问");
-  const submit = page.waitForRequest(req => req.url().endsWith("/policy/changes"));
-  await dialog.getByRole("button", { name: "确认提交" }).click();
   const request = await submit;
   expect(request.postDataJSON().changes).toEqual(batch);
   expect(request.headers()["if-match"]).toBe(`"${request.postDataJSON().base_policy_rev}"`);
@@ -371,8 +367,8 @@ test("safe visual edits submit exactly the silent preview, deletion needs confir
     await page.getByRole("button", { name: "关闭通知" }).click();
   };
   await page.getByRole("button", { name: "新建策略" }).click();
-  await expect(dialog.getByLabel("不限成员组")).toBeChecked();
-  await chooseOption(dialog, "访问目标", "按标签");
+  await expect(dialog.getByRole("button", { name: "全部设备" })).toHaveAttribute("aria-pressed", "true");
+  await chooseOption(dialog, "目标", "按标签");
   const name = await dialog.getByLabel("策略名称").inputValue();
   expect(name).toContain("TCP 443");
   await dialog.getByLabel("身份标签").fill("tag:storage");
@@ -381,7 +377,8 @@ test("safe visual edits submit exactly the silent preview, deletion needs confir
   await row.getByRole("button", { name: /更多操作/ }).click();
   await expect(page.getByRole("menuitem", { name: "编辑策略" })).toBeFocused();
   await page.keyboard.press("ArrowDown");
-  await expect(page.getByRole("menuitem", { name: "预览影响" })).toBeFocused();
+  await expect(page.getByRole("menuitem", { name: "停用策略" })).toBeFocused();
+  await expect(page.getByRole("menuitem", { name: "预览影响" })).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(row.getByRole("button", { name: /更多操作/ })).toBeFocused();
   await row.getByRole("button", { name: /更多操作/ }).click();
@@ -391,9 +388,11 @@ test("safe visual edits submit exactly the silent preview, deletion needs confir
   await expect(row).toContainText("TCP 8443");
   await row.getByRole("button", { name: /更多操作/ }).click();
   await page.getByRole("menuitem", { name: "删除策略" }).click();
-  await expect(dialog).toContainText("预览删除影响");
+  await expect(dialog).toContainText(name);
+  await expect(dialog).toContainText("对应访问将立即断开");
+  await expect(dialog.getByRole("searchbox")).toHaveCount(0);
   expect((await center.inventory()).rules.some(rule => rule.id === name)).toBe(true);
-  await dialog.getByRole("button", { name: "确认提交" }).click();
+  await dialog.getByRole("button", { name: "确认删除" }).click();
   await expect(page.getByText("规则已生效")).toBeVisible();
   await expect(dialog).toHaveCount(0);
   await expect(row).toHaveCount(0);
@@ -427,27 +426,25 @@ test("leaving Policies asks before discarding invalid or modified JSON", async (
   await expect(json).toHaveValue(original);
 });
 
-test("a writer without deploy permission can inspect but cannot submit a safe change", async ({ center, page }) => {
+test("a writer without deploy permission has read-only policy and resource controls", async ({ center, page }) => {
   await center.seed();
   const role = await center.scoped<{ id: string }>("POST", "/roles", {
-    name: "策略编辑", permissions: ["devices:read", "networks:read", "policies:read", "policies:write"],
+    name: "策略编辑", permissions: ["devices:read", "networks:read", "policies:read", "policies:write", "resources:read", "resources:write"],
   });
   await center.scoped("POST", "/accounts", { login: "编辑员", password: center.password, role_id: role.id });
   await center.signIn(page, "编辑员");
   await page.getByRole("navigation").getByText("访问控制").click();
-  await page.getByRole("button", { name: "新建策略" }).click();
-  const dialog = page.getByRole("dialog");
-  await expect(dialog.getByRole("button", { name: "保存并生效" })).toHaveCount(0);
-  await chooseOption(dialog, "访问目标", "按标签");
-  await dialog.getByLabel("身份标签").fill("tag:storage");
-  const rev = (await center.inventory()).policy_rev;
-  await dialog.getByRole("button", { name: "预览影响" }).click();
-  await expect(dialog).toContainText("预览策略变更");
-  await expect(dialog.getByRole("button", { name: "确认提交" })).toHaveCount(0);
-  expect((await center.inventory()).policy_rev).toBe(rev);
+  await expect(page.getByText(/没有发布权限/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "新建策略" })).toHaveCount(0);
+  await expect(page.getByRole("switch").first()).toBeDisabled();
+  await page.getByRole("tab", { name: "JSON 策略" }).click();
+  await expect(page.getByRole("textbox", { name: "JSON 策略" })).not.toBeEditable();
+  await page.getByRole("navigation").getByText("DNS").click();
+  await expect(page.getByText(/没有发布权限/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "添加域名服务器" })).toHaveCount(0);
 });
 
-test("explicit preview keeps relay limits in Mbps and GiB through apply and reopen", async ({ center, page }) => {
+test("direct apply keeps relay limits in Mbps and GiB through apply and reopen", async ({ center, page }) => {
   await center.seed();
   const relay = await center.enroll(center.principal, "专用中继");
   await center.scoped("PUT", `/devices/${relay.device}/posture`, { tags: ["relay"] });
@@ -456,18 +453,15 @@ test("explicit preview keeps relay limits in Mbps and GiB through apply and reop
   await page.getByRole("button", { name: "新建策略" }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("策略名称").fill("中继测试");
-  await chooseOption(dialog, "访问目标", "按标签");
+  await chooseOption(dialog, "目标", "按标签");
   await dialog.getByLabel("身份标签").fill("tag:storage");
-  await dialog.getByText("租约、时间和中继").click();
+  await dialog.getByText("高级选项（租约时长、每周生效时段、指定中继路径）").click();
   await dialog.getByLabel("指定中继路径").check();
   await dialog.getByRole("combobox", { name: "添加中转边缘节点" }).click();
   await dialog.getByRole("option", { name: /专用中继 · 100\./ }).click();
   await dialog.getByLabel("中继速率 (Mbps)").fill("2.5");
   await dialog.getByLabel("流量配额 (GiB)").fill("1.25");
-  await dialog.getByRole("button", { name: "预览影响" }).click();
-  await expect(dialog).toContainText("预览策略变更");
-  expect((await center.inventory()).rules.some(rule => rule.id === "中继测试")).toBe(false);
-  await dialog.getByRole("button", { name: "确认提交" }).click();
+  await dialog.getByRole("button", { name: "保存并生效" }).click();
   await expect(page.getByText("规则已生效")).toBeVisible();
   expect((await center.inventory()).rules.find(rule => rule.id === "中继测试")?.via)
     .toMatchObject({ bytes_per_second: 312500, quota_bytes: 1342177280 });
@@ -484,35 +478,30 @@ test("a stale silent preview stops and requires fresh consent", async ({ center,
   await page.getByRole("button", { name: "新建策略" }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("策略名称").fill("并发修改");
-  await chooseOption(dialog, "访问目标", "按标签");
+  await chooseOption(dialog, "目标", "按标签");
   await dialog.getByLabel("身份标签").fill("tag:storage");
   await page.route("**/policy/changes", async route => {
     await center.change([{ action: "remove_rule", rule_id: "设计素材" }]);
     await route.continue();
   }, { times: 1 });
   await dialog.getByRole("button", { name: "保存并生效" }).click();
-  await expect(dialog.getByRole("alert")).toContainText("重新预览");
-  const confirm = dialog.getByRole("button", { name: "确认提交" });
-  await expect(confirm).toBeDisabled();
-  await dialog.getByRole("button", { name: "重新预览" }).click();
-  await expect(confirm).toBeEnabled();
+  await expect(dialog.getByRole("alert")).toContainText("核对后重试");
+  await expect(dialog.getByLabel("策略名称")).toHaveValue("并发修改");
   expect((await center.inventory()).rules.some(rule => rule.id === "并发修改")).toBe(false);
-  await confirm.click();
+  await dialog.getByRole("button", { name: "保存并生效" }).click();
   await expect(page.getByText("规则已生效")).toBeVisible();
   await expect(dialog).toHaveCount(0);
   await expect(page.locator("[data-slot=policy]").filter({ hasText: "并发修改" })).toHaveCount(1);
 });
 
-test("the inline policy switch confirms a loss of access and directly applies a safe reactivation", async ({ center, page }) => {
+test("the inline policy switch directly disables and reactivates access", async ({ center, page }) => {
   await center.seed();
   await center.signIn(page);
   await page.getByRole("navigation").getByText("访问控制").click();
   const toggle = page.getByRole("switch", { name: /研发文件共享/ });
   const modal = page.getByRole("dialog");
   await toggle.click();
-  await expect(modal).toContainText("收回");
-  expect((await center.inventory()).rules.find(rule => rule.id === "研发文件共享")?.disabled).toBe(false);
-  await modal.getByRole("button", { name: "确认提交" }).click();
+  await expect(modal).toHaveCount(0);
   await expect(toggle).not.toBeChecked();
   await page.getByRole("button", { name: "已停用", exact: true }).click();
   await expect(page.locator("[data-slot=policy]")).toHaveCount(1);
@@ -521,4 +510,86 @@ test("the inline policy switch confirms a loss of access and directly applies a 
   await expect(modal).toHaveCount(0);
   await page.getByRole("button", { name: "已启用", exact: true }).click();
   await expect(toggle).toBeChecked();
+});
+
+test("device sources exclude a target or its sole gateway and cannot silently widen to all devices", async ({ center, page }) => {
+  await center.seed();
+  const gateway = await center.enroll(center.principal, "ponwrt");
+  await center.scoped("PUT", `/devices/${gateway.device}/posture`, { subnet_router: true });
+  await center.change([{ action: "put_resource", resource: {
+    id: "home", name: "家里内网", kind: "subnet", network: center.network,
+    executors: [gateway.device], backend: "192.168.5.0/24",
+  } }]);
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("访问控制").click();
+  await page.getByRole("button", { name: "新建策略" }).click();
+  const editor = page.getByRole("dialog");
+  await expect(editor.locator("section h3")).toHaveText(["① 谁可以访问（来源）", "② 访问目标", "③ 允许的协议与端口"]);
+  await editor.getByLabel("策略名称").fill("定向访问");
+  await editor.getByRole("button", { name: "指定设备" }).click();
+  const source = (name: string) => editor.getByRole("checkbox", { name: new RegExp(name) });
+  await source("GitLab").check();
+  await source("ponwrt").check();
+  await editor.getByRole("combobox", { name: "目标", exact: true }).click();
+  await editor.getByRole("option", { name: /GitLab · 研发网络/ }).click();
+  await expect(source("GitLab")).toHaveCount(0);
+  await expect(editor.getByText("已自动排除目标节点 GitLab")).toBeVisible();
+  await editor.getByRole("combobox", { name: "目标", exact: true }).click();
+  await editor.getByRole("option", { name: /家里内网/ }).click();
+  await expect(source("ponwrt")).toHaveCount(0);
+  await expect(source("GitLab")).not.toBeChecked();
+  await expect(editor.getByText("已自动排除目标节点 ponwrt")).toBeVisible();
+  await editor.getByRole("button", { name: "保存并生效" }).click();
+  await expect(editor.getByRole("alert")).toContainText("至少选择一台来源设备");
+  await source("GitLab").check();
+  await editor.getByRole("button", { name: "保存并生效" }).click();
+  await expect(editor).toHaveCount(0);
+  const data = await center.inventory();
+  expect(data.rules.find(rule => rule.id === "定向访问")?.subjects.devices)
+    .toEqual([data.devices.find(device => device.name === "GitLab")!.id]);
+  await page.locator("[data-slot=policy]").filter({ hasText: "定向访问" }).getByRole("button", { name: "编辑策略" }).click();
+  await expect(editor.getByRole("button", { name: "指定设备" })).toHaveAttribute("aria-pressed", "true");
+  await expect(source("GitLab")).toBeChecked();
+});
+
+test("JSON changes stop on conflict and save directly after correction", async ({ center, page }) => {
+  await center.seed();
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("访问控制").click();
+  await page.getByRole("tab", { name: "JSON 策略" }).click();
+  const json = page.getByRole("textbox", { name: "JSON 策略" });
+  const draft: { rules: Rule[] } = JSON.parse(await json.inputValue());
+  draft.rules[0].disabled = true;
+  await json.fill(JSON.stringify(draft));
+  const data = await center.inventory();
+  await page.route("**/policy/preview", route => route.fulfill({
+    json: { conflicts: [data.devices[0].id], base_policy_rev: data.policy_rev },
+  }), { times: 1 });
+  const save = page.getByRole("button", { name: "保存并生效" });
+  await save.click();
+  await expect(page.getByText(/出口规则冲突/)).toContainText(data.devices[0].name);
+  expect((await center.inventory()).policy_rev).toBe(data.policy_rev);
+  await save.click();
+  await expect(page.getByText("规则已生效")).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect((await center.inventory()).rules.find(rule => rule.id === draft.rules[0].id)?.disabled).toBe(true);
+});
+
+test("bulk policy deletion confirms only selected rules and cancellation leaves them active", async ({ center, page }) => {
+  await center.seed();
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("访问控制").click();
+  await page.getByRole("button", { name: "批量管理" }).click();
+  for (const name of ["研发文件共享", "设计素材"]) await page.getByRole("checkbox", { name }).check();
+  const remove = page.getByRole("button", { name: "删除", exact: true });
+  await remove.click();
+  const dialog = page.getByRole("dialog", { name: "删除策略" });
+  await expect(dialog).toContainText("研发文件共享, 设计素材");
+  await expect(dialog).not.toContainText("代码托管");
+  await dialog.getByRole("button", { name: "取消" }).click();
+  expect((await center.inventory()).rules).toHaveLength(5);
+  await remove.click();
+  await dialog.getByRole("button", { name: "确认删除" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect((await center.inventory()).rules.map(rule => rule.id)).toEqual(["代码托管", "服务器维护", "财务报销"]);
 });

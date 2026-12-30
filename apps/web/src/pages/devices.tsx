@@ -370,6 +370,7 @@ function NetworkPanel({ network, blockers, close }: { network?: Network; blocker
   const { data, refresh, request, track, can, notify } = useBoard();
   const t = useText();
   const [group, setGroup] = useState("");
+  const [name, setName] = useState(network?.name ?? "");
   const [previous, changePool] = useState("");
   const old = network?.pools.find(pool => pool.cidr === previous);
   const admin = can("networks:write", !network);
@@ -383,6 +384,15 @@ function NetworkPanel({ network, blockers, close }: { network?: Network; blocker
   }
   return <Modal title={network?.name ?? t("newNetwork")} close={close}>
     {network && <>
+      {admin && <ActionForm inline label={t("saveName")} disabled={!name.trim() || name.trim() === network.name}
+        run={async () => {
+          await request(`/networks/${network.id}`, { method: "PUT", body: { name: name.trim() } });
+          await refresh();
+          notify(t("changesSaved"));
+        }}>
+        <Label>{t("networkName")}<Input name="name" defaultValue={network.name} maxLength={120} required
+          onChange={event => setName(event.currentTarget.value)} /></Label>
+      </ActionForm>}
       <CopyValue text={network.id} />
       {!!blockers?.length && <div className="grid gap-1 tabular-nums">
         <strong>{t("networkBlocked")}</strong>

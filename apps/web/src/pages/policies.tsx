@@ -179,11 +179,10 @@ export function Explain({ source }: { source?: Device }) {
 }
 
 export function Policies({ target }: { target?: { id: string; sequence: number } }) {
-  const { data, can, delegated, preview, setDraftDirty } = useBoard();
+  const { data, can, delegated, canPublishPolicies: writable, applyChanges, setDraftDirty } = useBoard();
   const t = useText();
   const [draft, setDraft] = useState<{ text: string; base: Rule[]; rev: number }>();
-  const [previewing, setPreviewing] = useState(false);
-  const writable = delegated || can("policies:write");
+  const [saving, setSaving] = useState(false);
   const text = draft?.text ?? JSON.stringify({ rules: data.rules }, null, 2);
   const diagnosis = useMemo<RuleDiagnosis>(() => draft ? diagnoseRules(draft.text) : { ok: true, rules: data.rules }, [draft, data.rules]);
   const rules = diagnosis.ok ? diagnosis.rules : undefined;
@@ -211,10 +210,10 @@ export function Policies({ target }: { target?: { id: string; sequence: number }
   const actions = draft && <>
     <Button variant="outline" size="sm" onClick={() => setDraft(undefined)}>{t("discardDraft")}</Button>
     {canSubmit ? <Action size="sm" variant="default" disabled={!changes.length} run={() => {
-      setPreviewing(true);
-      return preview(changes, t("previewPolicyChanges"), undefined, () => setDraft(undefined))
-        .finally(() => setPreviewing(false));
-    }}>{t("previewImpact")}</Action> : <Alert message={t("errorDenied")} />}
+      setSaving(true);
+      return applyChanges(changes, () => setDraft(undefined))
+        .finally(() => setSaving(false));
+    }}>{t("saveAndApply")}</Action> : <Alert message={t("errorDenied")} />}
   </>;
   const json = <PolicyJsonWorkbench text={text} edit={edit} diagnosis={diagnosis} writable={writable}
     draft={draft} modified={modified} actions={actions} describe={rule => ({
@@ -222,7 +221,8 @@ export function Policies({ target }: { target?: { id: string; sequence: number }
     })} />;
   return <>
     <div className={layout.pageTitle}><h1>{t("policies")}</h1><Badge>{data.rules.length}</Badge></div>
-    <fieldset disabled={previewing}><Tabs key={target?.sequence} label={t("policies")}
+    {!writable && can("policies:write") && <p className="mb-4 text-muted-foreground">{t("deployRequired")}</p>}
+    <fieldset disabled={saving}><Tabs key={target?.sequence} label={t("policies")}
       initialTab={rules ? "visual" : "json"} items={[
       { id: "visual", label: t("visualRules"), content: <>
         {draft && <div className={layout.row + " mb-4"}>
@@ -243,7 +243,7 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
   initialRule?: string;
   rules: Rule[]; save: (rules: Rule[]) => void; drafting: boolean; modified: Set<string>;
 }) {
-  const { data, preview, show, delegated, can } = useBoard();
+  const { data, canPublishPolicies: writable, applyChanges, show, delegated, can } = useBoard();
   const t = useText();
   const [expanded, expand] = useState<string | null>(initialRule || null);
   const match = useRef<HTMLTableSectionElement>(null);
@@ -258,8 +258,7 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
   const [checked, check] = useState<string[]>([]);
   const [editing, edit] = useState<Rule | "new">();
   const { actor } = data;
-  const writable = delegated || can("policies:write");
-  const removable = delegated || can("policies:admin");
+  const removable = writable && (delegated || can("policies:admin"));
   const scoped = delegated || !!actor.resource_scopes.groups.length;
   const scheduled = new Set(data.scheduled_rules);
   const rows = rules.map(rule => {
@@ -292,20 +291,15 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
     setGraph(false);
     check([]);
   }
-  async function change(targets: Row[], action: "pause" | "resume" | "delete", inspect = false) {
+  async function change(targets: Row[], action: "pause" | "resume" | "delete") {
     const ids = new Set(targets.map(row => row.rule.id));
     const next = action === "delete" ? rules.filter(rule => !ids.has(rule.id))
       : rules.map(rule => ids.has(rule.id) ? { ...rule, disabled: action === "pause" } : rule);
-    if (drafting && !inspect) {
+    if (drafting) {
       save(next);
       return;
     }
-    const title = {
-      pause: t("previewDisablingPolicies"),
-      resume: t("previewEnablingPolicies"),
-      delete: t("previewDeletion"),
-    }[action];
-    await preview(ruleChanges(rules, next), title, inspect ? "inspect" : "apply");
+    await applyChanges(ruleChanges(rules, next));
   }
   function active(row: Row) {
     if (modified.has(row.rule.id)) return row.rule.disabled ? t("draftDisabled") : t("draft");
@@ -436,8 +430,6 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
                 <Button role="menuitem" tabIndex={-1} variant="ghost" onClick={() => edit(rule)}>
                   {allowed ? t("editPolicy") : t("viewDetails")}
                 </Button>
-                {allowed && !drafting && <Action role="menuitem" tabIndex={-1} variant="ghost"
-                  run={() => change([row], rule.disabled ? "resume" : "pause", true)}>{t("previewImpact")}</Action>}
                 {allowed && <Action role="menuitem" tabIndex={-1} variant="ghost"
                   run={() => change([row], rule.disabled ? "resume" : "pause")}>
                   {rule.disabled ? <Play /> : <Pause />}
