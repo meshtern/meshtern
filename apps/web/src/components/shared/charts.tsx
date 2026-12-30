@@ -1,5 +1,5 @@
 import * as layout from "./layout";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { Telemetry, TimeRange } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Alert, errorText, useBoard, useText } from "./ui";
@@ -12,6 +12,14 @@ interface Sample {
   time: number;
   first: number | null;
   second: number | null;
+}
+
+export function ProgressStrip({ percent }: { percent: number }) {
+  return <svg aria-hidden="true" viewBox="0 0 100 4" preserveAspectRatio="none"
+    className="block h-1 w-full overflow-hidden rounded-full text-muted">
+    <rect width="100" height="4" className="fill-current" />
+    <rect width={percent} height="4" className="fill-ok" />
+  </svg>;
 }
 
 export function TelemetryChart({ satelliteId, className }: { satelliteId?: string; className: string }) {
@@ -69,6 +77,7 @@ function Trend({ points, labels, title, range, children, latency, throughput }: 
   children?: ReactNode; latency?: boolean; throughput?: boolean;
 }) {
   const t = useText();
+  const gradient = useId();
   const [cursor, setCursor] = useState<number>();
   useEffect(() => setCursor(undefined), [range]);
   const [width, setWidth] = useState(360);
@@ -83,12 +92,15 @@ function Trend({ points, labels, title, range, children, latency, throughput }: 
   const max = Math.max(1, ...points.map(p => Math.max(p.first ?? 0, latency ? 0 : p.second ?? 0)));
   const ceiling = Math.ceil(max / 4) * 4;
   const lines = [
-    { key: "first", stroke: "stroke-p2p", fill: "fill-p2p", dash: undefined, limit: ceiling, suffix: latency ? "\u00a0ms" : "" },
-    { key: "second", stroke: "stroke-relay", fill: "fill-relay", dash: "5 3", limit: latency ? 100 : ceiling, suffix: latency ? "%" : "" },
+    { key: "first", stroke: "stroke-ok", fill: "fill-ok", color: "var(--status-ok)", opacity: 0.18,
+      dash: undefined, limit: ceiling, suffix: latency ? "\u00a0ms" : "" },
+    { key: "second", stroke: "stroke-indigo-500 in-data-[theme=dark]:stroke-indigo-400",
+      fill: "fill-indigo-500 in-data-[theme=dark]:fill-indigo-400", color: "currentColor", opacity: 0.10,
+      dash: "5 3", limit: latency ? 100 : ceiling, suffix: latency ? "%" : "" },
   ] as const;
   const left = throughput ? 86 : latency ? 55 : 40;
   const right = width - (latency ? 40 : 22);
-  const bottom = width < 400 ? 117 : 156;
+  const bottom = width < 400 ? 104 : 124;
   const duration = days[range] * 86400000;
   const start = (latest?.time ?? 0) - duration;
   const x = (time: number) => left + (time - start) / duration * (right - left);
@@ -99,15 +111,31 @@ function Trend({ points, labels, title, range, children, latency, throughput }: 
   };
   const timeFormat = new Intl.DateTimeFormat(document.documentElement.lang, range === "24h"
     ? { hour: "2-digit", minute: "2-digit", hourCycle: "h23" } : { month: "2-digit", day: "2-digit" });
-  const ticks = width < 500 ? 2 : 6;
+  const ticks = right - left < 120 ? 1 : width < 500 ? 2 : 6;
   const hovered = cursor === undefined ? undefined : points[cursor];
-  return <section aria-label={title} className="min-w-0 space-y-3 tabular-nums">
+  const series = lines.map(line => {
+    const stroke: string[] = [];
+    const area: string[] = [];
+    points.forEach((point, index) => {
+      const value = point[line.key];
+      if (value === null) return;
+      const startSegment = points[index - 1]?.[line.key] == null;
+      const position = x(point.time);
+      const coordinates = position + " " + y(value, line.limit);
+      stroke.push((startSegment ? "M" : "L") + coordinates);
+      if (startSegment) area.push("M" + position + " " + bottom);
+      area.push("L" + coordinates);
+      if (points[index + 1]?.[line.key] == null) area.push("V" + bottom + "Z");
+    });
+    return { ...line, path: stroke.join(" "), area: area.join(" "), id: gradient + line.key };
+  });
+  return <section aria-label={title} className="min-w-0 space-y-2.5 tabular-nums">
     <div className="flex min-h-8 flex-wrap items-center justify-between gap-2">
       <h2 className="m-0">{title}</h2>
       {children}
     </div>
-    <div className="flex flex-wrap gap-x-5 gap-y-1 text-[13px] text-secondary-foreground">
-      {lines.map((line, index) => <span key={line.key} className="inline-flex items-center gap-2">
+    <div className="flex flex-wrap gap-2 text-[13px] text-secondary-foreground">
+      {lines.map((line, index) => <span key={line.key} className="inline-flex flex-wrap items-center gap-2 rounded-full bg-muted/70 px-2.5 py-1">
         <svg width="21" height="2" aria-hidden="true">
           <path d="M0 1H21" className={line.stroke} strokeWidth="1.5" strokeDasharray={line.dash} />
         </svg>
@@ -131,8 +159,14 @@ function Trend({ points, labels, title, range, children, latency, throughput }: 
         if (event.key === "ArrowLeft") setCursor(Math.max(0, (cursor ?? points.length) - 1));
         if (event.key === "ArrowRight") setCursor(Math.min(points.length - 1, (cursor ?? -1) + 1));
       }}>
+      <defs className="text-indigo-500 in-data-[theme=dark]:text-indigo-400">
+        {series.map(line => <linearGradient key={line.key} id={line.id} x1="0" y1="0" x2="0" y2="1">
+          <stop stopColor={line.color} stopOpacity={line.opacity} />
+          <stop offset="1" stopColor={line.color} stopOpacity="0" />
+        </linearGradient>)}
+      </defs>
       {[0, 1, 2, 3, 4].map(i => <g key={i} transform={`translate(0 ${y(i, 4)})`}>
-        <path d={`M${left} 0H${right}`} className="stroke-border" strokeDasharray="2 4" />
+        <path d={`M${left} 0H${right}`} className="stroke-border/80" strokeDasharray="4 4" />
         <text x={left - 9} y="4" textAnchor="end">{format(i * ceiling / 4, lines[0].suffix)}</text>
         {latency && <text x={right + 7} y="4">{i * 25}%</text>}
       </g>)}
@@ -144,15 +178,10 @@ function Trend({ points, labels, title, range, children, latency, throughput }: 
         textAnchor="middle" className="stroke-card" strokeWidth="8" paintOrder="stroke">
         {hasValues ? t("firstTelemetrySample") : t("noTelemetry")}
       </text>}
-      {lines.map(line => {
-        const path = points.map((point, index) => {
-          const value = point[line.key];
-          if (value === null) return "";
-          const command = points[index - 1]?.[line.key] == null ? "M" : "L";
-          return command + x(point.time) + " " + y(value, line.limit);
-        }).join(" ");
-        return <g key={line.key} className={line.stroke} strokeWidth="1.5" strokeLinejoin="round">
-          <path d={path} fill="none" strokeDasharray={line.dash} />
+      {series.map(line => <path key={line.key} d={line.area} fill={`url(#${line.id})`} />)}
+      {series.map(line =>
+        <g key={line.key} className={line.stroke} strokeWidth="1.5" strokeLinejoin="round">
+          <path d={line.path} fill="none" strokeDasharray={line.dash} />
           {points.map((point, index) => {
             const value = point[line.key];
             if (value === null) return null;
@@ -160,8 +189,7 @@ function Trend({ points, labels, title, range, children, latency, throughput }: 
             return <circle key={point.time} cx={x(point.time)} cy={y(value, line.limit)}
               r={line.key === "first" ? 3.5 : 2} className="fill-card" />;
           })}
-        </g>;
-      })}
+        </g>)}
       {hovered && <g role="tooltip" className="pointer-events-none">
         <path d={`M${x(hovered.time)} 8V${bottom}`} className="stroke-muted-foreground" strokeDasharray="3 3" />
         <g transform={`translate(${Math.min(width - 174, Math.max(0, x(hovered.time) - 86))} 16)`}>

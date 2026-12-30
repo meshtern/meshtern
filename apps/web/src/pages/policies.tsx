@@ -2,6 +2,7 @@ import * as layout from "@/components/shared/layout";
 import { cn } from "@/components/ui/cn";
 import { DropdownMenu } from "@/components/ui/dropdown";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
@@ -11,7 +12,7 @@ import { Tabs } from "@/components/ui/tabs";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AppWindow, ArrowLeftRight, ArrowRight, ChevronDown, ChevronRight, Ellipsis, FileCode2, Filter,
-  Globe2, Layers3, Pause, Play, Plus, Router, Server, SquareTerminal, Trash2, UsersRound,
+  Globe2, Layers3, List, Pause, Play, Plus, Router, Server, SquareTerminal, Trash2, UsersRound, Waypoints,
 } from "lucide-react";
 import { deviceLabel, deviceTargets, downloadBlob, lifetimes, serviceText, type Device, type Inventory, type Rule, type Target } from "@/lib/api";
 import { parseRules, ruleChanges } from "@/lib/rules";
@@ -87,16 +88,16 @@ function Graph({ rows, inspect }: { rows: Row[]; inspect: (row: Row) => void }) 
         if (event.key === "Enter" || event.key === " ") { event.preventDefault(); click(); }
       }}>
       <title>{name}</title>
-      <rect width="226" height="54" y="-27" rx="10" className={cn(
-        "stroke-[1.2] group-hover:stroke-primary group-hover:stroke-2 group-focus-visible:stroke-primary group-focus-visible:stroke-2",
-        subtitle !== undefined ? "fill-brand-soft stroke-primary" : "fill-muted stroke-border",
+      <rect width="226" height="54" y="-27" rx="8" className={cn(
+        "stroke-[1.2] motion-safe:transition-colors group-hover:stroke-primary group-hover:stroke-2 group-focus-visible:stroke-primary group-focus-visible:stroke-2",
+        subtitle !== undefined ? "fill-indigo-500/5 stroke-indigo-500/50" : "fill-muted/60 stroke-border",
         focus === id && "stroke-primary stroke-2",
       )} />
       <text className="fill-foreground text-[15px]" x="113" y={subtitle ? -2 : 5}>{name.length > 15 ? name.slice(0, 14) + "…" : name}</text>
       {subtitle && <text className="fill-secondary-foreground text-[12px]" x="113" y="16">{subtitle.slice(0, 25)}</text>}
     </g>;
   }
-  return <div className={policyCard + " max-h-[67vh] overflow-auto overscroll-contain"} role="region" aria-label={t("accessGraph")}>
+  return <div className={policyCard + " max-h-[67vh] overflow-auto overscroll-contain py-3"} role="region" aria-label={t("accessGraph")}>
     <svg className="mx-auto hidden h-auto w-[min(100%,70rem)] min-[961px]:block" viewBox={`0 0 1000 ${height}`} width="1000" height={height}>
       <defs>
         <marker id="tip" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto-start-reverse">
@@ -316,23 +317,21 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
     return row.active ? t("active") : row.rule.disabled ? t("disabled") : t("outsideSchedule");
   }
   return <>
-    <div className={layout.pageTitle}>
+    <div data-slot="toolbar" className={layout.toolbar}>
       <div className={layout.tabs}>
-        <Button variant="ghost" size="sm" aria-pressed={!graph} onClick={() => setGraph(false)}>{t("list")}</Button>
+        <Button variant="ghost" size="sm" aria-pressed={!graph} onClick={() => setGraph(false)}><List />{t("list")}</Button>
         <Button variant="ghost" size="sm" aria-pressed={graph} onClick={() => { select(false); setGraph(true); }}>
-          {t("graph")}
+          <Waypoints />{t("graph")}
         </Button>
       </div>
-      {writable && <Button className="ml-auto" onClick={() => edit("new")}>
-        <Plus />{t("newPolicy")}
-      </Button>}
-    </div>
-    <div data-slot="toolbar" className={layout.toolbar}>
       <Query value={query} change={search} label={t("findPoliciesGroupsOrResources")} />
       <Button variant="outline" onClick={() => filters(!filter)} aria-expanded={filter} aria-pressed={!!(network || state)}>
         <Filter />{t("filter")}</Button>
       {writable && <Button variant="outline" onClick={() => select(!batch)} aria-pressed={batch}>
         <Layers3 />{batch ? t("done") : t("bulkActions")}</Button>}
+      {writable && <Button className="ml-auto" onClick={() => edit("new")}>
+        <Plus />{t("newPolicy")}
+      </Button>}
     </div>
     {filter && <div className={layout.filterBar}>
       <Select className="w-auto max-w-[min(100%,16rem)]" aria-label={t("policyNetwork")} options={data.networks}
@@ -379,7 +378,7 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
           )}>
           <header className={cn(
             "flex items-center gap-1 p-[5px] min-[761px]:gap-2.5 min-[761px]:px-3.5 min-[761px]:py-2",
-            opened && "border-b max-[961px]:flex-wrap",
+            opened && "rounded-t-lg border-b bg-muted/40 max-[961px]:flex-wrap",
           )}>
             {batch && <Checkbox checked={checked.includes(rule.id)} disabled={!allowed} aria-label={rule.id}
               onCheckedChange={on => check(on
@@ -399,12 +398,14 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
               <strong className={cn("truncate", !opened && "min-[761px]:w-[21%]")} title={rule.id}>{rule.id}</strong>
               {!opened && <span className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] gap-3.5 text-secondary-foreground
                 max-[761px]:w-full max-[761px]:text-[.85em] min-[761px]:w-[42%]">
-                <span className="flex items-center gap-2.5 [&>span]:truncate" title={source}><UsersRound /><span>{source}</span></span>
+                <span className="flex items-center gap-2 [&>span]:truncate" title={source}>
+                  <span className="grid size-7 shrink-0 place-items-center rounded-md bg-indigo-500/10 text-indigo-600 in-data-[theme=dark]:text-indigo-400 max-md:hidden"><UsersRound /></span>
+                  <span>{source}</span></span>
                 {rule.bidirectional ? <ArrowLeftRight /> : <ArrowRight />}
                 <span className="flex items-center gap-2.5 [&>span]:truncate" title={target.name}><TargetIcon target={target} rule={rule} />
                   <span>{target.name}</span></span>
               </span>}
-              <span title={service} className="truncate text-secondary-foreground max-[761px]:text-[.9em] min-[761px]:border-l min-[761px]:pl-3.5">{service}</span>
+              <span title={service} className="truncate rounded border bg-muted/50 px-1.5 py-0.5 font-mono text-xs text-secondary-foreground">{service}</span>
               {!row.active && <span className="text-secondary-foreground max-[761px]:text-[.9em]">{active(row)}</span>}
             </Button>
             {opened && allowed && <div className="flex items-center gap-2.5 max-[761px]:order-2 max-[761px]:basis-full
@@ -442,7 +443,7 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
                 ? seconds / 60 + t("min") : seconds + t("s")}</dd>
               {rule.host && <><dt>{t("host")}</dt><dd>{rule.host}</dd></>}
               {rule.via && <><dt>{t("relayPath")}</dt>
-                <dd>{rule.via.hops.length} {t("hopS")}</dd></>}
+                <dd><Badge className={layout.tag}>{rule.via.hops.length} {t("hopS")}</Badge></dd></>}
             </dl>
           </div>}
         </article>;

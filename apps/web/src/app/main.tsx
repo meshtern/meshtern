@@ -212,7 +212,8 @@ function Console({ data, request, refresh, language, signOut }: {
               if (!visible[key]) return null;
               const Icon = pages[key][0];
               return <Button key={key} variant="ghost"
-                className={cn("mb-0.5 h-10 w-full justify-start gap-3 border border-transparent hover:bg-muted aria-[current=page]:border-border aria-[current=page]:bg-sidebar-active aria-[current=page]:text-foreground aria-[current=page]:shadow-xs",
+                className={cn("relative mb-0.5 h-10 w-full justify-start gap-3 rounded-lg border border-transparent hover:bg-muted aria-[current=page]:border-border aria-[current=page]:bg-sidebar-active aria-[current=page]:text-foreground aria-[current=page]:shadow-xs",
+                  "aria-[current=page]:before:absolute aria-[current=page]:before:left-0 aria-[current=page]:before:h-4 aria-[current=page]:before:w-0.5 aria-[current=page]:before:rounded-full aria-[current=page]:before:bg-ok",
                   collapsed && "justify-center px-0 has-[>svg]:px-0")}
                 title={t(key)} aria-label={t(key)} aria-current={key === page ? "page" : undefined}
                 onClick={() => show(key)}><Icon />{!collapsed && <span>{t(key)}</span>}</Button>;

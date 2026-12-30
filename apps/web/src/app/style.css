@@ -48,12 +48,12 @@
     --surface-shell: #09090b; --surface-canvas: #0c0c0e; --surface-card: #111114;
     --surface-subtle: #18181b; --surface-sidebar-active: var(--surface-subtle);
     --border-default: #27272a; --border-hover: #3f3f46;
-    --text-primary: #fafafa; --text-secondary: #a1a1aa;
+    --text-primary: #fafafa; --text-secondary: #b4b4bc; --text-muted: #94949e;
     --brand-primary: #fafafa; --brand-hover: #e4e4e7; --on-brand: #09090b;
     --status-danger: #ef4444; --danger-text: #fca5a5; --chart-relay: #71717a;
   }
   * { @apply border-border; }
-  body { @apply bg-shell font-sans text-sm text-foreground tabular-nums antialiased; font-synthesis: none; }
+  body { @apply bg-shell font-sans text-sm text-foreground tabular-nums; }
   button, a, summary, label, [role=button] { touch-action: manipulation }
   button:enabled, summary, label:has([role=switch]:enabled) { cursor: pointer }
   @media (pointer: fine) { html { overscroll-behavior: none } }

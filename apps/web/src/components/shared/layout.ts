@@ -1,10 +1,13 @@
 export const row = "flex flex-wrap items-center gap-2.5";
 export const grow = "min-w-0 flex-[1_1_120px] wrap-anywhere";
+export const iconTile = "grid size-8 shrink-0 place-items-center rounded-lg bg-muted/70 text-secondary-foreground";
+export const identity = "flex items-center gap-2.5";
+export const tag = "max-w-full border-border/60 bg-primary/5 wrap-anywhere whitespace-normal tabular-nums";
 export const pageTitle = `${row} mb-3 min-[961px]:mb-5.5`;
 export const filterBar = `${row} mb-4`;
 export const toolbar = `${filterBar} max-[961px]:mb-3`;
 export const notice = `${row} mt-3 mb-5 rounded-md bg-muted p-3 wrap-anywhere text-secondary-foreground`;
-export const properties = "grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-2.5";
+export const properties = "grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-2.5 tabular-nums";
 
 export const fields = "grid grid-cols-[100%] gap-4";
 export const split = `${fields} min-[761px]:grid-cols-2`;
