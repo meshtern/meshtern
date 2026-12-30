@@ -244,7 +244,7 @@ pub(super) async fn serve(shared: Shared, local: Arc<Local>) -> Result<()> {
     loop {
         tokio::select! {
             accepted = local.streams.listener.accept(), if pending.len() < 128 => {
-                let (stream, _) = accepted?;
+                let Some((stream, _)) = crate::client::listener_result(accepted).await? else { continue };
                 if !shared.node.lock().peers.values().any(|peer| {
                     peer.transports.iter().any(|p| *p != Transport::Udp)
                 }) {
@@ -369,6 +369,74 @@ pub(super) mod tests {
             node: Arc::new(parking_lot::Mutex::new(node)),
             reconnect: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn delayed_accept_survives_forgery_and_handshake_retry() -> Result<()> {
+        use crate::engine::{relay::EndToEnd, transport::Business};
+        configure_tls();
+        let ca = rcgen::generate_simple_self_signed(vec!["localhost".into()])?
+            .cert
+            .pem();
+        let (a, source) = endpoint("source", &ca).await?;
+        let (b, target) = endpoint("target", &ca).await?;
+        for rtt in [900, 1500] {
+            let mut send = EndToEnd::default();
+            let mut recv = EndToEnd::default();
+            let open = send.poll("route", &a.private, &target, 100)?.unwrap();
+            assert_ne!(open.nonce, 0);
+            let accept = recv.accept(&open, &b.private, &source, 200)?;
+            assert_eq!(accept.nonce, open.nonce);
+            let mut forged = accept.clone();
+            forged.nonce = 0;
+            assert!(send.finish(&forged, 300).is_err());
+            forged.nonce = open.nonce;
+            forged.payload[0] ^= 1;
+            assert!(send.finish(&forged, 400).is_err());
+            assert!(send.poll("route", &a.private, &target, 800)?.is_none());
+            if rtt > 1200 {
+                let retry = send.poll("route", &a.private, &target, 1300)?.unwrap();
+                assert_ne!(retry.nonce, open.nonce);
+            }
+            send.finish(&accept, 100 + rtt)?;
+            assert_eq!(send.rtt_ms, Some(rtt));
+            assert!(send.finish(&accept, 101 + rtt).is_err());
+            let probe = send.seal("route", &Business::default(), 102 + rtt)?;
+            recv.open(&probe, 103 + rtt)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn oversized_hop_does_not_tear_down_the_relay() -> Result<()> {
+        use crate::engine::transport::{Hop, Queued};
+        configure_tls();
+        let ca = rcgen::generate_simple_self_signed(vec!["localhost".into()])?
+            .cert
+            .pem();
+        let (server, target) = endpoint("server", &ca).await?;
+        let (shared, _link, mut incoming) = linked_relay(server, target, &ca).await?;
+        let permit = Arc::new(());
+        for size in [4096, 4069] {
+            shared.node.lock().links["relay"]
+                .tx
+                .try_send(Queued {
+                    session: 0,
+                    permit: Arc::downgrade(&permit),
+                    until: i64::MAX,
+                    hop: Hop {
+                        payload: vec![1; size],
+                        ..Default::default()
+                    },
+                })
+                .ok()
+                .context("Queue unavailable")?;
+        }
+        let packet = timeout(Duration::from_secs(2), incoming.recv())
+            .await?
+            .context("Link closed")?;
+        assert_eq!(packet.hop.payload.len(), 4069);
+        Ok(())
     }
 
     #[tokio::test]

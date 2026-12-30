@@ -67,6 +67,8 @@ impl Proxy {
                     let socket =
                         UdpSocket::bind(if dst.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await?;
                     #[cfg(windows)]
+                    crate::client::configure_udp(&socket)?;
+                    #[cfg(windows)]
                     super::windows::pin(&socket, _index, dst.is_ipv6())?;
                     socket.connect(dst).await?;
                     bridge.udp(socket, flow).await
@@ -98,6 +100,8 @@ impl Bridge {
                     socket.send(&packet[header..]).await?;
                 }
                 size = socket.recv(&mut buffer) => {
+                    let Some(size) = crate::client::listener_result(size).await? else { continue };
+                    if size + header > super::transport::MAX_IP_PACKET { continue }
                     let builder = match (flow.dst, flow.src) {
                         (std::net::IpAddr::V4(src), std::net::IpAddr::V4(dst)) =>
                             etherparse::PacketBuilder::ipv4(src.octets(), dst.octets(), 64),
@@ -106,7 +110,7 @@ impl Bridge {
                         _ => unreachable!(),
                     }.udp(flow.port, flow.sport);
                     let mut bytes = Vec::new();
-                    builder.write(&mut bytes, &buffer[..size?]).map_err(io::Error::other)?;
+                    builder.write(&mut bytes, &buffer[..size]).map_err(io::Error::other)?;
                     self.reply(bytes);
                 }
             }
@@ -241,6 +245,10 @@ mod tests {
             let mut buf = [0; 32];
             let (n, src) = backend.recv_from(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"query");
+            backend
+                .send_to(&[0; crate::engine::transport::MAX_IP_PACKET], src)
+                .await
+                .unwrap();
             backend.send_to(b"reply", src).await.unwrap();
             let (_, reply) = rx.recv().await.unwrap();
             assert_eq!(reply.flow, packet.flow.reverse());

@@ -139,7 +139,10 @@ impl Server {
         let mut clients = JoinSet::new();
         loop {
             let (stream, _) = tokio::select! {
-                incoming = self.socket.accept(), if clients.len() < 16 => incoming?,
+                incoming = self.socket.accept(), if clients.len() < 16 => match crate::client::listener_result(incoming).await? {
+                    Some(pair) => pair,
+                    None => continue,
+                },
                 Some(_) = clients.join_next() => continue,
             };
             let state = state.clone();
@@ -383,9 +386,12 @@ struct Diagnostics {
     tcp: Option<SocketAddr>,
     listen: String,
     query: Option<String>,
+    vpn: Option<Shared>,
 }
 
-fn diagnostics(node: &Node, nets: &Networks, resource: Option<&str>, at: Time) -> Diagnostics {
+fn diagnostics(shared: &Shared, resource: Option<&str>, at: Time) -> Diagnostics {
+    let nets = &*shared.state.read();
+    let node = &*shared.node.lock();
     let stats = &node.stats;
     let mut transports = BTreeMap::new();
     for link in node.links.values().filter(|l| l.available(at)) {
@@ -456,7 +462,7 @@ fn diagnostics(node: &Node, nets: &Networks, resource: Option<&str>, at: Time) -
         Some(_) => SocketAddr::new(super::dns::vpn_server(&node.tun), 53).to_string(),
         None => std::env::var("MESHTERN_DNS").unwrap_or_else(|_| "127.77.0.53:53".into()),
     };
-    if !node.dns_available || node.tun.vpn_network.is_some() && node.tun.dev.borrow().is_none() {
+    if !node.dns_available {
         query = None;
     }
     Diagnostics {
@@ -464,17 +470,28 @@ fn diagnostics(node: &Node, nets: &Networks, resource: Option<&str>, at: Time) -
         tcp,
         listen,
         query,
+        vpn: node.tun.vpn_network.as_ref().map(|_| shared.clone()),
     }
 }
 
-async fn dns_lookup(listen: &str, name: &str) -> Result<Vec<String>> {
+async fn dns_udp(listen: &str, packet: &[u8]) -> Result<Vec<u8>> {
     let address: SocketAddr = listen.parse()?;
     let socket = UdpSocket::bind(match address.is_ipv4() {
         true => "0.0.0.0:0",
         false => "[::]:0",
     })
     .await?;
+    #[cfg(windows)]
+    crate::client::configure_udp(&socket)?;
     socket.connect(address).await?;
+    socket.send(packet).await?;
+    let mut buffer = vec![0; 4096];
+    let size = socket.recv(&mut buffer).await?;
+    buffer.truncate(size);
+    Ok(buffer)
+}
+
+async fn dns_lookup(listen: &str, name: &str, vpn: Option<&Shared>) -> Result<Vec<String>> {
     let id = rand::random();
     let q = Query::query(Name::from_ascii(format!("{name}."))?, RecordType::A);
     let packet = Message::new()
@@ -482,10 +499,11 @@ async fn dns_lookup(listen: &str, name: &str) -> Result<Vec<String>> {
         .set_recursion_desired(true)
         .add_query(q.clone())
         .to_vec()?;
-    socket.send(&packet).await?;
-    let mut buffer = [0; 4096];
-    let size = socket.recv(&mut buffer).await?;
-    let answer = Message::from_vec(&buffer[..size])?;
+    let buffer = match vpn {
+        Some(shared) => super::dns::resolve(shared, &packet).await?,
+        None => dns_udp(listen, &packet).await?,
+    };
+    let answer = Message::from_vec(&buffer)?;
     ensure!(
         answer.id() == id
             && answer.message_type() == MessageType::Response
@@ -511,7 +529,12 @@ impl Diagnostics {
         let start = Instant::now();
         let (resolved, latency) = match &self.query {
             Some(name) => {
-                match timeout(Duration::from_millis(500), dns_lookup(&self.listen, name)).await {
+                match timeout(
+                    Duration::from_millis(500),
+                    dns_lookup(&self.listen, name, self.vpn.as_ref()),
+                )
+                .await
+                {
                     Ok(Ok(ips)) => (ips, Some(start.elapsed().as_millis() as u64)),
                     _ => (vec![], None),
                 }
@@ -594,6 +617,7 @@ async fn probes_local_dns_and_single_tcp_port() -> Result<()> {
         tcp: Some(tcp.local_addr()?),
         listen: listener.local_addr()?.to_string(),
         query: Some("plc110.mesh".into()),
+        vpn: None,
     };
     let server = async {
         let mut buf = [0; 512];
@@ -628,67 +652,67 @@ async fn probes_local_dns_and_single_tcp_port() -> Result<()> {
 
 pub(super) async fn execute(shared: Shared, action: Action) -> LocalResult {
     if let Action::Diagnose { resource } = action {
-        let plan = {
-            let nets = shared.state.read();
-            diagnostics(
-                &shared.node.lock(),
-                &nets,
-                resource.as_deref(),
-                Time::sample(),
-            )
-        };
+        let plan = diagnostics(&shared, resource.as_deref(), Time::sample());
         return Ok(plan.run().await);
     }
-    let nets = shared.state.read();
-    let mut node = shared.node.lock();
-    let at = Time::sample();
-    match action {
-        Action::Status => return Ok(status(&node, &nets, at)),
-        Action::Connect => node.connected = true,
-        Action::Disconnect => node.connected = false,
-        Action::Exit { resource } => {
-            if exit_control(&nets) != ExitControl::Choose
-                || !live_views(&nets).all(|v| v.online(at))
-            {
-                return Err(StatusCode::FORBIDDEN);
-            }
-            let range = match &resource {
-                Some(selected) => Some(
-                    live_views(&nets)
-                        .find_map(|v| {
-                            v.view
-                                .outgoing
-                                .iter()
-                                .find(|r| {
-                                    r.grant.kind == Kind::Exit
-                                        && !r.mandatory
-                                        && r.grant.resource == *selected
-                                        && v.valid(&r.grant.limit, at)
-                                })
-                                .map(|r| r.grant.destination)
+    let completion = {
+        let nets = shared.state.read();
+        let mut node = shared.node.lock();
+        let at = Time::sample();
+        match action {
+            Action::Status => return Ok(status(&node, &nets, at)),
+            Action::Connect => node.connected = true,
+            Action::Disconnect => node.connected = false,
+            Action::Exit { resource } => {
+                if exit_control(&nets) != ExitControl::Choose
+                    || !live_views(&nets).all(|v| v.online(at))
+                {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                let range = match &resource {
+                    Some(selected) => Some(
+                        live_views(&nets)
+                            .find_map(|v| {
+                                v.view
+                                    .outgoing
+                                    .iter()
+                                    .find(|r| {
+                                        r.grant.kind == Kind::Exit
+                                            && !r.mandatory
+                                            && r.grant.resource == *selected
+                                            && v.valid(&r.grant.limit, at)
+                                    })
+                                    .map(|r| r.grant.destination)
+                            })
+                            .ok_or(StatusCode::FORBIDDEN)?,
+                    ),
+                    None => None,
+                };
+                let pref = super::ExitPref {
+                    selected: resource,
+                    range,
+                };
+                write_file(&node.preference_file, serde_json::to_vec(&pref).unwrap())
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                node.preferences = pref;
+                node.flows.outgoing.retain(|_, s| {
+                    !live_views(&nets).any(|v| {
+                        v.view.outgoing.iter().any(|r| {
+                            !r.mandatory && r.grant.kind == Kind::Exit && s.path.matches(&r.grant)
                         })
-                        .ok_or(StatusCode::FORBIDDEN)?,
-                ),
-                None => None,
-            };
-            let pref = super::ExitPref {
-                selected: resource,
-                range,
-            };
-            write_file(&node.preference_file, serde_json::to_vec(&pref).unwrap())
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            node.preferences = pref;
-            node.flows.outgoing.retain(|_, s| {
-                !live_views(&nets).any(|v| {
-                    v.view.outgoing.iter().any(|r| {
-                        !r.mandatory && r.grant.kind == Kind::Exit && s.path.matches(&r.grant)
                     })
-                })
-            });
+                });
+            }
+            Action::Diagnose { .. } => unreachable!(),
         }
-        Action::Diagnose { .. } => unreachable!(),
-    }
-    node.reconcile(&nets, at)
+        node.reconcile(&nets, at)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        node.tun.completion()
+    };
+    completion
+        .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(status(&node, &nets, at))
+    let nets = shared.state.read();
+    let node = shared.node.lock();
+    Ok(status(&node, &nets, Time::sample()))
 }

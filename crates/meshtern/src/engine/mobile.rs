@@ -73,7 +73,7 @@ impl Tunnel {
         }
         result["sign_out_locked"] = json!(self.sign_out_locked());
         let node = self.0.shared.node.lock();
-        let desired = &node.tun.applied;
+        let desired = node.tun.applied();
         result["connected"] = json!(node.tun.dev.borrow().is_some());
         result["running"] = json!(true);
         if !desired.addresses.is_empty() {

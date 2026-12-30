@@ -316,13 +316,16 @@ impl Directory {
     }
 
     pub async fn listen(&self, socket: UdpSocket) -> std::io::Result<()> {
+        #[cfg(windows)]
+        crate::client::configure_udp(&socket)?;
         self.0.lock().listening = true;
         let mut sweep = tokio::time::interval(Duration::from_secs(5));
         let mut bytes = vec![0; 65535];
         loop {
             tokio::select! {
                 result = socket.recv_from(&mut bytes) => {
-                    let (length, source) = result.inspect_err(|_| *self.0.lock() = Entries::default())?;
+                    let Some((length, source)) = crate::client::listener_result(result).await
+                        .inspect_err(|_| self.0.lock().listening = false)? else { continue };
                     if let Ok(token) = bytes[..length].try_into() {
                         self.observe(token, source);
                     }

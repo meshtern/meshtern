@@ -98,6 +98,7 @@ pub async fn listen(
     // Tonic implements Connected for TlsStream<TcpStream>, including peer certificates.
     let address = socket.local_addr()?;
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(socket)
+        .filter_map(|tcp| async { crate::client::listener_result(tcp).await.transpose() })
         .map(move |tcp| {
             let acceptor = acceptor.clone();
             async move {
@@ -199,6 +200,7 @@ pub struct Center {
     pub public_url: Option<reqwest::Url>,
     pub(crate) settings: Arc<RwLock<Option<crate::domain::settings::Runtime>>>,
     pub(crate) limits: Arc<Limits>,
+    announce_limit: Arc<crate::limits::RateLimit<String>>,
     pub(crate) redis: Option<Arc<Redis>>,
     pub(crate) captcha: Arc<Mutex<Captcha>>,
     sessions: Arc<Mutex<Sessions>>,
@@ -294,6 +296,7 @@ impl Center {
             public_url: None,
             settings: Default::default(),
             limits: Default::default(),
+            announce_limit: Arc::new(crate::limits::RateLimit::new(6, Duration::from_secs(10))),
             redis: None,
             captcha: Default::default(),
             sessions: Default::default(),
@@ -324,7 +327,7 @@ impl Center {
             let (hosts, tenants, actor, action) = match manual {
                 Some((a, hosts)) => {
                     if db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM tenant WHERE id!=?)",
+                        "SELECT EXISTS(SELECT 1 FROM tenant WHERE id!=? AND status!='deleted')",
                         [&a.tenant],
                         |r| r.get::<_, bool>(0),
                     )? {
@@ -823,6 +826,7 @@ impl Control for Center {
         request: Request<wire::Endpoint>,
     ) -> std::result::Result<Response<wire::Accepted>, Status> {
         let cert = certificate(&request)?;
+        self.announce_limit.take(cert.clone()).map_err(status)?;
         let addr = request
             .get_ref()
             .socket

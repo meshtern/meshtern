@@ -7,13 +7,14 @@ use std::{
     process::Command,
     sync::Arc,
 };
+use tokio::sync::watch;
 use tonic::transport::Channel;
 use tun_rs::AsyncDevice;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub const MARK: u32 = 0x4d54;
 
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct Desired {
     pub addresses: BTreeSet<IpAddr>,
     pub routes: BTreeMap<IpNet, IpAddr>,
@@ -44,16 +45,163 @@ pub struct PhysicalNetwork {
 pub struct Interface {
     pub dev: tokio::sync::watch::Sender<Option<Arc<AsyncDevice>>>,
     pub(super) vpn_network: Option<PhysicalNetwork>,
+    pub(super) adapter: Adapter,
+    vpn_applied: Arc<Desired>,
+    worker: Option<RouteWorker>,
+}
+
+#[derive(Clone)]
+pub(super) struct Adapter {
     pub(super) name: String,
     #[cfg(windows)]
     index: u32,
+}
+
+struct SystemRoutes {
+    adapter: Adapter,
+    #[cfg(windows)]
+    dev: Arc<AsyncDevice>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     tables: BTreeSet<bool>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     neighbors: BTreeSet<IpNet>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     guard_check: std::time::Instant,
-    pub(super) applied: Desired,
+    applied: Desired,
+}
+
+struct Report {
+    version: u64,
+    applied: Arc<Desired>,
+    error: Option<String>,
+}
+
+struct RouteWorker {
+    handle: tokio::task::JoinHandle<()>,
+    requests: watch::Sender<(u64, Arc<Desired>)>,
+    reports: watch::Receiver<Report>,
+    submitted: std::time::Instant,
+}
+
+impl RouteWorker {
+    fn start(
+        initial: Desired,
+        mut apply: impl FnMut(Desired) -> (Desired, Result<()>) + Send + 'static,
+    ) -> Self {
+        let (requests, mut pending) = watch::channel((0, Arc::new(initial.clone())));
+        let (finished, reports) = watch::channel(Report {
+            version: 0,
+            applied: Arc::new(initial),
+            error: None,
+        });
+        // One owner serializes guard-before-route ordering and releases policy tables on shutdown.
+        let handle = tokio::task::spawn_blocking(move || {
+            while futures::executor::block_on(pending.changed()).is_ok() {
+                let (version, desired) = pending.borrow_and_update().clone();
+                let (applied, result) = apply((*desired).clone());
+                finished.send_replace(Report {
+                    version,
+                    applied: Arc::new(applied),
+                    error: result.err().map(|e| format!("{e:#}")),
+                });
+            }
+        });
+        Self {
+            handle,
+            requests,
+            reports,
+            submitted: std::time::Instant::now(),
+        }
+    }
+
+    async fn shutdown(self) -> Result<()> {
+        drop(self.requests);
+        self.handle.await.context("Route worker stopped")
+    }
+
+    fn submit(&mut self, desired: Desired) -> Result<()> {
+        if self.submitted.elapsed().as_secs() < 1 && *self.requests.borrow().1 == desired {
+            ensure!(!self.requests.is_closed(), "Route worker stopped");
+            return Ok(());
+        }
+        let version = self.requests.borrow().0 + 1;
+        self.requests
+            .send((version, Arc::new(desired)))
+            .map_err(|_| anyhow::anyhow!("Route worker stopped"))?;
+        self.submitted = std::time::Instant::now();
+        Ok(())
+    }
+
+    fn completion(&self) -> (u64, watch::Receiver<Report>) {
+        (self.requests.borrow().0, self.reports.clone())
+    }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn route_worker_coalesces_while_blocked_and_reports_failure_and_recovery() -> Result<()> {
+    use std::time::Duration;
+    use tokio::{sync::mpsc, time::timeout};
+
+    let (started, mut received) = mpsc::unbounded_channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let mut tun = Interface::vpn_service(Default::default());
+    tun.vpn_network = None;
+    tun.worker = Some(RouteWorker::start(Desired::default(), move |desired| {
+        started.send(desired.clone()).unwrap();
+        if desired.protected.is_empty() {
+            return (desired, Ok(()));
+        }
+        blocked.recv_timeout(Duration::from_secs(2)).unwrap();
+        (Desired::default(), Err(anyhow::anyhow!("guard failed")))
+    }));
+    let mut guarded = Desired::default();
+    guarded.protected.insert("0.0.0.0/0".parse()?);
+    tun.apply(guarded.clone())?;
+    let wait = Duration::from_secs(2);
+    assert_eq!(timeout(wait, received.recv()).await?, Some(guarded.clone()));
+    assert!(tun.applied().protected.is_empty());
+    assert_eq!(tun.desired_guards(), guarded.protected);
+    release.send(())?;
+    assert!(timeout(wait, tun.completion()).await?.is_err());
+    assert!(tun.refresh().is_err());
+
+    guarded.protected.insert("::/0".parse()?);
+    tun.apply(guarded.clone())?;
+    assert_eq!(timeout(wait, received.recv()).await?, Some(guarded));
+    let mut desired = Desired::default();
+    desired.addresses.insert("10.0.0.1".parse()?);
+    tun.apply(desired.clone())?;
+    desired.addresses.insert("10.0.0.2".parse()?);
+    tun.apply(desired.clone())?;
+    let completion = tun.completion();
+    release.send(())?;
+    assert_eq!(timeout(wait, received.recv()).await?, Some(desired.clone()));
+    timeout(wait, completion).await??;
+    assert_eq!(*tun.applied(), desired);
+    tun.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn completion_exposes_routes_immediately_and_shutdown_releases_them() -> Result<()> {
+    let mut tun = Interface::vpn_service(Default::default());
+    let owner = Arc::new(());
+    let released = Arc::downgrade(&owner);
+    tun.worker = Some(RouteWorker::start(Desired::default(), move |desired| {
+        let _keep_alive = &owner;
+        (desired, Ok(()))
+    }));
+    let mut desired = Desired::default();
+    desired.addresses.insert("10.0.0.1".parse()?);
+    desired.protected.insert("192.0.2.1/32".parse()?);
+    tun.apply(desired.clone())?;
+    tun.completion().await?;
+    assert_eq!(*tun.applied(), desired);
+    tun.shutdown().await?;
+    assert!(released.upgrade().is_none());
+    Ok(())
 }
 
 impl Interface {
@@ -117,7 +265,7 @@ impl Interface {
             link.args(["mtu", "1280", "up"]);
             run(link)?;
             Desired {
-                protected: Self::installed_guards(name)?,
+                protected: SystemRoutes::installed_guards(name)?,
                 ..Desired::default()
             }
         };
@@ -126,19 +274,33 @@ impl Interface {
             protected: super::windows::restore(name)?,
             ..Desired::default()
         };
-        Ok(Self {
-            dev: tokio::sync::watch::Sender::new(Some(dev)),
-            vpn_network: None,
+        let adapter = Adapter {
             name: name.into(),
             #[cfg(windows)]
             index: super::windows::interface_index(name)?,
+        };
+        let mut system = SystemRoutes {
+            adapter: adapter.clone(),
+            #[cfg(windows)]
+            dev: dev.clone(),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             tables: BTreeSet::new(),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             neighbors: BTreeSet::new(),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             guard_check: std::time::Instant::now(),
-            applied,
+            applied: applied.clone(),
+        };
+        let worker = RouteWorker::start(applied, move |desired| {
+            let result = system.apply(desired);
+            (system.applied.clone(), result)
+        });
+        Ok(Self {
+            dev: watch::Sender::new(Some(dev)),
+            vpn_network: None,
+            adapter,
+            worker: Some(worker),
+            vpn_applied: Arc::default(),
         })
     }
 
@@ -147,14 +309,85 @@ impl Interface {
         Self {
             dev: tokio::sync::watch::Sender::new(None),
             vpn_network: Some(network),
-            name: "VpnService".into(),
-            tables: BTreeSet::new(),
-            neighbors: BTreeSet::new(),
-            guard_check: std::time::Instant::now(),
-            applied: Desired::default(),
+            adapter: Adapter {
+                name: "VpnService".into(),
+            },
+            worker: None,
+            vpn_applied: Arc::default(),
         }
     }
 
+    pub fn local_subnets(&self) -> Result<Vec<IpNet>> {
+        match &self.vpn_network {
+            Some(network) => Ok(network.subnets.clone()),
+            None => self.adapter.local_subnets(),
+        }
+    }
+
+    pub(super) fn desired_guards(&self) -> BTreeSet<IpNet> {
+        match &self.worker {
+            Some(worker) => worker.requests.borrow().1.protected.clone(),
+            None => self.vpn_applied.protected.clone(),
+        }
+    }
+
+    pub(super) fn applied(&self) -> Arc<Desired> {
+        match &self.worker {
+            Some(worker) => worker.reports.borrow().applied.clone(),
+            None => self.vpn_applied.clone(),
+        }
+    }
+
+    pub(super) fn shutdown(&mut self) -> impl Future<Output = Result<()>> + use<> {
+        let worker = self.worker.take();
+        async move {
+            if let Some(worker) = worker {
+                worker.shutdown().await?;
+            }
+            Ok(())
+        }
+    }
+
+    pub fn apply(&mut self, desired: Desired) -> Result<()> {
+        if let Some(worker) = &mut self.worker {
+            return worker.submit(desired);
+        }
+        self.vpn_applied = Arc::new(desired);
+        Ok(())
+    }
+
+    pub(super) fn refresh(&self) -> Result<()> {
+        let Some(worker) = &self.worker else {
+            return Ok(());
+        };
+        worker
+            .reports
+            .has_changed()
+            .context("Route worker stopped")?;
+        if let Some(error) = &worker.reports.borrow().error {
+            anyhow::bail!("{error}");
+        }
+        Ok(())
+    }
+
+    pub(super) fn completion(&self) -> impl Future<Output = Result<()>> + use<> {
+        let pending = self.worker.as_ref().map(RouteWorker::completion);
+        async move {
+            if let Some((version, mut reports)) = pending {
+                let report = reports
+                    .wait_for(|r| r.version >= version)
+                    .await
+                    .context("Route worker stopped")?;
+                if let Some(error) = &report.error {
+                    anyhow::bail!("{error}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+impl Adapter {
     pub(super) fn physical_interfaces(
         &self,
     ) -> Result<impl Iterator<Item = getifaddrs::Interface> + '_> {
@@ -170,9 +403,6 @@ impl Interface {
     }
 
     pub fn local_subnets(&self) -> Result<Vec<IpNet>> {
-        if let Some(network) = &self.vpn_network {
-            return Ok(network.subnets.clone());
-        }
         let mut ranges = Vec::new();
         for interface in self.physical_interfaces()? {
             if let (Some(ip), Some(mask)) =
@@ -183,12 +413,10 @@ impl Interface {
         }
         Ok(ranges)
     }
+}
 
-    pub fn apply(&mut self, desired: Desired) -> Result<()> {
-        if self.vpn_network.is_some() {
-            self.applied = desired;
-            return Ok(());
-        }
+impl SystemRoutes {
+    fn apply(&mut self, desired: Desired) -> Result<()> {
         #[cfg(windows)]
         let desired = {
             let mut routes = desired.routes;
@@ -205,7 +433,7 @@ impl Interface {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if !self.applied.protected.is_empty()
             && self.guard_check.elapsed().as_secs() >= 1
-            && Self::installed_guards(&self.name)? != self.applied.protected
+            && Self::installed_guards(&self.adapter.name)? != self.applied.protected
         {
             self.protect(&self.applied.protected)?;
         }
@@ -285,7 +513,7 @@ fn run(mut command: Command) -> Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-impl Interface {
+impl SystemRoutes {
     fn installed_guards(name: &str) -> Result<BTreeSet<IpNet>> {
         let output = Command::new("nft")
             .args(["-j", "list", "tables"])
@@ -351,7 +579,7 @@ impl Interface {
             },
             &IpNet::from(addr).to_string(),
             "dev",
-            &self.name,
+            &self.adapter.name,
         ]);
         if add && addr.is_ipv6() {
             cmd.arg("nodad");
@@ -367,7 +595,7 @@ impl Interface {
             .keys()
             .any(|net| net.addr().is_ipv4() && net.prefix_len() < 32)
         {
-            for lan in self.local_subnets()? {
+            for lan in self.adapter.local_subnets()? {
                 if lan.addr().is_ipv4()
                     && lan.prefix_len() < 32
                     && routes.keys().any(|net| net.contains(&lan))
@@ -461,14 +689,21 @@ impl Interface {
             let mut managed = routes
                 .iter()
                 .filter(|r| r["table"] == "53191" || r["table"] == 53191);
-            if managed.clone().any(|r| r["dev"] == self.name) {
+            if managed.clone().any(|r| r["dev"] == self.adapter.name) {
                 let mut cmd = self.ip(v6);
                 cmd.args([
-                    "route", "flush", "table", "53191", "dev", &self.name, "proto", "186",
+                    "route",
+                    "flush",
+                    "table",
+                    "53191",
+                    "dev",
+                    &self.adapter.name,
+                    "proto",
+                    "186",
                 ]);
                 run(cmd)?;
             }
-            if !managed.any(|r| r["dev"] != self.name) {
+            if !managed.any(|r| r["dev"] != self.adapter.name) {
                 let mut cmd = self.ip(v6);
                 cmd.args([
                     "rule", "del", "pref", "12432", "not", "fwmark", "0x4d54", "table", "53191",
@@ -502,7 +737,7 @@ impl Interface {
             "metric",
             "50",
             "dev",
-            &self.name,
+            &self.adapter.name,
             "src",
             &addr.to_string(),
         ]);
@@ -512,7 +747,7 @@ impl Interface {
     // Replace all affected prefixes in one transaction, independently of the tunnel lifetime.
     fn protect(&self, ranges: &BTreeSet<IpNet>) -> Result<()> {
         use std::{io::Write, process::Stdio};
-        let table = format!("meshtern_{}", self.name);
+        let table = format!("meshtern_{}", self.adapter.name);
         let mut batch = format!("add table inet {table}\ndelete table inet {table}\n");
         if !ranges.is_empty() {
             batch.push_str(&format!(
@@ -522,7 +757,7 @@ impl Interface {
         meta mark {MARK} accept
         oifname {{ "lo", "{}" }} accept
 "#,
-                self.name
+                self.adapter.name
             ));
             for net in ranges {
                 let family = match net {
@@ -552,11 +787,8 @@ impl Interface {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-impl Drop for Interface {
+impl Drop for SystemRoutes {
     fn drop(&mut self) {
-        if self.vpn_network.is_some() {
-            return;
-        }
         self.applied.routes.clear();
         if let Err(error) = self.release_unused_tables() {
             eprintln!("Cannot release routing policy: {error:#}");
@@ -568,10 +800,9 @@ impl Drop for Interface {
 }
 
 #[cfg(windows)]
-impl Interface {
+impl SystemRoutes {
     fn address(&self, addr: IpAddr, add: bool) -> Result<()> {
-        let device = self.dev.borrow();
-        let dev = device.as_ref().context("Missing Wintun adapter")?;
+        let dev = &self.dev;
         if !add {
             return Ok(dev.remove_address(addr)?);
         }
@@ -598,14 +829,14 @@ impl Interface {
             },
             "route",
             &net.to_string(),
-            &self.name,
+            &self.adapter.name,
             "store=active",
         ]);
         run(cmd)
     }
 
     fn protect(&self, ranges: &BTreeSet<IpNet>) -> Result<()> {
-        super::windows::apply(&self.name, ranges)
+        super::windows::apply(&self.adapter.name, ranges)
     }
 }
 
@@ -625,7 +856,7 @@ impl Uplink {
             #[cfg(unix)]
             vpn_service: _tun.vpn_network.is_some(),
             #[cfg(windows)]
-            index: super::windows::physical_interface(addr, _tun.index)?,
+            index: super::windows::physical_interface(addr, _tun.adapter.index)?,
         })
     }
 

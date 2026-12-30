@@ -88,7 +88,7 @@ if $uninstall; then
     rm -f -- "$env_file"
     systemctl daemon-reload
     if $purge; then
-        rm -f -- "$home"/{device.json,pending.json,server.lock,service.json,exit.json,control-address.json}
+        rm -f -- "$home"/{device.json,pending.json,server.lock,service.json,exit.json,control-address.json,wg.key}
         rmdir --ignore-fail-on-non-empty -- "$home"
     fi
     exit 0
@@ -104,7 +104,7 @@ for origin in "$server" "$grpc"; do
     [[ $origin =~ ^https://$host(:([0-9]{1,5}))?/?$ ]] || die 'Supply --server and --grpc as HTTPS origins'
     check_port "${BASH_REMATCH[3]:-443}"
 done
-[[ $tun =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}$ ]] || die 'Invalid --tun'
+[[ $tun =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,14}$ ]] || die 'Invalid --tun'
 octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
 ip="(($octet\.){3}$octet|\[[0-9A-Fa-f:.]+\])"
 [[ $listen =~ ^$ip:[0-9]{1,5}$ ]] || die 'Invalid --listen, expected IP:PORT'

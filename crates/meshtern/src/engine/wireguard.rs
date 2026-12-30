@@ -17,7 +17,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use easytier_core::wireguard::engine::{ClientConfig, ClientSessionHandle, WireGuardEngine};
-use std::{collections::HashMap, fs, io::ErrorKind, net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, fs, net::SocketAddr, sync::Arc};
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, watch},
@@ -144,6 +144,8 @@ impl WireGuardGateway {
         state: &State,
     ) -> Result<Self> {
         let socket = Arc::new(UdpSocket::bind(listen).await?);
+        #[cfg(windows)]
+        crate::client::configure_udp(&socket)?;
         let path = home.join("wg.key");
         let private: [u8; 32] = match fs::read(&path) {
             Ok(bytes) => bytes.try_into().ok().context("Invalid wg.key length")?,
@@ -217,14 +219,7 @@ impl WireGuardGateway {
                     }
                 }
                 read = self.socket.recv_from(&mut buf) => {
-                    let (size, remote) = match read {
-                        Ok(datagram) => datagram,
-                        Err(error) if matches!(error.kind(),
-                            ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::ConnectionReset
-                            | ErrorKind::ConnectionAborted | ErrorKind::ConnectionRefused
-                        ) => continue,
-                        Err(error) => return Err(error.into()),
-                    };
+                    let Some((size, remote)) = crate::client::listener_result(read).await? else { continue };
                     self.engine.handle_datagram(self.socket.clone(), remote, &buf[..size]).await;
                     // The engine publishes confirmed sessions synchronously with the datagram.
                     while let Ok(handle) = self.accepted.try_recv() {
@@ -329,7 +324,7 @@ impl Node {
         at: Time,
     ) -> Option<()> {
         let f = packet.flow;
-        if f.src != peer.address {
+        if packet.bytes.len() > super::transport::MAX_IP_PACKET || f.src != peer.address {
             return None;
         }
         if let Some(mut session) = self.flows.outgoing.remove(&f) {

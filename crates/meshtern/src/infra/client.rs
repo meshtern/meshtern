@@ -23,6 +23,98 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
+#[cfg(any(feature = "engine", feature = "center"))]
+pub(crate) async fn listener_result<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    use std::io::ErrorKind;
+    let error = match result {
+        Ok(item) => return Ok(Some(item)),
+        Err(error) => error,
+    };
+    if matches!(
+        error.kind(),
+        ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionRefused
+    ) {
+        return Ok(None);
+    }
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(10040) {
+        // WSAEMSGSIZE discards one oversized datagram.
+        return Ok(None);
+    }
+    #[cfg(windows)]
+    let exhausted = matches!(error.raw_os_error(), Some(10024 | 10055));
+    #[cfg(not(windows))]
+    let exhausted = matches!(error.raw_os_error(), Some(23 | 24 | 105)); // ENFILE, EMFILE, ENOBUFS
+    if exhausted || error.kind() == ErrorKind::OutOfMemory {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        return Ok(None);
+    }
+    Err(error)
+}
+
+#[cfg(all(windows, any(feature = "engine", feature = "center")))]
+pub(crate) fn configure_udp(socket: &tokio::net::UdpSocket) -> std::io::Result<()> {
+    use std::{os::windows::io::AsRawSocket, ptr};
+    use windows_sys::Win32::Networking::WinSock::{
+        SIO_UDP_CONNRESET, SOCKET_ERROR, WSAGetLastError, WSAIoctl,
+    };
+    let disabled = 0u32;
+    let mut returned = 0;
+    // Synchronous ioctl. Both DWORDs and the borrowed socket live through the call.
+    unsafe {
+        if WSAIoctl(
+            socket.as_raw_socket() as _,
+            SIO_UDP_CONNRESET,
+            ptr::from_ref(&disabled).cast(),
+            size_of::<u32>() as u32,
+            ptr::null_mut(),
+            0,
+            &mut returned,
+            ptr::null_mut(),
+            None,
+        ) == SOCKET_ERROR
+        {
+            return Err(std::io::Error::from_raw_os_error(WSAGetLastError()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, any(feature = "center", feature = "engine")))]
+#[tokio::test]
+async fn listener_retries_resets_and_backs_off_only_on_exhaustion() {
+    use std::io::ErrorKind::*;
+    for kind in [
+        Interrupted,
+        WouldBlock,
+        ConnectionReset,
+        ConnectionAborted,
+        ConnectionRefused,
+    ] {
+        assert_eq!(listener_result::<()>(Err(kind.into())).await.unwrap(), None);
+    }
+    let start = std::time::Instant::now();
+    assert_eq!(
+        listener_result::<()>(Err(OutOfMemory.into()))
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(start.elapsed() >= Duration::from_millis(50));
+    assert_eq!(
+        listener_result::<()>(Err(PermissionDenied.into()))
+            .await
+            .unwrap_err()
+            .kind(),
+        PermissionDenied
+    );
+    assert_eq!(listener_result(Ok(42)).await.unwrap(), Some(42));
+}
+
 pub fn is_older_version(client: &str, server: &str) -> bool {
     fn numeric(s: &str) -> bool {
         !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
@@ -629,13 +721,28 @@ pub async fn sync(
 }
 
 pub async fn stream(
-    mut rpc: ControlClient<Channel>,
+    rpc: ControlClient<Channel>,
     profile: &Profile,
     state: &State,
     discovery: Option<(&tokio::net::UdpSocket, SocketAddr)>,
     observe: impl Fn(&Live, Time, &mut wire::Probe),
     install: impl Fn(&Networks, Option<&str>) -> Result<()>,
 ) -> Result<()> {
+    stream_with_installation(rpc, profile, state, discovery, observe, |nets, cert| {
+        Ok(std::future::ready(install(nets, cert)))
+    })
+    .await
+}
+
+pub(crate) async fn stream_with_installation<F: Future<Output = Result<()>> + Send + 'static>(
+    mut rpc: ControlClient<Channel>,
+    profile: &Profile,
+    state: &State,
+    discovery: Option<(&tokio::net::UdpSocket, SocketAddr)>,
+    observe: impl Fn(&Live, Time, &mut wire::Probe),
+    mut install: impl FnMut(&Networks, Option<&str>) -> Result<F>,
+) -> Result<()> {
+    let mut installations = tokio::task::JoinSet::new();
     let (tx, rx) = mpsc::channel(64);
     let mut stream =
         tokio::time::timeout(Duration::from_secs(5), rpc.sync(ReceiverStream::new(rx)))
@@ -649,7 +756,11 @@ pub async fn stream(
     let mut joined = Time::sample().tick;
     loop {
         let frame = tokio::select! {
-            frame=stream.message()=>frame?.context("Control stream closed")?,
+            Some(completed) = installations.join_next() => {
+                completed??;
+                continue;
+            }
+            frame=stream.message(), if installations.len() < 64 =>frame?.context("Control stream closed")?,
             _=tick.tick()=>{
                 let probes = {
                     let mut guard = state.write();
@@ -709,7 +820,8 @@ pub async fn stream(
                 nets.server_version = (!w.server_version.is_empty()).then_some(w.server_version);
                 joins
             };
-            install(&state.read(), w.tunnel_certificate.as_deref())?;
+            let completion = install(&state.read(), w.tunnel_certificate.as_deref())?;
+            completion.await?;
             for withdrawal in w.withdrawals {
                 ensure!(
                     !w.networks.contains(&withdrawal.network_id),
@@ -776,7 +888,7 @@ pub async fn stream(
             }
             continue;
         }
-        let (result, update) = {
+        let (mut result, update, completion) = {
             let mut guard = state.write();
             let net = guard
                 .by_id
@@ -790,38 +902,47 @@ pub async fn stream(
                 }
                 Received::Update(u) => {
                     let result = net.install(&u, &reg.verify_key, Time::sample());
-                    let mut outcome = result;
-                    if result == Outcome::Applied
-                        && let Err(err) = install(&guard, None)
-                    {
-                        eprintln!("Network installation failed: {err:#}");
-                        guard
-                            .by_id
-                            .get_mut(&scope.network_id)
-                            .unwrap()
-                            .current
-                            .as_mut()
-                            .unwrap()
-                            .suspended = true;
-                        outcome = Outcome::Failed;
-                    }
-                    (outcome, u)
+                    let completion = (result == Outcome::Applied).then(|| install(&guard, None));
+                    (result, u, completion)
                 }
                 Received::Welcome(_) | Received::UdpChallenge(_) => unreachable!(),
             }
         };
-        let mut operations = update.operation_ids;
-        if result != Outcome::Applied || operations.is_empty() {
-            operations = vec![String::new()];
-        }
-        for operation_id in operations {
-            let ack = Applied {
-                view_seq: update.view_seq,
-                operation_id,
-                result: result as i32,
-                reason_code: result.as_str_name().into(),
-            };
-            send(&tx, &scope, Event::Applied(ack)).await?;
-        }
+        let tx = tx.clone();
+        let state = state.clone();
+        // Keep probes and later views moving while the OS applies this revision.
+        installations.spawn(async move {
+            if let Some(completion) = completion {
+                let installed = match completion {
+                    Ok(wait) => wait.await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = installed {
+                    eprintln!("Network installation failed: {error:#}");
+                    if let Some(net) = state.write().by_id.get_mut(&scope.network_id)
+                        && net.scope == scope
+                        && let Some(live) = &mut net.current
+                        && live.seq == update.view_seq
+                    {
+                        live.suspended = true;
+                    }
+                    result = Outcome::Failed;
+                }
+            }
+            let mut operations = update.operation_ids;
+            if result != Outcome::Applied || operations.is_empty() {
+                operations = vec![String::new()];
+            }
+            for operation_id in operations {
+                let ack = Applied {
+                    view_seq: update.view_seq,
+                    operation_id,
+                    result: result as i32,
+                    reason_code: result.as_str_name().into(),
+                };
+                send(&tx, &scope, Event::Applied(ack)).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
     }
 }

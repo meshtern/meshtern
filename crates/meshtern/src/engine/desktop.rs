@@ -147,9 +147,10 @@ impl Desktop {
     async fn start(&self, selected: &Selection, connected: bool) -> Result<Instance> {
         let config = &self.config;
         let home = selected.prepare(&config.home, self.remote()?, None)?;
+        let name = config.tun.clone();
         super::start(
             &home,
-            || super::routes::Interface::new(&config.tun),
+            move || super::routes::Interface::new(&name),
             config.listen,
             config.advertise,
             connected,
@@ -197,7 +198,7 @@ impl Desktop {
         }
         let agent = self.agent.as_mut().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         if agent.workers.try_join_next().is_some() {
-            agent.workers.shutdown().await;
+            let _ = agent.shutdown().await;
             self.agent = None;
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -392,12 +393,19 @@ impl Desktop {
                         return Err(StatusCode::FORBIDDEN);
                     }
                     agent.workers.shutdown().await;
+                    let completion = {
+                        let mut node = agent.shared.node.lock();
+                        node.tun
+                            .apply(Default::default())
+                            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                        node.tun.completion()
+                    };
+                    completion
+                        .await
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                     agent
-                        .shared
-                        .node
-                        .lock()
-                        .tun
-                        .apply(Default::default())
+                        .shutdown_routes()
+                        .await
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                 }
                 self.selected = None;
@@ -466,7 +474,7 @@ pub async fn serve(
     }
     fs::remove_file(path.join("service.json"))?;
     if let Some(mut agent) = service.lock().await.agent.take() {
-        agent.workers.shutdown().await;
+        agent.shutdown().await?;
     }
     Ok(())
 }

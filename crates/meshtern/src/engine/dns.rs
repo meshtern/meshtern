@@ -41,7 +41,7 @@ fn protected_resolver(tun: &Interface) -> Option<IpAddr> {
             network
                 .dns
                 .iter()
-                .find(|ip| tun.applied.protected.iter().any(|net| net.contains(*ip)))
+                .find(|ip| tun.applied().protected.iter().any(|net| net.contains(*ip)))
         })
         .copied()
 }
@@ -106,11 +106,12 @@ fn protected_resolver_uses_grant_checked_routing_only_in_its_range() {
         subnets: vec![],
         dns: vec![dns],
     });
-    tun.applied
-        .protected
-        .insert("203.0.113.0/24".parse().unwrap());
+    let mut desired = super::routes::Desired::default();
+    desired.protected.insert("203.0.113.0/24".parse().unwrap());
+    tun.apply(desired.clone()).unwrap();
     assert_eq!(vpn_server(&tun), VPN_SERVER);
-    tun.applied.protected.insert("0.0.0.0/0".parse().unwrap());
+    desired.protected.insert("0.0.0.0/0".parse().unwrap());
+    tun.apply(desired).unwrap();
     assert_eq!(vpn_server(&tun), dns);
 }
 
@@ -304,7 +305,7 @@ fn plan(shared: &Shared, name: &str) -> Plan {
     let at = Time::sample();
     let mut specific = 0;
     plan.use_system = node.tun.vpn_network.as_ref().is_some_and(|network| {
-        (node.tun.applied.protected.is_empty() || !network.dns.is_empty())
+        (node.tun.applied().protected.is_empty() || !network.dns.is_empty())
             && protected_resolver(&node.tun).is_none()
             && public_name(&state, name)
     });
@@ -409,7 +410,7 @@ async fn ask(shared: &Shared, server: &Resolver, id: u16, q: &Query) -> Option<M
     .then_some(message)
 }
 
-async fn resolve(shared: &Shared, raw: &[u8]) -> Result<Vec<u8>> {
+pub(super) async fn resolve(shared: &Shared, raw: &[u8]) -> Result<Vec<u8>> {
     let Some((id, q)) = query(raw) else {
         let input = Message::from_vec(raw)?;
         return Ok(Message::new()
@@ -528,6 +529,8 @@ async fn lookup(
                 false => "[::]:0",
             };
             let socket = UdpSocket::bind(bind).await?;
+            #[cfg(windows)]
+            crate::client::configure_udp(&socket)?;
             #[cfg(windows)]
             super::windows::pin(&socket, index, address.is_ipv6())?;
             socket.connect(address).await?;
@@ -693,6 +696,8 @@ impl Server {
             "DNS requires a loopback address and port"
         );
         let udp = Arc::new(UdpSocket::bind(address).await?);
+        #[cfg(windows)]
+        crate::client::configure_udp(&udp)?;
         let tcp = TcpListener::bind(address).await?;
         Ok(Some(Self { udp, tcp }))
     }
@@ -703,7 +708,7 @@ impl Server {
         loop {
             tokio::select! {
                 result=self.udp.recv_from(&mut buf), if jobs.len()<128 => {
-                    let (n,addr)=result?;
+                    let Some((n, addr)) = crate::client::listener_result(result).await? else { continue };
                     let socket=self.udp.clone();
                     let raw=buf[..n].to_vec();
                     let state=shared.clone();
@@ -714,7 +719,7 @@ impl Server {
                     });
                 }
                 result=self.tcp.accept(), if jobs.len()<128 => {
-                    let (mut socket,_)=result?;
+                    let Some((mut socket, _)) = crate::client::listener_result(result).await? else { continue };
                     let state=shared.clone();
                     jobs.spawn(async move {
                         let _=timeout(Duration::from_secs(8),async move {

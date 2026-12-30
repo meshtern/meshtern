@@ -135,7 +135,9 @@ async fn discover(
         let local = {
             let node = shared.node.lock();
             let tun = &node.tun;
-            tun.physical_interfaces()
+            let applied = tun.applied();
+            tun.adapter
+                .physical_interfaces()
                 .into_iter()
                 .flatten()
                 .filter(|iface| {
@@ -149,7 +151,7 @@ async fn discover(
                     supported(*ip)
                         && candidate_ip(*ip, false)
                         && (address.ip().is_unspecified() || address.ip() == *ip)
-                        && !tun.applied.addresses.contains(ip)
+                        && !applied.addresses.contains(ip)
                 })
                 .collect::<BTreeSet<_>>()
                 .into_iter()
@@ -174,6 +176,42 @@ async fn discover(
     }
 }
 
+fn reconnect_delay(error: &anyhow::Error, failures: u32) -> (&'static str, Option<Duration>) {
+    let (message, minimum) = match error
+        .downcast_ref::<tonic::Status>()
+        .map(|s| (s.code(), s.message()))
+    {
+        Some((tonic::Code::PermissionDenied, "DEVICE_REVOKED")) => return ("device_revoked", None),
+        Some((tonic::Code::PermissionDenied, "DEVICE_DISABLED")) => ("device_disabled", 10),
+        Some((tonic::Code::ResourceExhausted, "RATE_LIMITED")) => ("control_unavailable", 5),
+        _ => ("control_unavailable", 1),
+    };
+    let base = (1u64 << failures.min(5)).clamp(minimum, 30) * 1000;
+    use rand::Rng;
+    let delay = rand::thread_rng().gen_range(base.min(27_000)..=(base + base / 5).min(30_000));
+    (message, Some(Duration::from_millis(delay)))
+}
+
+#[test]
+fn reconnect_slows_down_disabled_and_rate_limited_devices() {
+    let transient = anyhow::anyhow!("offline");
+    for (failure, seconds) in [1, 2, 4, 8, 16, 27].into_iter().enumerate() {
+        let delay = reconnect_delay(&transient, failure as u32).1.unwrap();
+        assert!((seconds * 1000..=(seconds * 1200).min(30_000)).contains(&delay.as_millis()));
+    }
+    let disabled = tonic::Status::permission_denied("DEVICE_DISABLED").into();
+    let (message, delay) = reconnect_delay(&disabled, 0);
+    assert_eq!(message, "device_disabled");
+    assert!(delay.unwrap().as_secs() >= 10);
+    let limited = tonic::Status::resource_exhausted("RATE_LIMITED").into();
+    assert!(reconnect_delay(&limited, 0).1.unwrap().as_secs() >= 5);
+    let revoked = tonic::Status::permission_denied("DEVICE_REVOKED").into();
+    assert_eq!(
+        reconnect_delay(&revoked, u32::MAX),
+        ("device_revoked", None)
+    );
+}
+
 async fn control(
     shared: Shared,
     profile: &Profile,
@@ -188,12 +226,13 @@ async fn control(
         .parent()
         .context("Missing profile directory")?
         .to_owned();
+    let mut failures = 0u32;
     let mut announced = None;
     let mut refresh = false;
     loop {
         let attempt = async {
             let address = socket.udp.local_addr()?;
-            let protected = !shared.node.lock().tun.applied.protected.is_empty();
+            let protected = !shared.node.lock().tun.applied().protected.is_empty();
             let grpc = match first_peer.take() {
                 Some(addr) => Some(addr),
                 None => {
@@ -227,6 +266,8 @@ async fn control(
                         SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
                     };
                     let probe = UdpSocket::bind(SocketAddr::new(bind, 0)).await?;
+                    #[cfg(windows)]
+                    crate::client::configure_udp(&probe)?;
                     uplink.pin(&probe, grpc.is_ipv6())?;
                     probe.connect(grpc).await?;
                     Some(SocketAddr::new(probe.local_addr()?.ip(), address.port()))
@@ -253,7 +294,7 @@ async fn control(
                 .then_some((&socket.udp, socket.destination(grpc)));
             let reports = Mutex::new(Endpoints::default());
             let (rotate, mut requested) = tokio::sync::watch::channel(false);
-            let stream = client::stream(
+            let stream = client::stream_with_installation(
                 rpc.clone(),
                 profile,
                 &shared.state,
@@ -290,8 +331,11 @@ async fn control(
                             .is_some_and(|v| v.rotate_requested && !v.resuming)
                     }));
                     node.reconcile(nets, Time::sample())?;
+                    if nets.by_id.is_empty() || node::live_views(nets).next().is_some() {
+                        failures = 0;
+                    }
                     node.last_error = None;
-                    Ok(())
+                    Ok(node.tun.completion())
                 },
             );
             let stream = async {
@@ -341,51 +385,62 @@ async fn control(
                 continue;
             }
         };
-        if let Ok(rpc) = attempt {
-            let rotation = profile.rotate_with(&home, Some(rpc));
-            let result = tokio::time::timeout(Duration::from_secs(30), rotation).await;
-            *retry = tokio::time::Instant::now() + Duration::from_secs(60);
-            if matches!(result, Ok(Ok(_))) {
-                return Profile::load(&home);
+        let error = match attempt {
+            Err(error) => error,
+            Ok(rpc) => {
+                let rotation = profile.rotate_with(&home, Some(rpc));
+                let result = tokio::time::timeout(Duration::from_secs(30), rotation).await;
+                *retry = tokio::time::Instant::now() + Duration::from_secs(60);
+                if matches!(result, Ok(Ok(_))) {
+                    return Profile::load(&home);
+                }
+                eprintln!("Device certificate rotation failed, retrying in one minute");
+                continue;
             }
-            eprintln!("Device certificate rotation failed, retrying in one minute");
-            continue;
-        }
-        let revoked = attempt.as_ref().is_err_and(|err| {
-            err.downcast_ref::<tonic::Status>().is_some_and(|status| {
-                status.code() == tonic::Code::PermissionDenied
-                    && status.message() == "DEVICE_REVOKED"
-            })
-        });
+        };
+        let (message, delay) = reconnect_delay(&error, failures);
+        failures = failures.saturating_add(1);
         {
             let mut nets = shared.state.write();
             nets.disconnect(Time::sample());
-            let mut node = shared.node.lock();
-            if revoked {
+            if delay.is_none() {
                 for live in nets.by_id.values_mut().filter_map(|n| n.current.as_mut()) {
                     live.suspended = true;
                 }
-                node.last_error = Some("device_revoked".into());
             }
-            if !revoked {
-                node.last_error = Some("control_unavailable".into());
+            shared.node.lock().last_error = Some(message.into());
+        }
+        let Some(delay) = delay else {
+            return std::future::pending().await;
+        };
+        if std::env::var_os("MESHTERN_TRACE").is_some() {
+            eprintln!("Control connection ended: {error:#}")
+        }
+        tokio::select! {
+            _ = sleep(delay) => {},
+            _ = shared.reconnect.notified() => {
+                announced = None;
+                refresh = true;
             }
         }
-        if revoked {
-            std::future::pending::<()>().await;
-        }
-        if let Err(err) = attempt
-            && std::env::var_os("MESHTERN_TRACE").is_some()
-        {
-            eprintln!("Control connection ended: {err:#}")
-        }
-        sleep(Duration::from_secs(1)).await;
     }
 }
 
 struct Instance {
     shared: Shared,
     workers: JoinSet<Result<()>>,
+}
+
+impl Instance {
+    async fn shutdown(&mut self) -> Result<()> {
+        self.workers.shutdown().await;
+        self.shutdown_routes().await
+    }
+
+    async fn shutdown_routes(&self) -> Result<()> {
+        let shutdown = self.shared.node.lock().tun.shutdown();
+        shutdown.await
+    }
 }
 
 #[cfg(any(feature = "center", unix))]
@@ -396,7 +451,7 @@ impl Instance {
         node.local
             .streams
             .uplink()
-            .filter(|_| node.connected || !node.tun.applied.protected.is_empty())
+            .filter(|_| node.connected || !node.tun.applied().protected.is_empty())
     }
 
     fn network_switched(&self, network: &str) -> Result<()> {
@@ -421,7 +476,7 @@ impl Instance {
             .values()
             .any(|n| n.current.as_ref().is_some_and(|v| v.view.sign_out_locked()));
         let unknown = nets.by_id.is_empty() || nets.by_id.values().any(|n| n.current.is_none());
-        managed || (unknown && !self.shared.node.lock().tun.applied.protected.is_empty())
+        managed || (unknown && !self.shared.node.lock().tun.applied().protected.is_empty())
     }
 }
 
@@ -483,7 +538,7 @@ async fn replace_binding(shared: &Shared, profile: &Profile, address: SocketAddr
 
 async fn start(
     home: &Path,
-    open: impl FnOnce() -> Result<routes::Interface>,
+    open: impl FnOnce() -> Result<routes::Interface> + Send + 'static,
     mut listen: SocketAddr,
     advertise: Option<SocketAddr>,
     connected: bool,
@@ -496,8 +551,8 @@ async fn start(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ExitPref::default(),
         Err(e) => return Err(e.into()),
     };
-    let tun = open()?;
-    let name = tun.name.clone();
+    let tun = tokio::task::spawn_blocking(open).await??;
+    let name = tun.adapter.name.clone();
     let vpn_service = tun.vpn_network.is_some();
     let file = home.join("control-address.json");
     let authority = crate::store::digest(format!("{}\n{}", profile.remote.grpc, profile.remote.ca));
@@ -516,7 +571,10 @@ async fn start(
         && advertise.is_none()
         && profile.intent.endpoint.is_none();
     let first_peer = match auto {
-        true => host.resolve(true, !tun.applied.protected.is_empty()).await,
+        true => {
+            host.resolve(true, !tun.applied().protected.is_empty())
+                .await
+        }
         false => None,
     };
     // DNS may recover after the listeners have started. Keep both families available until then.
@@ -534,6 +592,8 @@ async fn start(
         }
         false => UdpSocket::bind(listen).await?,
     };
+    #[cfg(windows)]
+    crate::client::configure_udp(&udp)?;
     // A shared relay receives bursts from many peers through this one socket.
     socket2::SockRef::from(&udp).set_recv_buffer_size(2 * 1024 * 1024)?;
     let address = udp.local_addr()?;
@@ -712,11 +772,16 @@ async fn start(
                     let enabled = node.connected && node::live_views(&nets)
                         .any(|live| live.online(at) && live.view.p2p_stun_enabled);
                     node.local.socket.stun.enabled.store(enabled, Ordering::Relaxed);
-                    if let Err(error) = node.tick(&nets, at, &resolver) {
+                    let health = node.tun.refresh();
+                    if let Err(error) = node.tick(&nets, at, &resolver).and(health) {
                         if node.last_error.as_deref() != Some("network_installation_failed") {
                             eprintln!("Network installation failed: {error:#}");
                         }
                         node.last_error = Some("network_installation_failed".into());
+                        continue;
+                    }
+                    if node.last_error.as_deref() == Some("network_installation_failed") {
+                        node.last_error = None;
                     }
                 }
                 Some(msg) = rx.recv() => {
@@ -766,9 +831,10 @@ pub async fn run(
     advertise: Option<SocketAddr>,
     #[cfg(feature = "wireguard")] wg_listen: Option<SocketAddr>,
 ) -> Result<()> {
+    let name = name.to_owned();
     let mut agent = start(
         home,
-        || routes::Interface::new(name),
+        move || routes::Interface::new(&name),
         listen,
         advertise,
         true,
@@ -790,10 +856,10 @@ pub async fn run(
     };
     let result = tokio::select! {
         r=stopping=>r.map_err(Into::into),
-        r=server.serve(agent.shared, ipc::execute)=>r,
+        r=server.serve(agent.shared.clone(), ipc::execute)=>r,
         r=agent.workers.join_next()=>r.context("No agent workers")?.context("Agent worker stopped")?,
     };
-    agent.workers.shutdown().await;
+    agent.shutdown().await?;
     std::fs::remove_file(home.join("service.json"))?;
     result
 }

@@ -5,10 +5,18 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use prost::Message;
 use snow::{HandshakeState, StatelessTransportState};
 
+use std::collections::VecDeque;
+
+struct Pending {
+    nonce: u64,
+    sent: i64,
+    handshake: HandshakeState,
+}
+
 /// The route header is visible to the hops. Only the endpoints have this state.
 #[derive(Default)]
 pub struct EndToEnd {
-    pending: Option<HandshakeState>,
+    pending: VecDeque<Pending>,
     cipher: Option<StatelessTransportState>,
     sent: u64,
     received: ReplayWindow,
@@ -32,7 +40,8 @@ impl EndToEnd {
         target: &Peer,
         tick: i64,
     ) -> Result<Option<Hop>> {
-        if tick - self.last_poll < 700 && self.last_poll != 0 {
+        let interval = if self.available(tick) { 700 } else { 1200 };
+        if tick - self.last_poll < interval && self.last_poll != 0 {
             return Ok(None);
         }
         self.last_poll = tick;
@@ -55,10 +64,19 @@ impl EndToEnd {
             .build_initiator()?;
         let mut buf = [0; 256];
         let n = ik.write_message(&[], &mut buf)?;
-        self.pending = Some(ik);
+        let nonce = rand::random::<std::num::NonZeroU64>().get();
+        if self.pending.len() == 2 {
+            self.pending.pop_front();
+        }
+        self.pending.push_back(Pending {
+            nonce,
+            sent: tick,
+            handshake: ik,
+        });
         self.last_tx = tick;
         Ok(Some(Hop {
             kind: Kind::Open.into(),
+            nonce,
             route: route.into(),
             payload: buf[..n].to_vec(),
             ..Default::default()
@@ -83,15 +101,23 @@ impl EndToEnd {
             route: hop.route.clone(),
             payload: buf[..n].to_vec(),
             reverse: true,
-            nonce: 0,
+            nonce: hop.nonce,
         })
     }
 
     pub fn finish(&mut self, hop: &Hop, tick: i64) -> Result<()> {
-        let mut ik = self.pending.take().context("No pending session")?;
-        ik.read_message(&hop.payload, &mut [0; 128])?;
-        self.install(ik, tick)?;
-        self.rtt_ms = Some((tick - self.last_poll).max(0));
+        let index = self
+            .pending
+            .iter()
+            .position(|p| p.nonce == hop.nonce)
+            .context("No pending session")?;
+        // Snow rolls back failed reads. Keep the slot until authentication succeeds.
+        self.pending[index]
+            .handshake
+            .read_message(&hop.payload, &mut [])?;
+        let pending = self.pending.drain(..=index).next_back().unwrap();
+        self.install(pending.handshake, tick)?;
+        self.rtt_ms = Some((tick - pending.sent).max(0));
         Ok(())
     }
 

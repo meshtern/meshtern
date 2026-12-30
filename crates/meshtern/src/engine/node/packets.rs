@@ -150,7 +150,7 @@ impl Node {
             }
             let src = self
                 .tun
-                .applied
+                .applied()
                 .windows_source(socket_source, packet.flow.dst)?;
             if src != socket_source {
                 packet.translate(src, packet.flow.dst)?;
@@ -292,11 +292,16 @@ impl Node {
             s.restore_destination(&mut packet)?;
             s.used = at.tick;
             #[cfg(feature = "wireguard")]
-            if let Some(device) = &s.wireguard {
+            let device = s.wireguard.clone();
+            if packet.reset {
+                self.flows.outgoing.remove(&f.reverse());
+            }
+            #[cfg(feature = "wireguard")]
+            if let Some(device) = device {
                 return self
                     .wireguard
                     .as_ref()?
-                    .reply(nets, device, &body.generation, packet, at);
+                    .reply(nets, &device, &body.generation, packet, at);
             }
         }
         if !body.reply {
@@ -388,7 +393,14 @@ impl Node {
                 }
                 self.flows.replies.insert(reverse, session);
             }
-            let session = self.flows.replies.get_mut(&reverse)?;
+            let mut retired;
+            let session = match packet.reset {
+                true => {
+                    retired = self.flows.replies.remove(&reverse)?;
+                    &mut retired
+                }
+                false => self.flows.replies.get_mut(&reverse)?,
+            };
             if session.path.route.as_deref() != route {
                 session.switch_route(route.map(str::to_owned));
             }
@@ -416,12 +428,6 @@ impl Node {
         if sent != packet.bytes.len() {
             self.stats.queue_drops += 1;
             return None;
-        }
-        if packet.reset {
-            match body.reply {
-                true => self.flows.outgoing.remove(&f.reverse()),
-                false => self.flows.replies.remove(&packet.flow.reverse()),
-            };
         }
         self.stats.delivered += 1;
         Some(())

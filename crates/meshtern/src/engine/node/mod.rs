@@ -328,7 +328,7 @@ impl Node {
                 .values()
                 .any(|n| n.current.as_ref().is_none_or(|v| v.suspended || v.resuming));
         if waiting {
-            desired.protected = self.tun.applied.protected.clone();
+            desired.protected = self.tun.desired_guards();
         }
         let mut managed_down = false;
         let mut forced = false;

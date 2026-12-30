@@ -33,6 +33,9 @@ use tokio::{
     time::{interval, sleep, timeout},
 };
 
+#[cfg(any(windows, feature = "wireguard", test))]
+pub(super) const MAX_IP_PACKET: usize = 3800;
+
 pub(super) struct Admission {
     pub enabled: AtomicBool,
     global: RateLimit<()>,
@@ -90,7 +93,11 @@ impl VirtualUdpSocket for Socket {
     }
     async fn recv_from(&self, bytes: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         loop {
-            let (count, mut addr) = self.udp.recv_from(bytes).await?;
+            let Some((count, mut addr)) =
+                crate::client::listener_result(self.udp.recv_from(bytes).await).await?
+            else {
+                continue;
+            };
             addr.set_ip(addr.ip().to_canonical());
             let packet = &bytes[..count];
             if self.handle_stun(packet, addr).await {
@@ -594,7 +601,7 @@ impl Worker {
         let mut sent = 0u64;
         let mut received = ReplayWindow::default();
         let mut out = [0; 4096];
-        let mut buf = [0; 4096];
+        let mut buf = [0; 4096 - 8];
         if confirm_udp {
             let size = cipher.write_message(0, &[], &mut out)?;
             tunnel.1.send(frame(&out[..size])).await?;
@@ -640,9 +647,14 @@ impl Worker {
                     }
                 }
             };
+            let encoded = hop.encode_to_vec();
+            if encoded.len() + 16 > out.len() - 8 {
+                eprintln!("Dropping oversized tunnel hop ({} bytes)", encoded.len());
+                continue;
+            }
             sent = sent.checked_add(1).context("Session exhausted")?;
             out[..8].copy_from_slice(&sent.to_be_bytes());
-            let size = cipher.write_message(sent, &hop.encode_to_vec(), &mut out[8..])?;
+            let size = cipher.write_message(sent, &encoded, &mut out[8..])?;
             timeout(
                 Duration::from_millis(2400),
                 tunnel.1.send(frame(&out[..size + 8])),

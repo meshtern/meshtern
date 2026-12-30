@@ -231,8 +231,10 @@ async fn boringtun_udp_enforces_independent_leases_and_retires_old_sessions() ->
     };
     let mut rules = json!([
         rule("local", gw),
-        rule("remote", target.registration.device.as_ref().unwrap())
+        rule("remote", target.registration.device.as_ref().unwrap()),
+        rule("diagnostic", target.registration.device.as_ref().unwrap())
     ]);
+    rules[2]["rule"]["subjects"] = json!({"devices":[gw]});
     rules[0]["rule"]["grade"] = json!("critical");
     policy(rules.clone())?;
     let installed = |key: Option<&str>| {
@@ -254,6 +256,15 @@ async fn boringtun_udp_enforces_independent_leases_and_retires_old_sessions() ->
     })
     .await
     .context("gateway and overlay readiness")?;
+    let report = crate::engine::ipc::execute(
+        gateway_node.shared.clone(),
+        crate::engine::Action::Diagnose { resource: None },
+    )
+    .await
+    .unwrap();
+    assert_eq!(report["dns_probe"]["ok"], true, "{report}");
+    assert_eq!(report["dns_probe"]["resolved"], json!([remote_ip]));
+    assert!(report["dns_probe"]["latency_ms"].is_u64());
     let decode = |body: &Value| -> Result<[u8; 32]> {
         let key = body["config"]
             .as_str()
@@ -266,6 +277,31 @@ async fn boringtun_udp_enforces_independent_leases_and_retires_old_sessions() ->
     let old = decode(&peer)?;
     let connect = |key| Client::connect(listen, key, wireguard_key(&public).unwrap());
     let mut client = timeout(wait, connect(old)).await??;
+    {
+        let nets = gateway_node.shared.state.read();
+        let peer = &nets.by_id[&lab.network]
+            .current
+            .as_ref()
+            .unwrap()
+            .view
+            .wireguard_peers[0];
+        let mut bytes = Vec::new();
+        PacketBuilder::ipv4(source.octets(), remote_ip.octets(), 64)
+            .udp(40000, 53)
+            .write(&mut bytes, &[0; crate::engine::transport::MAX_IP_PACKET])?;
+        let mut node = gateway_node.shared.node.lock();
+        assert!(
+            node.forward_wireguard(
+                &nets,
+                peer,
+                Packet::parse(bytes).unwrap(),
+                1,
+                Time::sample()
+            )
+            .is_none()
+        );
+        assert!(node.flows.outgoing.is_empty());
+    }
     for port in [443, 53, 8] {
         exchange(
             &mut client,
@@ -282,6 +318,63 @@ async fn boringtun_udp_enforces_independent_leases_and_retires_old_sessions() ->
         )
         .await?;
     }
+    let mut reset = Vec::new();
+    PacketBuilder::ipv4(remote_ip.octets(), source.octets(), 64)
+        .tcp(443, 40000, 3, 4096)
+        .rst()
+        .write(&mut reset, &[])?;
+    let flow = Packet::parse(reset.clone()).unwrap().flow.reverse();
+    assert!(
+        gateway_node
+            .shared
+            .node
+            .lock()
+            .flows
+            .outgoing
+            .contains_key(&flow)
+    );
+    exchange(
+        &mut client,
+        &target_node,
+        &mut overlay,
+        (packets(source, remote_ip, 443)?.0, reset),
+    )
+    .await?;
+    assert!(
+        !gateway_node
+            .shared
+            .node
+            .lock()
+            .flows
+            .outgoing
+            .contains_key(&flow)
+    );
+    let mut inbound_reset = Vec::new();
+    PacketBuilder::ipv4(source.octets(), local_ip.octets(), 64)
+        .tcp(40000, 443, 3, 4096)
+        .rst()
+        .write(&mut inbound_reset, &[])?;
+    let reverse = Packet::parse(inbound_reset.clone()).unwrap().flow.reverse();
+    assert!(
+        gateway_node
+            .shared
+            .node
+            .lock()
+            .flows
+            .replies
+            .contains_key(&reverse)
+    );
+    client.send(&inbound_reset).await?;
+    assert_eq!(timeout(wait, local.recv()).await?.unwrap(), inbound_reset);
+    assert!(
+        !gateway_node
+            .shared
+            .node
+            .lock()
+            .flows
+            .replies
+            .contains_key(&reverse)
+    );
     // The local grant has zero disconnect grace. The same tunnel and ordinary
     // overlay flow must still carry requests and replies without a new handshake.
     {

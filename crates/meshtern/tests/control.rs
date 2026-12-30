@@ -25,6 +25,63 @@ use tokio::{sync::mpsc, time::timeout};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Streaming;
 
+#[tokio::test]
+async fn announce_budget_is_shared_by_connections_but_scoped_to_the_certificate() -> Result<()> {
+    let lab = Lab::new("10.0.0.0/24")?;
+    let remote = lab.start().await?;
+    let key = lab.key(2, "setup")?;
+    let first = lab.profile(&remote, &key, "first")?;
+    let second = lab.profile(&remote, &key, "second")?;
+    let mut rpc = first.channel().await?;
+    let endpoint = meshtern::wire::Endpoint {
+        socket: "192.0.2.42:30001".into(),
+    };
+    for _ in 0..6 {
+        rpc.announce(endpoint.clone()).await?;
+    }
+    let error = first
+        .channel()
+        .await?
+        .announce(endpoint.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(error.message(), "RATE_LIMITED");
+    second.channel().await?.announce(endpoint).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleted_tenant_does_not_block_server_reissue() -> Result<()> {
+    let lab = Lab::new("10.0.0.0/24")?;
+    let remote = lab.start().await?;
+    let other = Lab::organization(lab.store.clone(), lab._dir.clone(), "Other", "10.1.0.0/24")?;
+    let token = lab
+        .store
+        .write(|db| auth::issue_session(db, lab.admin.clone(), "local", None))?
+        .token;
+    let http = remote.http()?;
+    let reissue = || {
+        http.post(format!(
+            "{}/api/v1/tenants/{}/settings/certificates/server/reissue",
+            remote.https, lab.admin.tenant
+        ))
+        .bearer_auth(&token)
+        .json(&json!({}))
+        .send()
+    };
+    assert_eq!(reissue().await?.status(), 409);
+    lab.store.change(|db| {
+        db.execute(
+            "UPDATE tenant SET status='deleted' WHERE id=?",
+            [&other.admin.tenant],
+        )?;
+        Ok(())
+    })?;
+    reissue().await?.error_for_status()?;
+    Ok(())
+}
+
 struct Stream {
     tx: mpsc::Sender<AgentFrame>,
     rx: Streaming<CenterFrame>,
