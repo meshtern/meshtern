@@ -213,6 +213,24 @@ jobs:
       - *easytier
       - *musl-amd64
       - *musl-arm64
+      - name: Build OpenWrt 25.12 host apk-tools 3.0.5
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config libssl-dev zlib1g-dev lua5.3 fakeroot jq
+          commit=b5a31c0d865342ad80be10d68f1bb3d3ad9b0866
+          curl -fsSL "https://gitlab.alpinelinux.org/alpine/apk-tools/-/archive/$commit/apk-tools-$commit.tar.gz" -o apk-tools.tar.gz
+          echo '598056e338fa96af030b0f6f2127cc7df151e6f078b0e44a5cae95cc4bba1f79  apk-tools.tar.gz' | sha256sum -c -
+          tar -xzf apk-tools.tar.gz
+          CC=gcc meson setup apk "apk-tools-$commit" -Ddefault_library=static -Ddocs=disabled \
+            -Dlua=disabled -Dhelp=enabled -Dtests=disabled -Dpython=disabled -Dzstd=disabled
+          ninja -C apk src/apk
+          cp apk/src/apk apk/apk
+          apk/apk --version | grep -F 'apk-tools 3.0.5,'
+          # apk-tools 3.0.5 prints usage and returns 1 for --help.
+          apk/apk mkpkg --help > apk/help || test "$?" = 1
+          grep -F 'Usage: apk mkpkg' apk/help
       - name: Install Rust targets and build LuCI po2lmo
         working-directory: ${{ runner.temp }}
         shell: bash
@@ -227,11 +245,13 @@ jobs:
           OPENWRT_X86_64_SDK: ${{ runner.temp }}/x86_64
           OPENWRT_AARCH64_SDK: ${{ runner.temp }}/aarch64
           PO2LMO: ${{ runner.temp }}/luci/po2lmo
+          APK: ${{ runner.temp }}/apk/apk
+          REQUIRE_APK: '1'
         run: bash apps/openwrt/scripts/build-ipk.sh
       - name: Upload OpenWrt packages
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" out/openwrt/*.ipk --clobber
+        run: gh release upload "$TAG" out/openwrt/*.ipk out/openwrt/*.apk --clobber
 
   android:
     needs: prepare
@@ -314,6 +334,7 @@ jobs:
           done
           mkdir -p out/container/linux-{amd64,arm64}
           cd out
+          APK_VERSION=$(printf '%s' "$VERSION" | sed -E 's/-(alpha|beta|rc)\.([0-9]+)$/_\1\2/')-r1
           assets=(
             "$SOURCE"
             "$ANDROID_ASSET"
@@ -324,6 +345,9 @@ jobs:
             "luci-app-meshtern_${VERSION}-1_all.ipk"
             "meshtern-agent_${VERSION}-1_aarch64_generic.ipk"
             "meshtern-agent_${VERSION}-1_x86_64.ipk"
+            "luci-app-meshtern_${APK_VERSION}_noarch.apk"
+            "meshtern-agent_${APK_VERSION}_aarch64_generic.apk"
+            "meshtern-agent_${APK_VERSION}_x86_64.apk"
           )
           gh release view "$TAG" --json assets --jq '.assets[] | select(.name != "SHA256SUMS.txt") | [(.digest | sub("^sha256:"; "")), .name] | join("  ")' > "$RUNNER_TEMP/digests"
           diff -u <(printf '%s\n' "${assets[@]}" | sort) <(cut -d' ' -f3 "$RUNNER_TEMP/digests" | sort)

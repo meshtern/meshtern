@@ -97,7 +97,7 @@ flowchart TB
 | --- | --- | --- |
 | Linux amd64 | 控制中心、CLI、节点和边缘节点 | 在 WSL2 中完成生命周期和网络命名空间测试 |
 | Linux arm64 | 控制中心、CLI、节点和边缘节点 | 在 QEMU 下完成生命周期测试，尚未验证物理机 |
-| [OpenWrt 23.05 / 24.10](apps/openwrt/README.md) | procd 管理 `meshtern-agent`，可选装 LuCI 设置页和状态页 | `v0.0.1-rc.5` 发布流程构建 `x86_64` 和 `aarch64`（`aarch64_generic`）的 `.ipk` 包及架构无关的 LuCI 插件包 |
+| [OpenWrt](apps/openwrt/README.md) | procd 管理 `meshtern-agent`，可选装 LuCI 设置页和状态页 | OpenWrt 23.05 / 24.10 使用 `.ipk`，25.12+ / Snapshot 使用 `.apk`。两种格式均提供 `x86_64`、`aarch64_generic` 节点包和架构无关的 LuCI 插件包 |
 | [Android 8.0+](apps/android/README.md) | Kotlin 与 Jetpack Compose 客户端，前台 `VpnService` 通过 JNI 将 TUN 文件描述符交给 Rust 引擎 | 正式版使用固定签名，覆盖升级要求新旧证书一致 |
 | Windows x64 | 控制中心、CLI、NSH 应用和后台服务 | 已测试界面和未启用隧道的前台服务。Wintun 通信、WFP 策略执行和 SCM 服务安装仍待物理机验证 |
 | Docker | 内嵌 Web 控制台 v3 的控制中心 | 本地构建的 amd64 和 QEMU 模拟的 arm64 镜像均通过 HTTPS、反代 HTTP 和首次设置检查 |
@@ -182,7 +182,7 @@ MeshTern/
 ├── apps/
 │   ├── web/           Web 控制台 v3 与 Playwright 测试
 │   ├── desktop/       Windows NSH 桌面应用与测试
-│   ├── openwrt/       节点与 LuCI 插件的 .ipk 安装包
+│   ├── openwrt/       节点与 LuCI 插件的 .ipk 和 .apk 安装包
 │   └── android/       Jetpack Compose 应用与 Android VpnService
 ├── crates/
 │   ├── meshtern/      Rust 控制中心、CLI、节点与桌面后台服务

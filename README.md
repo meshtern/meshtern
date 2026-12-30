@@ -97,7 +97,7 @@ Device gRPC trusts only the deployment CA. Application traffic flows directly or
 | --- | --- | --- |
 | Linux amd64 | Center, CLI, agent and Edge Nodes | Lifecycle and network namespace tests on WSL2 |
 | Linux arm64 | Center, CLI, agent and Edge Nodes | Lifecycle tested under QEMU. Physical hardware pending |
-| [OpenWrt 23.05 / 24.10](apps/openwrt/README.md) | `meshtern-agent` under procd with optional LuCI settings and status pages | The `v0.0.1-rc.5` release workflow builds `.ipk` packages for `x86_64` and `aarch64` (`aarch64_generic`) and an architecture-independent LuCI package |
+| [OpenWrt](apps/openwrt/README.md) | `meshtern-agent` under procd with optional LuCI settings and status pages | OpenWrt 23.05 / 24.10 (`.ipk`) and 25.12+ / Snapshot (`.apk`) for `x86_64` and `aarch64_generic`, plus an architecture-independent LuCI package |
 | [Android 8.0+](apps/android/README.md) | Kotlin and Jetpack Compose. A foreground `VpnService` passes the TUN file descriptor to Rust through JNI | Release builds require the same signing certificate for in-place upgrades |
 | Windows x64 | Center, CLI, NSH app and service | UI and foreground service tested without a tunnel. Wintun traffic, WFP enforcement and SCM installation await bare-metal testing |
 | Docker | Center with embedded Web Console v3 | Local amd64 and emulated arm64 builds passed HTTPS, proxy-mode HTTP and first-run checks |
@@ -182,7 +182,7 @@ MeshTern/
 ├── apps/
 │   ├── web/           Web Console v3 and Playwright tests
 │   ├── desktop/       Windows NSH app and tests
-│   ├── openwrt/       Agent and LuCI .ipk packages
+│   ├── openwrt/       Agent and LuCI .ipk and .apk packages
 │   └── android/       Jetpack Compose app and Android VpnService
 ├── crates/
 │   ├── meshtern/      Rust center, CLI, agent and desktop service

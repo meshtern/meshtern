@@ -6,7 +6,10 @@ src=apps/openwrt
 files=$src/meshtern/files
 luci=$src/luci-app-meshtern
 out=$PWD/out/openwrt
-version=$(sed -n 's/^PKG_VERSION:=//p' "$src/meshtern/Makefile")-$(sed -n 's/^PKG_RELEASE:=//p' "$src/meshtern/Makefile")
+pkg_version=$(sed -n 's/^PKG_VERSION:=//p' "$src/meshtern/Makefile")
+pkg_release=$(sed -n 's/^PKG_RELEASE:=//p' "$src/meshtern/Makefile")
+version=$pkg_version-$pkg_release
+apk_version=$(printf '%s' "$pkg_version" | sed -E 's/-(alpha|beta|rc)\.([0-9]+)$/_\1\2/')-r$pkg_release
 mkdir -p "$out"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -14,9 +17,82 @@ arm_arch=${OPENWRT_ARM_ARCH:-aarch64_generic}
 [[ $arm_arch =~ ^aarch64_[a-z0-9_+-]+$ ]] || { echo "Invalid OpenWrt ARM64 package architecture" >&2; exit 2; }
 po2lmo=${PO2LMO:-po2lmo}
 command -v "$po2lmo" >/dev/null || { echo "Set PO2LMO to LuCI's po2lmo" >&2; exit 1; }
+apk_bin=${APK-apk}
+if ! apk_host=$("$apk_bin" --version 2>/dev/null) || [[ $apk_host != 'apk-tools 3.'* ]]; then
+    if [[ -v APK || ${REQUIRE_APK:-0} == 1 ]]; then
+        echo "Set APK to an apk-tools 3.x binary with mkpkg support" >&2
+        exit 1
+    fi
+    apk_bin=
+fi
+if [[ -n $apk_bin ]]; then
+    for tool in fakeroot jq; do
+        command -v "$tool" >/dev/null || { echo "Install $tool for OpenWrt APK packaging" >&2; exit 1; }
+    done
+fi
 
 archive() {
     tar --format=gnu --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" --numeric-owner --owner=0 --group=0 -czf "$@"
+}
+
+verify_apk() {
+    local stage=$1 apk_file=$2 name=$3 apk_arch=$4 depends=$5
+    local verify_root=$stage/verify path
+    local expected=(usr/bin/meshtern-agent etc/config/meshtern)
+    if [[ $name == luci-app-meshtern ]]; then
+        expected=(usr/lib/lua/luci/i18n/meshtern.zh-cn.lmo)
+    fi
+    "$apk_bin" adbdump --format json "$apk_file" |
+        jq -e --arg name "$name" --arg version "$apk_version" --arg arch "$apk_arch" --arg depends "$depends" --args '
+            .info.name == $name and .info.version == $version and .info.arch == $arch and
+            (.info.depends | sort) == ($depends | split(" ") | sort) and
+            ($ARGS.positional - [.paths[] | .name as $dir | .files[]? | $dir + "/" + .name] == [])
+        ' "${expected[@]}" >/dev/null || { echo "Invalid APK metadata or payload: $apk_file" >&2; exit 1; }
+
+    # apk add has no --nodeps. Supply the router dependencies only inside the offline test root.
+    mkdir "$verify_root"
+    "$apk_bin" mkpkg --info name:openwrt-deps --info version:1 --info arch:noarch \
+        --info "provides:$depends" --output "$stage/deps.apk"
+    "$apk_bin" add --allow-untrusted --initdb --usermode --root "$verify_root" --arch "$apk_arch" \
+        --no-scripts --no-network --force-missing-repositories "$stage/deps.apk" "$apk_file"
+    find "$stage/apk" -type f,l -printf '%P\n' | while IFS= read -r path; do
+        diff --no-dereference "$stage/apk/$path" "$verify_root/$path"
+    done
+}
+
+package_apk() {
+    local stage=$1 name=$2 apk_arch=$3 depends=${4//,/} desc=$5
+    local license=AGPL-3.0-only data=$stage/apk control=$stage/control
+    local meta=$data/lib/apk/packages/$name path checksum
+    if [[ $apk_arch == all ]]; then
+        apk_arch=noarch
+    fi
+    local apk_file=$out/${name}_${apk_version}_${apk_arch}.apk
+    cp -a "$stage/data" "$data"
+    mkdir -p "$data/lib/apk/packages"
+    find "$stage/data" -type f,l -printf '/%P\n' | sort > "$meta.list"
+    if [[ -f $control/conffiles ]]; then
+        cp "$control/conffiles" "$meta.conffiles"
+        while IFS= read -r path; do
+            checksum=$(sha256sum "$data$path")
+            printf '%s %s\n' "$path" "${checksum%% *}"
+        done < "$meta.conffiles" > "$meta.conffiles_static"
+    fi
+    sed '1a export PKG_UPGRADE=1' "$control/postinst" > "$stage/post-upgrade"
+    local scripts=(--script "post-install:$control/postinst" --script "post-upgrade:$stage/post-upgrade")
+    if [[ -f $control/prerm ]]; then
+        scripts+=(--script "pre-deinstall:$control/prerm")
+    fi
+    if [[ $name == meshtern-agent ]]; then
+        license+=' AND LGPL-3.0-only'
+    fi
+    SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0} fakeroot "$apk_bin" mkpkg \
+        --info "name:$name" --info "version:$apk_version" --info "description:$desc" \
+        --info "arch:$apk_arch" --info "license:$license" --info "url:https://github.com/meshtern/meshtern" \
+        --info "maintainer:MeshTern" --info "depends:$depends" "${scripts[@]}" \
+        --files "$data" --output "$apk_file"
+    verify_apk "$stage" "$apk_file" "$name" "$apk_arch" "$depends"
+    stat -c '%n %s bytes' "$apk_file"
 }
 
 package() {
@@ -43,6 +119,9 @@ EOF
     tar -xOzf "$ipk" ./control.tar.gz | tar -xOzf - ./control | grep -Fx "Package: $name"
     tar -xOzf "$ipk" ./data.tar.gz | tar -tzf - >/dev/null
     stat -c '%n %s bytes' "$ipk"
+    if [[ -n $apk_bin ]]; then
+        package_apk "$stage" "$name" "$arch" "$depends" "$desc"
+    fi
 }
 
 for cpu in x86_64 aarch64; do
@@ -88,8 +167,14 @@ for cpu in x86_64 aarch64; do
     cat > "$stage/control/postinst" <<'SH'
 #!/bin/sh
 [ -z "$IPKG_INSTROOT" ] || exit 0
-/etc/init.d/meshtern enable
-/etc/init.d/meshtern start
+if [ -n "${PKG_UPGRADE:-}" ]; then
+    if /etc/init.d/meshtern enabled; then
+        /etc/init.d/meshtern restart
+    fi
+else
+    /etc/init.d/meshtern enable
+    /etc/init.d/meshtern start
+fi
 SH
     cat > "$stage/control/prerm" <<'SH'
 #!/bin/sh

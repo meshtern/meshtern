@@ -1,12 +1,14 @@
 # MeshTern for OpenWrt
 
-On OpenWrt 23.05 and 24.10 the agent runs under procd. The optional LuCI app adds **Services → MeshTern → Status** and **Settings**. The agent starts disabled. You need the center's HTTPS and gRPC origins, its public CA certificate and an enrollment key for the router.
+The OpenWrt agent runs under procd. The optional LuCI app adds **Services → MeshTern → Status** and **Settings**. The agent starts disabled. You need the center's HTTPS and gRPC origins, its public CA certificate and an enrollment key for the router.
 
 ## Install
 
-The `v0.0.1-rc.5` release workflow builds agent `.ipk` packages for `x86_64` and `aarch64` (`aarch64_generic`). To build for a different ARM64 package architecture, set `OPENWRT_ARM_ARCH` when building with the router SDK. The Rust Tier 3 targets `mips` and `mipsel` lack prebuilt standard libraries. They remain future community targets requiring a custom toolchain.
+The release workflow builds agent packages for `x86_64` and `aarch64_generic` in both formats. Choose the format for your router's package manager. Copy one matching agent and the optional LuCI package from the release or `out/openwrt/` to the router's `/tmp/`. Run the commands below over SSH with working package feeds. For a headless installation, omit the LuCI package.
 
-Run `opkg print-architecture` on the router. Copy one matching agent package and the `all` LuCI package from `out/openwrt/` to the router's `/tmp/`. On a router with LuCI and working package feeds, run the following over SSH.
+### OpenWrt 23.05 / 24.10 (`opkg`, `.ipk`)
+
+Check the architecture with `opkg print-architecture`. Choose the `all` LuCI package.
 
 ```sh
 opkg update
@@ -14,7 +16,17 @@ opkg install /tmp/meshtern-agent_*.ipk /tmp/luci-app-meshtern_*.ipk
 /etc/init.d/meshtern enable
 ```
 
-For a headless installation, omit the LuCI package. The agent uses `kmod-tun`, `ca-bundle`, `ip-full`, `nftables-json` and `firewall4`. Use the kernel module from the router's own firmware feed.
+### OpenWrt 25.12+ / Snapshot (`apk`, `.apk`)
+
+Check the architecture with `apk --print-arch`. Choose the `noarch` LuCI package. Verify both downloads against the release's `SHA256SUMS.txt` before installing these unsigned packages.
+
+```sh
+apk update
+apk add --allow-untrusted /tmp/meshtern-agent_*.apk /tmp/luci-app-meshtern_*.apk
+/etc/init.d/meshtern enable
+```
+
+Both formats depend on `kmod-tun`, `ca-bundle`, `ip-full`, `nftables-json` and `firewall4`. Use the kernel module from the router's own firmware feed.
 
 ## Enroll in LuCI
 
@@ -88,6 +100,14 @@ export PO2LMO="$OPENWRT_X86_64_SDK/staging_dir/hostpkg/bin/po2lmo"
 bash apps/openwrt/scripts/build-ipk.sh
 ```
 
-The script builds static `release-lite` agents, verifies their ELF architectures, compiles Simplified Chinese translations and inspects all three IPK archives. The default package architectures are `x86_64`, `aarch64_generic` and `all`. Set `OPENWRT_ARM_ARCH` to the matching package architecture reported by your ARM64 router when using its SDK.
+The script builds static `release-lite` agents, verifies their ELF architectures, compiles Simplified Chinese translations and inspects all three IPK archives. Set `OPENWRT_ARM_ARCH` to the matching package architecture reported by your ARM64 router when using its SDK. The Rust Tier 3 targets `mips` and `mipsel` lack prebuilt standard libraries and require a custom toolchain.
+
+With `apk-tools` 3.x on `PATH`, the script also builds three APKv3 packages in `out/openwrt/`. Install `fakeroot` and `jq` and use a full host build with `mkpkg`, `adbdump` and `add` (see the [release workflow](../../.github/workflows/release.yml)). The script checks metadata and unpacks each APK into a temporary root with scripts and networking disabled. An empty local package supplies the router dependencies for this check.
+
+Set `APK` to select a host binary or `REQUIRE_APK=1` to require APK output in CI. Either setting makes a missing or incompatible tool an error. With both unset and no `apk-tools` 3.x detected, the script builds only IPKs.
+
+```bash
+APK=/opt/apk-tools/apk REQUIRE_APK=1 bash apps/openwrt/scripts/build-ipk.sh
+```
 
 For an OpenWrt build tree, link [meshtern](meshtern/Makefile) and [luci-app-meshtern](luci-app-meshtern/Makefile) into the tree's `package/` directory. Install the LuCI feed, enable the packages in `menuconfig` and pass `MESHTERN_SOURCE=/absolute/path/to/MeshTern` to `make package/meshtern/compile package/luci-app-meshtern/compile`. The LuCI feed builds language packs separately.
