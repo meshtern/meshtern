@@ -9,6 +9,10 @@ on:
         description: Existing release tag (including the v prefix)
         required: true
         type: string
+      android_only:
+        description: Build a signed Android update from main as a workflow artifact
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -23,6 +27,7 @@ env:
 
 jobs:
   prepare:
+    if: ${{ !inputs.android_only }}
     runs-on: ubuntu-latest
     outputs:
       commit: ${{ steps.meta.outputs.commit }}
@@ -87,7 +92,7 @@ jobs:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare.outputs.commit }}
+          ref: ${{ inputs.android_only && github.sha || needs.prepare.outputs.commit }}
           persist-credentials: false
       - &node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -269,11 +274,20 @@ jobs:
 
   android:
     needs: prepare
+    if: >-
+      !cancelled() && (needs.prepare.result == 'success' ||
+      (inputs.android_only && github.ref == 'refs/heads/main'))
     outputs:
       asset: ${{ steps.apk.outputs.asset }}
     runs-on: ubuntu-latest
     steps:
       - *checkout
+      - name: Check Android update version
+        if: inputs.android_only
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/meshtern/Cargo.toml", "rb"))["package"]["version"])')
+          test "$TAG" = "v$version"
+          grep -Fq "versionName = \"$version\"" apps/android/app/build.gradle.kts
       - *easytier
       - name: Set up Android SDK 35, NDK 27 and Gradle 8.13
         working-directory: ${{ runner.temp }}
@@ -319,7 +333,16 @@ jobs:
             readelf -lW "$RUNNER_TEMP/$abi.so" | awk '$1 == "LOAD" { count++; if ($NF != "0x4000") exit 1 } END { if (!count) exit 1 }'
           done
           cp "$apk" "$ASSET"
+      - name: Save signed Android update for verification
+        if: inputs.android_only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signed-android
+          path: ${{ steps.apk.outputs.asset }}
+          if-no-files-found: error
+          retention-days: 3
       - name: Upload Android APK
+        if: ${{ !inputs.android_only }}
         env:
           GH_TOKEN: ${{ github.token }}
           ASSET: ${{ steps.apk.outputs.asset }}
