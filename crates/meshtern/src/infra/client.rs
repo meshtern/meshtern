@@ -560,6 +560,15 @@ impl std::fmt::Display for NewBinding {
 }
 impl std::error::Error for NewBinding {}
 
+#[derive(Debug)]
+pub(crate) struct ProbeTimeout;
+impl std::fmt::Display for ProbeTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("All control probes timed out")
+    }
+}
+impl std::error::Error for ProbeTimeout {}
+
 impl Profile {
     pub fn needs_rotation(&self, now_ms: i64, threshold_days: i64) -> bool {
         self.registration
@@ -810,7 +819,7 @@ pub async fn stream(
     install: impl Fn(&Networks, Option<&str>) -> Result<()>,
 ) -> Result<()> {
     stream_with_installation(
-        rpc,
+        open_stream(rpc, None).await?,
         profile,
         state,
         discovery,
@@ -821,8 +830,40 @@ pub async fn stream(
     .await
 }
 
-pub(crate) async fn stream_with_installation<F: Future<Output = Result<()>> + Send + 'static>(
+pub(crate) struct ControlStream {
+    tx: mpsc::Sender<AgentFrame>,
+    frames: tonic::Streaming<wire::CenterFrame>,
+}
+
+pub(crate) async fn open_stream(
     mut rpc: ControlClient<Channel>,
+    endpoint: Option<SocketAddr>,
+) -> Result<ControlStream> {
+    let (tx, rx) = mpsc::channel(64);
+    let mut announcer = rpc.clone();
+    let announce = async {
+        if let Some(addr) = endpoint {
+            announcer
+                .announce(wire::Endpoint {
+                    socket: addr.to_string(),
+                })
+                .await?;
+        }
+        Ok::<_, tonic::Status>(())
+    };
+    let (_, frames) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(announce, rpc.sync(ReceiverStream::new(rx)))
+    })
+    .await
+    .context("Control handshake timed out")??;
+    Ok(ControlStream {
+        tx,
+        frames: frames.into_inner(),
+    })
+}
+
+pub(crate) async fn stream_with_installation<F: Future<Output = Result<()>> + Send + 'static>(
+    stream: ControlStream,
     profile: &Profile,
     state: &State,
     discovery: Option<(&tokio::net::UdpSocket, SocketAddr)>,
@@ -831,12 +872,7 @@ pub(crate) async fn stream_with_installation<F: Future<Output = Result<()>> + Se
     mut install: impl FnMut(&Networks, Option<&str>) -> Result<F>,
 ) -> Result<()> {
     let mut installations = tokio::task::JoinSet::new();
-    let (tx, rx) = mpsc::channel(64);
-    let mut stream =
-        tokio::time::timeout(Duration::from_secs(5), rpc.sync(ReceiverStream::new(rx)))
-            .await
-            .context("Control handshake timed out")??
-            .into_inner();
+    let ControlStream { tx, mut frames } = stream;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let reg = &profile.registration;
@@ -848,18 +884,18 @@ pub(crate) async fn stream_with_installation<F: Future<Output = Result<()>> + Se
                 completed??;
                 continue;
             }
-            frame=stream.message(), if installations.len() < 64 =>frame?.context("Control stream closed")?,
+            frame=frames.message(), if installations.len() < 64 =>frame?.context("Control stream closed")?,
             _=tick.tick()=>{
                 let probes = {
                     let mut guard = state.write();
                     let at = Time::sample();
-                    // One healthy membership keeps the multiplexed control stream alive.
+                    // Keep probing the same stream after the 3 s online window expires.
                     let empty = session.is_some() && guard.by_id.is_empty();
-                    let online = guard.by_id.values().any(|net| {
+                    let responsive = guard.by_id.values().any(|net| {
                         Some(net.scope.session_epoch) == session
-                            && net.current.as_ref().is_some_and(|view| view.online(at))
+                            && net.current.as_ref().is_some_and(|view| view.confirmed_within(at, 6000))
                     });
-                    ensure!(empty || online || at.tick - joined < 3000, "All control probes timed out");
+                    ensure!(empty || responsive || at.tick - joined < 3000, ProbeTimeout);
                     guard.by_id.values_mut()
                         .filter(|net| Some(net.scope.session_epoch) == session)
                         .map(|net| {

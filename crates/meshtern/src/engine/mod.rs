@@ -38,7 +38,6 @@ use crate::{
     client::{self, Profile, State},
     lease::Time,
     policy::{MAX_LOCAL_ENDPOINTS, MAX_REFLECTED_ENDPOINTS, Transport, candidate_ip},
-    wire,
 };
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -179,6 +178,12 @@ async fn discover(
 }
 
 fn reconnect_delay(error: &anyhow::Error, failures: u32) -> (&'static str, Option<Duration>) {
+    use rand::Rng;
+    if failures == 0 && error.is::<client::ProbeTimeout>() {
+        // Probing already paced this attempt. Keep jitter for correlated outages.
+        let delay = rand::thread_rng().gen_range(0..=200);
+        return ("control_unavailable", Some(Duration::from_millis(delay)));
+    }
     let (message, minimum) = match error
         .downcast_ref::<tonic::Status>()
         .map(|s| (s.code(), s.message()))
@@ -189,13 +194,15 @@ fn reconnect_delay(error: &anyhow::Error, failures: u32) -> (&'static str, Optio
         _ => ("control_unavailable", 1),
     };
     let base = (1u64 << failures.min(5)).clamp(minimum, 30) * 1000;
-    use rand::Rng;
     let delay = rand::thread_rng().gen_range(base.min(27_000)..=(base + base / 5).min(30_000));
     (message, Some(Duration::from_millis(delay)))
 }
 
 #[test]
 fn reconnect_slows_down_disabled_and_rate_limited_devices() {
+    let timeout = client::ProbeTimeout.into();
+    assert!(reconnect_delay(&timeout, 0).1.unwrap().as_millis() <= 200);
+    assert!(reconnect_delay(&timeout, 1).1.unwrap().as_secs() >= 2);
     let transient = anyhow::anyhow!("offline");
     for (failure, seconds) in [1, 2, 4, 8, 16, 27].into_iter().enumerate() {
         let delay = reconnect_delay(&transient, failure as u32).1.unwrap();
@@ -276,22 +283,16 @@ async fn control(
                 }
             };
 
-            let mut rpc = routes::channel(profile, Some(uplink)).await?;
+            let rpc = routes::channel(profile, Some(uplink)).await?;
             refresh = false;
             if host.url.domain().is_some() && host.verified != Some(grpc) {
                 let data = serde_json::to_vec(&(&host.authority, grpc))?;
                 crate::store::write_file(&host.file, data)?;
                 host.verified = Some(grpc);
             }
-            if let Some(addr) = endpoint
-                && announced != Some(addr)
-            {
-                rpc.announce(wire::Endpoint {
-                    socket: addr.to_string(),
-                })
-                .await?;
-                announced = Some(addr);
-            }
+            let pending = endpoint.filter(|addr| Some(*addr) != announced);
+            let stream = client::open_stream(rpc.clone(), pending).await?;
+            announced = pending.or(announced);
             let discovery = (advertise.is_none() && profile.intent.endpoint.is_none())
                 .then_some((&socket.udp, socket.destination(grpc)));
             let reports = Mutex::new(Endpoints::default());
@@ -306,7 +307,7 @@ async fn control(
             #[cfg(not(target_os = "linux"))]
             let router = None;
             let stream = client::stream_with_installation(
-                rpc.clone(),
+                stream,
                 profile,
                 &shared.state,
                 discovery,

@@ -129,12 +129,16 @@ pub struct Live {
 
 impl Live {
     pub fn online(&self, at: Time) -> bool {
+        self.confirmed_within(at, 3000)
+    }
+
+    pub(crate) fn confirmed_within(&self, at: Time, window_ms: i64) -> bool {
         self.disconnected.is_none()
             && !self.resuming
             && !self.suspended
             && self
                 .last_confirmed
-                .is_some_and(|tick| at.tick >= tick && at.tick < tick + 3000)
+                .is_some_and(|tick| at.tick >= tick && at.tick < tick + window_ms)
     }
 
     pub fn valid(&self, limit: &Limit, at: Time) -> bool {

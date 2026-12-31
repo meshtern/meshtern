@@ -7,7 +7,7 @@ use common::Lab;
 use meshtern::{
     auth,
     changes::{self, Batch, Mutation},
-    client::Profile,
+    client::{self, Profile, State},
     lease::{Network, Time},
     network,
     policy::{CandidateKind, Grade, Limit, ObservedEndpoint},
@@ -24,6 +24,41 @@ use std::{collections::BTreeMap, time::Duration};
 use tokio::{sync::mpsc, time::timeout};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Streaming;
+
+#[tokio::test]
+async fn expired_confirmation_recovers_on_the_same_control_stream() -> Result<()> {
+    let lab = Lab::new("10.0.0.0/24")?;
+    let remote = lab.start().await?;
+    let profile = lab.profile(&remote, &lab.key(1, "setup")?, "mobile")?;
+    let state = State::default();
+    let mut stream = std::pin::pin!(client::sync(&profile, &state, |_| Ok(())));
+    let online = || {
+        state.read().by_id.values().any(|net| {
+            net.current
+                .as_ref()
+                .is_some_and(|live| live.online(Time::sample()))
+        })
+    };
+    for attempt in 0..2 {
+        if attempt == 1 {
+            // Stop polling only the client while the center and the transport stay up.
+            tokio::time::sleep(Duration::from_millis(3100)).await;
+            assert!(!online());
+        }
+        timeout(Duration::from_secs(5), async {
+            while !online() {
+                tokio::select! {
+                    result = &mut stream => return result.context("Control stream ended"),
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+            Ok(())
+        })
+        .await??;
+        assert!(online());
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn announce_budget_is_shared_by_connections_but_scoped_to_the_certificate() -> Result<()> {
