@@ -173,7 +173,7 @@ class Agent:
         network, = self.networks
         return f"device:{network}:{self.id}"
 
-    def start(self, hosts=None, *, listen=None, tun=None):
+    def start(self, hosts=None, *, listen=None, tun=None, env=None):
         ipc = self.home / "service.json"
         ipc.unlink(missing_ok=True)
         cmd = [*self.cmd, "agent"]
@@ -185,7 +185,7 @@ class Agent:
             cmd = ["unshare", "--mount", "--propagation", "private", "sh", "-ec",
                    'mount --bind "$1" /etc/hosts && shift && exec "$@"', "agent", hosts, *cmd]
         with self.net.enter():
-            self.proc = subprocess.Popen(cmd)
+            self.proc = subprocess.Popen(cmd, env=env)
         self.center.stack.callback(stop, self.proc)
         wait_for(lambda: ipc.exists() or self.proc.poll() is not None, "agent IPC startup")
         check(self.proc.poll() is None, "agent exited")

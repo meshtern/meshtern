@@ -1,0 +1,284 @@
+"""After building with --features console, run on Linux with ip, nft, iptables and ping:
+
+MESHTERN_SECONDS=60 unshare -Urn -- python3 tests/lab/router_input.py target/debug/meshtern
+"""
+
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+from mesh import ROOT, Center, check, denied, emit, exchange, listen, ms, remove, resource, rule, run, stop, wait_for
+from path_withdrawal import cut
+from sites import Site
+
+LAN = "192.168.5.0/24"
+ROUTER = "192.168.5.202"
+HOST = "192.168.5.10"
+SERVICES = [("tcp", 80), ("icmp", 8)]
+
+
+def firewall(gateway, older):
+    folder = gateway.home / "firewall"
+    gateway.command("sh", "-ec", '. "$1"; rules=$2; tun=mt0; prepare_input', "test",
+                    ROOT / "apps/openwrt/meshtern/files/meshtern.init", folder)
+    hooks = (folder / "router-input.nft").read_text()
+    sets = (folder / "router-sets.nft").read_text()
+    reject = "\n jump handle_reject\n"
+    rules = "table inet fw4\n" + sets + """
+    table inet fw4 {
+        chain handle_reject { counter drop; }
+        chain input {
+            type filter hook input priority filter; policy drop;
+            iifname != "mt0" accept
+            ct state established,related accept
+            iifname "mt0" tcp dport 22 counter drop
+    """ + (reject + hooks if older else hooks + reject) + "\n}\n}\n"
+    with gateway.net.enter():
+        subprocess.run(["nft", "-f", "-"], input=rules, text=True, check=True)
+
+
+def start(gateway, services):
+    gateway.start(env={**os.environ, "MESHTERN_ROUTER_SERVICES": services, "MESHTERN_ROUTER_LAN": "lan"})
+
+
+def http(client, gateway, ip):
+    with listen(gateway.net, 80) as listener, client.tcp(ip, 80, 2) as sock:
+        peer, remote = listener.accept()
+        with peer:
+            check(remote[0] == client.address, "HTTP source address")
+            request = f"GET / HTTP/1.1\r\nHost: {ip}\r\n\r\n".encode()
+            sock.sendall(request)
+            check(peer.recv(1024) == request, "HTTP request")
+            peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+            check(sock.recv(1024).startswith(b"HTTP/1.1 200 OK"), "HTTP response")
+
+
+def ping(device, ip, allowed):
+    with device.net.enter():
+        result = subprocess.run(["ping", "-n", "-c1", "-W1", ip], stdout=subprocess.DEVNULL)
+        check((result.returncode == 0) == allowed, "unexpected ping result " + ip)
+
+
+def exercise(exe, seconds):
+    with ExitStack() as stack:
+        center = Center(stack, exe, 4)
+        center.net = center.network("home", "100.78.0.0/24")
+        other = center.enroll(4)
+        gateway = center.enroll(2)
+        client = center.enroll(1)
+        relay = center.enroll(3, relay=True)
+        center.api("PUT", f"devices/{gateway.id}/posture", {"tags": ["gateway"], "compliant": True})
+        site = Site(stack, "home", "192.168.5")
+        site.attach(gateway.net, 202)
+        with gateway.net.enter():
+            Path("/proc/sys/net/ipv4/ip_forward").write_text("1\n")
+            run("nft", "add", "table", "ip", "lan_nat")
+            run("nft", "add", "chain", "ip", "lan_nat", "postrouting",
+                "{type nat hook postrouting priority srcnat;}")
+            run("nft", "add", "rule", "ip", "lan_nat", "postrouting",
+                'oifname "lan" ip daddr ' + LAN + ' masquerade')
+        firewall(gateway, True)
+        for node in (other, client, relay):
+            node.start()
+        start(gateway, "off")
+        subnet = resource("lan", center.net, [gateway], kind="subnet", mapped=LAN, backend=LAN)
+        behind = rule("behind", center.net, {"kind": "subnet", "id": "lan"}, [client, other],
+                      SERVICES + [("tcp", 22), ("tcp", 443)])
+
+        def local(mode, ports=SERVICES):
+            return rule("local", center.net, gateway.target(router_access=mode), [client], ports, grade="critical")
+
+        def status():
+            device = next(d for d in center.api("GET", "inventory")["devices"] if d["id"] == gateway.id)
+            return device["memberships"][0].get("router_input", {})
+
+        def reported(name, source, service, state, addresses):
+            grants = center.api("GET", "inventory")["router_grants"].get(name, [])
+            return {"source": source.id, "service": service, "state": state, "lan_addresses": addresses} in grants
+
+        def failure(operation, reason):
+            def receipt():
+                result = center.api("GET", "operations/" + operation["operation_id"])
+                return any(t["reason"] == reason for t in result["targets"])
+            wait_for(receipt, reason)
+
+        def elements(address):
+            return address in gateway.command("nft", "-nn", "list", "set", "inet", "fw4", "meshtern_input_tcp")
+
+        center.confirm(center.policy(subnet, behind))
+        wait_for(lambda: client.ready("lan") and other.ready("lan"), "route to LAN")
+        duplicate = rule("duplicate", center.net, gateway.target(mapped=ROUTER + "/32"), [client], SERVICES)
+        center.api("POST", "policy/preview", {"changes": [duplicate]}, expected=(409,))
+        check(exchange(client, site, HOST, 80) == ROUTER, "other LAN host")
+        with listen(gateway.net, 80):
+            denied(client, ROUTER, 80)
+        op = center.policy(local("virtual_and_lan"))
+        failure(op, "ROUTER_DISABLED")
+        check(not elements(ROUTER), "disabled locally")
+        manual = rule("old", center.net, gateway.target(), [client], [("tcp", 80)])
+        gateway.command("nft", "insert", "rule", "inet", "fw4", "input",
+                        f'iifname "mt0" ip saddr {client.address} ip daddr {gateway.address} tcp dport 80 accept')
+        center.confirm(center.policy(manual))
+        wait_for(lambda: client.ready(gateway.target_id), "manual route")
+        http(client, gateway, gateway.address)
+        failure(op, "ROUTER_DISABLED")
+        center.confirm(center.policy(remove("old")))
+        stop(gateway.proc)
+        gateway.command("nft", "delete", "table", "inet", "fw4")
+        firewall(gateway, True)
+        start(gateway, "http ping")
+        center.confirm(op)
+        wait_for(lambda: client.ready("lan") and client.ready(gateway.target_id), "router services")
+        wait_for(lambda: gateway.local("diagnose")["links"] >= 2, "tunnels after gateway restart")
+        wait_for(lambda: ROUTER in status().get("lan_addresses", []), "LAN inventory")
+        gateway.command("ip", "route", "add", "local", "192.168.5.204", "dev", "lan")
+        gateway.command("ip", "addr", "add", "192.168.5.203/24", "dev", "lan")
+        wait_for(lambda: elements("192.168.5.203"), "new local address")
+        check(not elements("192.168.5.204"), "local route without a LAN interface address")
+        wait_for(lambda: "192.168.5.203" in status().get("lan_addresses", []), "second LAN address")
+        web = rule("behind", center.net, {"kind": "subnet", "id": "lan"}, [client, other], [("tcp", 80)])
+        echo = rule("echo", center.net, {"kind": "subnet", "id": "lan"}, [client], [("icmp", 8)], host=ROUTER)
+        center.confirm(center.policy(web, echo))
+        wait_for(lambda: status().get("lan_addresses") == [ROUTER], "shared service addresses")
+        wait_for(lambda: reported("local", client, "http", "applied", [ROUTER, "192.168.5.203"])
+                 and reported("local", client, "ping", "applied", [ROUTER]), "service-specific LAN addresses")
+        http(client, gateway, "192.168.5.203")
+        ping(client, "192.168.5.203", False)
+        center.confirm(center.policy(behind, remove("echo")))
+        gateway.command("ip", "addr", "del", "192.168.5.203/24", "dev", "lan")
+        wait_for(lambda: not elements("192.168.5.203"), "remove local address")
+        gateway.command("ip", "route", "del", "local", "192.168.5.204", "dev", "lan")
+        emit("dual_address", client=client.address, gateway=gateway.address, lan=ROUTER)
+        for path in ("direct", "relay"):
+            if path == "relay":
+                cut(client, gateway)
+                cut(gateway, client)
+            def connected():
+                return all((client.ready(key) or {}).get("path") == path for key in ("lan", gateway.target_id))
+            wait_for(connected, "path " + path, 25)
+            before = ms()
+            count = 0
+            while ms() - before < seconds * 1000:
+                for ip in (ROUTER, gateway.address):
+                    http(client, gateway, ip)
+                    ping(client, ip, True)
+                count += 1
+                time.sleep(0.5)
+            check(connected(), "path changed")
+            with listen(gateway.net, 80), listen(gateway.net, 443), listen(gateway.net, 22):
+                denied(other, ROUTER, 80)
+                denied(client, ROUTER, 22)
+                denied(client, ROUTER, 443)
+                ping(other, ROUTER, False)
+            check(exchange(other, site, HOST, 80) == ROUTER, "subnet-only device")
+            emit("router_path", path=path, rounds=count, seconds=seconds, result="ok")
+            if path == "direct":
+                gateway.command("nft", "insert", "rule", "inet", "fw4", "input", 'iifname "mt0" tcp dport 80 drop')
+                with listen(gateway.net, 80):
+                    for ip in (ROUTER, gateway.address):
+                        denied(client, ip, 80)
+                        ping(client, ip, True)
+                gateway.command("nft", "delete", "table", "inet", "fw4")
+                wait_for(lambda: status().get("state") == "failed", "missing input hooks")
+                with listen(gateway.net, 80):
+                    denied(client, ROUTER, 80)
+                check(exchange(client, site, HOST, 80) == ROUTER, "failed input affected forwarding")
+                firewall(gateway, False)
+                wait_for(lambda: elements(ROUTER), "restore after fw4 reload")
+        check(relay.local("diagnose")["relay_forwarded"] > 0, "relay not used")
+
+        with listen(gateway.net, 80) as listener, client.tcp(ROUTER, 80) as sock:
+            with listener.accept()[0] as peer, client.tcp(gateway.address, 80) as virtual, listener.accept()[0] as kept:
+                sock.sendall(b"before")
+                check(peer.recv(6) == b"before", "connection before revocation")
+                virtual.sendall(b"before")
+                check(kept.recv(6) == b"before", "virtual connection before revocation")
+                start_ms = ms()
+                center.confirm(center.policy(local("virtual")), 5)
+                check(not elements(ROUTER) and elements(gateway.address), "LAN-only withdrawal")
+                elapsed = ms() - start_ms
+                check(elapsed < 5000, "slow withdrawal")
+                emit("lan_revoked", receipt_ms=elapsed)
+                virtual.sendall(b"kept")
+                kept.settimeout(2)
+                check(kept.recv(4) == b"kept", "LAN withdrawal interrupted the virtual session")
+                sock.sendall(b"after")
+                peer.settimeout(0.5)
+                try:
+                    check(not peer.recv(5), "established flow survived withdrawal")
+                except (TimeoutError, ConnectionResetError):
+                    pass
+                until = ms() + 10000
+                while ms() < until:
+                    denied(client, ROUTER, 80)
+                    check(not elements(ROUTER), "withdrawn authorization reappeared")
+        http(client, gateway, gateway.address)
+        ping(client, ROUTER, False)
+        ping(client, gateway.address, True)
+        check(exchange(client, site, HOST, 80) == ROUTER, "LAN route lost")
+        rejected = center.policy(local("virtual_and_lan", [("tcp", 443)]))
+        failure(rejected, "ROUTER_SERVICE_DENIED")
+        check(not elements(ROUTER) and not elements(gateway.address), "unapproved service installed")
+        center.confirm(center.policy(local("virtual_and_lan", [("tcp", 443), ("tcp", 80)])))
+        failure(rejected, "ROUTER_SERVICE_DENIED")
+        http(client, gateway, ROUTER)
+        http(client, gateway, gateway.address)
+        with listen(gateway.net, 443):
+            denied(client, ROUTER, 443)
+        center.confirm(center.policy(local("virtual_and_lan", [("tcp", 443)])))
+        check(not elements(ROUTER) and not elements(gateway.address), "removed HTTP remained installed")
+        failure(rejected, "ROUTER_SERVICE_DENIED")
+        independent = rule("independent", center.net, gateway.target(router_access="virtual"), [other],
+                           [("tcp", 80)], grade="critical")
+        center.confirm(center.policy(independent))
+        wait_for(lambda: reported("independent", other, "http", "applied", []), "independent grant")
+        http(other, gateway, gateway.address)
+        failure(rejected, "ROUTER_SERVICE_DENIED")
+        center.confirm(center.policy(remove("independent")))
+        host_only = rule("behind", center.net, {"kind": "subnet", "id": "lan"}, [client, other], SERVICES, host=HOST)
+        center.confirm(center.policy(host_only))
+        failure(rejected, "ROUTER_SERVICE_DENIED")
+        failure(center.policy(local("virtual_and_lan")), "ROUTER_LAN_UNAVAILABLE")
+        wait_for(lambda: reported("local", client, "http", "no_lan", []), "virtual-only grant")
+        http(client, gateway, gateway.address)
+        check(not elements(ROUTER), "authorization for another LAN host enabled router input")
+        check(exchange(client, site, HOST, 80) == ROUTER, "host-only subnet")
+        center.confirm(center.policy(behind))
+        gateway.command("nft", "insert", "rule", "inet", "fw4", "input",
+                        f'iifname "mt0" ip saddr 100.78.0.0/24 ip daddr {ROUTER} tcp dport 80-81 counter accept')
+        wait_for(lambda: status().get("state") == "manual", "overlapping manual range")
+        gateway.command("nft", "insert", "rule", "inet", "fw4", "input",
+                        f'iifname "mt0" ip saddr {client.address} ip daddr {gateway.address} tcp dport 80 counter accept')
+        failure(center.policy(local("virtual")), "ROUTER_MANUAL_RULE")
+        center.confirm(center.policy(remove("local"), manual))
+        check(not elements(gateway.address), "retained managed service after removal")
+        http(client, gateway, gateway.address)
+        gateway.command("nft", "delete", "table", "inet", "fw4")
+        firewall(gateway, True)
+        center.confirm(center.policy(remove("old")))
+        center.confirm(center.policy(local("virtual_and_lan")))
+        gateway.freeze(True, reject=True)
+        wait_for(lambda: not elements(ROUTER), "loss of authority", 5)
+        gateway.freeze(False, reject=True)
+        wait_for(lambda: elements(ROUTER), "reconnect")
+        gateway.proc.kill()
+        gateway.proc.wait(timeout=5)
+        wait_for(lambda: not elements(ROUTER), "orphan authorization", 4)
+        start(gateway, "http https ping")
+        wait_for(lambda: elements(ROUTER), "restart")
+        center.confirm(center.policy(local("virtual_and_lan", [("tcp", 443)])))
+        wait_for(lambda: client.ready("lan") and client.ready(gateway.target_id), "HTTPS after restart")
+        for ip in (ROUTER, gateway.address):
+            check(exchange(client, gateway, ip, 443) == client.address, "HTTPS port")
+            with listen(gateway.net, 80):
+                denied(client, ip, 80)
+        center.confirm(center.policy(remove("local")))
+        check(not elements(ROUTER) and not elements(gateway.address), "remove")
+        emit("router_input", result="ok", revoke=True, expiry=True, restart=True, reload=True)
+
+
+if __name__ == "__main__":
+    exercise(sys.argv[1], int(os.environ.get("MESHTERN_SECONDS", 60)))
