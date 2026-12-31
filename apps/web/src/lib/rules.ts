@@ -1,5 +1,5 @@
 import { en } from "@/i18n/en-US";
-import { lifetimes, type Change, type Rule, type Service } from "./api";
+import { isWireGuard, lifetimes, type Change, type Device, type DeviceTarget, type RouterGrant, type RouterInput, type Rule, type Service } from "./api";
 
 export const allTraffic: Service[] = [
   { protocol: "tcp", port: 1, last: 65535 },
@@ -7,6 +7,51 @@ export const allTraffic: Service[] = [
   { protocol: "icmp", port: 0, last: 255 },
   { protocol: "icmpv6", port: 0, last: 255 },
 ];
+
+export const routerServices = [
+  { id: "http", label: "HTTP", service: { protocol: "tcp", port: 80, last: null } },
+  { id: "https", label: "HTTPS", service: { protocol: "tcp", port: 443, last: null } },
+  { id: "ping", label: "Ping", service: { protocol: "icmp", port: 8, last: null } },
+] as const satisfies readonly { id: RouterInput["services"][number]; label: string; service: Service }[];
+
+export function routerService(item: Service) {
+  return routerServices.find(({ service }) =>
+    item.protocol === service.protocol && item.port === service.port && item.last === null);
+}
+
+type RouterNode = Pick<Device, "id" | "os" | "wireguard" | "status" | "memberships">;
+
+export function routerMembership(device: RouterNode, network: string) {
+  if (device.status !== "active" || isWireGuard(device)) return;
+  return device.memberships.find(member => member.network === network);
+}
+
+export function routerTargetMember(devices: RouterNode[], target: DeviceTarget, network: string) {
+  if (network !== target.network) return;
+  const device = devices.find(item => item.id === target.device_id);
+  if (device?.os === "linux") return routerMembership(device, network);
+}
+
+export function routerEndpoints(member: Device["memberships"][number], rule: Rule, grants: RouterGrant[]) {
+  const input = member.router_input;
+  if (!input || ["disabled", "ready", "failed"].includes(input.state) ||
+    rule.target.kind !== "device" || !rule.target.router_access) return [];
+  const lan = rule.target.router_access === "virtual_and_lan";
+  const selected = new Set(rule.services.map(item => routerService(item)?.id));
+  return routerServices.flatMap(({ id }) => {
+    if (!input.services.includes(id) || !selected.has(id)) return [];
+    const grant = grants.find(item => item.service === id && rule.subjects.devices.includes(item.source));
+    if (!grant || grant.state === "blocked") return [];
+    const ips = new Set([member.address, ...(lan && grant.state !== "no_lan" ? grant.lan_addresses : [])].filter(address => {
+      const parts = address.split(".");
+      return parts.length === 4 && parts.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+    }));
+    return Array.from(ips, ip => {
+      const value = id === "ping" ? ip : `${id}://${ip}`;
+      return { label: id === "ping" ? "Ping " + ip : value, value };
+    });
+  });
+}
 
 function strings(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(item => typeof item === "string");
@@ -32,7 +77,34 @@ export type RuleDiagnosis = { ok: true; rules: Rule[] } | {
   line?: number; column?: number; ruleIndex?: number; ruleId?: string;
 };
 
-function ruleError(rule: Rule): RuleError | undefined {
+export function routerRuleError(rule: Rule, devices?: RouterNode[], existing?: Rule): RuleError | undefined {
+  const { target, subjects } = rule;
+  if ("router_access" in rule) return "jsonErrorRouterTarget";
+  if (!("router_access" in target)) return;
+  if (target.kind !== "device" || (target.router_access !== "virtual" && target.router_access !== "virtual_and_lan") ||
+    !target.device_id.trim() || !rule.network.trim() || target.network !== rule.network || target.mapped != null ||
+    rule.host !== null || rule.bidirectional || devices && !routerTargetMember(devices, target, rule.network))
+    return "jsonErrorRouterTarget";
+  function validSource(id: string) {
+    if (!devices) return true;
+    const device = devices.find(item => item.id === id);
+    if (!device) return false;
+    if (routerMembership(device, rule.network)) return true;
+    return device.status === "disabled" && !isWireGuard(device) && existing?.network === rule.network &&
+      existing.subjects.devices.includes(id) && device.memberships.some(member => member.network === rule.network);
+  }
+  if (!subjects.devices.length || subjects.devices.some(id => !id.trim() || id === target.device_id || !validSource(id)) ||
+    subjects.users.length || subjects.all_groups.length || subjects.any_groups.length || subjects.tags.length ||
+    subjects.systems.length || subjects.minimum_version !== null || subjects.compliant)
+    return "jsonErrorRouterSources";
+  if (!rule.services.length || !rule.services.every(routerService)) return "jsonErrorRouterServices";
+  if (rule.grade !== "critical" || rule.grace_seconds !== 0 ||
+    rule.lease_seconds !== null && (rule.lease_seconds < 1 || rule.lease_seconds > lifetimes.critical))
+    return "jsonErrorRouterLease";
+  if (target.router_access === "virtual_and_lan" && rule.via !== null) return "jsonErrorRouterPath";
+}
+
+function ruleError(rule: Rule, devices?: RouterNode[], existing?: Rule): RuleError | undefined {
   const { subjects, target, services, schedule, via } = rule;
   if (typeof rule.disabled !== "boolean") return "jsonErrorDisabled";
   if (typeof rule.bidirectional !== "boolean") return "jsonErrorDirection";
@@ -52,6 +124,7 @@ function ruleError(rule: Rule): RuleError | undefined {
     [schedule.start_minute, schedule.end_minute].every(n => Number.isInteger(n) && n >= 0 && n <= 1440))) return "jsonErrorSchedule";
   if (via !== null && !(strings(via.hops) && typeof via.required === "boolean" &&
     [via.max_hops, via.bytes_per_second, via.quota_bytes].every(Number.isSafeInteger))) return "jsonErrorVia";
+  return routerRuleError(rule, devices, existing);
 }
 
 function position(text: string, offset: number) {
@@ -98,7 +171,7 @@ function syntaxPosition(text: string, message: string) {
     return position(text, start + token);
 }
 
-export function diagnoseRules(text: string): RuleDiagnosis {
+export function diagnoseRules(text: string, devices?: RouterNode[], saved: Rule[] = []): RuleDiagnosis {
   let document: unknown;
   try {
     document = JSON.parse(text);
@@ -112,6 +185,7 @@ export function diagnoseRules(text: string): RuleDiagnosis {
     return { ok: false, kind: "structure", code: "jsonErrorStructure", detail: en.jsonErrorStructure };
   }
   const rules: Rule[] = [];
+  const base = new Map(saved.map(rule => [rule.id, rule]));
   const ids = new Set<string>();
   for (const [ruleIndex, input] of document.rules.entries()) {
     const fail = (code: RuleError): RuleDiagnosis => ({
@@ -126,18 +200,22 @@ export function diagnoseRules(text: string): RuleDiagnosis {
     if (!validTarget(input.target)) return fail("jsonErrorTarget");
     if (!input.subjects || typeof input.subjects !== "object" || Array.isArray(input.subjects)) return fail("jsonErrorSubjects");
     if (!Array.isArray(input.services) || !input.services.length) return fail("jsonErrorServices");
+    const defaults: Rule["subjects"] = {
+      users: [], devices: [], tags: [], systems: [], all_groups: [], any_groups: [], minimum_version: null, compliant: false,
+    };
+    if ("router_access" in input.target && Object.keys(input.subjects).some(key => !Object.hasOwn(defaults, key)))
+      return fail("jsonErrorRouterSources");
     const rule: Rule = {
       disabled: false, bidirectional: false, host: null, grade: "ordinary", lease_seconds: null, grace_seconds: 0,
       starts: null, expires: null, schedule: null, ...input,
       target: input.target?.kind === "device" ? { name: null, mapped: null, ...input.target } : input.target,
-      subjects: {
-        users: [], devices: [], tags: [], systems: [], all_groups: [], any_groups: [],
-        minimum_version: null, compliant: false, ...input.subjects,
-      },
+      subjects: { ...defaults, ...input.subjects },
       services: input.services.map((item: Partial<Rule["services"][number]>) => ({ last: null, ...item })),
       via: input.via === undefined || input.via === null ? null : { required: false, ...input.via },
     };
-    const issue = ruleError(rule);
+    const existing = base.get(rule.id);
+    const unchanged = "router_access" in rule.target && existing && canonical(existing) === canonical(rule);
+    const issue = ruleError(rule, unchanged ? undefined : devices, existing);
     if (issue) return fail(issue);
     ids.add(rule.id);
     rules.push(rule);

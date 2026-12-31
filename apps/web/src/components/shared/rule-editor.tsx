@@ -6,14 +6,23 @@ import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
-import { allTraffic } from "@/lib/rules";
+import { allTraffic, routerMembership, routerRuleError, routerService, routerServices, routerTargetMember } from "@/lib/rules";
 import { version } from "../../../package.json";
-import { deviceLabel, deviceTargets, Failure, lifetimes, type Rule, type Service, type Target } from "@/lib/api";
+import {
+  deviceLabel, deviceTargets, Failure, lifetimes, serviceText, type DeviceTarget, type Rule, type Service, type Target,
+} from "@/lib/api";
+import { RouterStatus } from "./router-access";
 import {
   ActionForm, bytesPerMbps, Checks, Empty, list, localDate, Modal, number, OrderedDevices, Segments, time, useBoard, useText, value,
 } from "./ui";
 
 const bytesPerGiB = 2 ** 30;
+
+interface RouterDraft {
+  access: NonNullable<DeviceTarget["router_access"]>;
+  devices: string[];
+  services: Service[];
+}
 
 function nextRuleName(rules: Rule[], prefix: string) {
   const names = new Set(rules.map(rule => rule.id));
@@ -50,8 +59,15 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
   const [target, setTarget] = useState<Target | undefined>(initial);
   const global = can("policies:write", true);
   const [network, selectNetwork] = useState(existing?.network ?? data.networks[0]?.id);
+  const member = target?.kind === "device" ? routerTargetMember(data.devices, target, network) : undefined;
+  const initialAccess = initial?.kind === "device" ? initial.router_access : undefined;
+  const [router, setRouter] = useState<RouterDraft | undefined>(() => initialAccess && existing
+    ? { access: initialAccess, devices: existing.subjects.devices, services: existing.services } : undefined);
+  const lan = router?.access === "virtual_and_lan";
   const [services, setServices] = useState(() => serviceRows(
     existing?.services ?? [{ protocol: "tcp", port: 443, last: null }]));
+  const selectedServices = new Set((router?.services ?? services).map(item => routerService(item)?.id));
+  const permitted = member?.router_input?.services;
   const presets: [string, Service[]][] = [
     [t("allTraffic"), allTraffic],
     ["Ping", [{ protocol: "icmp", port: 8, last: null }, { protocol: "icmpv6", port: 128, last: null }]],
@@ -60,15 +76,24 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
     ["RDP", [{ protocol: "tcp", port: 3389, last: null }]],
     ["SMB", [{ protocol: "tcp", port: 445, last: null }]],
   ];
-  const [grade, setGrade] = useState(existing?.grade ?? "ordinary");
+  const [selectedGrade, setGrade] = useState(existing?.grade ?? "ordinary");
+  const grade = router ? "critical" : selectedGrade;
   const leaseLimit = Math.min(lifetimes[grade], data.settings.max_lease_secs);
   const [scheduled, schedule] = useState(!!existing?.schedule);
   const [relay, setRelay] = useState(!!existing?.via);
   const [hops, setHops] = useState(existing?.via?.hops ?? []);
   const hasGroups = !!(match?.any_groups.length || match?.all_groups.length);
   const combined = hasGroups && !!match?.devices.length;
-  const [source, setSource] = useState(match?.devices.length ? "devices" : hasGroups || !admin && !existing ? "groups" : "all");
-  const [devices, setDevices] = useState(match?.devices ?? []);
+  const hasConditions = !!(match?.all_groups.length || match?.tags.length || match?.users.length ||
+    match?.systems.length || match?.compliant || match?.minimum_version || combined);
+  const [selectedSource, setSource] = useState(match?.devices.length ? "devices" : hasGroups || !admin && !existing ? "groups" : "all");
+  const source = router ? "devices" : selectedSource;
+  const [selectedDevices, setSelectedDevices] = useState(match?.devices ?? []);
+  const devices = router?.devices ?? selectedDevices;
+  function setDevices(devices: string[]) {
+    if (router) return setRouter({ ...router, devices });
+    setSelectedDevices(devices);
+  }
   const nodes = new Map([...data.devices, ...data.satellites].map(node => [node.id, node.name]));
   function excludedNode(destination?: Target) {
     if (destination?.kind === "device") return destination.device_id;
@@ -77,9 +102,29 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
     return resource?.executors.length === 1 ? resource.executors[0] : undefined;
   }
   const excluded = excludedNode(target);
-  const members = data.devices.filter(item => item.id !== excluded &&
-    (item.status === "active" && item.memberships.some(member => member.network === network) ||
-      existing?.subjects.devices.includes(item.id)));
+  const members = data.devices.filter(item => {
+    if (item.id === excluded) return false;
+    if (router) return routerMembership(item, network);
+    return item.status === "active" && item.memberships.some(member => member.network === network) ||
+      existing?.subjects.devices.includes(item.id);
+  });
+  function toggleRouter() {
+    if (router) {
+      if (!existing || initialAccess) {
+        setSource("devices");
+        setSelectedDevices(router.devices);
+        setServices(serviceRows(router.services));
+        setGrade("critical");
+      }
+      return setRouter(undefined);
+    }
+    const eligible = new Set(members.filter(item => routerMembership(item, network)).map(item => item.id));
+    setRouter({
+      access: "virtual",
+      devices: source === "devices" && !hasConditions ? devices.filter(id => eligible.has(id)) : [],
+      services: routerServices.filter(({ id }) => selectedServices.has(id)).map(item => item.service),
+    });
+  }
   const destinations = [
     ...deviceTargets(data),
     ...data.resources.map(item => ({
@@ -100,8 +145,8 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
   const selected = target?.kind === "device" ? `device:${target.network}:${target.device_id}`
     : target && "id" in target ? target.kind + ":" + target.id : target?.kind;
   const destination = targets.find(item => item.id === selected)?.name.split(" · ")[0] ?? t("newPolicy");
-  const service = services[0];
-  const suggested = Array.from(destination).slice(0, 22).join("") + " · " + service.protocol.toUpperCase() + " " + service.port;
+  const service = (router?.services ?? services)[0];
+  const suggested = Array.from(destination).slice(0, 22).join("") + (service ? " · " + service.protocol.toUpperCase() + " " + service.port : "");
   const subnet = target?.kind === "subnet" && data.resources.find(item => item.id === target.id);
   if (target && selected && !targets.some(item => item.id === selected)) {
     targets.push({ id: selected, name: selected, target });
@@ -122,8 +167,8 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
     const selectedGroups = form.getAll("groups").map(String);
     const requiredGroups = form.getAll("required").map(String);
     if (source === "groups" && !selectedGroups.length && !requiredGroups.length) throw new Failure(400, "SELECT_GROUP");
-    const selectedDevices = form.getAll("devices").map(String);
-    if (source === "devices" && !selectedDevices.length) throw new Failure(400, "SELECT_DEVICE");
+    const sources = router?.devices ?? form.getAll("devices").map(String);
+    if (source === "devices" && !sources.length) throw new Failure(400, "SELECT_DEVICE");
     if (!target) return;
     if (!existing && (rules ?? data.rules).some(rule => rule.id === value(form, "id"))) {
       throw new Failure(400, "DUPLICATE_RULE");
@@ -133,7 +178,9 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
       network,
       target: target.kind === "tag" ? { kind: "tag", tag: value(form, "targetTag") }
         : target.kind === "device" ? {
-          ...target, names: list(form, "aliases").map(name => name.toLowerCase()), mapped: value(form, "mapped") || null,
+          kind: target.kind, device_id: target.device_id, network: target.network, name: target.name,
+          names: list(form, "aliases").map(name => name.toLowerCase()), mapped: value(form, "mapped") || null,
+          ...(router && { router_access: router.access }),
         } : target,
       bidirectional: form.has("bidirectional"),
       host: value(form, "host") || null,
@@ -142,13 +189,13 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
         all_groups: requiredGroups,
         any_groups: selectedGroups,
         users: form.getAll("users").map(String),
-        devices: selectedDevices,
+        devices: sources,
         tags: list(form, "tags"),
         systems: list(form, "systems"),
         minimum_version: value(form, "minimum") || null,
         compliant: form.has("compliant"),
       },
-      services: services.map(item => ({
+      services: router?.services ?? services.map(item => ({
         protocol: value(form, "protocol" + item.key) as Service["protocol"],
         port: Number(form.get("port" + item.key)), last: number(form, "last" + item.key),
       })),
@@ -170,13 +217,15 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
         required: form.has("required_path"),
       } : null,
     };
+    const issue = routerRuleError(rule, data.devices, existing);
+    if (issue) throw new Failure(400, "INVALID_ROUTER_ACCESS", " " + t(issue));
     if (saveDraft) saveDraft(rule);
     if (!saveDraft) await applyChanges([{ action: "put_rule", rule }]);
     close();
   }
   const card = "grid min-w-0 grid-cols-[100%] gap-3 rounded-lg border bg-muted/25 p-4";
   return <Modal title={title} close={close} wide>
-    <ActionForm run={save} cancel={close} disabled={readOnly || !target}
+    <ActionForm run={save} cancel={close} disabled={readOnly || !target || !service}
       label={readOnly ? t("readOnly") : saveDraft ? t("saveDraft") : t("saveAndApply")}>
       <fieldset className={layout.fields} disabled={readOnly}>
         <div className={layout.split}>
@@ -191,7 +240,7 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
               }} />
           </Label>
           <Label>{t("policyNetwork")}
-            <Select required name="network" value={network} options={data.networks} onValueChange={id => {
+            <Select required name="network" disabled={!!router} value={network} options={data.networks} onValueChange={id => {
               selectNetwork(id);
               setHops([]);
               setDevices([]);
@@ -200,7 +249,8 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
         </div>
         <section className={card}>
           <h3>① {t("sourceStep")}</h3>
-          {(admin || readOnly) && <div data-edit className="[&>div]:w-full [&_button]:flex-1">
+          {router && <small>{t("routerSources")}</small>}
+          {!router && (admin || readOnly) && <div data-edit className="[&>div]:w-full [&_button]:flex-1">
             <Segments label={t("sourcesColumn")} value={source} change={setSource} options={[
               { id: "all", label: t("allSourceDevices") }, { id: "groups", label: t("byGroup") },
               { id: "devices", label: t("specificDevices") },
@@ -215,35 +265,41 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
                   onCheckedChange={on => setDevices(on ? [...devices, device.id] : devices.filter(id => id !== device.id))} />
                 {deviceLabel(device, network)}
               </Label>)}
-              {!members.length && <small>{t("noOptions")}</small>}
+              {router && devices.filter(id => !members.some(device => device.id === id)).map(id => <Label key={id}
+                className="rounded-md border px-3 py-2 text-muted-foreground">
+                <Checkbox name="devices" value={id} checked onCheckedChange={() => setDevices(devices.filter(item => item !== id))} />
+                {nodes.get(id) ?? id} · {t("routerSourceUnavailable")}
+              </Label>)}
+              {!members.length && !devices.length && <small>{t("noOptions")}</small>}
             </div>
             {excluded && <small className="text-muted-foreground">{t("excludedNode", { name: nodes.get(excluded) ?? excluded })}</small>}
           </>}
-          <details className="min-w-0 open:grid open:gap-3" open={!!(match?.all_groups.length || match?.tags.length ||
-            match?.users.length || match?.systems.length || match?.compliant || match?.minimum_version || combined)}>
-            <summary className={layout.summary}>{t("userAndDeviceConditions")}</summary>
-            {source === "devices" && combined &&
-              <Checks title={t("anyOfTheseGroups")} name="groups" options={groups} selected={match?.any_groups} />}
-            {(source === "groups" || source === "devices" && combined) &&
-              <Checks title={t("allOfTheseGroups")} name="required" options={groups} selected={match?.all_groups} />}
-            {(admin || readOnly) && <Checks title={t("specificMembers")} name="users" selected={match?.users}
-              options={data.accounts.map(user => ({ id: user.id, name: user.login }))} />}
-            <div className={layout.split}>
-              <Label>{t("requiredTags")}
-                <Input name="tags" defaultValue={match?.tags.join(", ")} placeholder="managed, office" /></Label>
-              <Label>{t("operatingSystems")}
-                <Input name="systems" defaultValue={match?.systems.join(", ")} placeholder="windows, linux" /></Label>
-              <Label>{t("minimumVersion")}
-                <Input name="minimum" defaultValue={match?.minimum_version ?? ""} placeholder={version} /></Label>
-              <Label className="min-h-7.5"><Checkbox name="compliant" defaultChecked={match?.compliant} />
-                {t("compliantDevicesOnly")}</Label>
-            </div>
-          </details>
+          <fieldset disabled={!!router} hidden={!!router}>
+            <details className="min-w-0 open:grid open:gap-3" open={hasConditions}>
+              <summary className={layout.summary}>{t("userAndDeviceConditions")}</summary>
+              {source === "devices" && combined &&
+                <Checks title={t("anyOfTheseGroups")} name="groups" options={groups} selected={match?.any_groups} />}
+              {(source === "groups" || source === "devices" && combined) &&
+                <Checks title={t("allOfTheseGroups")} name="required" options={groups} selected={match?.all_groups} />}
+              {(admin || readOnly) && <Checks title={t("specificMembers")} name="users" selected={match?.users}
+                options={data.accounts.map(user => ({ id: user.id, name: user.login }))} />}
+              <div className={layout.split}>
+                <Label>{t("requiredTags")}
+                  <Input name="tags" defaultValue={match?.tags.join(", ")} placeholder="managed, office" /></Label>
+                <Label>{t("operatingSystems")}
+                  <Input name="systems" defaultValue={match?.systems.join(", ")} placeholder="windows, linux" /></Label>
+                <Label>{t("minimumVersion")}
+                  <Input name="minimum" defaultValue={match?.minimum_version ?? ""} placeholder={version} /></Label>
+                <Label className="min-h-7.5"><Checkbox name="compliant" defaultChecked={match?.compliant} />
+                  {t("compliantDevicesOnly")}</Label>
+              </div>
+            </details>
+          </fieldset>
         </section>
         <section className={card}>
           <h3>② {t("destination")}</h3>
           <Label>{t("targetColumn")}
-            <Select required name="target" value={selected ?? ""} onValueChange={id => {
+            <Select required name="target" disabled={!!router} value={selected ?? ""} onValueChange={id => {
               const next = targets.find(item => item.id === id)!.target;
               setTarget(next);
               const exclude = excludedNode(next);
@@ -256,13 +312,29 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
           {target?.kind === "tag" && <Label>{t("identityTags")}
             <Input required name="targetTag" placeholder="tag:nas" defaultValue={target.tag} />
           </Label>}
-          {target?.kind === "device" && <details className={layout.details} key={selected} open={!!(target.names?.length || target.mapped)}>
-            <summary className={layout.summary}>MagicDNS · {t("mappedPrefix")}</summary>
+          {(router || member && admin && !readOnly) && <div className="grid gap-1.5">
+            <div className="flex flex-wrap gap-x-5 gap-y-1" data-edit>
+              <Label className="min-h-7.5">
+                <Checkbox checked={!!router} onCheckedChange={toggleRouter} />
+                {t("routerManage")}
+              </Label>
+              {router && <Label className="min-h-7.5">
+                <Checkbox checked={lan} disabled={relay}
+                  onCheckedChange={on => setRouter({ ...router, access: on ? "virtual_and_lan" : "virtual" })} />
+                {t("routerLan")}
+              </Label>}
+            </div>
+            {router && <small>{t(relay ? "routerRelayHint" : "routerLanHint")}</small>}
+            <RouterStatus member={member} />
+          </div>}
+          {target?.kind === "device" && <details className={layout.details} key={selected} open={!!(target.names?.length || !router && target.mapped)}>
+            <summary className={layout.summary}>MagicDNS{!router && " · " + t("mappedPrefix")}</summary>
             <Label>{t("aliases")}<Input name="aliases" defaultValue={target.names?.join(", ")} placeholder="nas.mesh" /></Label>
-            <Label>{t("mappedPrefix")}<Input name="mapped" defaultValue={target.mapped ?? ""} placeholder={t("deviceAddressByDefault")} /></Label>
+            <Label hidden={!!router}>{t("mappedPrefix")}<Input name="mapped" disabled={!!router}
+              defaultValue={target.mapped ?? ""} placeholder={t("deviceAddressByDefault")} /></Label>
           </details>}
-          {target && !("id" in target) && (global || readOnly) && <Label className="min-h-7.5">
-            <Checkbox name="bidirectional" defaultChecked={existing?.bidirectional} />
+          {target && !("id" in target) && (global || readOnly) && <Label hidden={!!router} className="min-h-7.5">
+            <Checkbox name="bidirectional" disabled={!!router} defaultChecked={existing?.bidirectional} />
             {t("bidirectional")}
           </Label>}
           {subnet && <Label>{t("limitToOneLanHost")}
@@ -272,14 +344,26 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
         </section>
         <section className={card}>
           <h3>③ {t("servicesStep")}</h3>
-          {!readOnly && target?.kind !== "dns" && <div className="flex flex-wrap gap-2 tabular-nums">
+          {router && <div data-edit className="flex flex-wrap gap-x-5 gap-y-1 tabular-nums">
+            {routerServices.map(({ id, label, service }) => <Label key={id} className="min-h-7.5">
+              <Checkbox checked={selectedServices.has(id)} onCheckedChange={on => {
+                const services = on ? [...router.services, service] : router.services.filter(item => routerService(item)?.id !== id);
+                setRouter({ ...router, services });
+              }} />
+              {label} · {serviceText(service)}
+            </Label>)}
+            {!router.services.length && <small role="alert" className="w-full text-danger-text">{t("jsonErrorRouterServices")}</small>}
+            {permitted && routerServices.some(({ id }) => selectedServices.has(id) && !permitted.includes(id)) &&
+              <small className="w-full">{t("routerServiceDenied")}</small>}
+          </div>}
+          {!router && !readOnly && target?.kind !== "dns" && <div className="flex flex-wrap gap-2 tabular-nums">
             {presets.map(([label, items]) => <Button key={label} data-edit variant="outline" size="sm"
               className="flex-1 aria-pressed:border-primary aria-pressed:bg-brand-soft aria-pressed:text-brand"
               aria-pressed={items.length === services.length && items.every((item, i) =>
                 item.protocol === services[i].protocol && item.port === services[i].port && item.last === services[i].last)}
               onClick={() => setServices(serviceRows(items))}>{label}</Button>)}
           </div>}
-          {services.map(item => <div key={item.key} className="grid grid-cols-2 items-end gap-2.5 min-[761px]:grid-cols-[repeat(3,minmax(0,1fr))_auto]">
+          {!router && services.map(item => <div key={item.key} className="grid grid-cols-2 items-end gap-2.5 min-[761px]:grid-cols-[repeat(3,minmax(0,1fr))_auto]">
             <Label>{t("protocol")}
               <Select name={"protocol" + item.key} defaultValue={item.protocol}
                 onValueChange={protocol => setServices(services.map(entry => entry === item
@@ -299,17 +383,17 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
               <Trash2 />
             </Button>
           </div>)}
-          <Button data-edit variant="link" size="sm" className="justify-self-start" onClick={() =>
+          {!router && <Button data-edit variant="link" size="sm" className="justify-self-start" onClick={() =>
             setServices([...services, { key: crypto.randomUUID(), protocol: "tcp", port: 80, last: null }])}>
             <Plus />{t("addService")}
-          </Button>
+          </Button>}
         </section>
         <div className="grid items-start gap-2 sm:grid-cols-[minmax(0,1fr)_auto]">
           <details className="min-w-0 open:col-span-full open:grid open:gap-4" open={!!existing?.schedule || !!existing?.via}>
             <summary className={layout.summary}>{t("leaseScheduleAndRelays")}</summary>
             <div className={layout.split}>
               <Label>{t("sensitivity")}
-                <Select name="grade" value={grade} onValueChange={value => setGrade(value as Rule["grade"])}
+                <Select name="grade" disabled={!!router} value={grade} onValueChange={value => setGrade(value as Rule["grade"])}
                   options={Object.keys(lifetimes).map(id => ({ id, name: t(id as Rule["grade"]) }))} />
               </Label>
               <Label>{t("leaseSeconds")}
@@ -321,7 +405,8 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
               <Label>{t("validUntil")}
                 <Input name="end" type="datetime-local" step="0.001" defaultValue={localDate(existing?.expires, "millisecond")} /></Label>
               <Label>{t("graceSeconds")}
-                <Input name="grace" type="number" min={0} max={2} required defaultValue={existing?.grace_seconds ?? 0} /></Label>
+                <Input name="grace" type="number" min={0} max={2} required key={String(!!router)} readOnly={!!router}
+                  defaultValue={router ? 0 : existing?.grace_seconds ?? 0} /></Label>
             </div>
             <Label className="min-h-7.5"><Checkbox checked={scheduled} onCheckedChange={on => schedule(on === true)} />
               {t("limitWeeklyHours")}</Label>
@@ -340,7 +425,7 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
               </div>
             </>}
             {(admin || readOnly) && <Label className="min-h-7.5">
-              <Checkbox checked={relay} onCheckedChange={on => setRelay(on === true)} />
+              <Checkbox checked={relay} disabled={lan} onCheckedChange={on => setRelay(on === true)} />
               {t("configureRelayPath")}
             </Label>}
             {relay && <>

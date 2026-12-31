@@ -59,6 +59,7 @@ const errors: Record<string, MessageKey> = {
   INVALID_SERVICE: "errorInvalidService",
   DUPLICATE_RULE: "policyAlreadyExists",
   INVALID_RULE: "errorInvalidRule",
+  INVALID_ROUTER_ACCESS: "errorInvalidRouterAccess",
   MISSING_EXECUTOR_CAPABILITY: "errorMissingExecutorCapability",
   UNSUPPORTED_EXECUTOR_PLATFORM: "errorUnsupportedExecutorPlatform",
   HOST_OUTSIDE_SUBNET: "errorHostOutsideSubnet",
@@ -158,6 +159,12 @@ const receiptReasons: Record<string, MessageKey> = {
   RESYNC_REQUIRED: "deliveryResync",
   TIMEOUT: "deliveryTimeout",
   REJECTED: "deliveryRejected",
+  ROUTER_UNSUPPORTED: "routerUnsupported",
+  ROUTER_DISABLED: "routerDisabled",
+  ROUTER_SERVICE_DENIED: "routerServiceDenied",
+  ROUTER_LAN_UNAVAILABLE: "routerLanUnavailable",
+  ROUTER_FIREWALL_FAILED: "routerState.failed",
+  ROUTER_MANUAL_RULE: "routerState.manual",
 };
 
 export function receiptReason(t: Text, reason: string) {

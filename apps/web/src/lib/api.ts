@@ -152,6 +152,19 @@ export interface MetricsConfig {
   token?: string;
 }
 
+export interface RouterInput {
+  state: "disabled" | "ready" | "applied" | "blocked" | "no_lan" | "failed" | "manual";
+  services: ("http" | "https" | "ping")[];
+  lan_addresses: string[];
+}
+
+export interface RouterGrant {
+  source: string;
+  service: RouterInput["services"][number];
+  state: "applied" | "no_lan" | "manual" | "blocked";
+  lan_addresses: string[];
+}
+
 export interface Device extends Bandwidth {
   wireguard?: boolean;
   wireguard_gateway?: string | null;
@@ -177,7 +190,7 @@ export interface Device extends Bandwidth {
   approver: string | null;
   online: boolean;
   last_seen: number | null;
-  memberships: { id: string; network: string; address: string }[];
+  memberships: { id: string; network: string; address: string; router_input?: RouterInput }[];
 }
 
 interface DiagnosticCheck {
@@ -266,10 +279,20 @@ export interface Service {
   last: number | null;
 }
 
+export interface DeviceTarget {
+  kind: "device";
+  device_id: string;
+  network: string;
+  name?: string | null;
+  names?: string[];
+  mapped?: string | null;
+  router_access?: "virtual" | "virtual_and_lan";
+}
+
 export type Target =
   | { kind: "self" | "mesh" }
   | { kind: "tag"; tag: string }
-  | { kind: "device"; device_id: string; network: string; name?: string | null; names?: string[]; mapped?: string | null }
+  | DeviceTarget
   | { kind: Resource["kind"]; id: string };
 
 export interface Rule {
@@ -358,7 +381,7 @@ export interface WireGuardPeer {
 
 export type WireGuardProvision = WireGuardPeer & { config: string; private_key_included: boolean };
 
-export function isWireGuard(device: Device | Satellite) {
+export function isWireGuard(device: Pick<Device, "wireguard" | "os">) {
   return device.wireguard || device.os === "wireguard";
 }
 
@@ -428,6 +451,7 @@ export interface Inventory {
   resources: Resource[];
   rules: Rule[];
   scheduled_rules: string[];
+  router_grants?: Record<string, RouterGrant[]>;
   credentials?: {
     id: string; owner: string; kind: string; networks: string[];
     expires: number; remaining: number; disabled: number;

@@ -15,10 +15,11 @@ import {
   Globe2, Layers3, List, Pause, Play, Plus, Router, Server, SquareTerminal, Trash2, UsersRound, Waypoints,
 } from "lucide-react";
 import { deviceLabel, deviceTargets, lifetimes, serviceText, type Device, type Inventory, type Rule, type Target } from "@/lib/api";
-import { diagnoseRules, ruleChanges, type RuleDiagnosis } from "@/lib/rules";
+import { diagnoseRules, routerTargetMember, ruleChanges, type RuleDiagnosis } from "@/lib/rules";
 import { Action, ActionForm, ActionSwitch, Alert, dateTime, Empty, value, Query, Segments, useBoard, useText, type Text } from "@/components/shared/ui";
 import { AccessPath } from "@/components/shared/illustration";
 import { formatMinute, RuleEditor } from "@/components/shared/rule-editor";
+import { RouterStatus } from "@/components/shared/router-access";
 
 function sourcePills(rule: Rule, data: Inventory, t: Text) {
   const match = rule.subjects;
@@ -46,7 +47,10 @@ function describeTarget(target: Target, data: Inventory, t: Text) {
   if (target.kind === "device") {
     const device = data.devices.find(item => item.id === target.device_id);
     const address = device?.memberships.find(member => member.network === target.network)?.address;
-    return { kind, id: `device:${target.network}:${target.device_id}`, name: target.name || device?.name || target.device_id, address };
+    const name = target.name || device?.name || target.device_id;
+    const mode = target.router_access;
+    return { kind, id: `device:${target.network}:${target.device_id}` + (mode ? ":" + mode : ""),
+      name: mode ? name + " · " + t(`routerAccess.${mode}`) : name, address };
   }
   if (target.kind === "tag") return { kind, id: target.tag, name: target.tag };
   return { kind, id: kind, name: t(target.kind) };
@@ -56,7 +60,7 @@ function TargetIcon({ target, rule }: { target: ReturnType<typeof describeTarget
   if (target.kind === "exit" || target.kind === "dns") return <Globe2 />;
   if (rule.services.some(item => item.port === 22)) return <SquareTerminal />;
   if (rule.services.some(item => item.port === 445)) return <Server />;
-  if (target.kind === "subnet") return <Router />;
+  if (target.kind === "subnet" || rule.target.kind === "device" && rule.target.router_access) return <Router />;
   if (target.name.toLowerCase().includes("git")) return <FileCode2 />;
   return <AppWindow />;
 }
@@ -184,7 +188,8 @@ export function Policies({ target }: { target?: { id: string; sequence: number }
   const [draft, setDraft] = useState<{ text: string; base: Rule[]; rev: number }>();
   const [saving, setSaving] = useState(false);
   const text = draft?.text ?? JSON.stringify({ rules: data.rules }, null, 2);
-  const diagnosis = useMemo<RuleDiagnosis>(() => draft ? diagnoseRules(draft.text) : { ok: true, rules: data.rules }, [draft, data.rules]);
+  const diagnosis = useMemo<RuleDiagnosis>(() => draft ? diagnoseRules(draft.text, data.devices, draft.base) : { ok: true, rules: data.rules },
+    [draft, data.rules, data.devices]);
   const rules = diagnosis.ok ? diagnosis.rules : undefined;
   const changes = useMemo(() => draft && rules ? ruleChanges(draft.base, rules) : [], [draft, rules]);
   const dirty = !rules || changes.length > 0;
@@ -456,6 +461,11 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
               {rule.via && <><dt>{t("relayPath")}</dt>
                 <dd><Badge className={layout.tag}>{rule.via.hops.length} {t("hopS")}</Badge></dd></>}
             </dl>
+            {rule.target.kind === "device" && rule.target.router_access && <div className="col-span-full mt-3 border-t pt-3">
+              <RouterStatus member={routerTargetMember(data.devices, rule.target, rule.network)} activeRule={row.active ? rule : undefined}
+                devices={data.devices} grants={data.router_grants && Object.hasOwn(data.router_grants, rule.id)
+                  ? data.router_grants[rule.id] : undefined} />
+            </div>}
           </div></td></tr>}
         </tbody>;
       })}
