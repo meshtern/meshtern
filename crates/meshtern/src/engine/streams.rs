@@ -347,6 +347,8 @@ pub(super) mod tests {
             meters: Default::default(),
             permits: Default::default(),
             flows: Default::default(),
+            #[cfg(target_os = "linux")]
+            router: None,
             forwarding: Default::default(),
             #[cfg(target_os = "linux")]
             destinations: Default::default(),

@@ -169,6 +169,14 @@ struct Observation {
     probe: Option<i64>,
     applied: u64,
     telemetry: Option<wire::PeerSample>,
+    router_input: Option<RouterObservation>,
+}
+
+struct RouterObservation {
+    at: i64,
+    rev: u64,
+    summary: serde_json::Value,
+    grants: BTreeMap<String, Vec<serde_json::Value>>,
 }
 
 type Observations = BTreeMap<(String, String, String), Observation>;
@@ -213,6 +221,8 @@ pub struct Center {
 #[derive(Default)]
 struct Subscription {
     view: Option<View>,
+    router_input: bool,
+    unsupported: BTreeSet<String>,
     candidates: discovery::Candidates,
     reserved: u64,
     acknowledged: bool,
@@ -501,6 +511,51 @@ impl Center {
             .get(&(tenant.into(), device.into(), network.into()))
             .filter(|o| o.session == session)
             .and_then(|o| o.probe)
+    }
+
+    pub(crate) fn router_input(
+        &self,
+        tenant: &str,
+        device: &str,
+        network: &str,
+        session: u64,
+    ) -> Option<serde_json::Value> {
+        self.probes
+            .lock()
+            .get(&(tenant.into(), device.into(), network.into()))
+            .filter(|o| o.session == session)
+            .and_then(|o| o.router_input.as_ref())
+            .filter(|input| input.at > now() - 3000)
+            .map(|input| input.summary.clone())
+    }
+
+    pub(crate) fn router_grants(
+        &self,
+        tenant: &str,
+        targets: &[telemetry::Target],
+        rev: u64,
+        active: &[&String],
+    ) -> BTreeMap<String, Vec<serde_json::Value>> {
+        let mut grants = BTreeMap::new();
+        let at = now();
+        let probes = self.probes.lock();
+        for target in targets {
+            for network in &target.networks {
+                if let Some(obs) = probes.get(&(tenant.into(), target.id.clone(), network.clone()))
+                    && obs.session == target.session
+                    && let Some(input) = &obs.router_input
+                    && input.rev == rev
+                    && input.at > at - 3000
+                {
+                    for (rule, services) in &input.grants {
+                        if active.contains(&rule) {
+                            grants.insert(rule.clone(), services.clone());
+                        }
+                    }
+                }
+            }
+        }
+        grants
     }
 
     pub fn progress(&self, tenant: &str, mut progress: Progress) -> Progress {

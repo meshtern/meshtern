@@ -439,6 +439,65 @@ fn mapped_ipv6_prefix_cannot_cover_the_local_virtual_address() -> Result<()> {
 }
 
 #[test]
+fn router_services_require_explicit_devices_and_exact_critical_services() -> Result<()> {
+    let base = json!({
+        "id":"manage", "network":"office", "grade":"critical",
+        "subjects":{"devices":["phone"]},
+        "target":{"kind":"device","device_id":"openwrt","network":"office","router_access":"virtual_and_lan"},
+        "services":[{"protocol":"tcp","port":80},{"protocol":"tcp","port":443},{"protocol":"icmp","port":8}]
+    });
+    serde_json::from_value::<Rule>(base.clone())?.validate()?;
+    for (path, value) in [
+        ("/subjects", json!({})),
+        ("/subjects", json!({"devices":["openwrt"]})),
+        (
+            "/subjects",
+            json!({"devices":["phone"],"tags":["employee"]}),
+        ),
+        ("/grade", json!("ordinary")),
+        ("/services", json!([{"protocol":"tcp","port":22}])),
+        (
+            "/services",
+            json!([{"protocol":"tcp","port":80,"last":443}]),
+        ),
+        ("/services", json!([{"protocol":"icmp","port":0}])),
+        ("/services", json!([{"protocol":"udp","port":443}])),
+        ("/target/network", json!("guest")),
+        ("/target", json!({"kind":"mesh","router_access":"virtual"})),
+        ("/target/router_access", json!("lan")),
+        ("/target/router_access", Value::Null),
+    ] {
+        let mut input = base.clone();
+        *input.pointer_mut(path).unwrap() = value;
+        assert!(
+            !serde_json::from_value::<Rule>(input.clone()).is_ok_and(|r| r.validate().is_ok()),
+            "{input}"
+        );
+    }
+    for (key, value) in [
+        ("grace_seconds", json!(1)),
+        ("lease_seconds", json!(11)),
+        ("bidirectional", json!(true)),
+        ("host", json!("192.168.5.202")),
+        (
+            "via",
+            json!({"hops":["relay"],"max_hops":1,"bytes_per_second":4096,"quota_bytes":8192}),
+        ),
+    ] {
+        let mut input = base.clone();
+        input[key] = value;
+        assert!(
+            serde_json::from_value::<Rule>(input)?.validate().is_err(),
+            "{key}"
+        );
+    }
+    let mut mapped = base;
+    mapped["target"]["mapped"] = json!("192.168.5.202/32");
+    assert!(serde_json::from_value::<Rule>(mapped)?.validate().is_err());
+    Ok(())
+}
+
+#[test]
 fn rules_without_via_prefer_an_addressable_relay_and_keep_direct_access() -> Result<()> {
     let lab = Lab::new("100.70.0.0/24")?;
     let key = lab.key(11, "setup")?;
@@ -880,7 +939,7 @@ fn dynamic_targets_deduplicate_pairs_and_keep_short_names_unambiguous() -> Resul
             .iter()
             .all(|o| o.names == [format!("{}.{net}.mesh", o.grant.peer.device)])
     );
-    policy.rules.get_mut("personal").unwrap().target = meshtern::policy::RuleTarget::Mesh;
+    policy.rules.get_mut("personal").unwrap().target = meshtern::policy::RuleTarget::Mesh {};
     let mesh = policy.compile(now())?;
     assert_eq!(mesh.reasons.len(), 20);
     for v in mesh.views.values() {

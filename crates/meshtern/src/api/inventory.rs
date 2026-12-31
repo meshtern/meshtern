@@ -114,7 +114,7 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor, settings: &Settings
     let satellites::Inventory {
         devices,
         satellites,
-        ..
+        targets,
     } = inventory;
     let mut accounts=rows(db,t,"SELECT json_object('id',a.id,'login',login,'role',role,'groups',json(groups_json),'active',active,
             'role_id',coalesce(b.role_id,a.role),'resource_scopes',json(coalesce(b.resource_scopes,json_object('networks',json_array(),'groups',json_array(),'satellites',json_array()))),
@@ -196,6 +196,17 @@ fn inventory_payload(db: &Connection, c: &Center, a: &Actor, settings: &Settings
         .collect::<Vec<_>>();
     let mut response = json!({"actor":a,"organization":organization,"scheduled_rules":active,"policy_rev":p.rev,"networks":networks,"accounts":accounts,
             "groups":groups,"devices":devices,"pending":pending,"rules":rules,"resources":resources,"edition":"community","tenant_limit":auth::COMMUNITY_TENANT_LIMIT});
+    if rules.iter().any(|r| {
+        matches!(
+            r.target,
+            crate::policy::RuleTarget::Device {
+                router_access: Some(_),
+                ..
+            }
+        )
+    }) {
+        response["router_grants"] = json!(c.router_grants(t, &targets, p.rev, &active));
+    }
     response["version"] = json!(env!("CARGO_PKG_VERSION"));
     response["endpoints"] = settings.endpoints();
     response["endpoints"]["control_port"] = json!(c.control_port);

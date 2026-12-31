@@ -1,4 +1,4 @@
-use super::{Center, Subscription, session_revision};
+use super::{Catalog, Center, RouterObservation, Subscription, session_revision};
 use crate::{
     error::{DENIED, Result, UNAVAILABLE},
     policy::Transport,
@@ -19,6 +19,80 @@ use tokio::sync::mpsc;
 use tonic::{Status, Streaming};
 
 type Output = mpsc::Sender<std::result::Result<CenterFrame, Status>>;
+
+fn router_status(
+    input: wire::RouterInput,
+    catalog: &Catalog,
+    sub: &Subscription,
+    at: i64,
+) -> Option<RouterObservation> {
+    let valid_lan = |addresses: &[String]| {
+        addresses.len() <= 32
+            && addresses.iter().all(|s| {
+                s.parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|ip| ip.is_private())
+            })
+    };
+    if !matches!(
+        input.state.as_str(),
+        "disabled" | "ready" | "applied" | "blocked" | "no_lan" | "failed" | "manual"
+    ) || input.services.len() > 3
+        || !input
+            .services
+            .iter()
+            .all(|s| matches!(s.as_str(), "http" | "https" | "ping"))
+        || !valid_lan(&input.lan_addresses)
+        || sub.rev != catalog.rev
+    {
+        return None;
+    }
+    let summary = serde_json::json!({
+        "state":input.state, "services":input.services, "lan_addresses":input.lan_addresses
+    });
+    let mut expected: BTreeMap<_, _> = sub
+        .view
+        .as_ref()?
+        .incoming
+        .iter()
+        .filter(|entry| entry.router_access.is_some())
+        .flat_map(|entry| {
+            entry.grant.services.iter().filter_map(move |service| {
+                Some((
+                    (entry.grant.generation.as_str(), service.router_service()?),
+                    entry,
+                ))
+            })
+        })
+        .collect();
+    let mut grants = BTreeMap::<String, Vec<_>>::new();
+    for grant in &input.grants {
+        let entry = expected.remove(&(grant.generation.as_str(), grant.service.as_str()))?;
+        let rule = catalog.compiled.router_rules.get(&grant.generation)?;
+        if !matches!(
+            grant.state.as_str(),
+            "applied" | "no_lan" | "manual" | "blocked"
+        ) || !valid_lan(&grant.lan_addresses)
+            || !grant.lan_addresses.is_empty()
+                && entry.router_access != Some(crate::policy::RouterAccess::VirtualAndLan)
+            || grant.state != "blocked" && !input.services.contains(&grant.service)
+        {
+            return None;
+        }
+        grants
+            .entry(rule.clone())
+            .or_default()
+            .push(serde_json::json!({
+                "source":entry.grant.peer.device, "service":grant.service, "state":grant.state,
+                "lan_addresses":grant.lan_addresses,
+            }));
+    }
+    Some(RouterObservation {
+        at,
+        rev: sub.rev,
+        summary,
+        grants,
+    })
+}
 
 async fn send(tx: &Output, s: &Scope, event: CenterEvent) -> Result<()> {
     tx.send(Ok(CenterFrame {
@@ -82,11 +156,11 @@ impl Center {
                             network_id,
                             ..s.clone()
                         };
-                        let (view_seq, operation_ids) = Self::reserve(db, &scope)?;
+                        let reservation = Self::reserve(db, &scope)?;
                         pending.push(wire::Withdrawal {
                             network_id: scope.network_id,
-                            view_seq,
-                            operation_ids,
+                            view_seq: reservation.seq,
+                            operation_ids: reservation.operations,
                         });
                     }
                     Ok((current, pending))
@@ -166,10 +240,12 @@ impl Center {
                                 .resume(&s, remote.filter(|_| automatic).map(|r| r.ip()));
                             automatic
                         });
+                        sub.router_input =
+                            resume.capabilities.iter().any(|c| c == "router-input-v1");
                         sub.resumed = true;
                         sub.renew = 0;
                     }
-                    AgentEvent::Applied(ack) => {
+                    AgentEvent::Applied(mut ack) => {
                         if ack.view_seq != sub.seq {
                             continue;
                         }
@@ -177,6 +253,12 @@ impl Center {
                             && !sub.operations.contains(&ack.operation_id)
                         {
                             continue;
+                        }
+                        if ack.result() == Outcome::Applied
+                            && sub.unsupported.contains(&ack.operation_id)
+                        {
+                            ack.result = Outcome::Failed.into();
+                            ack.reason_code = "ROUTER_UNSUPPORTED".into();
                         }
                         if !sub.use_reserved {
                             self.applied(&scope, &ack)?;
@@ -230,9 +312,18 @@ impl Center {
                         let obs = probes
                             .entry((s.tenant_id.clone(), s.device_id.clone(), n))
                             .or_default();
+                        if obs.session != s.session_epoch {
+                            obs.router_input = None;
+                        }
                         obs.session = s.session_epoch;
                         obs.probe = Some(at);
                         obs.telemetry = p.telemetry.filter(|sample| sample.load_pct <= 100);
+                        if sub.router_input
+                            && p.last_applied_seq == sub.seq
+                            && let Some(input) = p.router_input
+                        {
+                            obs.router_input = router_status(input, &catalog, sub, at);
+                        }
                         probe = Some((scope, p.nonce));
                     }
                 }

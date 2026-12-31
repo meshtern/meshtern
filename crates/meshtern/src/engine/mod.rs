@@ -15,6 +15,8 @@ mod packet;
 #[cfg(any(windows, test))]
 mod proxy;
 mod relay;
+#[cfg(target_os = "linux")]
+mod router;
 mod routes;
 mod streams;
 mod stun;
@@ -294,11 +296,21 @@ async fn control(
                 .then_some((&socket.udp, socket.destination(grpc)));
             let reports = Mutex::new(Endpoints::default());
             let (rotate, mut requested) = tokio::sync::watch::channel(false);
+            #[cfg(target_os = "linux")]
+            let router = shared
+                .node
+                .lock()
+                .router
+                .as_ref()
+                .map(router::Router::subscribe);
+            #[cfg(not(target_os = "linux"))]
+            let router = None;
             let stream = client::stream_with_installation(
                 rpc.clone(),
                 profile,
                 &shared.state,
                 discovery,
+                router,
                 |live, at, probe| {
                     probe.telemetry = Some(shared.node.lock().telemetry(live, at));
                     if !live.view.local.transports.contains(&Transport::Udp) {
@@ -681,6 +693,8 @@ async fn start(
         meters: Default::default(),
         permits: Default::default(),
         flows: Default::default(),
+        #[cfg(target_os = "linux")]
+        router: (!vpn_service).then(router::Router::configured).flatten(),
         forwarding: Default::default(),
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         destinations: Default::default(),

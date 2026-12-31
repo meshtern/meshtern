@@ -338,11 +338,21 @@ impl Node {
                 return None;
             }
             #[cfg(target_os = "linux")]
-            if matches!(grant.kind, Kind::Subnet | Kind::Exit)
-                && !self.destinations.allows(grant.kind, target.dst)
-            {
-                return None;
-            }
+            let router = match grant.kind {
+                Kind::Device
+                    if entry.router_access.is_some()
+                        || self.router.as_ref().is_some_and(|r| r.manages(target)) =>
+                {
+                    Some(self.router.as_ref()?.authorize(live, entry, f, at)?)
+                }
+                Kind::Subnet | Kind::Exit if !self.destinations.allows(grant.kind, target.dst) => {
+                    if grant.kind != Kind::Subnet || target != f {
+                        return None;
+                    }
+                    Some(self.router.as_ref()?.authorize(live, entry, f, at)?)
+                }
+                _ => None,
+            };
             #[cfg(windows)]
             let physical = match grant.kind {
                 Kind::Subnet => Some(self.destinations.interface(target.dst)?),
@@ -358,6 +368,10 @@ impl Node {
                 return None;
             }
             let same = existing.is_some_and(|s| {
+                #[cfg(target_os = "linux")]
+                if s.router.is_some() != router.is_some() {
+                    return false;
+                }
                 s.id == body.flow
                     && s.path.peer == remote
                     && s.authorized(nets, true, at).is_some()
@@ -382,6 +396,10 @@ impl Node {
                     route: route.map(str::to_owned),
                 };
                 let mut session = Session::new(f, path, body.flow, at.tick);
+                #[cfg(target_os = "linux")]
+                {
+                    session.router = router;
+                }
                 session.remember(live, live.view.incoming.iter().map(|i| &i.grant), grant, at);
                 #[cfg(windows)]
                 if let Some(index) = physical {

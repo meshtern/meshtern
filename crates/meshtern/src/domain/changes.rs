@@ -2,13 +2,17 @@ use crate::{
     auth::{Actor, label},
     enroll,
     error::{DENIED, MISSING, Result, conflict, invalid},
-    policy::{Access, Compiled, Kind, Policy, Resource, Rule, RuleTarget, Target},
+    lease::RouterServiceChanges,
+    policy::{
+        Access, Compiled, Kind, Policy, Resource, RouterAccess, Rule, RuleTarget, Service, Target,
+        View,
+    },
     store::{Store, advance, audit_event, digest, id, now},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -213,6 +217,7 @@ impl Batch {
                         rule.check_target(resource)?;
                     }
                     rule.validate()?;
+                    rule.check_router(p)?;
                     if rule.lease_seconds.is_some_and(|s| s > p.max_lease_secs) {
                         return Err(invalid("LEASE_TOO_LONG"));
                     }
@@ -265,9 +270,22 @@ impl Batch {
                         }
                     }
                     let previous = p.rules.insert(rule.id.clone(), rule.as_ref().clone());
-                    // The engine rechecks each flow against the new services on this grant.
+                    // Both service selection and the optional LAN entry are rechecked on live flows.
                     if let Some(mut old) = previous {
                         old.services.clone_from(&rule.services);
+                        if let (
+                            RuleTarget::Device {
+                                router_access: Some(before),
+                                ..
+                            },
+                            RuleTarget::Device {
+                                router_access: Some(after),
+                                ..
+                            },
+                        ) = (&mut old.target, &rule.target)
+                        {
+                            *before = *after;
+                        }
                         if old == **rule {
                             continue;
                         }
@@ -548,6 +566,23 @@ pub(crate) fn track_in_transaction<T>(
     Ok((op, result))
 }
 
+fn router_grants(view: Option<&View>) -> BTreeMap<(&str, &'static str), RouterAccess> {
+    let mut grants = BTreeMap::new();
+    for entry in view.into_iter().flat_map(|view| &view.incoming) {
+        if let Some(access) = entry.router_access {
+            for service in entry
+                .grant
+                .services
+                .iter()
+                .filter_map(Service::router_service)
+            {
+                grants.insert((entry.grant.generation.as_str(), service), access);
+            }
+        }
+    }
+    grants
+}
+
 fn deliveries(
     db: &Connection,
     tenant: &str,
@@ -592,9 +627,25 @@ fn deliveries(
                 })
                 .max()
         });
+        let before = router_grants(old.views.get(&key));
+        let after = router_grants(new);
+        let router_changes = (before != after)
+            .then(|| {
+                let mut changed = RouterServiceChanges::new();
+                for ((generation, service), access) in after {
+                    if before.get(&(generation, service)) != Some(&access) {
+                        changed
+                            .entry(generation.into())
+                            .or_default()
+                            .insert(service.into());
+                    }
+                }
+                serde_json::to_string(&changed)
+            })
+            .transpose()?;
         db.execute(
-            "INSERT INTO delivery(tenant,operation,device,network,lease_not_after) VALUES(?,?,?,?,?)",
-            params![tenant, op, key.0, key.1, cutoff],
+            "INSERT INTO delivery(tenant,operation,device,network,lease_not_after,router_changes) VALUES(?,?,?,?,?,?)",
+            params![tenant, op, key.0, key.1, cutoff, router_changes],
         )?;
     }
     Ok(())

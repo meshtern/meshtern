@@ -107,6 +107,21 @@ message Probe {
   repeated string local_endpoints = 4;
   repeated string reflected_endpoints = 5;
   bool nat_symmetric = 6;
+  RouterInput router_input = 7;
+}
+
+message RouterInput {
+  string state = 1;
+  repeated string services = 2;
+  repeated string lan_addresses = 3;
+  repeated RouterService grants = 4;
+}
+
+message RouterService {
+  string generation = 1;
+  string service = 2;
+  string state = 3;
+  repeated string lan_addresses = 4;
 }
 
 message PeerSample {

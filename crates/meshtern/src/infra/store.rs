@@ -269,6 +269,12 @@ impl Store {
             }
             tx.execute_batch(include_str!("schema.sql"))?;
         }
+        if version < 13 {
+            if !tx.column_exists(None, "delivery", "router_changes")? {
+                tx.execute_batch("ALTER TABLE delivery ADD COLUMN router_changes TEXT;")?;
+            }
+            tx.pragma_update(None, "user_version", 13)?;
+        }
         tx.execute_batch("CREATE TEMP TABLE alerts(tenant TEXT, event TEXT, object TEXT)")?;
         tx.commit()?;
         Ok(Self {

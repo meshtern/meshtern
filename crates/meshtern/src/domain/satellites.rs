@@ -178,9 +178,15 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
             .iter()
             .filter_map(|m| c.last_probe(t, id, &m.network, session))
             .max();
+        let mut memberships = json!(members);
+        for (index, member) in members.iter().enumerate() {
+            if let Some(status) = c.router_input(t, id, &member.network, session) {
+                memberships[index]["router_input"] = status;
+            }
+        }
         d["online"] = json!(last.is_some_and(|time| time > now() - 3000));
         d["last_seen"] = json!(last);
-        d["memberships"] = json!(members);
+        d["memberships"] = memberships;
         if satellite && a.can("satellites:read") {
             let mut sat = d.clone();
             for field in ["owner", "binding", "session", "approver"] {

@@ -30,6 +30,11 @@ pub(super) struct Destinations {
 }
 
 impl Destinations {
+    #[cfg(target_os = "linux")]
+    pub(super) fn owns(&self, ip: std::net::Ipv4Addr) -> bool {
+        self.local.contains(&IpNet::from(IpAddr::V4(ip)))
+    }
+
     pub(super) fn allows(&self, kind: Kind, dst: IpAddr) -> bool {
         let ip = dst.to_canonical();
         if ip.is_unspecified()
@@ -204,6 +209,15 @@ async fn routes(v6: bool, tunnel: &str, destinations: &mut Destinations) -> Resu
 pub async fn monitor(shared: Shared, tunnel: String) -> Result<()> {
     let mut timer = interval(Duration::from_millis(600));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    #[cfg(target_os = "linux")]
+    let router = {
+        let node = shared.node.lock();
+        node.router
+            .as_ref()
+            .map(|r| (r.config.clone(), node.tun.adapter.clone()))
+    };
+    #[cfg(target_os = "linux")]
+    let mut installed = HashSet::new();
     loop {
         timer.tick().await;
         let at = Time::sample();
@@ -252,7 +266,25 @@ pub async fn monitor(shared: Shared, tunnel: String) -> Result<()> {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        let applied = match &router {
+            Some((config, adapter)) => {
+                let addresses = config.lan_addresses(adapter, &destinations, &ready);
+                let mut plan =
+                    config.plan(&shared.state.read(), &addresses, &ready, Time::sample());
+                if let Some(router) = &mut shared.node.lock().router {
+                    router.stage(&plan);
+                }
+                let success = plan.apply(&tunnel, &mut installed).await;
+                Some((plan, success))
+            }
+            None => None,
+        };
         let mut node = shared.node.lock();
+        #[cfg(target_os = "linux")]
+        if let (Some(router), Some((plan, success))) = (&mut node.router, applied) {
+            router.publish(plan, success);
+        }
         node.destinations = destinations;
         node.forwarding = ready;
         node.checked = at.tick;

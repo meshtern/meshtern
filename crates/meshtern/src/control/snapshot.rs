@@ -2,15 +2,23 @@ use super::{Catalog, Center, Subscription, session_revision};
 use crate::{
     error::{Result, UNAVAILABLE, invalid},
     identity::Issuer,
-    lease::{PURPOSE, Snapshot},
-    policy::View,
-    store::{digest, now},
+    lease::{PURPOSE, RouterServiceChanges, Snapshot},
+    policy::{Service, View},
+    store::{digest, json_column, now},
     wire::{Applied, Scope, ViewUpdate, applied::Result as Outcome},
 };
 use jsonwebtoken::{Algorithm, Header, encode};
 use rusqlite::{Connection, params};
+use std::collections::BTreeMap;
 
 const SEQUENCE_BLOCK: u64 = 128;
+
+#[derive(Default)]
+pub(super) struct Reservation {
+    pub seq: u64,
+    pub operations: Vec<String>,
+    router_changes: BTreeMap<String, RouterServiceChanges>,
+}
 
 impl Snapshot {
     fn issue(self, ca: &Issuer) -> Result<ViewUpdate> {
@@ -31,34 +39,43 @@ impl Snapshot {
 }
 
 impl Center {
-    pub(super) fn reserve(db: &Connection, s: &Scope) -> Result<(u64, Vec<String>)> {
+    pub(super) fn reserve(db: &Connection, s: &Scope) -> Result<Reservation> {
         let reserved = db.query_row(
                 "INSERT INTO cursor(tenant,network,device,seq) VALUES(?,?,?,?)
                 ON CONFLICT(tenant,network,device) DO UPDATE SET seq=seq+excluded.seq RETURNING seq",
                 params![s.tenant_id, s.network_id, s.device_id, SEQUENCE_BLOCK],
                 |r| r.get::<_, u64>(0),
             )?;
-        let seq = reserved - SEQUENCE_BLOCK + 1;
-        let mut operations = db
+        let mut reservation = Reservation {
+            seq: reserved - SEQUENCE_BLOCK + 1,
+            ..Default::default()
+        };
+        let mut statement = db
             .prepare_cached(
-                "UPDATE delivery SET epoch=?,binding=?,session=?,seq=?,reason=NULL
-                WHERE tenant=? AND device=? AND network=? AND applied IS NULL RETURNING operation",
-            )?
-            .query_map(
-                params![
-                    s.recovery_epoch,
-                    s.binding_ver,
-                    s.session_epoch,
-                    seq,
-                    s.tenant_id,
-                    s.device_id,
-                    s.network_id
-                ],
-                |r| r.get(0),
-            )?
-            .collect::<rusqlite::Result<Vec<String>>>()?;
-        operations.sort();
-        Ok((seq, operations))
+                "UPDATE delivery SET epoch=?,binding=?,session=?,seq=?,
+                reason=CASE WHEN reason LIKE 'ROUTER_%' THEN reason END
+                WHERE tenant=? AND device=? AND network=? AND applied IS NULL RETURNING operation,router_changes",
+            )?;
+        let mut rows = statement.query(params![
+            s.recovery_epoch,
+            s.binding_ver,
+            s.session_epoch,
+            reservation.seq,
+            s.tenant_id,
+            s.device_id,
+            s.network_id
+        ])?;
+        while let Some(row) = rows.next()? {
+            let operation: String = row.get(0)?;
+            if !matches!(row.get_ref(1)?, rusqlite::types::ValueRef::Null) {
+                reservation
+                    .router_changes
+                    .insert(operation.clone(), json_column(row, 1)?);
+            }
+            reservation.operations.push(operation);
+        }
+        reservation.operations.sort();
+        Ok(reservation)
     }
 
     pub(super) fn snapshot(
@@ -81,17 +98,24 @@ impl Center {
                     && old.wireguard_peers == view.wireguard_peers
                     && old.transit == view.transit
             });
-        let (seq, operations) = match sub.use_reserved {
-            true => (sub.seq + 1, Vec::new()),
+        let Reservation {
+            seq,
+            operations,
+            mut router_changes,
+        } = match sub.use_reserved {
+            true => Reservation {
+                seq: sub.seq + 1,
+                ..Default::default()
+            },
             false => {
-                let (seq, operations) = self.store.write(|db| {
+                let reservation = self.store.write(|db| {
                     if session_revision(db, s)? != Some(catalog.rev) {
                         return Err(invalid("STALE_COMPILE"));
                     }
                     Self::reserve(db, s)
                 })?;
-                sub.reserved = seq + SEQUENCE_BLOCK - 1;
-                (seq, operations)
+                sub.reserved = reservation.seq + SEQUENCE_BLOCK - 1;
+                reservation
             }
         };
         let rotate_requested = self.store.read(|db| {
@@ -101,14 +125,38 @@ impl Center {
             )?;
             Ok(query.query_row(params![s.tenant_id, s.device_id, at+30*86_400_000_i64], |r| r.get(0))?)
         })?;
+        let mut view = sub.candidates.apply(view.clone());
+        sub.unsupported.clear();
+        if !sub.router_input {
+            // Older clients would otherwise treat a managed service as ordinary device access.
+            for (operation, changes) in std::mem::take(&mut router_changes) {
+                if view.incoming.iter().any(|i| {
+                    i.router_access.is_some()
+                        && changes.get(&i.grant.generation).is_some_and(|services| {
+                            i.grant
+                                .services
+                                .iter()
+                                .filter_map(Service::router_service)
+                                .any(|name| services.contains(name))
+                        })
+                }) {
+                    sub.unsupported.insert(operation);
+                }
+            }
+            view.incoming.retain(|i| i.router_access.is_none());
+            for inbound in &mut view.incoming {
+                inbound.lan_gateway = false;
+            }
+        }
         Snapshot {
             rotate_requested,
             scope: scope.clone(),
             seq,
             rev: catalog.rev,
             operations,
+            router_changes,
             issued: at,
-            view: sub.candidates.apply(view.clone()),
+            view,
             observed_endpoints: sub.candidates.observed.clone(),
             purpose: PURPOSE.into(),
             issuer: digest(&self.ca.verify_key),
@@ -120,9 +168,15 @@ impl Center {
         self.store.write(|db|{
             session_revision(db,s)?;
             if ack.result()!=Outcome::Applied {
+                let reason = match ack.reason_code.as_str() {
+                    code @ ("ROUTER_UNSUPPORTED" | "ROUTER_DISABLED" | "ROUTER_SERVICE_DENIED"
+                    | "ROUTER_LAN_UNAVAILABLE" | "ROUTER_FIREWALL_FAILED" | "ROUTER_MANUAL_RULE")
+                        if ack.result() == Outcome::Failed => code,
+                    _ => ack.result().as_str_name(),
+                };
                 db.execute("UPDATE delivery SET reason=? WHERE tenant=? AND device=? AND network=?
-                    AND session=? AND seq=? AND applied IS NULL",
-                    params![ack.result().as_str_name(),s.tenant_id,s.device_id,s.network_id,s.session_epoch,ack.view_seq])?;
+                    AND session=? AND seq=? AND applied IS NULL AND (?7='' OR operation=?7)",
+                    params![reason,s.tenant_id,s.device_id,s.network_id,s.session_epoch,ack.view_seq,ack.operation_id])?;
                 return Ok(())
             }
             db.execute("UPDATE cursor SET applied=?1 WHERE tenant=?2 AND device=?3 AND network=?4 AND seq>=?1 AND applied<?1",

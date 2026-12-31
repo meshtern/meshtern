@@ -133,6 +133,8 @@ pub struct Node {
     pub meters: HashMap<String, Meter>,
     pub permits: HashMap<String, Arc<()>>,
     pub flows: Flows,
+    #[cfg(target_os = "linux")]
+    pub(super) router: Option<super::router::Router>,
     pub forwarding: HashSet<String>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(super) destinations: super::gateway::Destinations,

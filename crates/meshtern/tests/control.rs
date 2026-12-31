@@ -1414,6 +1414,71 @@ async fn unchanged_views_renew_without_writes_and_reconnect_skips_reserved_seque
 }
 
 #[tokio::test]
+async fn legacy_gateway_never_receives_router_services_as_ordinary_device_access() -> Result<()> {
+    let lab = Lab::new("100.78.0.0/24")?;
+    let remote = lab.start().await?;
+    let key = lab.key(2, "setup")?;
+    let phone = lab.profile(&remote, &key, "phone")?;
+    let gateway = lab.profile(&remote, &key, "router")?;
+    let network = &lab.network;
+    let batch = serde_json::from_value(json!({"changes":[
+        {"action":"put_rule","rule":{"id":"manage","network":network,"grade":"critical",
+            "target":{"kind":"device","device_id":gateway.registration.device,"network":network,"router_access":"virtual"},
+            "subjects":{"devices":[phone.registration.device]},"services":[{"protocol":"tcp","port":80}]}},
+        {"action":"put_rule","rule":{"id":"other","network":network,
+            "target":{"kind":"device","device_id":gateway.registration.device,"network":network},
+            "subjects":{"devices":[phone.registration.device]},"services":[{"protocol":"tcp","port":8080}]}}
+    ]}))?;
+    let preview = lab
+        .store
+        .read(|db| changes::preview(db, &lab.admin, &batch))?;
+    let op = changes::submit(
+        &lab.store,
+        &lab.admin,
+        &id(),
+        Mutation::Policy(batch, preview.base_policy_rev),
+        now(),
+    )?;
+    let mut stream = Stream::connect(&gateway).await?;
+    let update = stream.get(&BTreeMap::new()).await?.remove(network).unwrap();
+    let snapshot = meshtern::control::Snapshot::verify(
+        &update,
+        &Scope {
+            network_id: network.clone(),
+            ..stream.scope.clone()
+        },
+        &gateway.registration.verify_key,
+    )?;
+    assert_eq!(snapshot.view.incoming.len(), 1);
+    let service = &snapshot.view.incoming[0];
+    assert!(service.router_access.is_none());
+    assert_eq!(service.grant.services.first().unwrap().port, 8080);
+    stream.applied(network, &update, &op.operation_id).await?;
+    stream
+        .event(
+            network,
+            Event::Probe(Probe {
+                nonce: vec![1; 16],
+                last_applied_seq: update.view_seq,
+                ..Default::default()
+            }),
+        )
+        .await?;
+    timeout(Duration::from_secs(3), stream.rx.message())
+        .await??
+        .context("missing probe confirmation")?;
+    let receipt = lab
+        .store
+        .read(|db| changes::status(db, &lab.admin, &op.operation_id))?;
+    assert_eq!(receipt.applied_executors, 0);
+    assert_eq!(
+        receipt.targets[0].reason.as_deref(),
+        Some("ROUTER_UNSUPPORTED")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn source_changes_use_reserved_sequences_and_keep_executor_receipts() -> Result<()> {
     let lab = Lab::new("10.0.0.0/24")?;
     let remote = lab.start().await?;

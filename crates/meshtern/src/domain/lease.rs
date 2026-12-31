@@ -8,11 +8,13 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rustls::pki_types::{SubjectPublicKeyInfoDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicI64, Ordering},
 };
 
 pub(crate) const PURPOSE: &str = "meshtern.control.v1.snapshot";
+
+pub(crate) type RouterServiceChanges = BTreeMap<String, BTreeSet<String>>;
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +25,8 @@ pub struct Snapshot {
     pub seq: u64,
     pub rev: u64,
     pub operations: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) router_changes: BTreeMap<String, RouterServiceChanges>,
     pub issued: i64,
     pub view: View,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -107,6 +111,7 @@ impl Time {
 #[derive(Debug)]
 pub struct Live {
     pub rotate_requested: bool,
+    pub(crate) router_changes: BTreeMap<String, RouterServiceChanges>,
     pub view: View,
     pub observed_endpoints: BTreeMap<String, ObservedEndpoint>,
     pub seq: u64,
@@ -276,6 +281,7 @@ impl Network {
         let initial_offset = offset.max(s.issued - at.tick);
         self.current = Some(Live {
             rotate_requested: s.rotate_requested,
+            router_changes: s.router_changes,
             view: s.view,
             observed_endpoints: s.observed_endpoints,
             seq: s.seq,

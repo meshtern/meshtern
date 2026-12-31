@@ -127,7 +127,11 @@ impl Policy {
             view.p2p_assistants = out.assistant_addresses(&view.local, |_, _, _| None);
         }
         out.views = views;
-        for rule in self.rules.values() {
+        // Old clients pick the first matching device grant. Keep an independent
+        // manual path usable when the router cannot apply a managed grant.
+        let mut rules: Vec<_> = self.rules.values().collect();
+        rules.sort_by_key(|rule| rule.target.router_access().is_some());
+        for rule in rules {
             if rule.disabled || rule.expires.is_some_and(|end| end <= at) {
                 continue;
             }
@@ -164,13 +168,13 @@ impl Policy {
                 RuleTarget::Device {
                     device_id, network, ..
                 } => vec![(device_id.clone(), network.clone())],
-                RuleTarget::Personal | RuleTarget::Mesh | RuleTarget::Tag { .. } => self
+                RuleTarget::Personal {} | RuleTarget::Mesh {} | RuleTarget::Tag { .. } => self
                     .members
                     .iter()
                     .filter(|(key, m)| {
                         key.1 == rule.network
                             && match &rule.target {
-                                RuleTarget::Personal => m.owner.is_some(),
+                                RuleTarget::Personal {} => m.owner.is_some(),
                                 RuleTarget::Tag { tag } => m.tags.contains(tag),
                                 _ => true,
                             }
@@ -237,7 +241,7 @@ impl Policy {
                 for dst in &targets {
                     if src.0 == dst.0
                         || !out.views.contains_key(dst)
-                        || matches!(rule.target, RuleTarget::Personal)
+                        || matches!(rule.target, RuleTarget::Personal {})
                             && d.owner != self.members[dst].owner
                     {
                         continue;
@@ -530,6 +534,10 @@ impl Policy {
         let source = &self.members[src].peer;
         let target = &m.peer;
         let ingress = self.wireguard.get(src);
+        let router_access = rule.target.router_access();
+        if router_access.is_some() && (ingress.is_some() || m.os != "linux") {
+            return Ok(());
+        }
         let gateway = ingress.map(|(id, _)| &self.members[&(id.clone(), src.1.clone())].peer);
         let local = gateway.is_some_and(|g| g.device == dst.0);
         if local && rule.via.as_ref().is_some_and(|v| v.required) {
@@ -554,6 +562,9 @@ impl Policy {
             ))?),
             _ => generation.clone(),
         };
+        if router_access.is_some() {
+            out.router_rules.insert(generation.clone(), rule.id.clone());
+        }
         let end = [end, self.members[src].expires, m.expires]
             .into_iter()
             .flatten()
@@ -729,6 +740,10 @@ impl Policy {
         out.views.get_mut(dst).unwrap().incoming.push(Inbound {
             grant: grant(source, false),
             backend: service.and_then(|r| r.backend),
+            router_access,
+            lan_gateway: service.is_some_and(|r| {
+                r.kind == Kind::Subnet && r.executors.len() == 1 && r.mapped == r.backend
+            }),
             dns_mappings: Vec::new(),
             zones: service
                 .filter(|r| r.kind == Kind::Dns)

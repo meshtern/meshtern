@@ -1,4 +1,4 @@
-use super::{Balance, Grade, Kind, Member, Policy, Protocol, Service};
+use super::{Balance, Grade, Kind, Member, Policy, Protocol, RouterAccess, Service};
 use crate::{
     auth::{Actor, label},
     error::{DENIED, Result, invalid},
@@ -83,8 +83,8 @@ pub struct Via {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RuleTarget {
     #[serde(rename = "self")]
-    Personal,
-    Mesh,
+    Personal {},
+    Mesh {},
     Tag {
         tag: String,
     },
@@ -95,6 +95,12 @@ pub enum RuleTarget {
         #[serde(default)]
         names: Vec<String>,
         mapped: Option<IpNet>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "router_access"
+        )]
+        router_access: Option<RouterAccess>,
     },
     Subnet {
         id: String,
@@ -105,6 +111,12 @@ pub enum RuleTarget {
     Dns {
         id: String,
     },
+}
+
+fn router_access<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<RouterAccess>, D::Error> {
+    RouterAccess::deserialize(input).map(Some)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -132,6 +144,13 @@ pub struct Rule {
 }
 
 impl RuleTarget {
+    pub(super) fn router_access(&self) -> Option<RouterAccess> {
+        match self {
+            Self::Device { router_access, .. } => *router_access,
+            _ => None,
+        }
+    }
+
     pub(crate) fn service(&self) -> Option<(&str, Kind)> {
         match self {
             Self::Subnet { id } => Some((id, Kind::Subnet)),
@@ -171,7 +190,7 @@ impl Actor {
                     && !hidden.contains(device_id)
                     && (self.resource_scopes.satellites.is_empty() || self.can_satellite(device_id))
             }
-            RuleTarget::Personal | RuleTarget::Mesh | RuleTarget::Tag { .. } => {
+            RuleTarget::Personal {} | RuleTarget::Mesh {} | RuleTarget::Tag { .. } => {
                 !self.group_scoped() && self.resource_scopes.satellites.is_empty()
             }
             target => target.service().is_some_and(|(id, _)| {
@@ -198,6 +217,31 @@ impl Actor {
 }
 
 impl Rule {
+    pub(crate) fn check_router(&self, policy: &Policy) -> Result<()> {
+        if let RuleTarget::Device {
+            device_id,
+            network,
+            router_access: Some(_),
+            ..
+        } = &self.target
+        {
+            let target = &(device_id.clone(), network.clone());
+            if policy.members.get(target).is_none_or(|m| m.os != "linux")
+                || policy.wireguard.contains_key(target)
+            {
+                return Err(invalid("UNSUPPORTED_EXECUTOR_PLATFORM"));
+            }
+            if self.subjects.devices.iter().any(|id| {
+                policy
+                    .wireguard
+                    .contains_key(&(id.clone(), network.clone()))
+            }) {
+                return Err(invalid("INVALID_ROUTER_ACCESS"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn scheduled(&self, at: i64) -> bool {
         !self.disabled
             && self.starts.is_none_or(|start| start <= at)
@@ -218,7 +262,7 @@ impl Rule {
             || (self.bidirectional
                 || matches!(
                     self.target,
-                    RuleTarget::Personal | RuleTarget::Mesh | RuleTarget::Tag { .. }
+                    RuleTarget::Personal {} | RuleTarget::Mesh {} | RuleTarget::Tag { .. }
                 ))
                 && (actor.delegated() || !actor.resource_scopes.unrestricted())
             || !actor.resource_scopes.satellites.is_empty() && self.subjects.devices.is_empty()
@@ -263,6 +307,37 @@ impl Rule {
 
     pub fn validate(&self) -> Result<()> {
         label(&self.id)?;
+        if let RuleTarget::Device {
+            device_id,
+            network,
+            router_access: Some(access),
+            mapped,
+            ..
+        } = &self.target
+        {
+            let s = &self.subjects;
+            if network != &self.network
+                || self.bidirectional
+                || self.host.is_some()
+                || mapped.is_some()
+                || s.devices.is_empty()
+                || s.devices.contains(device_id)
+                || !s.users.is_empty()
+                || !s.tags.is_empty()
+                || !s.all_groups.is_empty()
+                || !s.any_groups.is_empty()
+                || !s.systems.is_empty()
+                || s.compliant
+                || s.minimum_version.is_some()
+                || self.grade != Grade::Critical
+                || self.grace_seconds != 0
+                || self.services.is_empty()
+                || self.services.iter().any(|s| s.router_service().is_none())
+                || *access == RouterAccess::VirtualAndLan && self.via.is_some()
+            {
+                return Err(invalid("INVALID_ROUTER_ACCESS"));
+            }
+        }
         if self.target.service().is_none() && self.host.is_some() {
             return Err(invalid("HOST_OUTSIDE_SUBNET"));
         }

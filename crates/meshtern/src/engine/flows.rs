@@ -68,6 +68,8 @@ impl Path {
 }
 
 pub struct Session {
+    #[cfg(target_os = "linux")]
+    pub(super) router: Option<std::sync::Weak<super::router::Permit>>,
     #[cfg(feature = "wireguard")]
     pub wireguard: Option<String>,
     #[cfg(windows)]
@@ -86,6 +88,8 @@ impl Session {
     pub fn new(original: Flow, path: Path, id: u64, tick: i64) -> Self {
         Self {
             original,
+            #[cfg(target_os = "linux")]
+            router: None,
             #[cfg(feature = "wireguard")]
             wireguard: None,
             #[cfg(windows)]
@@ -189,7 +193,13 @@ impl Session {
         }
         let live = networks.by_id.get(&self.path.network)?.current.as_ref()?;
         if incoming {
-            return self.grant(live, live.view.incoming.iter().map(|r| &r.grant), at);
+            let (grant, end) = self.grant(live, live.view.incoming.iter().map(|r| &r.grant), at)?;
+            #[cfg(target_os = "linux")]
+            if let Some(router) = &self.router {
+                let cutoff = router.upgrade()?.deadline(live, self.original, at)?;
+                return Some((grant, end.min(cutoff)));
+            }
+            return Some((grant, end));
         }
         #[cfg(feature = "wireguard")]
         if let Some(device) = self.wireguard.as_deref() {

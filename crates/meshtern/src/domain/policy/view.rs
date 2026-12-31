@@ -54,6 +54,22 @@ impl Service {
     pub fn includes(&self, protocol: Protocol, port: u16) -> bool {
         self.protocol == protocol && (self.port..=self.last.unwrap_or(self.port)).contains(&port)
     }
+
+    pub fn router_service(&self) -> Option<&'static str> {
+        match (self.protocol, self.port, self.last) {
+            (Protocol::Tcp, 80, None) => Some("http"),
+            (Protocol::Tcp, 443, None) => Some("https"),
+            (Protocol::Icmp, 8, None) => Some("ping"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouterAccess {
+    Virtual,
+    VirtualAndLan,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -271,6 +287,10 @@ pub struct Outbound {
 pub struct Inbound {
     pub grant: Grant,
     pub backend: Option<IpNet>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router_access: Option<RouterAccess>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lan_gateway: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zones: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

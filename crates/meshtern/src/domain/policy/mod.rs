@@ -6,8 +6,8 @@ pub use rules::{Resource, Rule, RuleTarget, Schedule, Selector, Via};
 pub use view::{
     Balance, BandwidthLimit, CandidateKind, DnsMapping, ExitControl, Grade, Grant, Inbound, Kind,
     Limit, MAX_LOCAL_ENDPOINTS, MAX_REFLECTED_ENDPOINTS, ObservedEndpoint, Outbound, Peer,
-    Protocol, RelayPath, Restrictions, Service, Transit, Transport, View, WireGuardGrant,
-    WireGuardPeerView, candidate_ip,
+    Protocol, RelayPath, Restrictions, RouterAccess, Service, Transit, Transport, View,
+    WireGuardGrant, WireGuardPeerView, candidate_ip,
 };
 
 use crate::{
@@ -62,6 +62,7 @@ pub struct Access {
 #[derive(Default)]
 pub struct Compiled {
     pub views: BTreeMap<Target, View>,
+    pub(crate) router_rules: BTreeMap<String, String>,
     pub(crate) satellites: BTreeMap<String, bool>,
     assistants: BTreeMap<String, Vec<Assistant>>,
     pub(crate) pools: BTreeSet<IpNet>,

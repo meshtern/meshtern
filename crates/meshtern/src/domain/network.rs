@@ -188,8 +188,8 @@ pub fn create(db: &Connection, actor: &Actor, input: NetworkInput) -> Result<Str
     actor.require_global("networks:write")?;
     let target = match input.initial_policy {
         InitialPolicy::Deny => None,
-        InitialPolicy::Personal => Some(RuleTarget::Personal),
-        InitialPolicy::Mesh => Some(RuleTarget::Mesh),
+        InitialPolicy::Personal => Some(RuleTarget::Personal {}),
+        InitialPolicy::Mesh => Some(RuleTarget::Mesh {}),
     };
     if target.is_some() {
         actor.require_global("policies:write")?;

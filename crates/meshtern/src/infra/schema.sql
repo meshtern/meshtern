@@ -199,6 +199,7 @@ CREATE TABLE IF NOT EXISTS delivery (
     applied INTEGER,
     reason TEXT,
     lease_not_after INTEGER,
+    router_changes TEXT,
     PRIMARY KEY(tenant,operation,device,network),
     FOREIGN KEY(tenant,operation) REFERENCES operation(tenant,id),
     FOREIGN KEY(tenant,device) REFERENCES device(tenant,id)
@@ -311,4 +312,4 @@ CREATE TABLE IF NOT EXISTS webhook (
     last_sent_at INTEGER,
     PRIMARY KEY (tenant, id)
 );
-PRAGMA user_version = 12;
+PRAGMA user_version = 13;
