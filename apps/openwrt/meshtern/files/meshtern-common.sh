@@ -7,15 +7,20 @@ meshtern_load() {
 	server_url=$(uci -q get meshtern.main.server_url) || server_url=
 	grpc_url=$(uci -q get meshtern.main.grpc_url) || grpc_url=
 	ca_file=$(uci -q get meshtern.main.ca_file) || ca_file=
-	lan_zone=$(uci -q get meshtern.main.lan_zone)
-	subnet_router=$(uci -q get meshtern.main.subnet_router)
+	subnet_router=$(uci -q get meshtern.main.subnet_router) || subnet_router=0
 	case "$home:$ca_file" in *..*|*[!A-Za-z0-9_./:-]*) return 1 ;; esac
 	case "$home" in /etc/meshtern|/etc/meshtern/*) ;; *) return 1 ;; esac
 	case "$ca_file" in ''|/etc/meshtern/*.pem|/etc/ssl/certs/*.pem) ;; *) return 1 ;; esac
 	case "$tun" in ''|-*|*[!A-Za-z0-9-]*) return 1 ;; esac
 	[ "${#tun}" -le 15 ] || return 1
-	case "$lan_zone" in ''|wan|wan6|*[!A-Za-z0-9_]*) return 1 ;; esac
-	case "$subnet_router" in 0|1) ;; *) return 1 ;; esac
+	case "$subnet_router" in
+		0) lan_zone= ;;
+		1)
+			lan_zone=$(uci -q get meshtern.main.lan_zone)
+			case "$lan_zone" in ''|wan|wan6|*[!A-Za-z0-9_]*) return 1 ;; esac
+			;;
+		*) return 1 ;;
+	esac
 	local url
 	for url in "$server_url" "$grpc_url"; do
 		[ -n "$url" ] || continue

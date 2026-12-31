@@ -21,6 +21,9 @@ msgstr ""
 msgid "Agent unavailable"
 msgstr ""
 
+msgid "Allow MeshTern to manage services on this router"
+msgstr ""
+
 msgid "Authorized destinations"
 msgstr ""
 
@@ -102,6 +105,15 @@ msgstr ""
 msgid "Enter an HTTPS origin with an optional port"
 msgstr ""
 
+msgid "HTTP (TCP 80)"
+msgstr ""
+
+msgid "HTTPS (TCP 443)"
+msgstr ""
+
+msgid "IPv4 Ping"
+msgstr ""
+
 msgid "Import CA"
 msgstr ""
 
@@ -166,6 +178,9 @@ msgid "Running"
 msgstr ""
 
 msgid "Save and apply the connection settings first. The key is used once and is never saved in UCI."
+msgstr ""
+
+msgid "Selected services also require a matching MeshTern access rule."
 msgstr ""
 
 msgid "Server URL"

@@ -41,7 +41,8 @@ archive() {
 verify_apk() {
     local stage=$1 apk_file=$2 name=$3 apk_arch=$4 depends=$5
     local verify_root=$stage/verify path
-    local expected=(usr/bin/meshtern-agent etc/config/meshtern)
+    local expected=(usr/bin/meshtern-agent etc/config/meshtern
+        usr/share/nftables.d/ruleset-pre/meshtern.nft usr/share/nftables.d/chain-post/input/meshtern.nft)
     if [[ $name == luci-app-meshtern ]]; then
         expected=(usr/lib/lua/luci/i18n/meshtern.zh-cn.lmo)
     fi
@@ -139,28 +140,38 @@ package_agent() {
     for chain in forward srcnat; do
         install -Dm644 "$files/meshtern-$chain.nft" "$data/usr/share/nftables.d/chain-pre/$chain/meshtern.nft"
     done
+    install -Dm644 "$files/meshtern-sets.nft" "$data/usr/share/nftables.d/ruleset-pre/meshtern.nft"
+    install -Dm644 "$files/meshtern-input.nft" "$data/usr/share/nftables.d/chain-post/input/meshtern.nft"
     bash tools/edge-licenses.sh "$data/usr/share/licenses/meshtern"
     mkdir -p "$stage/control"
     echo /etc/config/meshtern > "$stage/control/conffiles"
+    cat > "$stage/control/preinst" <<'SH'
+#!/bin/sh
+[ -z "$IPKG_INSTROOT" ] && [ "${PKG_UPGRADE:-}" = 1 ] || exit 0
+# The legacy IPK prerm unconditionally removed both boot links before preinst.
+if grep -Fqx '/etc/init.d/meshtern disable' /usr/lib/opkg/info/meshtern-agent.prerm 2>/dev/null &&
+    [ "$(uci -q get meshtern.main.enabled)" = 1 ]; then
+    /etc/init.d/meshtern enable
+fi
+SH
     cat > "$stage/control/postinst" <<'SH'
 #!/bin/sh
 [ -z "$IPKG_INSTROOT" ] || exit 0
-if [ -n "${PKG_UPGRADE:-}" ]; then
-    if /etc/init.d/meshtern enabled; then
-        /etc/init.d/meshtern restart
-    fi
-else
-    /etc/init.d/meshtern enable
-    /etc/init.d/meshtern start
+if [ "${PKG_UPGRADE:-}" = 1 ]; then
+    /etc/init.d/meshtern enabled || exit 0
+    exec /etc/init.d/meshtern restart
 fi
+/etc/init.d/meshtern enable && /etc/init.d/meshtern start
 SH
     cat > "$stage/control/prerm" <<'SH'
 #!/bin/sh
 [ -z "$IPKG_INSTROOT" ] || exit 0
 /etc/init.d/meshtern stop
-/etc/init.d/meshtern disable
+if [ "${PKG_UPGRADE:-}" != 1 ]; then
+    /etc/init.d/meshtern disable
+fi
 SH
-    chmod 755 "$stage/control/postinst" "$stage/control/prerm"
+    chmod 755 "$stage/control/preinst" "$stage/control/postinst" "$stage/control/prerm"
     package meshtern-agent "$arch" 'kmod-tun, ca-bundle, ip-full, nftables-json, firewall4' 'MeshTern edge agent'
 }
 

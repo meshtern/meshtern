@@ -88,6 +88,19 @@ return view.extend({
 		zone.validate = function(section, value) {
 			return (/^\w+$/.test(value) && !/^wan6?$/.test(value)) || _('Choose a LAN zone');
 		};
+		const manage = section.option(form.Flag, 'manage_services', _('Allow MeshTern to manage services on this router'),
+			_('Selected services also require a matching MeshTern access rule.'));
+		manage.rmempty = false;
+		for (const [name, label] of [
+			['service_http', _('HTTP (TCP 80)')],
+			['service_https', _('HTTPS (TCP 443)')],
+			['service_ping', _('IPv4 Ping')]
+		]) {
+			const service = section.option(form.Flag, name, label);
+			service.depends('manage_services', '1');
+			service.retain = true;
+			service.rmempty = false;
+		}
 
 		const key = section.option(form.DummyValue, '_key', _('Enrollment key'),
 			_('Save and apply the connection settings first. The key is used once and is never saved in UCI.'));

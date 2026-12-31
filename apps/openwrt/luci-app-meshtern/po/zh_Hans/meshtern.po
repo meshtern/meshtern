@@ -21,6 +21,9 @@ msgstr "通告地址"
 msgid "Agent unavailable"
 msgstr "无法连接代理服务"
 
+msgid "Allow MeshTern to manage services on this router"
+msgstr "允许 MeshTern 管理本机服务"
+
 msgid "Authorized destinations"
 msgstr "已授权目标"
 
@@ -102,6 +105,15 @@ msgstr "等待入网"
 msgid "Enter an HTTPS origin with an optional port"
 msgstr "请输入 HTTPS 地址，可附带端口"
 
+msgid "HTTP (TCP 80)"
+msgstr "HTTP（TCP 80）"
+
+msgid "HTTPS (TCP 443)"
+msgstr "HTTPS（TCP 443）"
+
+msgid "IPv4 Ping"
+msgstr "IPv4 Ping"
+
 msgid "Import CA"
 msgstr "导入 CA 证书"
 
@@ -167,6 +179,9 @@ msgstr "运行中"
 
 msgid "Save and apply the connection settings first. The key is used once and is never saved in UCI."
 msgstr "请先保存并应用连接设置。入网密钥仅用于本次请求，不会写入 UCI。"
+
+msgid "Selected services also require a matching MeshTern access rule."
+msgstr "所选服务还需在 MeshTern 访问控制中授权。"
 
 msgid "Server URL"
 msgstr "服务器地址"

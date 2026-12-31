@@ -5,21 +5,70 @@ USE_PROCD=1
 
 rules=/var/run/meshtern-fw
 
-clear_forwarding() {
+# Match the complete installed rules, including the original TUN name on a config change.
+input_handles() {
+	nft -s -a list chain inet fw4 input | awk '
+		FNR == NR { wanted[$0] = 1; next }
+		/ # handle [0-9]+$/ {
+			handle = $NF
+			sub(/^[[:space:]]+/, "")
+			sub(/ # handle [0-9]+$/, "")
+			if ($0 in wanted) { handles[$0] = handle; seen[$0]++ }
+		}
+		END {
+			for (rule in wanted) {
+				if (seen[rule] == 1) print handles[rule]
+				if (seen[rule] != 1) invalid = 1
+			}
+			if (length(wanted) != 2 || invalid) exit 1
+		}
+	' "$rules/router-input.nft" -
+}
+
+clear_input() {
+	[ -f "$rules/router-sets.nft" ] || return 0
+	local handles handle name
+	{
+		flock -x 9 || return 1
+		handles=$(input_handles) || :
+		rm -f "$rules/router-input.nft" "$rules/router-sets.nft" || return 1
+		for handle in $handles; do
+			printf 'delete rule inet fw4 input handle %s\n' "$handle"
+		done | nft -f - || return 1
+		# Another rule can keep a set busy. Never roll back hook removal for it.
+		for name in meshtern_input_tcp meshtern_input_ping; do
+			nft -t list set inet fw4 "$name" >/dev/null 2>&1 || continue
+			nft delete set inet fw4 "$name" 2>/dev/null || nft flush set inet fw4 "$name" || return 1
+		done
+	} 9>/var/run/fw4.lock
+}
+
+clear_firewall() {
 	[ -d "$rules" ] || return 0
+	clear_input || logger -t meshtern "Cannot remove managed input rules"
 	[ ! -f "$rules/v4" ] || sysctl -q -w net.ipv4.ip_forward=0
 	[ ! -f "$rules/v6" ] || sysctl -q -w net.ipv6.conf.all.forwarding=0
-	rm -f "$rules/v4" "$rules/v6" "$rules/lan-forward.nft" "$rules/lan-srcnat.nft"
-	rmdir "$rules"
+	rm -f "$rules/v4" "$rules/v6"
+	if [ ! -e "$rules/lan-forward.nft" ] && [ ! -e "$rules/lan-srcnat.nft" ]; then
+		rmdir "$rules" 2>/dev/null
+		return 0
+	fi
+	rm -f "$rules/lan-forward.nft" "$rules/lan-srcnat.nft"
+	rmdir "$rules" 2>/dev/null
 	fw4 reload
 }
 
-install_forwarding() {
-	local dev family nets net ipv4 ipv6
+prepare_forwarding() {
+	local devices dev family nets net
 	local filter="$rules/lan-forward.nft" nat="$rules/lan-srcnat.nft"
 	mkdir -p "$rules" || return 1
-	for dev in $(fw4 -q zone "$lan_zone"); do
-		case "$dev" in ''|lo|"$tun"|*[!a-zA-Z0-9_.-]*) continue ;; esac
+	devices=$(fw4 -q zone "$lan_zone") || return 1
+	while IFS= read -r dev; do
+		case "$dev" in ''|-*|lo|"$tun"|*[!a-zA-Z0-9_.-]*) continue ;; esac
+		[ "${#dev}" -le 15 ] || continue
+		[ -e "/sys/class/net/$dev/ifindex" ] || continue
+		case " $lan_devices " in *" $dev "*) continue ;; esac
+		lan_devices="${lan_devices:+$lan_devices }$dev"
 		for family in ip ip6; do
 			case "$family" in
 				ip) nets=$(ip -o -4 route show dev "$dev" proto kernel scope link | awk -F'[/ ]' '
@@ -35,10 +84,43 @@ install_forwarding() {
 				printf 'iifname "%s" oifname "%s" %s daddr %s masquerade\n' "$tun" "$dev" "$family" "$net" >> "$nat"
 			done
 		done
-	done
+	done <<EOF
+$devices
+EOF
 	[ -s "$nat" ] || return 1
 	printf 'iifname "%s" drop\noifname "%s" drop\n' "$tun" "$tun" >> "$filter"
-	fw4 -q check && fw4 reload || return 1
+}
+
+prepare_input() {
+	local name
+	for name in meshtern_input_tcp meshtern_input_ping; do
+		if nft -t list set inet fw4 "$name" >/dev/null 2>&1; then
+			return 1
+		fi
+	done
+	mkdir -p "$rules" || return 1
+	# fw4 flushes the table on reload, which retains named sets and their elements.
+	cat > "$rules/router-sets.nft" <<'EOF' || return 1
+add set inet fw4 meshtern_input_tcp { type ipv4_addr . ipv4_addr . inet_service; flags timeout; timeout 3s; }
+add set inet fw4 meshtern_input_ping { type ipv4_addr . ipv4_addr; flags timeout; timeout 3s; }
+flush set inet fw4 meshtern_input_tcp
+flush set inet fw4 meshtern_input_ping
+EOF
+	cat > "$rules/router-input.nft" <<EOF || return 1
+iifname "$tun" ip saddr . ip daddr . tcp dport @meshtern_input_tcp counter accept
+iifname "$tun" icmp type echo-request ip saddr . ip daddr @meshtern_input_ping counter accept
+EOF
+}
+
+install_input() {
+	prepare_input || return 1
+	fw4 -q check && fw4 reload && input_handles >/dev/null
+}
+
+enable_forwarding() {
+	if [ -z "$router_services" ]; then
+		fw4 -q check && fw4 reload || return 1
+	fi
 	nft list chain inet fw4 forward | grep -Fq "iifname \"$tun\" drop" || return 1
 	if [ "$ipv4" = 1 ] && [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 0 ]; then
 		touch "$rules/v4" && sysctl -q -w net.ipv4.ip_forward=1 || return 1
@@ -49,21 +131,40 @@ install_forwarding() {
 }
 
 start_service() {
+	local service router_services='' input_status=off lan_devices='' ipv4='' ipv6=''
 	. /usr/lib/meshtern/config.sh
-	clear_forwarding || return 1
+	clear_firewall || return 1
 	[ "$(uci -q get meshtern.main.enabled)" = 1 ] || return 0
 	meshtern_load || { logger -t meshtern "Invalid UCI settings"; return 1; }
 	[ -f "$home/device.json" ] || { logger -t meshtern "Enrollment required"; return 1; }
-	if [ "$subnet_router" = 1 ]; then
+	if [ "$(uci -q get meshtern.main.manage_services)" = 1 ]; then
+		for service in http https ping; do
+			[ "$(uci -q get "meshtern.main.service_$service")" = 1 ] || continue
+			router_services="${router_services:+$router_services }$service"
+		done
+	fi
+	if [ "$subnet_router" = 1 ] || [ -n "$router_services" ]; then
 		[ ! -e "/sys/class/net/$tun" ] || { logger -t meshtern "TUN name already in use"; return 1; }
-		install_forwarding || {
-			clear_forwarding
-			logger -t meshtern "Cannot install LAN forwarding for the configured zone"
-			return 1
-		}
+	fi
+	if [ "$subnet_router" = 1 ] && ! prepare_forwarding; then
+		clear_firewall
+		logger -t meshtern "No connected LAN subnet in the configured zone"
+		return 1
+	fi
+	if [ -n "$router_services" ] && ! install_input; then
+		clear_input || logger -t meshtern "Cannot remove managed input rules"
+		input_status=failed
+		router_services=
+		logger -t meshtern "Cannot install managed input rules, router services disabled"
+	fi
+	if [ "$subnet_router" = 1 ] && ! enable_forwarding; then
+		clear_firewall
+		logger -t meshtern "Cannot install LAN forwarding for the configured zone"
+		return 1
 	fi
 	procd_open_instance
 	procd_set_param command /usr/bin/meshtern-agent --home "$home" agent --tun "$tun" --listen "$listen"
+	procd_set_param env "MESHTERN_ROUTER_SERVICES=${router_services:-$input_status}" "MESHTERN_ROUTER_LAN=$lan_devices"
 	[ -z "$advertise" ] || procd_append_param command --advertise "$advertise"
 	procd_set_param respawn 3600 5 5
 	procd_set_param stderr 1
@@ -71,7 +172,7 @@ start_service() {
 }
 
 stop_service() {
-	clear_forwarding
+	clear_firewall
 }
 
 reload_service() {

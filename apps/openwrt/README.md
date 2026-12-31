@@ -16,6 +16,8 @@ opkg install /tmp/meshtern-agent_*.ipk /tmp/luci-app-meshtern_*.ipk
 /etc/init.d/meshtern enable
 ```
 
+An older IPK removes its startup links during upgrade. For that upgrade only, the installer restores them when **Enable MeshTern** is checked in LuCI (`meshtern.main.enabled=1`). Clear this setting before upgrading if you previously disabled startup only through the init script. Later upgrades preserve the startup setting. Service management stays off until you opt in.
+
 ### OpenWrt 25.12+ / Snapshot (`apk`, `.apk`)
 
 Check the architecture with `apk --print-arch`. Choose the `noarch` LuCI package. Verify both downloads against the release's `SHA256SUMS.txt` before installing these unsigned packages.
@@ -81,11 +83,34 @@ In **Devices**, enable subnet routing for the router and add the real LAN prefix
 
 The [init script](meshtern/files/meshtern.init) selects directly connected RFC 1918 and IPv6 ULA prefixes in that zone. It enables the matching forwarding sysctls, accepts TUN traffic to those prefixes and established replies, masquerades on the LAN interface and drops other forwarding through this TUN. The engine enforces the access rules. The rules survive a firewall reload. After changing LAN addresses, reload MeshTern to refresh the prefixes. Set `subnet_router` back to `0` and apply, or stop the service, to remove the rules and restore forwarding flags the script enabled.
 
-### Services on the router
+## Services on the router
 
-Traffic to a LAN host crosses the firewall's `forward` chain. Traffic addressed to the router itself goes through `input`, which the package leaves unchanged. With the default reject policy, a granted service on the router can still refuse connections even when a LAN host works.
+Traffic to the router itself uses the firewall's `input` chain. MeshTern leaves it alone by default, including when upgrading a configuration without the new options. To have MeshTern allow a service through the tunnel, approve it locally and grant access in the center.
 
-To allow a local service, select the router itself as the destination in **Access control** and grant only the required protocol and port. Check that the service listens on the virtual IP. In **Network → Firewall**, assign the TUN device to a dedicated zone with rejected input and forwarding by default. Add a traffic rule from that zone to **Device (input)** for the router's virtual IP and just the service port, for example TCP 18443. Keep WAN input unchanged. If a granted LAN service fails, check its mapped destination, LAN zone and forwarding rules instead.
+1. Open **Services → MeshTern → Settings**, check **Allow MeshTern to manage services on this router** (允许 MeshTern 管理本机服务), select **HTTP (TCP 80)**, **HTTPS (TCP 443)** or **IPv4 Ping** as needed, and choose **Save & Apply**. All four options default to off. Leave **LAN subnet router** off if you only need the virtual address. When subnet routing is on, the agent needs a directly connected private subnet in the selected LAN zone to start.
+2. In **Access control**, edit the device rule for the router. Select **Manage OpenWrt local services** (托管 OpenWrt 本机服务), the source devices on this network and the services they need. The editor sets **Critical** grade and zero grace. Check the web server's listening port. For HTTP only, use `http://` explicitly.
+3. For the router's own LAN address, select **Also allow LAN addresses** (同时允许 LAN 地址). Keep the original [LAN subnet route](#route-an-authorized-lan-subnet) with this router as its sole gateway and no address translation. The same source must already have subnet access to this host and service. For example, `192.168.5.202` uses the existing `192.168.5.0/24` route. A separate device mapping for `192.168.5.202/32` would conflict with it. Other LAN hosts continue to use the forwarding rules.
+
+Expand the rule to see the firewall result for each source and service. If only the virtual IP is authorized, only that address is available to copy. Clearing **Also allow LAN addresses** withdraws the LAN entry while keeping the virtual address available.
+
+MeshTern preserves manual rules. It checks direct tunnel accepts in the fw4 input chain for overlap. Port sets can cause a warning even for unrelated ports, and accepts in zone subchains may go undetected. An applied rule confirms installation. Check the service and earlier firewall rules separately before retiring a manual exception.
+
+To select only HTTPS from an SSH session, run the following on the router.
+
+```sh
+uci set meshtern.main.manage_services='1'
+uci set meshtern.main.service_http='0'
+uci set meshtern.main.service_https='1'
+uci set meshtern.main.service_ping='0'
+uci commit meshtern
+/etc/init.d/meshtern reload
+nft list set inet fw4 meshtern_input_tcp
+nft list set inet fw4 meshtern_input_ping
+```
+
+The package installs TUN-only input rules and two empty timeout sets. The agent refreshes exact source and destination IPv4 pairs, including the destination port for TCP. Entries expire within three seconds without refresh. A firewall reload clears both sets, and the agent restores active grants. Existing firewall rules take precedence. The package leaves WAN policy and the services' listening addresses unchanged.
+
+Clear **Allow MeshTern to manage services on this router** or set `meshtern.main.manage_services='0'` and apply to remove managed input rules while keeping LAN forwarding. Selecting no services has the same effect. Stopping the agent removes its input and forwarding rules. If a service remains unreachable, check `logread -e meshtern`, the listener and `nft list chain inet fw4 input` for earlier rejects. Manage other ports manually in **Network → Firewall**.
 
 ## Build packages
 

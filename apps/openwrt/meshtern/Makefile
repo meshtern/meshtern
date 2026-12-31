@@ -46,6 +46,9 @@ define Package/meshtern-agent/install
 	$(foreach chain,forward srcnat,\
 		$(INSTALL_DIR) $(1)/usr/share/nftables.d/chain-pre/$(chain); \
 		$(INSTALL_DATA) ./files/meshtern-$(chain).nft $(1)/usr/share/nftables.d/chain-pre/$(chain)/meshtern.nft;)
+	$(INSTALL_DIR) $(1)/usr/share/nftables.d/ruleset-pre $(1)/usr/share/nftables.d/chain-post/input
+	$(INSTALL_DATA) ./files/meshtern-sets.nft $(1)/usr/share/nftables.d/ruleset-pre/meshtern.nft
+	$(INSTALL_DATA) ./files/meshtern-input.nft $(1)/usr/share/nftables.d/chain-post/input/meshtern.nft
 endef
 
 $(eval $(call BuildPackage,meshtern-agent))
