@@ -14,7 +14,7 @@ android {
         applicationId = "com.meshtern.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
+        versionCode = 16
         versionName = "0.1.1-beta.3"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64").filter {

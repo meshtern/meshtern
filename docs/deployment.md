@@ -266,6 +266,10 @@ For the Android ARM64 CLI, use the Android NDK toolchain and `--target aarch64-l
 
 ## Upgrading to v0.1.1-beta.3
 
+Android devices on beta.3 can install the signed beta.4 APK over the existing app and keep using a beta.3 center, relay and gateway. The client overlaps endpoint registration with control setup and keeps probing a stalled stream briefly. The three-second online check and existing authorization deadlines still apply. An expired critical grant requires fresh confirmation before traffic resumes.
+
+### Upgrading older infrastructure
+
 Back up the center before upgrading. On first start, the center upgrades SQLite losslessly in a transaction (`v8 → v9 → v10 → v11 → v12 → v13`), backfilling certificate expiry timestamps and adding dual-slot rotation, webhook subscriptions, Prometheus metrics token hash, client version tracking, standard WireGuard peer metadata and per-operation router delivery records. Existing IP mappings, aliases, certificates, and logical subnet, DNS, and exit services remain in place. A failed migration leaves the transaction uncommitted. Do not run an older center against the upgraded database.
 
 Upgrade the center before the OpenWrt agent and LuCI package. [Router service management](../apps/openwrt/README.md#services-on-the-router) stays off by default. Select the allowed services in LuCI, then grant access to specific devices in **Access control**. To include the LAN address of the gateway, keep the original subnet policy and enable the LAN address on the device rule. Existing manual firewall rules remain in place.

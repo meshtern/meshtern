@@ -9,6 +9,7 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.VpnService
+import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -92,6 +93,7 @@ class MeshTernVpnService : VpnService() {
             try {
                 var uplink = connectivity.uplink()
                 NativeBridge.prepareTunnel(uplink.toJson())
+                val fastUntil = SystemClock.elapsedRealtime() + 5_000
                 var applied: VpnConfig? = null
                 while (isActive) {
                     NativeBridge.refresh()
@@ -104,7 +106,8 @@ class MeshTernVpnService : VpnService() {
                         notifications.notify(1, notification(R.string.connected))
                         NativeBridge.refresh()
                     }
-                    if (withTimeoutOrNull(1000) { changes.receive() } != null) {
+                    val pollMs = 100L.takeIf { applied == null && SystemClock.elapsedRealtime() < fastUntil } ?: 1_000L
+                    if (withTimeoutOrNull(pollMs) { changes.receive() } != null) {
                         val next = connectivity.uplink()
                         if (next != uplink) {
                             uplink = next
