@@ -116,16 +116,16 @@ For `--ca-sha256`, copy the root CA's 64-digit X.509 DER SHA-256 fingerprint fro
 read -rp 'CA X.509 DER SHA-256: ' pin
 read -rsp 'Enrollment key: ' key
 echo
-curl -fsSL https://raw.githubusercontent.com/meshtern/meshtern/v0.1.1-beta.2/deploy/install-agent.sh -o install-agent.sh && MESHTERN_ENROLLMENT_KEY="$key" bash install-agent.sh --version v0.1.1-beta.2 --server https://vpn.example.org:3001 --grpc https://vpn.example.org:28444 --ca-url https://files.example.org/ca.pem --ca-sha256 "$pin"
+curl -fsSL https://raw.githubusercontent.com/meshtern/meshtern/v0.1.1-beta.3/deploy/install-agent.sh -o install-agent.sh && MESHTERN_ENROLLMENT_KEY="$key" bash install-agent.sh --version v0.1.1-beta.3 --server https://vpn.example.org:3001 --grpc https://vpn.example.org:28444 --ca-url https://files.example.org/ca.pem --ca-sha256 "$pin"
 unset key
 ```
 
 The installer checks the release archive against `SHA256SUMS.txt`. If `/etc/meshtern/ca.pem` exists, it skips the CA download. A supplied pin must match even for an existing or local CA.
 
-For an offline or private release, copy the script, CA and a verified Linux archive to the device. Use the same prompts above, then run the following command. To use a trusted executable, replace `--bundle ./MeshTern-v0.1.1-beta.2-Linux-amd64.tar.gz` with `--binary ./meshtern`. First enrollment still needs access to the center.
+For an offline or private release, copy the script, CA and a verified Linux archive to the device. Use the same prompts above, then run the following command. To use a trusted executable, replace `--bundle ./MeshTern-v0.1.1-beta.3-Linux-amd64.tar.gz` with `--binary ./meshtern`. First enrollment still needs access to the center.
 
 ```bash
-MESHTERN_ENROLLMENT_KEY="$key" bash install-agent.sh --bundle ./MeshTern-v0.1.1-beta.2-Linux-amd64.tar.gz --ca ./ca.pem --ca-sha256 "$pin" --server https://vpn.example.org:3001 --grpc https://vpn.example.org:28444
+MESHTERN_ENROLLMENT_KEY="$key" bash install-agent.sh --bundle ./MeshTern-v0.1.1-beta.3-Linux-amd64.tar.gz --ca ./ca.pem --ca-sha256 "$pin" --server https://vpn.example.org:3001 --grpc https://vpn.example.org:28444
 unset key
 ```
 
@@ -264,9 +264,11 @@ For an OpenWrt router, use a matching musl target such as `--target aarch64-unkn
 
 For the Android ARM64 CLI, use the Android NDK toolchain and `--target aarch64-linux-android`. Enrollment and key rotation run from a shell with a writable device home. Running the tunnel directly requires network administration privileges, access to `/dev/tun`, iproute2 and nftables. A regular Android app needs a separate `VpnService` integration.
 
-## Upgrading to v0.1.1-beta.2
+## Upgrading to v0.1.1-beta.3
 
-Back up the center before upgrading. On first start, the center upgrades SQLite losslessly in a transaction (`v8 → v9 → v10 → v11 → v12`), backfilling certificate expiry timestamps and adding dual-slot rotation, webhook subscriptions, Prometheus metrics token hash, client version tracking, and standard WireGuard peer metadata. Existing IP mappings, aliases, certificates, and logical subnet, DNS, and exit services remain in place. A failed migration leaves the transaction uncommitted. Do not run an older center against the upgraded database.
+Back up the center before upgrading. On first start, the center upgrades SQLite losslessly in a transaction (`v8 → v9 → v10 → v11 → v12 → v13`), backfilling certificate expiry timestamps and adding dual-slot rotation, webhook subscriptions, Prometheus metrics token hash, client version tracking, standard WireGuard peer metadata and per-operation router delivery records. Existing IP mappings, aliases, certificates, and logical subnet, DNS, and exit services remain in place. A failed migration leaves the transaction uncommitted. Do not run an older center against the upgraded database.
+
+Upgrade the center before the OpenWrt agent and LuCI package. [Router service management](../apps/openwrt/README.md#services-on-the-router) stays off by default. Select the allowed services in LuCI, then grant access to specific devices in **Access control**. To include the LAN address of the gateway, keep the original subnet policy and enable the LAN address on the device rule. Existing manual firewall rules remain in place.
 
 A replacement device has its own ID even if its name is unchanged. For personal devices, use a self rule to cover new enrollments under the same account. For infrastructure, assign an administrator-managed tag and grant access to that tag. Check the resulting changes in **Access control**.
 

@@ -11,7 +11,7 @@ RUN chmod -R u=rw,go=r,a+X /assets/usr/share/licenses/meshtern
 
 FROM ${ALPINE}
 ARG TARGETARCH
-ARG VERSION=0.1.1-beta.2
+ARG VERSION=0.1.1-beta.3
 LABEL org.opencontainers.image.source="https://github.com/meshtern/meshtern" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.licenses="AGPL-3.0-only AND LGPL-3.0-only"

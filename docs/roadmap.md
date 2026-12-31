@@ -582,7 +582,7 @@ L3 真机验收覆盖同一局域网、跨 NAT 和控制中心经 `MASQUERADE` �
 1. **Windows 桌面端升级至 NSH 0.12.0**：主窗口创建前同步注册应用菜单并保留切语言响应式更新，启用 `<Window smoothWheel>` 平滑滚轮，搜索框与登录输入统一禁用自动纠错/大写/拼写检查，优雅兜底 `Storage` 落盘异常，并通过 TypeScript 7.1.2 与 24/24 无头及原生 Windows 测试。
 2. **发行流水线离线裁切与下载加固**：`release.yml` 固定 `nsh-windows-x86_64.zip` 与 `nsh-windows-linker.tar.gz` 双 SHA-256，使用 `nsh --offline package --target windows` 裁切 31 个未用模块（runner 体积由 73.4 MB 降至 26.9 MB）并防静默回退；OpenWrt 工具链下载增加 `--http1.1`、自动重试与低速超时保护。
 
-### 开发中 `v0.1.1-beta.3`（OpenWrt 本机服务授权、自动放行与撤权）
+### 已完成 `v0.1.1-beta.3`（OpenWrt 本机服务授权、自动放行与撤权）
 
 路由器管理员在 LuCI 授权一次，以后在控制台「访问控制」里指定哪台设备能打开管理页或 Ping 路由器。手机可以使用虚拟 IPv4，启用子网路由后还可单独授权使用家里原来的网关 LAN 地址。两种地址可同时使用，保留现有子网策略。
 
