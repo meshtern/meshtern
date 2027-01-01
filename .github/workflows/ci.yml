@@ -96,6 +96,11 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends iproute2 iptables iputils-ping nftables
+          # The mapped user cannot traverse /home/runner when Python resolves absolute paths.
+          lab=$(sudo -n mktemp -d /tmp/meshtern-lab.XXXXXXXX)
+          sudo -n cp --parents tests/lab/*.py docs/archive/p0/lab.py apps/openwrt/meshtern/files/meshtern.init \
+            deploy/gateway.sh target/debug/meshtern "$lab"
+          echo "MESHTERN_LAB=$lab" >> "$GITHUB_ENV"
       - name: Exercise router access, revocation and recovery
         if: needs.preflight.outputs.scope == 'full' || needs.preflight.outputs.scope == 'router'
         timeout-minutes: 8
@@ -103,11 +108,11 @@ jobs:
           MESHTERN_SECONDS: 60
         run: |
           sudo -n bash tests/lab/openwrt_firewall.sh
-          sudo -n --preserve-env=MESHTERN_SECONDS unshare -Urn -- /usr/bin/python3 -B tests/lab/router_input.py target/debug/meshtern
+          sudo -n --preserve-env=MESHTERN_SECONDS unshare -Urn --wd "$MESHTERN_LAB" -- /usr/bin/python3 -B tests/lab/router_input.py target/debug/meshtern
       - name: Exercise client sign-in, IPC and reconnect
         if: needs.preflight.outputs.scope == 'full' || needs.preflight.outputs.scope == 'client'
         timeout-minutes: 5
-        run: sudo -n unshare -Urn -- /usr/bin/python3 -B tests/lab/employee.py target/debug/meshtern
+        run: sudo -n unshare -Urn --wd "$MESHTERN_LAB" -- /usr/bin/python3 -B tests/lab/employee.py target/debug/meshtern
       - name: Exercise the Web console
         if: needs.preflight.outputs.scope == 'full' || needs.preflight.outputs.scope == 'browser'
         working-directory: apps/web
