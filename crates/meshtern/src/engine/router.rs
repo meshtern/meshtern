@@ -6,9 +6,9 @@ use super::{
     routes::Adapter,
 };
 use crate::{
-    client::{RouterReport, RouterReports},
+    client::{RouterReport, RouterReports, RouterUpdates},
     lease::{Live, Networks, Time},
-    policy::{Grant, Inbound, Kind, RouterAccess, Service},
+    policy::{Grade, Grant, Inbound, Kind, Limit, Protocol, RouterAccess, Service},
     wire::{RouterInput, RouterService},
 };
 use std::{
@@ -25,9 +25,10 @@ mod firewall;
 
 #[derive(Clone, Default)]
 pub(super) struct Config {
-    services: BTreeSet<String>,
+    services: BTreeMap<String, Service>,
     policy_managed: bool,
     lan: HashSet<String>,
+    unsupported: bool,
     failed: bool,
 }
 
@@ -60,13 +61,30 @@ type Key = (String, Endpoint);
 struct Lease {
     until: i64,
     network: String,
-    service_index: usize,
+    service_index: Option<usize>,
 }
 
 #[derive(Default)]
 pub(super) struct Plan {
     entries: BTreeMap<Key, Lease>,
     reports: RouterReports,
+}
+
+pub(super) struct Lan<'a> {
+    addresses: BTreeSet<Ipv4Addr>,
+    destinations: &'a Destinations,
+    ready: &'a HashSet<String>,
+}
+
+#[derive(Default)]
+struct MembershipReport {
+    grants: Vec<RouterService>,
+    gateway_failures: BTreeMap<String, &'static str>,
+    forwarded: BTreeSet<String>,
+    addresses: BTreeMap<Ipv4Addr, usize>,
+    lan_requests: usize,
+    denied: bool,
+    missing_lan: bool,
 }
 
 pub(super) struct Router {
@@ -89,11 +107,20 @@ impl Permit {
         if until <= at.tick {
             return None;
         }
-        let entry = live
-            .view
-            .incoming
-            .iter()
-            .find(|i| i.grant.generation == self.generation)?;
+        let entry = live.view.incoming.iter().find(|i| {
+            i.grant.generation == self.generation && i.grant.peer.ip(false) == flow.src
+        })?;
+        if entry.include_gateway && entry.lan_gateway {
+            let cutoff = gateway_deadline(live, &entry.grant, at)?;
+            let end = service_deadline(
+                live,
+                live.view.incoming.iter().map(|i| &i.grant),
+                &entry.grant,
+                flow,
+                at,
+            )?;
+            return Some(until.min(end).min(cutoff));
+        }
         let dst = live.view.local.ip(false);
         if entry.router_access.is_none()
             || flow.dst != dst && entry.router_access != Some(RouterAccess::VirtualAndLan)
@@ -111,6 +138,17 @@ impl Permit {
     }
 }
 
+// Local services lose access on control loss even when ordinary forwarding
+// through the same subnet is allowed to live until the end of its lease.
+fn gateway_deadline(live: &Live, grant: &Grant, at: Time) -> Option<i64> {
+    let limit = Limit {
+        grade: Grade::Critical,
+        grace: 0,
+        ..grant.limit.clone()
+    };
+    live.deadline(&limit, at)
+}
+
 fn same_source(a: &Grant, b: &Grant) -> bool {
     a.peer.membership == b.peer.membership
         && a.peer.binding == b.peer.binding
@@ -119,24 +157,32 @@ fn same_source(a: &Grant, b: &Grant) -> bool {
 }
 
 impl Router {
-    pub(super) fn configured() -> Option<Self> {
-        let selection = std::env::var("MESHTERN_ROUTER_SERVICES").ok()?;
-        let mut config = Config::selection(&selection);
+    pub(super) fn new() -> Self {
+        let mut config = match std::env::var("MESHTERN_ROUTER_SERVICES") {
+            Ok(selection) => Config::selection(&selection),
+            Err(_) => Config {
+                unsupported: true,
+                ..Default::default()
+            },
+        };
         config.lan = std::env::var("MESHTERN_ROUTER_LAN")
             .unwrap_or_default()
             .split_ascii_whitespace()
             .map(str::to_owned)
             .collect();
-        Some(Self {
+        Self {
             config,
             active: BTreeMap::new(),
             guarded: BTreeSet::new(),
             reports: watch::channel(RouterReports::new()).0,
-        })
+        }
     }
 
-    pub(super) fn subscribe(&self) -> watch::Receiver<RouterReports> {
-        self.reports.subscribe()
+    pub(super) fn subscribe(&self) -> RouterUpdates {
+        RouterUpdates {
+            manages_input: !self.config.unsupported,
+            reports: self.reports.subscribe(),
+        }
     }
 
     // Guard ordinary device grants before nft switches to the new set. Unrelated
@@ -194,6 +240,38 @@ impl Router {
         services
     }
 
+    // A local /32 has no hosts behind it. Advertise only a path that can
+    // actually use a live permit, including the required relay constraint.
+    pub(super) fn local_ready(
+        &self,
+        live: &Live,
+        entry: &Inbound,
+        dst: Ipv4Addr,
+        at: Time,
+    ) -> bool {
+        let grant = &entry.grant;
+        self.active.keys().any(|(_, endpoint)| {
+            if endpoint.source != grant.peer.address || endpoint.destination != dst {
+                return false;
+            }
+            let service = endpoint.service;
+            grant.services.iter().any(|s| {
+                let port = service.port.max(s.port);
+                if !service.includes(s.protocol, port) || !s.includes(service.protocol, port) {
+                    return false;
+                }
+                let flow = Flow {
+                    src: grant.peer.ip(false),
+                    dst: dst.into(),
+                    sport: 0,
+                    port,
+                    protocol: service.protocol,
+                };
+                covers(grant, flow) && self.authorize(live, entry, flow, at).is_some()
+            })
+        })
+    }
+
     pub(super) fn authorize(
         &self,
         live: &Live,
@@ -209,7 +287,14 @@ impl Router {
         live.view
             .incoming
             .iter()
-            .filter(|i| i.router_access.is_some() && same_source(&entry.grant, &i.grant))
+            .filter(|i| {
+                (i.router_access.is_some()
+                    || lan
+                        && i.include_gateway
+                        && i.lan_gateway
+                        && i.grant.resource == entry.grant.resource)
+                    && same_source(&entry.grant, &i.grant)
+            })
             .find_map(|i| {
                 if i.grant.generation != entry.grant.generation
                     && (entry.router_access.is_some()
@@ -217,7 +302,22 @@ impl Router {
                 {
                     return None;
                 }
-                let permit = self.active.get(&(i.grant.generation.clone(), endpoint))?;
+                let key = |service| {
+                    (
+                        i.grant.generation.clone(),
+                        Endpoint {
+                            service,
+                            ..endpoint
+                        },
+                    )
+                };
+                let permit = self.active.get(&key(endpoint.service)).or_else(|| {
+                    i.grant
+                        .services
+                        .iter()
+                        .filter(|s| s.last.is_some() && s.includes(flow.protocol, flow.port))
+                        .find_map(|s| self.active.get(&key(*s)))
+                })?;
                 permit.deadline(live, flow, at)?;
                 Some(Arc::downgrade(permit))
             })
@@ -232,15 +332,17 @@ impl Config {
             "off" | "" => (),
             values => {
                 for value in values.split_ascii_whitespace() {
-                    if !Service::valid_router_id(value)
-                        || config.services.len() >= Service::MAX_ROUTER_SERVICES
-                    {
-                        return Self {
-                            failed: true,
-                            ..Default::default()
-                        };
+                    match Service::from_router_id(value) {
+                        Some(service) if config.services.len() < Service::MAX_ROUTER_SERVICES => {
+                            config.services.insert(value.into(), service);
+                        }
+                        _ => {
+                            return Self {
+                                failed: true,
+                                ..Default::default()
+                            };
+                        }
                     }
-                    config.services.insert(value.into());
                 }
             }
         }
@@ -251,7 +353,49 @@ impl Config {
         !self.policy_managed && self.services.is_empty()
     }
 
-    pub(super) fn lan_addresses(
+    fn gateway_services(&self, grant: &Grant) -> BTreeSet<Service> {
+        if !self.policy_managed {
+            return self
+                .services
+                .values()
+                .copied()
+                .filter(|s| {
+                    grant
+                        .services
+                        .iter()
+                        .any(|g| g.includes(s.protocol, s.port))
+                })
+                .collect();
+        }
+        grant
+            .services
+            .iter()
+            .filter_map(|s| match s.protocol {
+                Protocol::Tcp | Protocol::Udp => Some(*s),
+                Protocol::Icmp if s.includes(Protocol::Icmp, 8) => Some(Service {
+                    protocol: Protocol::Icmp,
+                    port: 8,
+                    last: None,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn lan<'a>(
+        &self,
+        adapter: &Adapter,
+        destinations: &'a Destinations,
+        ready: &'a HashSet<String>,
+    ) -> Lan<'a> {
+        Lan {
+            addresses: self.lan_addresses(adapter, destinations, ready),
+            destinations,
+            ready,
+        }
+    }
+
+    fn lan_addresses(
         &self,
         adapter: &Adapter,
         destinations: &Destinations,
@@ -282,139 +426,229 @@ impl Config {
             .collect()
     }
 
-    pub(super) fn plan(
+    fn plan_subnets(
         &self,
-        networks: &Networks,
+        live: &Live,
+        lan: &Lan<'_>,
+        at: Time,
+        plan: &mut Plan,
+        report: &mut MembershipReport,
+    ) {
+        let view = &live.view;
+        for entry in view
+            .incoming
+            .iter()
+            .filter(|i| i.include_gateway && i.lan_gateway)
+        {
+            let grant = &entry.grant;
+            // A forwarded host has no local input to install or acknowledge.
+            if grant.destination.prefix_len() == 32
+                && lan.ready.contains(&grant.generation)
+                && lan
+                    .destinations
+                    .allows(Kind::Subnet, grant.destination.addr())
+            {
+                report.forwarded.insert(grant.generation.clone());
+                continue;
+            }
+            let services = self.gateway_services(grant);
+            let addresses_for_grant = lan.addresses.iter().copied().filter(|ip| {
+                let dst = IpAddr::V4(*ip);
+                *ip != view.local.address
+                    && grant.destination.contains(&dst)
+                    && !grant.excluded.iter().any(|n| n.contains(&dst))
+            });
+            let mut found = false;
+            report.lan_requests += 1;
+            if grant.kind == Kind::Subnet
+                && !grant.peer.wireguard
+                && grant.peer.network == view.local.network
+                && lan.ready.contains(&grant.generation)
+                && let Some(until) = gateway_deadline(live, grant, at)
+                && !services.is_empty()
+            {
+                for destination in addresses_for_grant {
+                    for &service in &services {
+                        let endpoint = Endpoint {
+                            source: grant.peer.address,
+                            destination,
+                            service,
+                        };
+                        plan.entries.insert(
+                            (grant.generation.clone(), endpoint),
+                            Lease {
+                                until,
+                                network: view.local.network.clone(),
+                                service_index: None,
+                            },
+                        );
+                    }
+                    *report.addresses.entry(destination).or_default() += 1;
+                    found = true;
+                }
+            }
+            if !found {
+                let error = match () {
+                    _ if self.unsupported => "ROUTER_UNSUPPORTED",
+                    _ if self.disabled() => "ROUTER_DISABLED",
+                    _ if services.is_empty() => {
+                        report.denied = true;
+                        "ROUTER_SERVICE_DENIED"
+                    }
+                    _ => {
+                        report.missing_lan = true;
+                        "ROUTER_LAN_UNAVAILABLE"
+                    }
+                };
+                report
+                    .gateway_failures
+                    .insert(grant.generation.clone(), error);
+            }
+        }
+    }
+
+    fn plan_devices(
+        &self,
+        live: &Live,
         lan: &BTreeSet<Ipv4Addr>,
         ready: &HashSet<String>,
         at: Time,
-    ) -> Plan {
-        let mut plan = Plan::default();
-        for live in live_views(networks) {
-            let view = &live.view;
-            let mut grants = Vec::new();
-            let mut addresses = BTreeMap::<Ipv4Addr, usize>::new();
-            let mut lan_requests = 0;
-            let mut denied = false;
-            let mut missing_lan = false;
-            for device in view.incoming.iter().filter(|i| i.router_access.is_some()) {
-                let grant = &device.grant;
-                for &service in &grant.services {
-                    let service_index = grants.len();
-                    let lease = |until| Lease {
-                        until,
-                        network: view.local.network.clone(),
-                        service_index,
-                    };
-                    let name = match service.router_service() {
-                        Some(name) => name,
-                        None => {
-                            denied = true;
-                            continue;
-                        }
-                    };
-                    grants.push(RouterService {
-                        generation: grant.generation.clone(),
-                        service: name,
-                        state: "blocked".into(),
-                        lan_addresses: Vec::new(),
-                    });
-                    let status = &mut grants[service_index];
-                    if grant.kind != Kind::Device
-                        || grant.peer.wireguard
-                        || grant.peer.network != view.local.network
-                        || !self.policy_managed && !self.services.contains(&status.service)
-                    {
-                        denied = true;
+        plan: &mut Plan,
+        report: &mut MembershipReport,
+    ) {
+        let view = &live.view;
+        for device in view.incoming.iter().filter(|i| i.router_access.is_some()) {
+            let grant = &device.grant;
+            for &service in &grant.services {
+                let service_index = report.grants.len();
+                let lease = |until| Lease {
+                    until,
+                    network: view.local.network.clone(),
+                    service_index: Some(service_index),
+                };
+                let name = match service.router_service() {
+                    Some(name) => name,
+                    None => {
+                        report.denied = true;
                         continue;
                     }
-                    let flow = Flow {
-                        src: grant.peer.ip(false),
-                        dst: view.local.ip(false),
-                        sport: 0,
-                        port: service.port,
-                        protocol: service.protocol,
-                    };
-                    let deadline = |g, f| {
-                        service_deadline(live, view.incoming.iter().map(|i| &i.grant), g, f, at)
-                    };
-                    let end = match deadline(grant, flow) {
-                        Some(end) => end,
-                        None => {
-                            denied = true;
-                            continue;
-                        }
-                    };
-                    let key = |destination| {
-                        (
-                            grant.generation.clone(),
-                            Endpoint {
-                                source: grant.peer.address,
-                                destination,
-                                service,
-                            },
-                        )
-                    };
-                    plan.entries.insert(key(view.local.address), lease(end));
-                    status.state = "applied".into();
-                    if device.router_access != Some(RouterAccess::VirtualAndLan) {
+                };
+                report.grants.push(RouterService {
+                    generation: grant.generation.clone(),
+                    service: name,
+                    state: "blocked".into(),
+                    lan_addresses: Vec::new(),
+                });
+                let status = &mut report.grants[service_index];
+                if grant.kind != Kind::Device
+                    || grant.peer.wireguard
+                    || grant.peer.network != view.local.network
+                    || !self.policy_managed && !self.services.contains_key(&status.service)
+                {
+                    report.denied = true;
+                    continue;
+                }
+                let flow = Flow {
+                    src: grant.peer.ip(false),
+                    dst: view.local.ip(false),
+                    sport: 0,
+                    port: service.port,
+                    protocol: service.protocol,
+                };
+                let deadline =
+                    |g, f| service_deadline(live, view.incoming.iter().map(|i| &i.grant), g, f, at);
+                let end = match deadline(grant, flow) {
+                    Some(end) => end,
+                    None => {
+                        report.denied = true;
                         continue;
                     }
-                    lan_requests += 1;
-                    let mut found = false;
-                    for ip in lan {
-                        let request = Flow {
-                            dst: (*ip).into(),
-                            ..flow
-                        };
-                        let subnet_end = view
-                            .incoming
-                            .iter()
-                            .filter(|i| {
-                                i.lan_gateway
-                                    && i.grant.kind == Kind::Subnet
-                                    && same_source(&i.grant, grant)
-                                    && ready.contains(&i.grant.generation)
-                                    && covers(&i.grant, request)
-                            })
-                            .filter_map(|i| deadline(&i.grant, request))
-                            .max();
-                        if let Some(limit) = subnet_end {
-                            plan.entries.insert(key(*ip), lease(limit.min(end)));
-                            *addresses.entry(*ip).or_default() += 1;
-                            if status.lan_addresses.len() < 32 {
-                                status.lan_addresses.push(ip.to_string());
-                            }
-                            found = true;
+                };
+                let key = |destination| {
+                    (
+                        grant.generation.clone(),
+                        Endpoint {
+                            source: grant.peer.address,
+                            destination,
+                            service,
+                        },
+                    )
+                };
+                plan.entries.insert(key(view.local.address), lease(end));
+                status.state = "applied".into();
+                if device.router_access != Some(RouterAccess::VirtualAndLan) {
+                    continue;
+                }
+                report.lan_requests += 1;
+                let mut found = false;
+                for ip in lan {
+                    let request = Flow {
+                        dst: (*ip).into(),
+                        ..flow
+                    };
+                    let subnet_end = view
+                        .incoming
+                        .iter()
+                        .filter(|i| {
+                            i.lan_gateway
+                                && i.grant.kind == Kind::Subnet
+                                && same_source(&i.grant, grant)
+                                && ready.contains(&i.grant.generation)
+                                && covers(&i.grant, request)
+                        })
+                        .filter_map(|i| deadline(&i.grant, request))
+                        .max();
+                    if let Some(limit) = subnet_end {
+                        plan.entries.insert(key(*ip), lease(limit.min(end)));
+                        *report.addresses.entry(*ip).or_default() += 1;
+                        if status.lan_addresses.len() < 32 {
+                            status.lan_addresses.push(ip.to_string());
                         }
-                    }
-                    if !found {
-                        status.state = "no_lan".into();
-                        missing_lan = true;
+                        found = true;
                     }
                 }
+                if !found {
+                    status.state = "no_lan".into();
+                    report.missing_lan = true;
+                }
             }
+        }
+    }
+
+    pub(super) fn plan(&self, networks: &Networks, lan: &Lan<'_>, at: Time) -> Plan {
+        let mut plan = Plan::default();
+        for live in live_views(networks) {
+            if self.unsupported && live.router_changes.is_empty() {
+                continue;
+            }
+            let mut report = MembershipReport::default();
+            self.plan_subnets(live, lan, at, &mut plan, &mut report);
+            self.plan_devices(live, &lan.addresses, lan.ready, at, &mut plan, &mut report);
             let state = match () {
                 _ if self.failed => "failed",
                 _ if self.disabled() => "disabled",
-                _ if denied => "blocked",
-                _ if missing_lan => "no_lan",
-                _ if !grants.is_empty() => "applied",
+                _ if report.denied => "blocked",
+                _ if report.missing_lan => "no_lan",
+                _ if !report.grants.is_empty() || report.lan_requests > 0 => "applied",
                 _ => "ready",
             };
             plan.reports.insert(
-                view.local.network.clone(),
+                live.view.local.network.clone(),
                 RouterReport {
                     seq: live.seq,
+                    gateway_failures: report.gateway_failures,
+                    forwarded: report.forwarded,
+                    cleanup_pending: false,
                     status: RouterInput {
-                        grants,
+                        grants: report.grants,
                         policy_managed: self.policy_managed,
-                        services: self.services.iter().cloned().collect(),
+                        services: self.services.keys().cloned().collect(),
                         state: state.into(),
                         // The status is shared across this membership's sources and services.
-                        lan_addresses: addresses
+                        lan_addresses: report
+                            .addresses
                             .into_iter()
-                            .filter(|(_, count)| *count == lan_requests)
+                            .filter(|(_, count)| *count == report.lan_requests)
                             .take(32)
                             .map(|(ip, _)| ip.to_string())
                             .collect(),

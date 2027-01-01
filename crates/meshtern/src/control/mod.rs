@@ -240,6 +240,7 @@ impl RouterSupport {
 struct Subscription {
     view: Option<View>,
     router_input: RouterSupport,
+    subnet_gateway: bool,
     unsupported: BTreeSet<String>,
     candidates: discovery::Candidates,
     reserved: u64,

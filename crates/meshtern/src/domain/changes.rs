@@ -138,7 +138,9 @@ impl Batch {
                             .get(&r.id)
                             .is_some_and(|old| !actor.visible_resource(old, hidden))
                         || p.rules.values().any(|rule| {
-                            rule.target.references(&r.id) && !actor.visible_rule(rule, p, hidden)
+                            rule.target.references(&r.id)
+                                && (!actor.visible_rule(rule, p, hidden)
+                                    || actor.group_scoped() && rule.target.includes_gateway())
                         })
                     {
                         return Err(DENIED);
@@ -169,7 +171,7 @@ impl Batch {
                         .values()
                         .filter(|rule| rule.target.references(&r.id))
                     {
-                        rule.check_target(&resource)?;
+                        rule.check_target(&resource, p)?;
                         p.generations.insert(rule.id.clone(), id());
                     }
                     p.resources.insert(r.id.clone(), resource);
@@ -214,7 +216,7 @@ impl Batch {
                         .transpose()?;
                     rule.check_scope(actor, p, hidden)?;
                     if let Some(resource) = service {
-                        rule.check_target(resource)?;
+                        rule.check_target(resource, p)?;
                     }
                     rule.validate()?;
                     rule.check_router(p)?;
@@ -273,18 +275,28 @@ impl Batch {
                     // Both service selection and the optional LAN entry are rechecked on live flows.
                     if let Some(mut old) = previous {
                         old.services.clone_from(&rule.services);
-                        if let (
-                            RuleTarget::Device {
-                                router_access: Some(before),
-                                ..
-                            },
-                            RuleTarget::Device {
-                                router_access: Some(after),
-                                ..
-                            },
-                        ) = (&mut old.target, &rule.target)
-                        {
-                            *before = *after;
+                        match (&mut old.target, &rule.target) {
+                            (
+                                RuleTarget::Device {
+                                    router_access: Some(before),
+                                    ..
+                                },
+                                RuleTarget::Device {
+                                    router_access: Some(after),
+                                    ..
+                                },
+                            ) => *before = *after,
+                            (
+                                RuleTarget::Subnet {
+                                    include_gateway: before,
+                                    ..
+                                },
+                                RuleTarget::Subnet {
+                                    include_gateway: after,
+                                    ..
+                                },
+                            ) => *before = *after,
+                            _ => {}
                         }
                         if old == **rule {
                             continue;
@@ -566,9 +578,24 @@ pub(crate) fn track_in_transaction<T>(
     Ok((op, result))
 }
 
-fn router_grants(view: Option<&View>) -> BTreeMap<(&str, String), RouterAccess> {
+#[derive(PartialEq)]
+enum RouterGrant<'a> {
+    Device(RouterAccess),
+    Subnet(&'a BTreeSet<Service>),
+}
+
+fn router_grants(view: Option<&View>) -> BTreeMap<(&str, String), RouterGrant<'_>> {
     let mut grants = BTreeMap::new();
     for entry in view.into_iter().flat_map(|view| &view.incoming) {
+        let generation = entry.grant.generation.as_str();
+        if entry.include_gateway {
+            // Subnets share one generation across sources. Track each membership
+            // so additions and removals also wait for firewall reconciliation.
+            grants.insert(
+                (generation, entry.grant.peer.membership.clone()),
+                RouterGrant::Subnet(&entry.grant.services),
+            );
+        }
         if let Some(access) = entry.router_access {
             for service in entry
                 .grant
@@ -576,7 +603,7 @@ fn router_grants(view: Option<&View>) -> BTreeMap<(&str, String), RouterAccess> 
                 .iter()
                 .filter_map(Service::router_service)
             {
-                grants.insert((entry.grant.generation.as_str(), service), access);
+                grants.insert((generation, service), RouterGrant::Device(access));
             }
         }
     }

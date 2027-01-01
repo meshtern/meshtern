@@ -258,6 +258,7 @@ impl Center {
                             _ if supports("router-input-v1") => RouterSupport::Presets,
                             _ => RouterSupport::None,
                         };
+                        sub.subnet_gateway = supports("subnet-gateway-v1");
                         sub.resumed = true;
                         sub.renew = 0;
                     }

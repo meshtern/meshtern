@@ -2,6 +2,7 @@
 
 MESHTERN_SECONDS=60 unshare -Urn -- python3 tests/lab/router_input.py target/debug/meshtern
 unshare -Urn -- python3 tests/lab/router_input.py target/debug/meshtern /path/to/beta.3/meshtern
+unshare -Urn -- python3 tests/lab/router_input.py target/debug/meshtern /path/to/0.1.2-rc.1/meshtern
 """
 
 from contextlib import ExitStack
@@ -120,13 +121,20 @@ def exercise(exe, seconds):
         firewall(gateway, True)
         for node in (other, client, relay):
             node.start()
-        start(gateway, "off")
         subnet = resource("lan", center.net, [gateway], kind="subnet", mapped=LAN, backend=LAN)
         behind = rule("behind", center.net, {"kind": "subnet", "id": "lan"}, [client, other],
                       SERVICES + CUSTOM + [("tcp", 22), ("tcp", 443)])
 
         def local(mode, ports=SERVICES):
             return rule("local", center.net, gateway.target(router_access=mode), [client], ports, grade="critical")
+
+        def gateway_rule(enabled=True, sources=(client,), **options):
+            target = {"kind": "subnet", "id": "lan", "include_gateway": enabled}
+            change = rule("through", center.net, target, sources, [], **options)
+            change["rule"]["services"] = [
+                {"protocol": proto, "port": 1, "last": 65535} for proto in ("tcp", "udp")
+            ] + [{"protocol": proto, "port": 0, "last": 255} for proto in ("icmp", "icmpv6")]
+            return change
 
         def status():
             device = next(d for d in center.api("GET", "inventory")["devices"] if d["id"] == gateway.id)
@@ -145,13 +153,40 @@ def exercise(exe, seconds):
         def elements(address):
             return address in gateway.command("nft", "-nn", "list", "set", "inet", "fw4", "meshtern_input_tcp")
 
-        center.confirm(center.policy(subnet, behind))
+        def after_restart():
+            # A recent heartbeat can still describe the old gateway. Prove the
+            # new process forwards traffic before testing a single UDP datagram.
+            with listen(site.net, 80) as server, client.tcp(HOST, 80, 10) as sock:
+                with server.accept()[0] as peer:
+                    peer.sendall(b"ok")
+                    check(sock.recv(2) == b"ok", "gateway did not recover after restart")
+
+        for services, reason in ((None, "ROUTER_UNSUPPORTED"), ("failed", "ROUTER_FIREWALL_FAILED")):
+            if services is None:
+                gateway.start()
+            if services:
+                start(gateway, services)
+            center.confirm(center.policy(subnet, gateway_rule(host=HOST)))
+            wait_for(lambda: client.ready("lan"), "forwarded host route")
+            after_restart()
+            failure(center.policy(gateway_rule(host=ROUTER)), reason)
+            with listen(gateway.net, 80):
+                denied(client, ROUTER, 80)
+            center.confirm(center.policy(remove("through")))
+            stop(gateway.proc)
+        emit("forwarded_host", unmanaged=True, failed_manager=True)
+        start(gateway, "off")
+        center.confirm(center.policy(behind))
         wait_for(lambda: client.ready("lan") and other.ready("lan"), "route to LAN")
         duplicate = rule("duplicate", center.net, gateway.target(mapped=ROUTER + "/32"), [client], SERVICES)
         center.api("POST", "policy/preview", {"changes": [duplicate]}, expected=(409,))
         check(exchange(client, site, HOST, 80) == ROUTER, "other LAN host")
         with listen(gateway.net, 80):
             denied(client, ROUTER, 80)
+        failure(center.policy(gateway_rule()), "ROUTER_DISABLED")
+        check(exchange(client, site, HOST, 80) == ROUTER, "disabled input broke forwarding")
+        check(not elements(ROUTER), "disabled subnet input")
+        center.confirm(center.policy(remove("through")))
         op = center.policy(local("virtual_and_lan"))
         failure(op, "ROUTER_DISABLED")
         check(not elements(ROUTER), "disabled locally")
@@ -189,12 +224,27 @@ def exercise(exe, seconds):
             ordinary = rule("ordinary", center.net, gateway.target(), [client], CUSTOM)
             center.confirm(center.policy(ordinary))
             wait_for(lambda: has_path(CUSTOM, "direct"), "independent rule")
+            after_restart()
             failure(center.policy(forced_rule(CUSTOM)), "ROUTER_SERVICE_DENIED")
+            def mixed_paths():
+                return has_path([(managed, 8443)], "relay") and has_path([(independent, 8443)], "direct")
             wait_for(lambda: reported("forced", client, managed + ":8443", "applied", [])
                      and reported("forced", client, independent + ":8443", "blocked", [])
-                     and has_path(CUSTOM, "relay"), "partially managed relay")
+                     and mixed_paths(), "partially managed relay and independent path")
             datagram(client, gateway, gateway.address, True)
             check(exchange(client, gateway, gateway.address, 8443) == client.address, "mixed relay TCP")
+            wide = rule("ordinary", center.net, gateway.target(), [client], [(independent, 8443)])
+            wide["rule"]["services"].append({"protocol": managed, "port": 1, "last": 65535})
+            center.confirm(center.policy(wide))
+
+            def direct_services():
+                return {(p["protocol"], p["port"], p["last"]) for s in client.local()["services"]
+                        if s["id"] == gateway.target_id and s["path"] == "direct" for p in s["services"]}
+
+            expected = {(independent, 8443, None), (managed, 1, 8442), (managed, 8444, 65535)}
+            expected.update((proto, port, None) for proto, port in SERVICES)
+            wait_for(lambda: direct_services() == expected and has_path([(managed, 8443)], "relay"),
+                     "managed port excluded from direct ranges")
             center.confirm(center.policy(remove("ordinary")))
             if independent == "udp":
                 datagram(client, gateway, gateway.address, False)
@@ -202,7 +252,7 @@ def exercise(exe, seconds):
                 with listen(gateway.net, 8443):
                     denied(client, gateway.address, 8443)
             center.confirm(center.policy(ordinary))
-            wait_for(lambda: has_path(CUSTOM, "relay"), "restored device rule")
+            wait_for(mixed_paths, "restored device rule")
             blocked = [(independent, 8443)]
             center.policy(forced_rule(blocked))
             wait_for(lambda: has_path(blocked, "unavailable"), "relay without managed services")
@@ -304,8 +354,10 @@ def exercise(exe, seconds):
                 with listen(gateway.net, 80):
                     denied(client, ROUTER, 80)
                 check(exchange(client, site, HOST, 80) == ROUTER, "failed input affected forwarding")
+                center.confirm(center.policy(gateway_rule(host=HOST)))
                 firewall(gateway, False)
                 wait_for(lambda: elements(ROUTER), "restore after fw4 reload")
+                center.confirm(center.policy(remove("through")))
         check(relay.local("diagnose")["relay_forwarded"] > 0, "relay not used")
 
         with listen(gateway.net, 80) as listener, client.tcp(ROUTER, 80) as sock:
@@ -365,6 +417,12 @@ def exercise(exe, seconds):
         check(not elements(ROUTER), "authorization for another LAN host enabled router input")
         check(exchange(client, site, HOST, 80) == ROUTER, "host-only subnet")
         center.confirm(center.policy(behind))
+        center.confirm(center.policy(remove("local"), gateway_rule()))
+        http(client, gateway, ROUTER)
+        with listen(gateway.net, 443):
+            denied(client, ROUTER, 443)
+        check(not elements(gateway.address), "custom subnet rule added virtual access")
+        center.confirm(center.policy(remove("through")))
         gateway.command("nft", "add", "chain", "inet", "fw4", "input_vpn")
         gateway.command("nft", "insert", "rule", "inet", "fw4", "input",
                         'iifname { "test0", "mt0" } jump input_vpn')
@@ -417,6 +475,7 @@ def exercise(exe, seconds):
         check(not elements(ROUTER), "policy mode needs an explicit rule")
         center.confirm(center.policy(local("virtual_and_lan", CUSTOM)))
         wait_for(lambda: client.ready("lan") and client.ready(gateway.target_id), "policy mode services")
+        after_restart()
         for ip in (ROUTER, gateway.address):
             datagram(client, gateway, ip, True)
             check(exchange(client, gateway, ip, 8443) == client.address, "policy mode TCP")
@@ -426,10 +485,131 @@ def exercise(exe, seconds):
         center.confirm(center.policy(remove("local")), 5)
         datagram(client, gateway, ROUTER, False)
         check(exchange(client, site, HOST, 80) == ROUTER, "subnet after managed withdrawal")
+        center.confirm(center.policy(gateway_rule()))
+        http(client, gateway, ROUTER)
+        datagram(client, gateway, ROUTER, True)
+        ping(client, ROUTER, True)
+        ping(client, gateway.address, False)
+        check(not elements(gateway.address), "subnet opened the virtual IP")
+        with listen(gateway.net, 80):
+            denied(client, gateway.address, 80)
+            denied(other, ROUTER, 80)
+        check(exchange(other, site, HOST, 80) == ROUTER, "legacy rule lost forwarding")
+        for port in (1, 4444, 65535):
+            check(exchange(client, gateway, ROUTER, port) == client.address, "TCP interval")
+        gateway.command("ip", "addr", "add", "192.168.5.203/24", "dev", "lan")
+        wait_for(lambda: elements("192.168.5.203"), "new gateway address")
+        http(client, gateway, "192.168.5.203")
+        center.confirm(center.policy(gateway_rule(host=ROUTER)))
+        with listen(gateway.net, 80):
+            denied(client, "192.168.5.203", 80)
+        check(not elements("192.168.5.203"), "host restriction ignored")
+        gateway.command("ip", "addr", "del", "192.168.5.203/24", "dev", "lan")
+        center.confirm(center.policy(gateway_rule(sources=[client, other]), local("virtual_and_lan")))
+        http(other, gateway, ROUTER)
+        http(client, gateway, gateway.address)
+        center.confirm(center.policy(gateway_rule(False)))
+        http(client, gateway, ROUTER)
+        with listen(gateway.net, 80):
+            denied(other, ROUTER, 80)
+        center.confirm(center.policy(remove("local")))
+        check(not elements(ROUTER), "opt-out retained a LAN entry")
+        with listen(gateway.net, 80):
+            denied(client, ROUTER, 80)
+        check(exchange(client, site, HOST, 80) == ROUTER, "opt-out lost subnet forwarding")
+        emit("subnet_gateway", result="ok", virtual_ip="independent", ranges=True, opt_out=True)
+
+        # An optional router grant must not make a rule limited to a different host fail.
+        center.confirm(center.policy(remove("behind"), gateway_rule(host=HOST)))
+        check(exchange(client, site, HOST, 80) == ROUTER, "host-only subnet grant")
+        check(not elements(ROUTER), "host-only grant opened the router")
+        center.confirm(center.policy(remove("through")))
+
+        # An ordinary subnet session survives changes to local access in either direction.
+        target = {"kind": "subnet", "id": "lan"}
+        legacy = rule("through", center.net, target, [client], SERVICES)
+        center.confirm(center.policy(legacy))
+        wait_for(lambda: client.ready("lan"), "legacy subnet session")
+        with listen(site.net, 80) as server, client.tcp(HOST, 80, 3) as sock, server.accept()[0] as peer:
+            peer.settimeout(2)
+            def forwarded_session():
+                sock.sendall(b"ok")
+                check(peer.recv(2) == b"ok", "toggling local access interrupted forwarding")
+                peer.sendall(b"ok")
+                check(sock.recv(2) == b"ok", "toggling local access interrupted replies")
+
+            def toggle(enabled):
+                change = rule("through", center.net, dict(target, include_gateway=enabled), [client], SERVICES)
+                center.confirm(center.policy(change))
+                check(elements(ROUTER) == enabled, "LAN authorization not reconciled")
+                forwarded_session()
+
+            forwarded_session()
+            toggle(True)
+            with listen(gateway.net, 80) as router, client.tcp(ROUTER, 80, 3) as local_sock, router.accept()[0] as local_peer:
+                local_peer.settimeout(1)
+                local_sock.sendall(b"ok")
+                check(local_peer.recv(2) == b"ok", "gateway session unavailable")
+                toggle(False)
+                try:
+                    local_sock.sendall(b"x")
+                    check(not local_peer.recv(1), "gateway session survived opt-out")
+                except (TimeoutError, ConnectionResetError, BrokenPipeError):
+                    pass
+            toggle(True)
+        center.confirm(center.policy(remove("through")))
+
+        # Matching grants differ only in how they can reach the router itself.
+        for balance, name in (("primary", "behind"), ("client_target", "behind"), ("connection", "zz-lan")):
+            same = resource("lan", center.net, [gateway], kind="subnet", mapped=LAN, backend=LAN, balance=balance)
+            host = ROUTER if name == "zz-lan" else None
+            forwarded = rule(name, center.net, target, [client], SERVICES, host=host)
+            required = rule("through", center.net, dict(target, include_gateway=True), [client], SERVICES, [relay])
+            center.confirm(center.policy(same, forwarded, required))
+            wait_for(lambda: any(s["id"] == "lan" and s["path"] == "relay" for s in client.local()["services"]),
+                     "required subnet relay")
+            before = relay.local("diagnose")["relay_forwarded"]
+            http(client, gateway, ROUTER)
+            check(relay.local("diagnose")["relay_forwarded"] > before, "gateway did not use required relay")
+            check(exchange(client, site, HOST, 80) == ROUTER, "overlap lost forwarding")
+            center.confirm(center.policy(remove(name), remove("through")))
+        emit("subnet_overlap", host_only=True, established_tcp=True, required_relay=True)
+
+        ports = [("tcp", 8443), ("tcp", 8444)]
+        center.confirm(center.policy(forced_rule(ports)))
+        wait_for(lambda: has_path(ports, "relay"), "both relay ports")
+        narrowed = center.policy(forced_rule(ports[1:]))
+        center.confirm(narrowed)
+        wait_for(lambda: client.local()["networks"][0]["revision"] >= narrowed["policy_rev"], "client port update")
+        check(has_path(ports[1:], "relay") and not has_path(ports, "relay"), "stale relay ports")
+        with listen(gateway.net, 8444):
+            probe = client.local("diagnose", resource=gateway.target_id)
+            check(probe["status"] == "resource_reachable", "probe used withdrawn relay port")
+        center.confirm(center.policy(remove("forced")))
+
+        def single_host(name, include, hops=()):
+            return rule(name, center.net, dict(target, include_gateway=include), [other],
+                        ports[:1], hops, host=ROUTER)
+
+        center.confirm(center.policy(single_host("behind", False), single_host("through", True, [relay])))
+        wait_for(lambda: (other.ready("lan") or {}).get("path") == "relay", "host via required relay")
+        check(exchange(other, gateway, ROUTER, 8443) == other.address, "host relay")
+        stop(relay.proc)
+        def unavailable():
+            rows = [s for s in other.local()["services"] if s["id"] == "lan"]
+            return rows and all(s["path"] == "unavailable" and not s["healthy_executors"] for s in rows)
+        wait_for(unavailable, "host must not advertise a forwarding-only path")
+        with listen(gateway.net, 8443):
+            denied(other, ROUTER, 8443)
+        center.confirm(center.policy(single_host("behind", True)))
+        wait_for(lambda: (other.ready("lan") or {}).get("path") == "direct", "independent host path")
+        check(exchange(other, gateway, ROUTER, 8443) == other.address, "direct host grant")
+        emit("router_paths", narrowed_ports=True, offline_relay=True, independent_direct=True)
         emit("router_input", result="ok", revoke=True, expiry=True, restart=True, reload=True)
 
 
 def upgrade(current, previous):
+    preset_agent = subprocess.check_output([previous, "--version"], text=True).strip() == "meshtern 0.1.1-beta.3"
     with ExitStack() as stack:
         center = Center(stack, previous)
         gateway, client = center.enroll(1), center.enroll(2)
@@ -460,12 +640,20 @@ def upgrade(current, previous):
         center.cmd[0] = current
         center.start()
         gateway.command("nft", "delete", "table", "inet", "fw4")
-        firewall(gateway, False, presets_only=True)
+        firewall(gateway, False, presets_only=preset_agent)
         gateway.cmd[0] = previous
         start(gateway, "http ping")
         wait_for(lambda: connected() and status().get("state") == "applied", "old agent")
-        op = center.policy(access(SERVICES + CUSTOM))
+        subnet = resource("lan", center.net, [gateway], kind="subnet", mapped=LAN, backend=LAN)
+        through = rule("through", center.net, {"kind": "subnet", "id": "lan", "include_gateway": True},
+                       [client], SERVICES)
+        op = center.policy(subnet, through)
         wait_for(lambda: any(t["reason"] == "ROUTER_UNSUPPORTED" for t in
+                             center.api("GET", "operations/" + op["operation_id"])["targets"]), "old gateway support")
+        center.confirm(center.policy(remove("through"), {"action": "remove_resource", "resource_id": "lan"}))
+        op = center.policy(access(SERVICES + CUSTOM))
+        reason = "ROUTER_UNSUPPORTED" if preset_agent else "ROUTER_SERVICE_DENIED"
+        wait_for(lambda: any(t["reason"] == reason for t in
                              center.api("GET", "operations/" + op["operation_id"])["targets"]), "old port support")
         http(client, gateway, gateway.address)
         datagram(client, gateway, gateway.address, False)

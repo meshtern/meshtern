@@ -127,11 +127,16 @@ impl Policy {
             view.p2p_assistants = out.assistant_addresses(&view.local, |_, _, _| None);
         }
         out.views = views;
-        // Clients pick the first usable device path. A required relay can only
-        // carry its own grant. Otherwise prefer the independent manual path.
+        // A required gateway relay can only carry its own grant. Prefer it
+        // over an overlapping ordinary path, including on older clients.
         let mut rules: Vec<_> = self.rules.values().collect();
         rules.sort_by_key(|rule| match rule.target.router_access() {
-            Some(_) if rule.via.as_ref().is_some_and(|via| via.required) => 0,
+            access
+                if (access.is_some() || rule.target.includes_gateway())
+                    && rule.via.as_ref().is_some_and(|via| via.required) =>
+            {
+                0
+            }
             None => 1,
             Some(_) => 2,
         });
@@ -719,6 +724,10 @@ impl Policy {
         if kind == Kind::Device {
             outgoing.internal.insert(range);
         }
+        let include_gateway = rule.target.includes_gateway()
+            && ingress.is_none()
+            && src.1 == dst.1
+            && m.os == "linux";
         outgoing.outgoing.push(Outbound {
             grant: grant(target, true),
             name,
@@ -736,8 +745,11 @@ impl Policy {
                 .filter(|r| r.kind == Kind::Dns)
                 .map(|r| r.dns_priority),
             dns_subnets: BTreeSet::new(),
+            include_gateway,
+            // Gateway access has exactly one executor. Keep its ordered
+            // path instead of hashing across overlapping authorizations.
             balance: service
-                .filter(|r| r.kind == Kind::Subnet)
+                .filter(|r| r.kind == Kind::Subnet && !include_gateway)
                 .map_or(Balance::Primary, |r| r.balance),
             mandatory: service.is_some_and(|r| r.mandatory),
         });
@@ -748,6 +760,7 @@ impl Policy {
             lan_gateway: service.is_some_and(|r| {
                 r.kind == Kind::Subnet && r.executors.len() == 1 && r.mapped == r.backend
             }),
+            include_gateway,
             dns_mappings: Vec::new(),
             zones: service
                 .filter(|r| r.kind == Kind::Dns)

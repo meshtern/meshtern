@@ -127,10 +127,20 @@ impl Center {
         })?;
         let mut view = sub.candidates.apply(view.clone());
         sub.unsupported.clear();
+        if !sub.subnet_gateway {
+            for entry in view.incoming.iter_mut().filter(|i| i.include_gateway) {
+                entry.include_gateway = false;
+                for (operation, changes) in &router_changes {
+                    if changes.contains_key(&entry.grant.generation) {
+                        sub.unsupported.insert(operation.clone());
+                    }
+                }
+            }
+        }
         if sub.router_input != RouterSupport::Ports {
             // A legacy agent must never interpret a managed service as ordinary device access.
             view.incoming.retain_mut(|entry| {
-                if sub.router_input == RouterSupport::None {
+                if sub.router_input == RouterSupport::None && !sub.subnet_gateway {
                     entry.lan_gateway = false;
                 }
                 if entry.router_access.is_none() {
@@ -151,7 +161,7 @@ impl Center {
                 });
                 !entry.grant.services.is_empty()
             });
-            if sub.router_input == RouterSupport::None {
+            if sub.router_input == RouterSupport::None && !sub.subnet_gateway {
                 router_changes.clear();
             }
         }

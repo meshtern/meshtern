@@ -19,7 +19,7 @@ impl Node {
         at: Time,
     ) -> Option<(&'a Live, &'a Grant, Path, i64)> {
         let mut options = Vec::new();
-        let mut priority = 0;
+        let mut priority = (0, false, 0);
         for live in live_views(nets) {
             let view = &live.view;
             for o in &view.outgoing {
@@ -30,12 +30,18 @@ impl Node {
                 {
                     continue;
                 }
-                let rank = match g.kind {
+                let class = match g.kind {
                     Kind::Exit if o.mandatory => 2,
                     Kind::Exit => 1,
                     _ => 3,
-                } * 256
-                    + u16::from(g.destination.prefix_len());
+                };
+                // A more specific forwarding-only grant cannot carry the
+                // required relay's permission to enter the gateway itself.
+                let rank = (
+                    class,
+                    o.include_gateway && !g.allows_route(None),
+                    g.destination.prefix_len(),
+                );
                 if rank < priority {
                     continue;
                 }
@@ -214,7 +220,7 @@ impl Node {
         {
             // A datagram or SYN may have used a regular grant while the
             // higher-priority relay was connecting. Do not pin that choice.
-            let reselect = g.kind == Kind::Device
+            let reselect = matches!(g.kind, Kind::Device | Kind::Subnet)
                 && Session::starts(&packet)
                 && self.preferred_relay(nets.by_id[&s.path.network].current.as_ref()?, g, f, at);
             if !reselect && let Some(route) = self.choose_for(g, Some(f), at) {
@@ -245,10 +251,12 @@ impl Node {
         live.view
             .outgoing
             .iter()
-            .map(|o| &o.grant)
-            .take_while(|g| g.generation != current.generation)
-            .any(|g| {
-                g.resource == current.resource
+            .take_while(|o| o.grant.generation != current.generation)
+            .any(|o| {
+                let g = &o.grant;
+                (current.kind == Kind::Device || o.include_gateway)
+                    && g.resource == current.resource
+                    && g.peer.membership == current.peer.membership
                     && !g.allows_route(None)
                     && covers(g, flow)
                     && live.valid(&g.limit, at)

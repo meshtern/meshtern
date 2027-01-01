@@ -69,26 +69,31 @@ impl Service {
         }
     }
 
-    pub fn valid_router_id(id: &str) -> bool {
-        if Self::ROUTER_PRESETS.contains(&id) {
-            return true;
-        }
-        let (proto, number) = id.split_once(':').unwrap_or_default();
-        let protocol = match proto {
-            "tcp" => Protocol::Tcp,
-            "udp" => Protocol::Udp,
-            _ => return false,
-        };
-        number.parse().is_ok_and(|port| {
-            Self {
-                protocol,
-                port,
-                last: None,
+    pub fn from_router_id(id: &str) -> Option<Self> {
+        let (protocol, port) = match id {
+            "http" => (Protocol::Tcp, 80),
+            "https" => (Protocol::Tcp, 443),
+            "ping" => (Protocol::Icmp, 8),
+            _ => {
+                let (proto, number) = id.split_once(':')?;
+                let protocol = match proto {
+                    "tcp" => Protocol::Tcp,
+                    "udp" => Protocol::Udp,
+                    _ => return None,
+                };
+                (protocol, number.parse().ok()?)
             }
-            .router_service()
-            .as_deref()
-                == Some(id)
-        })
+        };
+        let service = Self {
+            protocol,
+            port,
+            last: None,
+        };
+        (service.router_service().as_deref() == Some(id)).then_some(service)
+    }
+
+    pub fn valid_router_id(id: &str) -> bool {
+        Self::from_router_id(id).is_some()
     }
 }
 
@@ -306,6 +311,8 @@ pub struct Outbound {
     pub dns_priority: Option<u16>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub dns_subnets: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_gateway: bool,
     pub balance: Balance,
     pub mandatory: bool,
 }
@@ -318,6 +325,8 @@ pub struct Inbound {
     pub router_access: Option<RouterAccess>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lan_gateway: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_gateway: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zones: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

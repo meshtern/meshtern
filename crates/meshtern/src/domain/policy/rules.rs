@@ -104,6 +104,8 @@ pub enum RuleTarget {
     },
     Subnet {
         id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_gateway: bool,
     },
     Exit {
         id: String,
@@ -144,6 +146,16 @@ pub struct Rule {
 }
 
 impl RuleTarget {
+    pub(crate) fn includes_gateway(&self) -> bool {
+        matches!(
+            self,
+            Self::Subnet {
+                include_gateway: true,
+                ..
+            }
+        )
+    }
+
     pub(super) fn router_access(&self) -> Option<RouterAccess> {
         match self {
             Self::Device { router_access, .. } => *router_access,
@@ -153,7 +165,7 @@ impl RuleTarget {
 
     pub(crate) fn service(&self) -> Option<(&str, Kind)> {
         match self {
-            Self::Subnet { id } => Some((id, Kind::Subnet)),
+            Self::Subnet { id, .. } => Some((id, Kind::Subnet)),
             Self::Dns { id } => Some((id, Kind::Dns)),
             Self::Exit { id } => Some((id, Kind::Exit)),
             _ => None,
@@ -272,7 +284,8 @@ impl Rule {
         if !actor.group_scoped() {
             return Ok(());
         }
-        if self.via.is_some()
+        if self.target.includes_gateway()
+            || self.via.is_some()
             || self
                 .subjects
                 .all_groups
@@ -284,9 +297,25 @@ impl Rule {
         Ok(())
     }
 
-    pub fn check_target(&self, r: &Resource) -> Result<()> {
+    pub fn check_target(&self, r: &Resource, policy: &Policy) -> Result<()> {
         if self.target.service() != Some((&r.id, r.kind)) || self.bidirectional {
             return Err(invalid("INVALID_RULE"));
+        }
+        if self.target.includes_gateway() {
+            if r.executors.len() != 1
+                || r.network != self.network
+                || r.backend != r.mapped
+                || !matches!(r.backend, Some(IpNet::V4(_)))
+                || self.subjects.devices.contains(&r.executors[0])
+            {
+                return Err(invalid("INVALID_ROUTER_ACCESS"));
+            }
+            let key = (r.executors[0].clone(), r.network.clone());
+            if policy.members.get(&key).is_none_or(|m| m.os != "linux")
+                || policy.wireguard.contains_key(&key)
+            {
+                return Err(invalid("UNSUPPORTED_EXECUTOR_PLATFORM"));
+            }
         }
         if let Some(host) = self.host
             && (r.kind != Kind::Subnet || !r.backend.is_some_and(|net| net.contains(&host)))

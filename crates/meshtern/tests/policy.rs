@@ -1059,6 +1059,10 @@ fn delegated_edits_check_both_old_and_new_scope() -> Result<()> {
         Ok(())
     })?;
     let (_, managed) = member(&lab, "managed", &["developers"])?;
+    lab.store.change(|db| {
+        db.execute("UPDATE device SET subnet_router=1 WHERE id=?", [&managed])?;
+        Ok(())
+    })?;
     let base = lab
         .store
         .read(|db| Ok(Policy::load(db, &lab.admin.tenant)?.rev))?;
@@ -1066,7 +1070,11 @@ fn delegated_edits_check_both_old_and_new_scope() -> Result<()> {
         json!({"action":"put_rule","rule":{"id":name,"network":lab.network,"target":{"kind":"device","network":lab.network,"device_id":managed},
         "subjects":subjects,"services":[{"protocol":"tcp","port":5432}]}})
     };
-    let init: Batch = serde_json::from_value(json!({"changes":[permit("private",json!({}))]}))?;
+    let init: Batch = serde_json::from_value(json!({"changes":[
+        permit("private",json!({})),
+        {"action":"put_resource","resource":{"id":"lan","name":"lan","kind":"subnet",
+            "network":lab.network,"executors":[managed],"backend":"192.168.1.0/24","mapped":"192.168.1.0/24"}}
+    ]}))?;
     changes::submit(
         &lab.store,
         &lab.admin,
@@ -1114,6 +1122,14 @@ fn delegated_edits_check_both_old_and_new_scope() -> Result<()> {
     )?;
     denied(json!({"kind":"mesh"}), false)?;
     denied(json!({"kind":"tag","tag":"tag:db"}), false)?;
+    let mut ordinary = permit("through", json!({"all_groups":["developers"]}));
+    ordinary["rule"]["target"] = json!({"kind":"subnet","id":"lan"});
+    let batch = serde_json::from_value(json!({"changes":[ordinary]}))?;
+    lab.store.read(|db| changes::preview(db, &actor, &batch))?;
+    denied(
+        json!({"kind":"subnet","id":"lan","include_gateway":true}),
+        false,
+    )?;
     actor.groups.push("developers".into());
     assert!(check(&actor, "new").is_err());
     actor.role = Role::Auditor;

@@ -74,6 +74,75 @@ fn hooks(tunnel: &str, listing: &str) -> Result<(String, bool)> {
     Ok((batch, inspect))
 }
 
+// nft interval sets reject overlapping elements. Split only at policy boundaries
+// and keep the longest live authorization for each distinct port interval.
+fn write_elements(batch: &mut String, elements: BTreeMap<Endpoint, i64>) -> Result<()> {
+    let mut groups = BTreeMap::new();
+    for (endpoint, ttl) in elements {
+        let Endpoint {
+            source,
+            destination,
+            service,
+        } = endpoint;
+        let protocol = match service.protocol {
+            Protocol::Tcp => "tcp",
+            Protocol::Udp => "udp",
+            Protocol::Icmp => {
+                writeln!(
+                    batch,
+                    "add element inet fw4 meshtern_input_ping {{ {source} . {destination} timeout {ttl}ms }}"
+                )?;
+                continue;
+            }
+            _ => anyhow::bail!("Unsupported router service"),
+        };
+        let events = groups
+            .entry((source, destination, protocol))
+            .or_insert_with(BTreeMap::<u32, Vec<_>>::new);
+        let end = u32::from(service.last.unwrap_or(service.port)) + 1;
+        events
+            .entry(u32::from(service.port))
+            .or_default()
+            .push((ttl, true));
+        events.entry(end).or_default().push((ttl, false));
+    }
+    for ((source, destination, protocol), events) in groups {
+        let mut active = BTreeMap::<i64, usize>::new();
+        let mut start = 0;
+        let mut ttl = 0;
+        for (port, changes) in events {
+            for (limit, add) in changes {
+                if add {
+                    *active.entry(limit).or_default() += 1;
+                    continue;
+                }
+                let count = active.get_mut(&limit).unwrap();
+                *count -= 1;
+                if *count == 0 {
+                    active.remove(&limit);
+                }
+            }
+            let next = active.keys().next_back().copied().unwrap_or(0);
+            if next == ttl {
+                continue;
+            }
+            if ttl > 0 {
+                let ports = match port - start {
+                    1 => start.to_string(),
+                    _ => format!("{start}-{}", port - 1),
+                };
+                writeln!(
+                    batch,
+                    "add element inet fw4 meshtern_input_{protocol} {{ {source} . {destination} . {ports} timeout {ttl}ms }}"
+                )?;
+            }
+            start = port;
+            ttl = next;
+        }
+    }
+    Ok(())
+}
+
 impl Plan {
     async fn synchronize(&mut self, tunnel: &str) -> Result<()> {
         // fw4 replaces input handles on reload. Keep its lock across both nft calls.
@@ -104,22 +173,39 @@ impl Plan {
         batch.push_str(FLUSH);
         let now = Time::sample().tick;
         let mut elements = BTreeMap::<Endpoint, i64>::new();
-        self.entries.retain(|(_, endpoint), lease| {
+        self.entries.retain(|(generation, endpoint), lease| {
             let ttl = (lease.until - now).min(2500);
             let report = self.reports.get_mut(&lease.network).unwrap();
-            let grant = &mut report.status.grants[lease.service_index];
+            let grant = lease
+                .service_index
+                .map(|index| &mut report.status.grants[index]);
             if ttl <= 0 {
                 report.status.state = "blocked".into();
-                grant.state = "blocked".into();
-                grant.lan_addresses.clear();
+                match grant {
+                    Some(g) => {
+                        g.state = "blocked".into();
+                        g.lan_addresses.clear();
+                    }
+                    None => {
+                        report
+                            .gateway_failures
+                            .insert(generation.clone(), "ROUTER_SERVICE_DENIED");
+                    }
+                }
                 return false;
             }
             if manual.overlaps(endpoint) {
                 if report.status.state == "applied" {
                     report.status.state = "manual".into();
                 }
-                if grant.state == "applied" {
-                    grant.state = "manual".into();
+                match grant {
+                    Some(g) if g.state == "applied" => g.state = "manual".into(),
+                    None => {
+                        report
+                            .gateway_failures
+                            .insert(generation.clone(), "ROUTER_MANUAL_RULE");
+                    }
+                    _ => {}
                 }
             }
             elements
@@ -128,26 +214,7 @@ impl Plan {
                 .or_insert(ttl);
             true
         });
-        for (endpoint, ttl) in elements {
-            let source = endpoint.source;
-            let dest = endpoint.destination;
-            match endpoint.service.protocol {
-                Protocol::Tcp | Protocol::Udp => writeln!(
-                    batch,
-                    "add element inet fw4 meshtern_input_{} {{ {source} . {dest} . {} timeout {ttl}ms }}",
-                    match endpoint.service.protocol {
-                        Protocol::Udp => "udp",
-                        _ => "tcp",
-                    },
-                    endpoint.service.port
-                )?,
-                Protocol::Icmp => writeln!(
-                    batch,
-                    "add element inet fw4 meshtern_input_ping {{ {source} . {dest} timeout {ttl}ms }}"
-                )?,
-                _ => anyhow::bail!("Unsupported router service"),
-            }
-        }
+        write_elements(&mut batch, elements)?;
         let mut nft = Command::new("nft")
             .args(["-f", "-"])
             .kill_on_drop(true)
@@ -189,10 +256,58 @@ impl Plan {
         self.entries.clear();
         for network in installed.iter() {
             let report = self.reports.entry(network.clone()).or_default();
+            report.cleanup_pending = true;
             report.status.state = "failed".into();
             report.status.lan_addresses.clear();
             report.status.grants.clear();
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::Service;
+
+    #[test]
+    fn overlapping_ports_keep_only_the_longest_applicable_timeout() -> Result<()> {
+        let endpoint = |port, last| Endpoint {
+            source: [100, 70, 0, 10].into(),
+            destination: [192, 168, 1, 1].into(),
+            service: Service {
+                protocol: Protocol::Tcp,
+                port,
+                last,
+            },
+        };
+        let mut batch = String::new();
+        write_elements(
+            &mut batch,
+            BTreeMap::from([
+                (endpoint(1, Some(65535)), 100),
+                (endpoint(80, Some(120)), 500),
+                (endpoint(100, Some(150)), 500),
+                (endpoint(110, None), 800),
+                (endpoint(443, None), 40),
+            ]),
+        )?;
+        let expected = [
+            "1-79 timeout 100ms",
+            "80-109 timeout 500ms",
+            "110 timeout 800ms",
+            "111-150 timeout 500ms",
+            "151-65535 timeout 100ms",
+        ];
+        assert_eq!(batch.lines().count(), expected.len());
+        for (line, ports) in batch.lines().zip(expected) {
+            assert_eq!(
+                line,
+                format!(
+                    "add element inet fw4 meshtern_input_tcp {{ 100.70.0.10 . 192.168.1.1 . {ports} }}"
+                )
+            );
+        }
+        Ok(())
     }
 }

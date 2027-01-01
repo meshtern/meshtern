@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     lease::{Live, Networks, Time},
-    policy::{ExitControl, Grant, Kind, Protocol, Transport},
+    policy::{ExitControl, Grant, Kind, Protocol, Service, Transport},
     store::{secret, write_file},
 };
 use anyhow::{Context, Result, ensure};
@@ -213,6 +213,56 @@ fn latency(node: &Node, g: &Grant, choice: &Option<Option<String>>) -> Option<i6
     chosen_link(node, g, choice).map(|l| l.latency.load(Ordering::Relaxed).max(0))
 }
 
+fn path_services(node: &Node, grant: &Grant, choice: &Option<Option<String>>) -> BTreeSet<Service> {
+    if grant.kind == Kind::Device
+        && !grant.allows_route(None)
+        && let Some(Some(route)) = choice
+        && let Some(active) = node
+            .relay
+            .get(route)
+            .and_then(|r| r.router_services.as_ref())
+    {
+        return active.intersection(&grant.services).copied().collect();
+    }
+    grant.services.clone()
+}
+
+// Services are sorted by protocol and starting port. Split intervals only
+// in the status projection, leaving the signed grants intact.
+fn remaining_services(
+    granted: &BTreeSet<Service>,
+    covered: &BTreeSet<Service>,
+) -> BTreeSet<Service> {
+    let mut remaining = BTreeSet::new();
+    'service: for &s in granted {
+        let mut port = s.port;
+        let end = s.last.unwrap_or(s.port);
+        for cut in covered {
+            let last = cut.last.unwrap_or(cut.port);
+            if cut.protocol != s.protocol || last < port || cut.port > end {
+                continue;
+            }
+            if port < cut.port {
+                remaining.insert(Service {
+                    port,
+                    last: (port < cut.port - 1).then_some(cut.port - 1),
+                    ..s
+                });
+            }
+            if last >= end {
+                continue 'service;
+            }
+            port = last + 1;
+        }
+        remaining.insert(Service {
+            port,
+            last: (port < end).then_some(end),
+            ..s
+        });
+    }
+    remaining
+}
+
 fn status(node: &Node, nets: &Networks, at: Time) -> Value {
     let control = exit_control(nets);
     let mut services = BTreeMap::new();
@@ -224,6 +274,7 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
             "issued_ms":live.issued,"snapshot_age_ms":live.server_time(at)-live.issued,
             "confirmation_age_ms":live.last_confirmed.map(|tick|at.tick-tick),
             "disconnected_for_ms":live.disconnected.map(|tick|at.tick-tick)}));
+        let mut managed = BTreeMap::<_, BTreeSet<Service>>::new();
         for target in &view.outgoing {
             let g = &target.grant;
             if !live.valid(&g.limit, at) || (g.kind == Kind::Exit && control == ExitControl::Hidden)
@@ -236,7 +287,23 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
                 Some(None) => "direct",
                 Some(Some(_)) => "relay",
             };
-            let key = (&g.resource, g.destination, &g.services);
+            // Required device paths precede ordinary ones. A partially managed
+            // relay says nothing about the remaining ports on the same device.
+            let offered = path_services(node, g, &choice);
+            let endpoint = (&g.resource, g.destination);
+            let ports = match managed.get(&endpoint) {
+                Some(covered) if g.kind == Kind::Device => remaining_services(&offered, covered),
+                _ => offered,
+            };
+            if g.kind == Kind::Device {
+                if ports.is_empty() {
+                    continue;
+                }
+                if choice.is_some() && !g.allows_route(None) {
+                    managed.entry(endpoint).or_default().extend(&ports);
+                }
+            }
+            let key = (&g.resource, g.destination, ports);
             if services
                 .get(&key)
                 .is_some_and(|s: &Value| s["reachable"] == true)
@@ -257,13 +324,14 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
                         && node.choose(&candidate.grant, at).is_some()
                 })
                 .count();
-            services.insert(key,json!({"id":g.resource,"name":target.name,"kind":g.kind,
+            let row = json!({"id":g.resource,"name":target.name,"kind":g.kind,
                 "same_owner":target.same_owner,
                 "relay_name":relay_name(target,&choice),
                 "healthy_executors":healthy,
-                "names":target.names,"address":g.destination,"services":g.services,"reachable":choice.is_some(),
+                "names":target.names,"address":g.destination,"services":key.2,"reachable":choice.is_some(),
                 "path":path,"direct_kind":direct_kind,"address_family":link.filter(|_|path=="direct").map(|l|l.address_family()),
-                "transport":transport,"latency_ms":latency,"active":node.exit_active(live,target),"mandatory":target.mandatory}));
+                "transport":transport,"latency_ms":latency,"active":node.exit_active(live,target),"mandatory":target.mandatory});
+            services.insert(key, row);
         }
     }
     let online = networks.iter().any(|v| v["online"] == true);
@@ -371,8 +439,7 @@ fn target_probe(
             {
                 return None;
             }
-            return g
-                .services
+            return path_services(node, g, &choice)
                 .iter()
                 .find(|s| {
                     s.protocol == Protocol::Tcp && s.port > 0 && s.last.unwrap_or(s.port) == s.port

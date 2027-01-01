@@ -13,7 +13,7 @@ use reqwest::Url;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     net::{Ipv4Addr, SocketAddr},
     path::Path,
@@ -28,6 +28,9 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity
 pub(crate) struct RouterReport {
     pub seq: u64,
     pub status: wire::RouterInput,
+    pub gateway_failures: BTreeMap<String, &'static str>,
+    pub forwarded: BTreeSet<String>,
+    pub cleanup_pending: bool,
 }
 
 impl RouterReport {
@@ -49,8 +52,16 @@ impl RouterReport {
     }
 
     fn failure(&self, changes: &RouterServiceChanges) -> Option<&'static str> {
-        if self.status.state == "failed" {
+        if self.status.state == "failed"
+            && (self.cleanup_pending && changes.is_empty()
+                || changes.keys().any(|id| !self.forwarded.contains(id)))
+        {
             return Some("ROUTER_FIREWALL_FAILED");
+        }
+        for generation in changes.keys() {
+            if let Some(&reason) = self.gateway_failures.get(generation) {
+                return Some(reason);
+            }
         }
         self.status
             .grants
@@ -72,10 +83,13 @@ impl RouterReport {
 }
 
 pub(crate) type RouterReports = BTreeMap<String, RouterReport>;
-type RouterUpdates = tokio::sync::watch::Receiver<RouterReports>;
+pub(crate) struct RouterUpdates {
+    pub manages_input: bool,
+    pub reports: tokio::sync::watch::Receiver<RouterReports>,
+}
 
 async fn router_receipt<'a>(
-    reports: &'a mut RouterUpdates,
+    reports: &'a mut tokio::sync::watch::Receiver<RouterReports>,
     network: &str,
     seq: Option<u64>,
 ) -> Option<tokio::sync::watch::Ref<'a, RouterReports>> {
@@ -889,6 +903,8 @@ pub(crate) async fn stream_with_installation<F: Future<Output = Result<()>> + Se
     mut install: impl FnMut(&Networks, Option<&str>) -> Result<F>,
 ) -> Result<()> {
     let mut installations = tokio::task::JoinSet::new();
+    let manages_input = router.as_ref().is_some_and(|r| r.manages_input);
+    let router = router.map(|r| r.reports);
     let ControlStream { tx, mut frames } = stream;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -922,7 +938,7 @@ pub(crate) async fn stream_with_installation<F: Future<Output = Result<()>> + Se
                                 .filter(|live| !live.suspended && !live.resuming)
                             {
                                 observe(live, at, &mut probe);
-                                if let Some(rx) = &router
+                                if manages_input && let Some(rx) = &router
                                     && let Some(report) = rx.borrow().get(&net.scope.network_id)
                                     && report.seq == live.seq
                                 {
@@ -1011,9 +1027,12 @@ pub(crate) async fn stream_with_installation<F: Future<Output = Result<()>> + Se
                 let last_applied_seq = probe.last_applied_seq;
                 send(&tx, &s, Event::Probe(probe)).await?;
                 let mut capabilities = vec!["signed-view-v1".into()];
-                if router.is_some() {
+                if manages_input {
                     capabilities.push("router-input-v1".into());
                     capabilities.push("router-input-v2".into());
+                }
+                if router.is_some() {
+                    capabilities.push("subnet-gateway-v1".into());
                 }
                 if discovery.is_some() {
                     capabilities.push("udp-discovery-v1".into());

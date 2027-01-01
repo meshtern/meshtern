@@ -960,7 +960,7 @@ async fn start(
         permits: Default::default(),
         flows: Default::default(),
         #[cfg(target_os = "linux")]
-        router: (!vpn_service).then(router::Router::configured).flatten(),
+        router: (!vpn_service).then(router::Router::new),
         forwarding: Default::default(),
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         destinations: Default::default(),

@@ -124,14 +124,16 @@ impl Rules {
             ("ip", "saddr") => self.matches(m, |v| address(v, ep.source)),
             ("ip", "daddr") => self.matches(m, |v| address(v, ep.destination)),
             ("tcp" | "udp" | "th", "dport") | ("icmp", "type") => {
-                let port = u64::from(ep.service.port);
+                let first = u64::from(ep.service.port);
+                let last = u64::from(ep.service.last.unwrap_or(ep.service.port));
                 self.matches(m, |v| {
-                    v == port
+                    v.as_u64()
+                        .is_some_and(|port| (first..=last).contains(&port))
                         || v == "echo-request" && protocol == "icmp"
                         || v["range"][0]
                             .as_u64()
                             .zip(v["range"][1].as_u64())
-                            .is_some_and(|(lo, hi)| (lo..=hi).contains(&port))
+                            .is_some_and(|(lo, hi)| lo <= last && hi >= first)
                 })
             }
             _ => true,

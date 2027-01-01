@@ -364,10 +364,26 @@ impl Node {
                 let Some(route) = self.path(g, at) else {
                     continue;
                 };
+                let forwarding = self.forwarding(g, at);
+                #[cfg(target_os = "linux")]
+                let forwarding = match g.destination.addr() {
+                    std::net::IpAddr::V4(ip)
+                        if entry.lan_gateway
+                            && g.destination.prefix_len() == 32
+                            && self.destinations.owns(ip) =>
+                    {
+                        forwarding
+                            && self
+                                .router
+                                .as_ref()
+                                .is_some_and(|r| r.local_ready(live, entry, ip, at))
+                    }
+                    _ => forwarding,
+                };
                 let body = Business {
                     generation: g.generation.clone(),
                     reply: true,
-                    forwarding: Some(self.forwarding(g, at)),
+                    forwarding: Some(forwarding),
                     ..Default::default()
                 };
                 let permit = self.permits[&g.generation].clone();

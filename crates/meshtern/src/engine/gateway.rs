@@ -269,9 +269,8 @@ pub async fn monitor(shared: Shared, tunnel: String) -> Result<()> {
         #[cfg(target_os = "linux")]
         let applied = match &router {
             Some((config, adapter)) => {
-                let addresses = config.lan_addresses(adapter, &destinations, &ready);
-                let mut plan =
-                    config.plan(&shared.state.read(), &addresses, &ready, Time::sample());
+                let lan = config.lan(adapter, &destinations, &ready);
+                let mut plan = config.plan(&shared.state.read(), &lan, Time::sample());
                 if let Some(router) = &mut shared.node.lock().router {
                     router.stage(&plan);
                 }
