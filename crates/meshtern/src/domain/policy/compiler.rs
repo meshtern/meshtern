@@ -127,10 +127,14 @@ impl Policy {
             view.p2p_assistants = out.assistant_addresses(&view.local, |_, _, _| None);
         }
         out.views = views;
-        // Old clients pick the first matching device grant. Keep an independent
-        // manual path usable when the router cannot apply a managed grant.
+        // Clients pick the first usable device path. A required relay can only
+        // carry its own grant. Otherwise prefer the independent manual path.
         let mut rules: Vec<_> = self.rules.values().collect();
-        rules.sort_by_key(|rule| rule.target.router_access().is_some());
+        rules.sort_by_key(|rule| match rule.target.router_access() {
+            Some(_) if rule.via.as_ref().is_some_and(|via| via.required) => 0,
+            None => 1,
+            Some(_) => 2,
+        });
         for rule in rules {
             if rule.disabled || rule.expires.is_some_and(|end| end <= at) {
                 continue;

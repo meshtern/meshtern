@@ -47,7 +47,7 @@ impl Node {
                 else {
                     continue;
                 };
-                let Some(route) = self.choose(g, at) else {
+                let Some(route) = self.choose_for(g, Some(flow), at) else {
                     continue;
                 };
                 if rank > priority {
@@ -159,6 +159,9 @@ impl Node {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        let f = self.flows.router_reply(packet.flow)?;
+        #[cfg(not(target_os = "linux"))]
         let f = packet.flow;
         if self
             .flows
@@ -188,7 +191,7 @@ impl Node {
                 return None;
             }
             let (g, end) = session.authorized(nets, true, at)?;
-            packet.translate(session.original.dst, session.original.src)?;
+            packet.translate_flow(session.original.reverse())?;
             session.used = at.tick;
             #[cfg(feature = "wireguard")]
             if g.peer.wireguard {
@@ -209,7 +212,12 @@ impl Node {
         if let Some(mut s) = self.flows.outgoing.remove(&f)
             && let Some((g, end)) = s.authorized(nets, false, at)
         {
-            if let Some(route) = self.choose(g, at) {
+            // A datagram or SYN may have used a regular grant while the
+            // higher-priority relay was connecting. Do not pin that choice.
+            let reselect = g.kind == Kind::Device
+                && Session::starts(&packet)
+                && self.preferred_relay(nets.by_id[&s.path.network].current.as_ref()?, g, f, at);
+            if !reselect && let Some(route) = self.choose_for(g, Some(f), at) {
                 s.switch_route(route);
                 s.used = at.tick;
                 let sent = self.transmit(g, &s, packet, false, end, at);
@@ -231,6 +239,21 @@ impl Node {
         self.transmit(g, &s, packet, false, end, at)?;
         self.flows.outgoing.insert(f, s);
         Some(())
+    }
+
+    fn preferred_relay(&self, live: &Live, current: &Grant, flow: Flow, at: Time) -> bool {
+        live.view
+            .outgoing
+            .iter()
+            .map(|o| &o.grant)
+            .take_while(|g| g.generation != current.generation)
+            .any(|g| {
+                g.resource == current.resource
+                    && !g.allows_route(None)
+                    && covers(g, flow)
+                    && live.valid(&g.limit, at)
+                    && self.choose_for(g, Some(flow), at).is_some()
+            })
     }
 
     pub(in crate::engine) fn deliver(
@@ -399,6 +422,13 @@ impl Node {
                 #[cfg(target_os = "linux")]
                 {
                     session.router = router;
+                    if session.router.is_some() && f.protocol == crate::policy::Protocol::Udp {
+                        session.router_udp_port = Some(self.flows.bind_router_udp(
+                            reverse,
+                            live.view.local.ip(false),
+                            at.tick,
+                        )?);
+                    }
                 }
                 session.remember(live, live.view.incoming.iter().map(|i| &i.grant), grant, at);
                 #[cfg(windows)]
@@ -423,6 +453,13 @@ impl Node {
                 session.switch_route(route.map(str::to_owned));
             }
             session.used = at.tick;
+            #[cfg(target_os = "linux")]
+            if let Some(sport) = session.router_udp_port {
+                packet.translate_flow(Flow {
+                    sport,
+                    ..packet.flow
+                })?;
+            }
             #[cfg(windows)]
             if grant.kind == Kind::Subnet {
                 session.proxy.as_ref()?.send(packet.bytes)?;
@@ -509,14 +546,37 @@ impl Node {
                 self.stats.relayed += 1;
                 return Some(());
             }
-            let grants = match hop.reverse {
-                true => live.view.transport_grants().collect::<Vec<_>>(),
-                false => live.view.incoming.iter().map(|i| &i.grant).collect(),
-            };
-            let Some(g) = grants.into_iter().find(|g| {
+            let matches = |g: &Grant| {
                 g.relay_paths()
                     .any(|p| p.route == hop.route && p.adjacent.device == msg.peer)
-            }) else {
+            };
+            let grant = match hop.reverse {
+                true => live
+                    .view
+                    .transport_grants()
+                    .find(|g| matches(g))
+                    .map(|g| (g, false)),
+                false => {
+                    let Some(entry) = live.view.incoming.iter().find(|i| matches(&i.grant)) else {
+                        continue;
+                    };
+                    let managed = entry.router_access.is_some() && !entry.grant.allows_route(None);
+                    // Older clients cannot distinguish an empty service list from a usable route.
+                    #[cfg(target_os = "linux")]
+                    if kind == Frame::Open
+                        && managed
+                        && self
+                            .router
+                            .as_ref()?
+                            .relay_services(&entry.grant, live.view.local.address, at)
+                            .is_empty()
+                    {
+                        return None;
+                    }
+                    Some((&entry.grant, managed))
+                }
+            };
+            let Some((g, managed)) = grant else {
                 continue;
             };
             let end = live.deadline(&g.limit, at)?;
@@ -526,9 +586,15 @@ impl Node {
                     let response = e.accept(&hop, &self.local.private, &g.peer, at.tick).ok()?;
                     self.send_hop(&msg.peer, response, end);
                 }
-                Frame::Accept if hop.reverse => e.finish(&hop, at.tick).ok()?,
+                Frame::Accept if hop.reverse => {
+                    e.finish(&hop, at.tick).ok()?;
+                    if g.kind == Kind::Device && !g.allows_route(None) {
+                        let probe = e.probe(&hop.route, at.tick).ok()?;
+                        self.send_hop(&msg.peer, probe, end);
+                    }
+                }
                 Frame::Sealed => {
-                    let business = e.open(&hop, at.tick).ok()?;
+                    let business = e.open_for(&hop, g, at.tick).ok()?;
                     if !business.packet.is_empty()
                         || business.forwarding.is_some()
                         || !business.dns.is_empty()
@@ -539,13 +605,26 @@ impl Node {
                         return self.deliver(nets, &g.peer.device, Some(&hop.route), business, at);
                     }
                     if !business.reply {
+                        let report = match managed {
+                            #[cfg(target_os = "linux")]
+                            true => Business {
+                                generation: g.generation.clone(),
+                                router_services: self.router.as_ref()?.relay_services(
+                                    g,
+                                    live.view.local.address,
+                                    at,
+                                ),
+                                ..Default::default()
+                            },
+                            _ => Business::default(),
+                        };
                         let response = e
                             .seal(
                                 &hop.route,
                                 &Business {
                                     reply: true,
                                     flow: business.flow,
-                                    ..Default::default()
+                                    ..report
                                 },
                                 at.tick,
                             )

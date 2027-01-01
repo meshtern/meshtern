@@ -156,11 +156,19 @@ impl Stream {
         Ok(())
     }
     async fn get(&mut self, last: &BTreeMap<String, u64>) -> Result<BTreeMap<String, ViewUpdate>> {
+        self.get_with_capabilities(last, &[]).await
+    }
+    async fn get_with_capabilities(
+        &mut self,
+        last: &BTreeMap<String, u64>,
+        capabilities: &[&str],
+    ) -> Result<BTreeMap<String, ViewUpdate>> {
         let mut updates = BTreeMap::new();
         for n in &self.networks {
             self.event(
                 n,
                 Event::Resume(Resume {
+                    capabilities: capabilities.iter().map(|v| v.to_string()).collect(),
                     client_version: "0.0.0-rc.1".into(),
                     last_applied_seq: *last.get(n).unwrap_or(&0),
                     ..Default::default()
@@ -1450,6 +1458,17 @@ async fn unchanged_views_renew_without_writes_and_reconnect_skips_reserved_seque
 
 #[tokio::test]
 async fn legacy_gateway_never_receives_router_services_as_ordinary_device_access() -> Result<()> {
+    for (capabilities, expected) in [
+        (vec![], vec![]),
+        (vec!["router-input-v1"], vec![80]),
+        (vec!["router-input-v1", "router-input-v2"], vec![80, 5353]),
+    ] {
+        gateway_capabilities(&capabilities, &expected).await?;
+    }
+    Ok(())
+}
+
+async fn gateway_capabilities(capabilities: &[&str], expected: &[u16]) -> Result<()> {
     let lab = Lab::new("100.78.0.0/24")?;
     let remote = lab.start().await?;
     let key = lab.key(2, "setup")?;
@@ -1459,7 +1478,7 @@ async fn legacy_gateway_never_receives_router_services_as_ordinary_device_access
     let batch = serde_json::from_value(json!({"changes":[
         {"action":"put_rule","rule":{"id":"manage","network":network,"grade":"critical",
             "target":{"kind":"device","device_id":gateway.registration.device,"network":network,"router_access":"virtual"},
-            "subjects":{"devices":[phone.registration.device]},"services":[{"protocol":"tcp","port":80}]}},
+            "subjects":{"devices":[phone.registration.device]},"services":[{"protocol":"tcp","port":80},{"protocol":"udp","port":5353}]}},
         {"action":"put_rule","rule":{"id":"other","network":network,
             "target":{"kind":"device","device_id":gateway.registration.device,"network":network},
             "subjects":{"devices":[phone.registration.device]},"services":[{"protocol":"tcp","port":8080}]}}
@@ -1475,7 +1494,11 @@ async fn legacy_gateway_never_receives_router_services_as_ordinary_device_access
         now(),
     )?;
     let mut stream = Stream::connect(&gateway).await?;
-    let update = stream.get(&BTreeMap::new()).await?.remove(network).unwrap();
+    let update = stream
+        .get_with_capabilities(&BTreeMap::new(), capabilities)
+        .await?
+        .remove(network)
+        .unwrap();
     let snapshot = meshtern::control::Snapshot::verify(
         &update,
         &Scope {
@@ -1484,10 +1507,17 @@ async fn legacy_gateway_never_receives_router_services_as_ordinary_device_access
         },
         &gateway.registration.verify_key,
     )?;
-    assert_eq!(snapshot.view.incoming.len(), 1);
-    let service = &snapshot.view.incoming[0];
-    assert!(service.router_access.is_none());
-    assert_eq!(service.grant.services.first().unwrap().port, 8080);
+    let ports = |managed| {
+        snapshot
+            .view
+            .incoming
+            .iter()
+            .filter(|entry| entry.router_access.is_some() == managed)
+            .flat_map(|entry| entry.grant.services.iter().map(|s| s.port))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ports(false), vec![8080]);
+    assert_eq!(ports(true), expected);
     stream.applied(network, &update, &op.operation_id).await?;
     stream
         .event(
@@ -1505,10 +1535,11 @@ async fn legacy_gateway_never_receives_router_services_as_ordinary_device_access
     let receipt = lab
         .store
         .read(|db| changes::status(db, &lab.admin, &op.operation_id))?;
-    assert_eq!(receipt.applied_executors, 0);
+    let supported = capabilities.contains(&"router-input-v2");
+    assert_eq!(receipt.applied_executors, usize::from(supported));
     assert_eq!(
         receipt.targets[0].reason.as_deref(),
-        Some("ROUTER_UNSUPPORTED")
+        (!supported).then_some("ROUTER_UNSUPPORTED")
     );
     Ok(())
 }

@@ -62,12 +62,14 @@ message Welcome {
   optional string tunnel_certificate = 2;
   repeated Withdrawal withdrawals = 3;
   string server_version = 4;
+  bool router_input_v2 = 5;
 }
 
 message Withdrawal {
   string network_id = 1;
   uint64 view_seq = 2;
   repeated string operation_ids = 3;
+  repeated string router_operations = 4;
 }
 
 message Resume {
@@ -115,6 +117,7 @@ message RouterInput {
   repeated string services = 2;
   repeated string lan_addresses = 3;
   repeated RouterService grants = 4;
+  bool policy_managed = 5;
 }
 
 message RouterService {

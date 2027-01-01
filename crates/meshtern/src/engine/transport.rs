@@ -177,6 +177,9 @@ pub struct Business {
     pub forwarding: Option<bool>,
     #[prost(bytes = "vec", tag = "6")]
     pub dns: Vec<u8>,
+    // A heartbeat reply with a grant generation advertises only its active services.
+    #[prost(string, repeated, tag = "7")]
+    pub router_services: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]

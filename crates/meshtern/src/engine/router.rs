@@ -26,6 +26,7 @@ mod firewall;
 #[derive(Clone, Default)]
 pub(super) struct Config {
     services: BTreeSet<String>,
+    policy_managed: bool,
     lan: HashSet<String>,
     failed: bool,
 }
@@ -120,17 +121,7 @@ fn same_source(a: &Grant, b: &Grant) -> bool {
 impl Router {
     pub(super) fn configured() -> Option<Self> {
         let selection = std::env::var("MESHTERN_ROUTER_SERVICES").ok()?;
-        let mut config = Config {
-            failed: selection == "failed",
-            ..Default::default()
-        };
-        for value in selection.split_ascii_whitespace() {
-            if !matches!(value, "http" | "https" | "ping") {
-                config.services.clear();
-                break;
-            }
-            config.services.insert(value.into());
-        }
+        let mut config = Config::selection(&selection);
         config.lan = std::env::var("MESHTERN_ROUTER_LAN")
             .unwrap_or_default()
             .split_ascii_whitespace()
@@ -185,6 +176,24 @@ impl Router {
         Endpoint::from_flow(flow).is_some_and(|endpoint| self.guarded.contains(&endpoint))
     }
 
+    pub(super) fn relay_services(&self, grant: &Grant, local: Ipv4Addr, at: Time) -> Vec<String> {
+        let mut services = Vec::new();
+        for &service in &grant.services {
+            let endpoint = Endpoint {
+                source: grant.peer.address,
+                destination: local,
+                service,
+            };
+            if let Some(permit) = self.active.get(&(grant.generation.clone(), endpoint))
+                && permit.until.load(Ordering::Relaxed) > at.tick
+                && let Some(name) = service.router_service()
+            {
+                services.push(name);
+            }
+        }
+        services
+    }
+
     pub(super) fn authorize(
         &self,
         live: &Live,
@@ -216,13 +225,39 @@ impl Router {
 }
 
 impl Config {
+    fn selection(selection: &str) -> Self {
+        let mut config = Self::default();
+        match selection {
+            "policy" => config.policy_managed = true,
+            "off" | "" => (),
+            values => {
+                for value in values.split_ascii_whitespace() {
+                    if !Service::valid_router_id(value)
+                        || config.services.len() >= Service::MAX_ROUTER_SERVICES
+                    {
+                        return Self {
+                            failed: true,
+                            ..Default::default()
+                        };
+                    }
+                    config.services.insert(value.into());
+                }
+            }
+        }
+        config
+    }
+
+    fn disabled(&self) -> bool {
+        !self.policy_managed && self.services.is_empty()
+    }
+
     pub(super) fn lan_addresses(
         &self,
         adapter: &Adapter,
         destinations: &Destinations,
         ready: &HashSet<String>,
     ) -> BTreeSet<Ipv4Addr> {
-        if self.services.is_empty() || self.lan.is_empty() || ready.is_empty() {
+        if self.disabled() || self.lan.is_empty() || ready.is_empty() {
             return BTreeSet::new();
         }
         let mut owners = BTreeMap::new();
@@ -280,7 +315,7 @@ impl Config {
                     };
                     grants.push(RouterService {
                         generation: grant.generation.clone(),
-                        service: name.into(),
+                        service: name,
                         state: "blocked".into(),
                         lan_addresses: Vec::new(),
                     });
@@ -288,7 +323,7 @@ impl Config {
                     if grant.kind != Kind::Device
                         || grant.peer.wireguard
                         || grant.peer.network != view.local.network
-                        || !self.services.contains(name)
+                        || !self.policy_managed && !self.services.contains(&status.service)
                     {
                         denied = true;
                         continue;
@@ -361,7 +396,7 @@ impl Config {
             }
             let state = match () {
                 _ if self.failed => "failed",
-                _ if self.services.is_empty() => "disabled",
+                _ if self.disabled() => "disabled",
                 _ if denied => "blocked",
                 _ if missing_lan => "no_lan",
                 _ if !grants.is_empty() => "applied",
@@ -373,6 +408,7 @@ impl Config {
                     seq: live.seq,
                     status: RouterInput {
                         grants,
+                        policy_managed: self.policy_managed,
                         services: self.services.iter().cloned().collect(),
                         state: state.into(),
                         // The status is shared across this membership's sources and services.

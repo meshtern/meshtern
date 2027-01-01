@@ -149,9 +149,18 @@ impl Packet {
     }
 
     pub fn translate(&mut self, src: IpAddr, dst: IpAddr) -> Option<()> {
-        if self.flow.src == src && self.flow.dst == dst {
+        self.translate_flow(Flow {
+            src,
+            dst,
+            ..self.flow
+        })
+    }
+
+    pub(super) fn translate_flow(&mut self, flow: Flow) -> Option<()> {
+        if self.flow == flow {
             return Some(());
         }
+        let (src, dst) = (flow.src, flow.dst);
         let b = &mut self.bytes;
         let start = match (src, dst) {
             (IpAddr::V4(s), IpAddr::V4(d)) => {
@@ -189,6 +198,8 @@ impl Packet {
                 Some((16, value))
             }
             Protocol::Udp => {
+                data[..2].copy_from_slice(&flow.sport.to_be_bytes());
+                data[2..4].copy_from_slice(&flow.port.to_be_bytes());
                 let u = UdpSlice::from_slice(data).ok()?;
                 let h = u.to_header();
                 let value = match (src, dst) {
@@ -220,8 +231,7 @@ impl Packet {
         if let Some((offset, value)) = checksum {
             data[offset..offset + 2].copy_from_slice(&value.to_be_bytes());
         }
-        self.flow.src = src;
-        self.flow.dst = dst;
+        self.flow = flow;
         Some(())
     }
 }

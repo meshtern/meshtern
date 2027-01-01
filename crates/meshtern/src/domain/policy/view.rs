@@ -55,13 +55,40 @@ impl Service {
         self.protocol == protocol && (self.port..=self.last.unwrap_or(self.port)).contains(&port)
     }
 
-    pub fn router_service(&self) -> Option<&'static str> {
+    pub const MAX_ROUTER_SERVICES: usize = 64;
+    pub const ROUTER_PRESETS: [&'static str; 3] = ["http", "https", "ping"];
+
+    pub fn router_service(&self) -> Option<String> {
         match (self.protocol, self.port, self.last) {
-            (Protocol::Tcp, 80, None) => Some("http"),
-            (Protocol::Tcp, 443, None) => Some("https"),
-            (Protocol::Icmp, 8, None) => Some("ping"),
+            (Protocol::Tcp, 80, None) => Some("http".into()),
+            (Protocol::Tcp, 443, None) => Some("https".into()),
+            (Protocol::Icmp, 8, None) => Some("ping".into()),
+            (Protocol::Tcp, port @ 1.., None) => Some(format!("tcp:{port}")),
+            (Protocol::Udp, port @ 1.., None) => Some(format!("udp:{port}")),
             _ => None,
         }
+    }
+
+    pub fn valid_router_id(id: &str) -> bool {
+        if Self::ROUTER_PRESETS.contains(&id) {
+            return true;
+        }
+        let (proto, number) = id.split_once(':').unwrap_or_default();
+        let protocol = match proto {
+            "tcp" => Protocol::Tcp,
+            "udp" => Protocol::Udp,
+            _ => return false,
+        };
+        number.parse().is_ok_and(|port| {
+            Self {
+                protocol,
+                port,
+                last: None,
+            }
+            .router_service()
+            .as_deref()
+                == Some(id)
+        })
     }
 }
 

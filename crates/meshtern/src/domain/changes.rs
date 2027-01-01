@@ -566,7 +566,7 @@ pub(crate) fn track_in_transaction<T>(
     Ok((op, result))
 }
 
-fn router_grants(view: Option<&View>) -> BTreeMap<(&str, &'static str), RouterAccess> {
+fn router_grants(view: Option<&View>) -> BTreeMap<(&str, String), RouterAccess> {
     let mut grants = BTreeMap::new();
     for entry in view.into_iter().flat_map(|view| &view.incoming) {
         if let Some(access) = entry.router_access {
@@ -632,12 +632,13 @@ fn deliveries(
         let router_changes = (before != after)
             .then(|| {
                 let mut changed = RouterServiceChanges::new();
-                for ((generation, service), access) in after {
-                    if before.get(&(generation, service)) != Some(&access) {
+                for (key, access) in after {
+                    if before.get(&key) != Some(&access) {
+                        let (generation, service) = key;
                         changed
                             .entry(generation.into())
                             .or_default()
-                            .insert(service.into());
+                            .insert(service);
                     }
                 }
                 serde_json::to_string(&changed)

@@ -332,6 +332,7 @@ impl Rule {
                 || self.grade != Grade::Critical
                 || self.grace_seconds != 0
                 || self.services.is_empty()
+                || self.services.len() > Service::MAX_ROUTER_SERVICES
                 || self.services.iter().any(|s| s.router_service().is_none())
                 || *access == RouterAccess::VirtualAndLan && self.via.is_some()
             {

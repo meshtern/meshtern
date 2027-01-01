@@ -1,11 +1,14 @@
 use super::transport::{Business, Hop, Kind, ReplayWindow};
-use crate::{identity::noise, policy::Peer};
+use crate::{
+    identity::noise,
+    policy::{Grant, Peer, Service},
+};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use prost::Message;
 use snow::{HandshakeState, StatelessTransportState};
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 struct Pending {
     nonce: u64,
@@ -25,12 +28,26 @@ pub struct EndToEnd {
     last_poll: i64,
     probes: [i64; 5],
     next_probe: usize,
+    last_echo: u64,
+    pub(super) router_services: Option<BTreeSet<Service>>,
     pub(super) rtt_ms: Option<i64>,
 }
 
 impl EndToEnd {
     pub fn available(&self, tick: i64) -> bool {
         self.cipher.is_some() && tick - self.last_rx < 3200
+    }
+
+    pub(super) fn probe(&mut self, route: &str, tick: i64) -> Result<Hop> {
+        let probe = Business {
+            flow: tick as u64,
+            ..Default::default()
+        };
+        let hop = self.seal(route, &probe, tick)?;
+        self.last_poll = tick;
+        self.probes[self.next_probe] = tick;
+        self.next_probe = (self.next_probe + 1) % self.probes.len();
+        Ok(hop)
     }
 
     pub fn poll(
@@ -44,18 +61,10 @@ impl EndToEnd {
         if tick - self.last_poll < interval && self.last_poll != 0 {
             return Ok(None);
         }
-        self.last_poll = tick;
         if self.available(tick) {
-            // Only empty sealed heartbeats use flow as a correlation token.
-            let probe = Business {
-                flow: tick as u64,
-                ..Default::default()
-            };
-            let hop = self.seal(route, &probe, tick)?;
-            self.probes[self.next_probe] = tick;
-            self.next_probe = (self.next_probe + 1) % self.probes.len();
-            return Ok(Some(hop));
+            return self.probe(route, tick).map(Some);
         }
+        self.last_poll = tick;
         let remote = B64.decode(&target.data_key)?;
         let mut ik = noise()
             .local_private_key(private)?
@@ -125,6 +134,8 @@ impl EndToEnd {
         self.cipher = Some(ik.into_stateless_transport_mode()?);
         self.received = ReplayWindow::default();
         self.probes.fill(0);
+        self.last_echo = 0;
+        self.router_services = None;
         self.sent = 0;
         self.last_rx = tick;
         self.last_tx = tick;
@@ -153,6 +164,28 @@ impl EndToEnd {
         })
     }
 
+    pub(super) fn device_ready(&self, grant: &Grant) -> bool {
+        self.last_echo != 0
+            && self
+                .router_services
+                .as_ref()
+                .is_none_or(|active| !active.is_disjoint(&grant.services))
+    }
+
+    pub(super) fn open_for(&mut self, hop: &Hop, grant: &Grant, tick: i64) -> Result<Business> {
+        let previous = self.last_echo;
+        let body = self.open(hop, tick)?;
+        // Older peers return a plain echo. Only a newer matched echo may narrow the grant.
+        if self.last_echo > previous && body.generation == grant.generation {
+            let active = grant.services.iter().filter(|s| {
+                s.router_service()
+                    .is_some_and(|name| body.router_services.contains(&name))
+            });
+            self.router_services = Some(active.copied().collect());
+        }
+        Ok(body)
+    }
+
     pub fn open(&mut self, hop: &Hop, tick: i64) -> Result<Business> {
         let cipher = self.cipher.as_ref().context("No end-to-end state")?;
         let mut buf = vec![0; hop.payload.len()];
@@ -168,6 +201,7 @@ impl EndToEnd {
             && body.forwarding.is_none()
             && let Some(sent) = self.probes.iter_mut().find(|t| **t as u64 == body.flow)
         {
+            self.last_echo = self.last_echo.max(body.flow);
             self.rtt_ms = Some((tick - *sent).max(0));
             *sent = 0;
         }

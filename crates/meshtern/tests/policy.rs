@@ -444,7 +444,8 @@ fn router_services_require_explicit_devices_and_exact_critical_services() -> Res
         "id":"manage", "network":"office", "grade":"critical",
         "subjects":{"devices":["phone"]},
         "target":{"kind":"device","device_id":"openwrt","network":"office","router_access":"virtual_and_lan"},
-        "services":[{"protocol":"tcp","port":80},{"protocol":"tcp","port":443},{"protocol":"icmp","port":8}]
+        "services":[{"protocol":"tcp","port":80},{"protocol":"tcp","port":443},{"protocol":"icmp","port":8},
+            {"protocol":"tcp","port":22},{"protocol":"udp","port":443},{"protocol":"udp","port":65535}]
     });
     serde_json::from_value::<Rule>(base.clone())?.validate()?;
     for (path, value) in [
@@ -455,13 +456,21 @@ fn router_services_require_explicit_devices_and_exact_critical_services() -> Res
             json!({"devices":["phone"],"tags":["employee"]}),
         ),
         ("/grade", json!("ordinary")),
-        ("/services", json!([{"protocol":"tcp","port":22}])),
+        ("/services", json!([{"protocol":"tcp","port":0}])),
+        (
+            "/services",
+            json!(
+                (1..=65)
+                    .map(|port| json!({"protocol":"tcp","port":port}))
+                    .collect::<Vec<_>>()
+            ),
+        ),
         (
             "/services",
             json!([{"protocol":"tcp","port":80,"last":443}]),
         ),
         ("/services", json!([{"protocol":"icmp","port":0}])),
-        ("/services", json!([{"protocol":"udp","port":443}])),
+        ("/services", json!([{"protocol":"udp","port":1,"last":2}])),
         ("/target/network", json!("guest")),
         ("/target", json!({"kind":"mesh","router_access":"virtual"})),
         ("/target/router_access", json!("lan")),

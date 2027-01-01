@@ -31,6 +31,23 @@ pub(crate) struct RouterReport {
 }
 
 impl RouterReport {
+    fn for_center(&self, router_v2: bool) -> wire::RouterInput {
+        let mut input = self.status.clone();
+        if router_v2 {
+            return input;
+        }
+        let presets = crate::policy::Service::ROUTER_PRESETS;
+        if input.policy_managed {
+            input.services = presets.into_iter().map(String::from).collect();
+            input.policy_managed = false;
+        }
+        input.services.retain(|id| presets.contains(&id.as_str()));
+        input
+            .grants
+            .retain(|g| presets.contains(&g.service.as_str()));
+        input
+    }
+
     fn failure(&self, changes: &RouterServiceChanges) -> Option<&'static str> {
         if self.status.state == "failed" {
             return Some("ROUTER_FIREWALL_FAILED");
@@ -877,6 +894,7 @@ pub(crate) async fn stream_with_installation<F: Future<Output = Result<()>> + Se
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let reg = &profile.registration;
     let mut session = None;
+    let mut router_v2 = false;
     let mut joined = Time::sample().tick;
     loop {
         let frame = tokio::select! {
@@ -908,7 +926,7 @@ pub(crate) async fn stream_with_installation<F: Future<Output = Result<()>> + Se
                                     && let Some(report) = rx.borrow().get(&net.scope.network_id)
                                     && report.seq == live.seq
                                 {
-                                    probe.router_input = Some(report.status.clone());
+                                    probe.router_input = Some(report.for_center(router_v2));
                                 }
                             }
                             (net.scope.clone(), probe)
@@ -943,6 +961,7 @@ pub(crate) async fn stream_with_installation<F: Future<Output = Result<()>> + Se
                 tick.reset();
             }
             session = Some(scope.session_epoch);
+            router_v2 = w.router_input_v2;
             joined = Time::sample().tick;
             let joins = {
                 let mut nets = state.write();
@@ -961,14 +980,18 @@ pub(crate) async fn stream_with_installation<F: Future<Output = Result<()>> + Se
                     network_id: withdrawal.network_id,
                     ..scope.clone()
                 };
-                let failed = match &router {
-                    Some(rx) => router_receipt(&mut rx.clone(), &removed.network_id, None)
-                        .await
-                        .is_none()
-                        .then_some("ROUTER_FIREWALL_FAILED"),
-                    None => None,
+                let cleanup_failed = match &router {
+                    Some(rx) if !router_v2 || !withdrawal.router_operations.is_empty() => {
+                        router_receipt(&mut rx.clone(), &removed.network_id, None)
+                            .await
+                            .is_none()
+                    }
+                    _ => false,
                 };
                 for operation_id in withdrawal.operation_ids {
+                    let failed = (cleanup_failed
+                        && (!router_v2 || withdrawal.router_operations.contains(&operation_id)))
+                    .then_some("ROUTER_FIREWALL_FAILED");
                     let ack = Applied {
                         view_seq: withdrawal.view_seq,
                         operation_id,
@@ -990,6 +1013,7 @@ pub(crate) async fn stream_with_installation<F: Future<Output = Result<()>> + Se
                 let mut capabilities = vec!["signed-view-v1".into()];
                 if router.is_some() {
                     capabilities.push("router-input-v1".into());
+                    capabilities.push("router-input-v2".into());
                 }
                 if discovery.is_some() {
                     capabilities.push("udp-discovery-v1".into());
@@ -1077,7 +1101,7 @@ pub(crate) async fn stream_with_installation<F: Future<Output = Result<()>> + Se
             }
             let mut failures = BTreeMap::new();
             if result == Outcome::Applied
-                && !update.operation_ids.is_empty()
+                && !router_changes.is_empty()
                 && let Some(mut rx) = reports
             {
                 let states =

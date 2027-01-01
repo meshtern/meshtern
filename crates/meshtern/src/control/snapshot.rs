@@ -1,9 +1,9 @@
-use super::{Catalog, Center, Subscription, session_revision};
+use super::{Catalog, Center, RouterSupport, Subscription, session_revision};
 use crate::{
     error::{Result, UNAVAILABLE, invalid},
     identity::Issuer,
     lease::{PURPOSE, RouterServiceChanges, Snapshot},
-    policy::{Service, View},
+    policy::View,
     store::{digest, json_column, now},
     wire::{Applied, Scope, ViewUpdate, applied::Result as Outcome},
 };
@@ -17,7 +17,7 @@ const SEQUENCE_BLOCK: u64 = 128;
 pub(super) struct Reservation {
     pub seq: u64,
     pub operations: Vec<String>,
-    router_changes: BTreeMap<String, RouterServiceChanges>,
+    pub(super) router_changes: BTreeMap<String, RouterServiceChanges>,
 }
 
 impl Snapshot {
@@ -127,25 +127,32 @@ impl Center {
         })?;
         let mut view = sub.candidates.apply(view.clone());
         sub.unsupported.clear();
-        if !sub.router_input {
-            // Older clients would otherwise treat a managed service as ordinary device access.
-            for (operation, changes) in std::mem::take(&mut router_changes) {
-                if view.incoming.iter().any(|i| {
-                    i.router_access.is_some()
-                        && changes.get(&i.grant.generation).is_some_and(|services| {
-                            i.grant
-                                .services
-                                .iter()
-                                .filter_map(Service::router_service)
-                                .any(|name| services.contains(name))
-                        })
-                }) {
-                    sub.unsupported.insert(operation);
+        if sub.router_input != RouterSupport::Ports {
+            // A legacy agent must never interpret a managed service as ordinary device access.
+            view.incoming.retain_mut(|entry| {
+                if sub.router_input == RouterSupport::None {
+                    entry.lan_gateway = false;
                 }
-            }
-            view.incoming.retain(|i| i.router_access.is_none());
-            for inbound in &mut view.incoming {
-                inbound.lan_gateway = false;
+                if entry.router_access.is_none() {
+                    return true;
+                }
+                let generation = &entry.grant.generation;
+                entry.grant.services.retain(|service| {
+                    let id = service.router_service().unwrap_or_default();
+                    if sub.router_input.accepts(&id) {
+                        return true;
+                    }
+                    for (operation, changes) in &router_changes {
+                        if changes.get(generation).is_some_and(|set| set.contains(&id)) {
+                            sub.unsupported.insert(operation.clone());
+                        }
+                    }
+                    false
+                });
+                !entry.grant.services.is_empty()
+            });
+            if sub.router_input == RouterSupport::None {
+                router_changes.clear();
             }
         }
         Snapshot {

@@ -218,10 +218,28 @@ pub struct Center {
     discovery: Arc<discovery::Directory>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum RouterSupport {
+    #[default]
+    None,
+    Presets,
+    Ports,
+}
+
+impl RouterSupport {
+    fn accepts(self, id: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::Presets => crate::policy::Service::ROUTER_PRESETS.contains(&id),
+            Self::Ports => crate::policy::Service::valid_router_id(id),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Subscription {
     view: Option<View>,
-    router_input: bool,
+    router_input: RouterSupport,
     unsupported: BTreeSet<String>,
     candidates: discovery::Candidates,
     reserved: u64,

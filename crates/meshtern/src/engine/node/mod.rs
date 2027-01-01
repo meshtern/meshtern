@@ -4,6 +4,7 @@ mod packets;
 use super::{
     ExitPref,
     flows::Flows,
+    packet::Flow,
     relay::{BandwidthLimiter, EndToEnd, Meter},
     routes::{Desired, Interface},
     transport::{Incoming, Link, Local},
@@ -229,10 +230,27 @@ impl Node {
     }
 
     pub fn choose(&self, g: &Grant, at: Time) -> Option<Option<String>> {
+        self.choose_for(g, None, at)
+    }
+
+    fn choose_for(&self, g: &Grant, flow: Option<Flow>, at: Time) -> Option<Option<String>> {
         if !self.ready(g, at) {
             return None;
         }
-        self.path(g, at)
+        let path = self.path(g, at)?;
+        if g.kind == Kind::Device && !g.allows_route(None) {
+            let relay = self.relay.get(path.as_ref()?)?;
+            if !relay.device_ready(g) {
+                return None;
+            }
+            if let Some(f) = flow
+                && let Some(active) = &relay.router_services
+                && !active.iter().any(|s| s.includes(f.protocol, f.port))
+            {
+                return None;
+            }
+        }
+        Some(path)
     }
 
     pub fn path(&self, g: &Grant, at: Time) -> Option<Option<String>> {

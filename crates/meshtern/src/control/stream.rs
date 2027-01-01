@@ -1,7 +1,7 @@
-use super::{Catalog, Center, RouterObservation, Subscription, session_revision};
+use super::{Catalog, Center, RouterObservation, RouterSupport, Subscription, session_revision};
 use crate::{
     error::{DENIED, Result, UNAVAILABLE},
-    policy::Transport,
+    policy::{Service, Transport},
     store::now,
     wire::{
         self, AgentFrame, CenterFrame, Confirmation, Scope, Welcome,
@@ -36,18 +36,24 @@ fn router_status(
     if !matches!(
         input.state.as_str(),
         "disabled" | "ready" | "applied" | "blocked" | "no_lan" | "failed" | "manual"
-    ) || input.services.len() > 3
-        || !input
+    ) || input.services.len() > Service::MAX_ROUTER_SERVICES
+        || input.policy_managed
+            && (sub.router_input != RouterSupport::Ports || !input.services.is_empty())
+        || !input.services.iter().all(|s| sub.router_input.accepts(s))
+        || input
             .services
             .iter()
-            .all(|s| matches!(s.as_str(), "http" | "https" | "ping"))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != input.services.len()
         || !valid_lan(&input.lan_addresses)
         || sub.rev != catalog.rev
     {
         return None;
     }
     let summary = serde_json::json!({
-        "state":input.state, "services":input.services, "lan_addresses":input.lan_addresses
+        "state":input.state, "services":input.services, "lan_addresses":input.lan_addresses,
+        "policy_managed":input.policy_managed
     });
     let mut expected: BTreeMap<_, _> = sub
         .view
@@ -66,7 +72,7 @@ fn router_status(
         .collect();
     let mut grants = BTreeMap::<String, Vec<_>>::new();
     for grant in &input.grants {
-        let entry = expected.remove(&(grant.generation.as_str(), grant.service.as_str()))?;
+        let entry = expected.remove(&(grant.generation.as_str(), grant.service.clone()))?;
         let rule = catalog.compiled.router_rules.get(&grant.generation)?;
         if !matches!(
             grant.state.as_str(),
@@ -74,7 +80,10 @@ fn router_status(
         ) || !valid_lan(&grant.lan_addresses)
             || !grant.lan_addresses.is_empty()
                 && entry.router_access != Some(crate::policy::RouterAccess::VirtualAndLan)
-            || grant.state != "blocked" && !input.services.contains(&grant.service)
+            || !sub.router_input.accepts(&grant.service)
+            || grant.state != "blocked"
+                && !input.policy_managed
+                && !input.services.contains(&grant.service)
         {
             return None;
         }
@@ -161,6 +170,7 @@ impl Center {
                             network_id: scope.network_id,
                             view_seq: reservation.seq,
                             operation_ids: reservation.operations,
+                            router_operations: reservation.router_changes.into_keys().collect(),
                         });
                     }
                     Ok((current, pending))
@@ -178,6 +188,7 @@ impl Center {
                         tunnel_certificate: tunnel_certificate.take(),
                         withdrawals: withdrawals.clone(),
                         server_version: env!("CARGO_PKG_VERSION").into(),
+                        router_input_v2: true,
                     }),
                 )
                 .await?;
@@ -240,8 +251,13 @@ impl Center {
                                 .resume(&s, remote.filter(|_| automatic).map(|r| r.ip()));
                             automatic
                         });
-                        sub.router_input =
-                            resume.capabilities.iter().any(|c| c == "router-input-v1");
+                        let supports =
+                            |capability| resume.capabilities.iter().any(|c| c == capability);
+                        sub.router_input = match () {
+                            _ if supports("router-input-v2") => RouterSupport::Ports,
+                            _ if supports("router-input-v1") => RouterSupport::Presets,
+                            _ => RouterSupport::None,
+                        };
                         sub.resumed = true;
                         sub.renew = 0;
                     }
@@ -318,7 +334,7 @@ impl Center {
                         obs.session = s.session_epoch;
                         obs.probe = Some(at);
                         obs.telemetry = p.telemetry.filter(|sample| sample.load_pct <= 100);
-                        if sub.router_input
+                        if sub.router_input != RouterSupport::None
                             && p.last_applied_seq == sub.seq
                             && let Some(input) = p.router_input
                         {

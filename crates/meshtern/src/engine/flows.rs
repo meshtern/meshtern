@@ -70,6 +70,8 @@ impl Path {
 pub struct Session {
     #[cfg(target_os = "linux")]
     pub(super) router: Option<std::sync::Weak<super::router::Permit>>,
+    #[cfg(target_os = "linux")]
+    pub(super) router_udp_port: Option<u16>,
     #[cfg(feature = "wireguard")]
     pub wireguard: Option<String>,
     #[cfg(windows)]
@@ -90,6 +92,8 @@ impl Session {
             original,
             #[cfg(target_os = "linux")]
             router: None,
+            #[cfg(target_os = "linux")]
+            router_udp_port: None,
             #[cfg(feature = "wireguard")]
             wireguard: None,
             #[cfg(windows)]
@@ -234,10 +238,68 @@ impl Session {
 pub struct Flows {
     pub outgoing: HashMap<Flow, Session>,
     pub replies: HashMap<Flow, Session>,
+    #[cfg(target_os = "linux")]
+    router_udp: HashMap<Flow, Flow>,
     retired_udp: HashMap<Flow, i64>,
 }
 
 impl Flows {
+    // A wildcard UDP listener can reply from the virtual IP even for a LAN
+    // request. Reserve both reply tuples, separating simultaneous destinations.
+    #[cfg(target_os = "linux")]
+    pub(super) fn bind_router_udp(
+        &mut self,
+        reply: Flow,
+        local: std::net::IpAddr,
+        tick: i64,
+    ) -> Option<u16> {
+        use rand::Rng;
+        let fallback = (0..32).map(|_| rand::thread_rng().gen_range(49152..=u16::MAX));
+        for port in std::iter::once(reply.port).chain(fallback) {
+            let keys = [
+                Flow { port, ..reply },
+                Flow {
+                    src: local,
+                    port,
+                    ..reply
+                },
+            ];
+            if keys.iter().any(|key| {
+                self.router_udp.contains_key(key)
+                    || self.outgoing.contains_key(key)
+                    || self.replies.contains_key(key)
+                    || self.protected(key, tick)
+            }) {
+                continue;
+            }
+            for key in keys {
+                self.router_udp.insert(key, reply);
+            }
+            return Some(port);
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn router_reply(&self, flow: Flow) -> Option<Flow> {
+        if flow.protocol != Protocol::Udp || self.router_udp.is_empty() {
+            return Some(flow);
+        }
+        if let Some(reply) = self.router_udp.get(&flow) {
+            let session = self.replies.get(reply)?;
+            return (session.router_udp_port == Some(flow.port)).then_some(*reply);
+        }
+        // An expired alias must not fall through to a different remapped socket.
+        if self
+            .replies
+            .get(&flow)
+            .is_some_and(|s| s.router_udp_port.is_some())
+        {
+            return None;
+        }
+        Some(flow)
+    }
+
     pub fn protect_reply(&mut self, flow: Flow, tick: i64) {
         if flow.protocol == Protocol::Udp {
             self.retired_udp.insert(flow, tick + UDP_IDLE_MS);
@@ -262,6 +324,18 @@ impl Flows {
             if flow.protocol == Protocol::Udp {
                 self.retired_udp.insert(*flow, at.tick + UDP_IDLE_MS);
             }
+            false
+        });
+        #[cfg(target_os = "linux")]
+        self.router_udp.retain(|key, reply| {
+            if self
+                .replies
+                .get(reply)
+                .is_some_and(|s| s.router_udp_port == Some(key.port))
+            {
+                return true;
+            }
+            self.retired_udp.insert(*key, at.tick + UDP_IDLE_MS);
             false
         });
         count - self.outgoing.len() - self.replies.len()

@@ -6,7 +6,6 @@ use std::{
     fmt::Write,
     fs::{File, TryLockError},
     io::ErrorKind,
-    net::Ipv4Addr,
     process::Stdio,
     time::Duration,
 };
@@ -16,10 +15,13 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-const FLUSH: &str =
-    "flush set inet fw4 meshtern_input_tcp\nflush set inet fw4 meshtern_input_ping\n";
+mod manual;
 
-fn hooks(tunnel: &str, listing: &str) -> Result<(String, Vec<String>)> {
+const FLUSH: &str = "flush set inet fw4 meshtern_input_tcp\n\
+                     flush set inet fw4 meshtern_input_udp\n\
+                     flush set inet fw4 meshtern_input_ping\n";
+
+fn hooks(tunnel: &str, listing: &str) -> Result<(String, bool)> {
     ensure!(
         !tunnel.is_empty()
             && tunnel.len() <= 15
@@ -31,11 +33,14 @@ fn hooks(tunnel: &str, listing: &str) -> Result<(String, Vec<String>)> {
     let interface = format!("iifname \"{tunnel}\"");
     let expected = [
         format!("{interface} ip saddr . ip daddr . tcp dport @meshtern_input_tcp counter accept"),
+        format!("{interface} ip saddr . ip daddr . udp dport @meshtern_input_udp counter accept"),
         format!("{interface} icmp type 8 ip saddr . ip daddr @meshtern_input_ping counter accept"),
     ];
-    let mut found = [None; 2];
+    let mut found = [None; 3];
     let mut reject = None;
-    let mut manual = Vec::new();
+    let mut inspect = false;
+    let name = format!("\"{tunnel}\"");
+    let excluded = format!("iifname != {name}");
     for line in listing.lines() {
         if let Some((rule, handle)) = line.trim().rsplit_once(" # handle ") {
             let handle = handle.parse::<u64>()?;
@@ -48,9 +53,13 @@ fn hooks(tunnel: &str, listing: &str) -> Result<(String, Vec<String>)> {
             if rule == "jump handle_reject" {
                 reject = Some(handle);
             }
-            if rule.contains(&interface) && rule.split_whitespace().any(|word| word == "accept") {
-                manual.push(rule.to_owned());
-            }
+            let rule = rule.split(" comment ").next().unwrap();
+            inspect |= rule.contains("iifname ")
+                && !rule.contains(&excluded)
+                && (rule.contains(&name) || rule.contains("iifname @"))
+                && rule
+                    .split_whitespace()
+                    .any(|word| matches!(word, "accept" | "jump" | "goto"));
         }
     }
     let mut batch = String::new();
@@ -62,41 +71,7 @@ fn hooks(tunnel: &str, listing: &str) -> Result<(String, Vec<String>)> {
             writeln!(batch, "insert rule inet fw4 input position {pivot} {rule}")?;
         }
     }
-    Ok((batch, manual))
-}
-
-fn overlaps(rule: &str, endpoint: &Endpoint) -> bool {
-    let value = |field: &str| rule.split_once(field)?.1.split_whitespace().next();
-    let address = |field: &str, ip: Ipv4Addr| {
-        value(field)
-            .and_then(|s| {
-                s.parse::<ipnet::Ipv4Net>()
-                    .or_else(|_| s.parse::<Ipv4Addr>().map(ipnet::Ipv4Net::from))
-                    .ok()
-            })
-            .is_none_or(|network| network.contains(&ip))
-    };
-    let number = |field: &str, port: u16| {
-        value(field)
-            .and_then(|s| {
-                let (first, last) = s.split_once('-').unwrap_or((s, s));
-                Some(first.parse::<u16>().ok()?..=last.parse::<u16>().ok()?)
-            })
-            .is_none_or(|range| range.contains(&port))
-    };
-    address("ip saddr ", endpoint.source)
-        && address("ip daddr ", endpoint.destination)
-        && match endpoint.service.protocol {
-            Protocol::Tcp => {
-                !rule.contains("icmp ")
-                    && !rule.contains("udp ")
-                    && number("tcp dport ", endpoint.service.port)
-            }
-            Protocol::Icmp => {
-                !rule.contains("tcp ") && !rule.contains("udp ") && number("icmp type ", 8)
-            }
-            _ => false,
-        }
+    Ok((batch, inspect))
 }
 
 impl Plan {
@@ -121,7 +96,11 @@ impl Plan {
             .output()
             .await?;
         ensure!(output.status.success(), "Cannot read fw4 input");
-        let (mut batch, manual) = hooks(tunnel, std::str::from_utf8(&output.stdout)?)?;
+        let (mut batch, inspect) = hooks(tunnel, std::str::from_utf8(&output.stdout)?)?;
+        let manual = match inspect && !self.entries.is_empty() {
+            true => manual::Rules::read(tunnel).await?,
+            false => manual::Rules::default(),
+        };
         batch.push_str(FLUSH);
         let now = Time::sample().tick;
         let mut elements = BTreeMap::<Endpoint, i64>::new();
@@ -135,7 +114,7 @@ impl Plan {
                 grant.lan_addresses.clear();
                 return false;
             }
-            if manual.iter().any(|rule| overlaps(rule, endpoint)) {
+            if manual.overlaps(endpoint) {
                 if report.status.state == "applied" {
                     report.status.state = "manual".into();
                 }
@@ -153,9 +132,13 @@ impl Plan {
             let source = endpoint.source;
             let dest = endpoint.destination;
             match endpoint.service.protocol {
-                Protocol::Tcp => writeln!(
+                Protocol::Tcp | Protocol::Udp => writeln!(
                     batch,
-                    "add element inet fw4 meshtern_input_tcp {{ {source} . {dest} . {} timeout {ttl}ms }}",
+                    "add element inet fw4 meshtern_input_{} {{ {source} . {dest} . {} timeout {ttl}ms }}",
+                    match endpoint.service.protocol {
+                        Protocol::Udp => "udp",
+                        _ => "tcp",
+                    },
                     endpoint.service.port
                 )?,
                 Protocol::Icmp => writeln!(
