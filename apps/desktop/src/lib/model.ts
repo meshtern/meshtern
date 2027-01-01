@@ -19,7 +19,8 @@ export function createModel(request: (command: Command) => Promise<Reply>) {
   });
   const fault = signal(0);
   const offline = signal(false);
-  const busy = signal(false);
+  const action = signal<Command["action"]>();
+  const busy = computed(() => !!action());
   const pending = signal("");
   const sso = signal(false);
   const mfa = signal(false);
@@ -79,7 +80,7 @@ export function createModel(request: (command: Command) => Promise<Reply>) {
     const ticket = ++serial;
     if (refresh) polling = true;
     if (!refresh) {
-      busy.set(true);
+      action.set(command.action);
       fault.set(0);
       message.set("");
       if (command.action === "diagnose") diagnostic.set(undefined);
@@ -159,7 +160,7 @@ export function createModel(request: (command: Command) => Promise<Reply>) {
       });
     } finally {
       if (refresh) polling = false;
-      if (!refresh) busy.set(false);
+      if (!refresh) action.set(undefined);
     }
   }
 
@@ -168,7 +169,7 @@ export function createModel(request: (command: Command) => Promise<Reply>) {
       ca: ca.trim() || undefined });
   }
 
-  return { status, signedOut, configureServer, active, choosing, busy, feedback, offline, sso, mfa, captcha, pending,
+  return { status, signedOut, configureServer, active, choosing, action, busy, feedback, offline, sso, mfa, captcha, pending,
     diagnostic, fault, page, selected, search, send, copy,
     dispose() { serial++; clearTimeout(toast); },
   };

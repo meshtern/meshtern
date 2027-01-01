@@ -279,8 +279,8 @@ test("switching networks keeps the account and clears the previous device search
       return { body: state };
     } },
   });
-  await app.waitFor("局域网直连 · UDP");
-  for (const text of ["我的设备", "其他设备", "公网直连 · UDP", "经边缘节点 北京 · WSS", "直连 · UDP"]) expect(app.texts()).toContain(text);
+  await app.waitFor("研发网络");
+  for (const text of ["我的设备", "其他设备", "测试主机"]) expect(app.texts()).toContain(text);
   await app.type("id:search", "nas");
   await app.press("label:切换网络");
   await app.press("办公网络");
@@ -291,6 +291,85 @@ test("switching networks keeps the account and clears the previous device search
   await app.press("北京 NAS");
   await app.waitFor("局域网直连 · UDP");
   expect(app.texts()).toContain("TCP 445");
+  expect(app.texts()).toContain("12 ms");
+  app.dispose();
+});
+
+test("home follows the current connection and keeps historic counters and technical details out of view", async () => {
+  let state: Active = { ...active, connected: false, control_online: false, networks: [],
+    services: [], denied: 21, error: "control_unavailable" };
+  const app = await open("./Client.tsx", {
+    ...screen, clock: {}, storage: { language: "en" },
+    network: { [endpoint]: () => ({ body: state }) },
+  });
+  await app.waitFor("Disconnected");
+  expect(app.texts().join("")).not.toContain("Cannot reach");
+  expect(app.texts()).not.toContain("Sync pending");
+  expect(app.count("id:search")).toBe(0);
+  state = { ...state, connected: true, error: null };
+  await app.clock!.fastForward(2500);
+  await app.waitFor("Connecting…");
+  expect(app.texts().join("")).not.toContain("Cannot reach");
+  state = { ...active, services: [] };
+  await app.clock!.fastForward(2500);
+  await app.waitFor("No devices or subnet routes authorized. Ask your administrator for access.");
+  expect(app.count("id:search")).toBe(0);
+  state = { ...active, denied: 21 };
+  await app.clock!.fastForward(2500);
+  await app.waitFor("北京 NAS");
+  expect(app.texts()).toContain("Connected");
+  expect(app.count("id:search")).toBe(1);
+  expect(app.texts()).toContain(active.network_name);
+  expect(app.texts()).toContain(active.networks[0].address);
+  expect(app.texts()).not.toContain("Internet exit");
+  for (const text of ["Via edge", "WSS", "UDP", "TCP", "445", " ms", "denied", "latency"]) {
+    expect(app.texts().join(" ")).not.toContain(text);
+  }
+  state = { ...state, networks: [{ ...active.networks[0], online: false }, { ...active.networks[0], id: "other" }] };
+  await app.clock!.fastForward(2500);
+  await app.waitFor("Reconnecting…");
+  expect(app.texts()).not.toContain("Connected");
+  state = { ...state, control_online: false, error: "control_unavailable" };
+  await app.clock!.fastForward(2500);
+  await app.waitFor("Cannot reach the control server. Check your network and server address.");
+  expect(app.texts()).toContain("Reconnecting…");
+  state = { ...state, error: "device_disabled" };
+  await app.clock!.fastForward(2500);
+  await app.waitFor("This device is disabled. Contact your administrator.");
+  expect(app.texts()).toContain("Connection error");
+  state = { ...state, error: "unexpected_engine_code" };
+  await app.clock!.fastForward(2500);
+  await app.waitFor("Reconnect or run diagnostics to check the connection.");
+  expect(app.texts().join("")).not.toContain(state.error);
+  state = active;
+  await app.clock!.fastForward(2500);
+  await app.waitFor("Connected");
+  expect(app.texts()).not.toContain("Connection error");
+  app.dispose();
+});
+
+test("a display name change updates the open device without changing its DNS, IP or grants", async () => {
+  const device = devices[2];
+  let state = { ...active, services: [device] };
+  const app = await open("./Client.tsx", {
+    ...screen, clock: {}, storage: { language: "en", theme: "dark" },
+    network: { [endpoint]: () => ({ body: state }) },
+  });
+  await app.waitFor(device.name);
+  await app.press("label:" + device.name);
+  await app.waitFor("Via edge node 北京 · WSS");
+  expect(app.texts()).toContain("43 ms");
+  const name = "研发工作站";
+  state = { ...state, services: [{ ...device, name, latency_ms: 0 }] };
+  await app.clock!.fastForward(2500);
+  await app.waitFor(name);
+  for (const text of ["0 ms", device.address, device.names[0], "TCP 22"]) expect(app.texts()).toContain(text);
+  expect(app.texts()).not.toContain(device.name);
+  await app.press("label:Back");
+  await app.type("id:search", name);
+  expect(app.count("label:" + name)).toBe(1);
+  await app.press("label:Copy internal domain");
+  expect(app.clipboard()).toBe(device.names[0]);
   app.dispose();
 });
 
@@ -309,7 +388,7 @@ test("only authorized devices and subnet routes appear in their own groups", asy
   await app.waitFor("My devices");
   const labels = ["My devices", "北京 NAS", "Other devices", "测试主机", "Subnet routes", "Lab"];
   expect(app.texts().filter(text => labels.includes(text))).toEqual(labels);
-  expect(app.texts()).toContain("Relay · WSS");
+  expect(app.texts()).not.toContain("Relay · WSS");
   expect(app.texts()).not.toContain("Resolver");
   expect(app.texts().filter(text => text === "Gateway")).toEqual(["Gateway"]);
   await app.type("id:search", "10.0.0.0");
@@ -413,7 +492,7 @@ test("layered diagnostics show measured paths, explain failures and accept older
   expect(app.texts()).not.toContain("Active links");
   await app.press("label:Show detailed counters");
   expect(app.storage()["details/a/lin/desktop"]).toBe("show");
-  for (const line of ["Active links", "Sessions", "Delivered packets", "Denied packets", "Queue drops"]) {
+  for (const line of ["Active links", "Sessions", "Delivered packets", "Total packets denied", "Queue drops"]) {
     expect(app.texts()).toContain(line);
   }
   await app.press("Copy diagnostics");
@@ -478,7 +557,7 @@ test("one target retains every grant when searching by port, range or alias", as
   for (const query of ["22", "TCP 443", "udp 53", "files.mesh", "8082"]) {
     await app.clear("id:search");
     await app.type("id:search", query);
-    expect(app.texts()).toContain("TCP 22, 443 · UDP 53 +1");
+    expect(app.texts()).not.toContain("TCP 22, 443 · UDP 53 +1");
     expect(app.count("label:" + device.name)).toBe(1);
   }
   await app.press(device.name);
@@ -501,7 +580,8 @@ test("ICMP type zero and the complete range have separate details and one resour
       return { body: { ...active, services } };
     } },
   });
-  await app.waitFor("ICMP 0, 0–255");
+  await app.waitFor(device.name);
+  expect(app.texts().join("")).not.toContain("ICMP");
   expect(app.count("label:" + device.name)).toBe(1);
   await app.press(device.name);
   await app.waitFor("Allowed services");
@@ -528,7 +608,7 @@ test("equal display names and addresses stay separate across resources and group
   app.dispose();
 });
 
-test("the home update hint requires an available update and a server version", async () => {
+test("settings show the update hint only for an available server version", async () => {
   for (const [update_available, server_version] of [[true, "1.1.0"], [false, "1.1.0"], [true, null]] as const) {
     const app = await open("./Client.tsx", {
       ...screen, storage: { language: "en" },
@@ -537,6 +617,9 @@ test("the home update hint requires an available update and a server version", a
       } } },
     });
     await app.waitFor("Connected");
+    expect(app.texts().join("")).not.toContain("is available.");
+    await app.press("Settings");
+    await app.waitFor("Open at Windows sign-in");
     expect(app.texts().filter(text => text.includes("is available.")))
       .toEqual(update_available && server_version ? ["MeshTern 1.1.0 is available."] : []);
     app.dispose();
@@ -550,7 +633,7 @@ test("network selection is hidden for managed devices and disabled offline", asy
       network: { [endpoint]: { body: { ...active, sign_out_locked: locked, control_online: locked,
         available_networks: [...active.available_networks, { id: "office", name: "Office" }] } } },
     });
-    await app.waitFor("LAN direct · UDP");
+    await app.waitFor("My devices");
     expect(app.count("label:Switch network")).toBe(locked ? 0 : 1);
     if (!locked) expect(app.enabled("label:Switch network")).toBe(false);
     expect(app.texts()).not.toContain("Office");
@@ -575,13 +658,41 @@ test("locked exits cannot be changed and hidden controls are absent", async () =
   }
 });
 
+test("an available exit can be selected and reset to the local network", async () => {
+  const gateway: Service = { ...devices[3], id: "exit", kind: "exit", name: "Gateway", active: false };
+  let state: Active = { ...active, services: [...devices, gateway] };
+  const app = await open("./Client.tsx", {
+    ...screen, storage: { language: "en" },
+    network: { [endpoint](request) {
+      const command: Command = JSON.parse(request.body!);
+      if (command.action === "exit") {
+        state = { ...state, selected_exit: command.resource, exit_status: command.resource ? "selected" : "local",
+          services: [...devices, { ...gateway, active: command.resource === gateway.id }] };
+      }
+      return { body: state };
+    } },
+  });
+  await app.waitFor("Local network");
+  await app.press("label:Change exit");
+  await app.press("Gateway");
+  await app.waitFor("Gateway");
+  expect(state.selected_exit).toBe(gateway.id);
+  await app.press("label:Change exit");
+  await app.press("Local network");
+  await app.waitFor("Local network");
+  expect(state.selected_exit).toBe(null);
+  app.dispose();
+});
+
 test("zoom keeps actions separate and the target list scrollable", async () => {
+  const gateway: Service = { ...devices[3], id: "exit", kind: "exit", name: "Gateway" };
   for (const uiScale of [1, 1.25, 1.5, 2]) {
     const app = await open("./Client.tsx", {
       ...screen, uiScale, storage: { language: "en" },
-      network: { [endpoint]: { body: active } },
+      network: { [endpoint]: { body: { ...active, services: [...devices, gateway] } } },
     });
     await app.waitFor("Connected");
+    expect(app.texts()).toContain("Gateway");
     const state = app.layout("Connected")!;
     const address = app.layout("100.78.4.12")!;
     const first = app.layout("北京 NAS")!;
@@ -685,5 +796,7 @@ test("appearance and language change without losing the active account", async (
   await app.press("label:Back");
   await app.waitFor("Connected");
   expect(app.texts()).toContain("北京 NAS");
-  expect(app.texts()).toContain("Via edge node 北京 · WSS");
+  await app.press("测试主机");
+  await app.waitFor("Via edge node 北京 · WSS");
+  expect(app.texts()).toContain("43 ms");
 });

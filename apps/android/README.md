@@ -1,6 +1,6 @@
 # MeshTern for Android
 
-The Android client connects one employee profile to one network. It runs the Rust engine in a foreground Android VPN service. The Compose app supports English and Simplified Chinese on Android 8.0 (API 26) and later.
+The Android client connects one account to one network. It runs the Rust engine in a foreground Android VPN service. The Compose app supports English and Simplified Chinese on Android 8.0 (API 26) and later.
 
 ## Build the native library
 
@@ -49,7 +49,7 @@ For a local signed build, export `ANDROID_KEYSTORE_PATH` as the absolute keystor
 1. Enter the center's HTTPS origin (for example `https://vpn.example.org`) or scan the **Connect client** QR on the console’s Devices page. A scan starts discovery automatically. An initialized center returns its public CA only over TLS or a trusted HTTPS proxy. Discovery uses the advertised gRPC origin or port 28444 on the same host. For a self-signed HTTPS server, import the public CA (PEM, up to 16 KiB) under **Advanced options**. You can also override the gRPC origin there.
 2. Choose **Continue** and confirm the organization. For password sign-in, solve the locally rendered image challenge if shown and enter your six-digit authenticator code if prompted. For single sign-on, tap **Sign in with SSO**, finish in the browser and paste the one-time authorization code into MeshTern. Include your authenticator code if enabled. **Cancel** returns to the same organization.
 3. Choose an assigned network. For a manual approval, wait for the administrator and tap **Check approval** for the same network.
-4. Choose **Connect**, allow notifications and approve the Android VPN prompt. Check the virtual IP and control status. Find an authorized destination under **My devices**, **Other devices** or **Subnet routes**. Only personal devices confirmed to belong to your account appear in **My devices**. Copy an IP address, subnet or internal domain to connect. Direct paths show LAN or public connectivity when known. Relayed paths identify the first edge node when available. Check the transport and latency on Home, and open **Diagnostics** for DNS status and live link, session and packet counters.
+4. Choose **Connect**, allow notifications and approve the Android VPN prompt. Home shows connection state, network and local IP. Select an accessible device or subnet to copy its address or domain. **Details** shows the path, protocol, ports and latency. **Diagnostics** shows DNS status, links, sessions and packet counters. Earlier denials do not change the current connection state.
 5. Choose a personal exit if policy allows. A managed exit can lock exit selection, disconnect and sign-out. An unavailable protected route stays in the VPN while the service is active. **Disconnect** stops the service. **Sign out** clears the active account selection. The device profile remains in the app's private, backup-excluded storage for re-enrollment.
 
 ## VPN and network changes

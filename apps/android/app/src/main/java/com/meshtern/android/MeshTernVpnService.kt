@@ -67,10 +67,11 @@ class MeshTernVpnService : VpnService() {
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
         return Notification.Builder(this, "vpn")
-            .setSmallIcon(R.drawable.tern)
+            .setSmallIcon(R.drawable.ic_stat_tern)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(getString(message))
             .setContentIntent(intent)
+            .setOnlyAlertOnce(true)
             .setOngoing(true)
             .build()
     }
@@ -86,7 +87,8 @@ class MeshTernVpnService : VpnService() {
         notifications.createNotificationChannel(
             NotificationChannel("vpn", getString(R.string.vpn_channel), NotificationManager.IMPORTANCE_LOW)
         )
-        startForeground(1, notification(R.string.connecting))
+        var message = R.string.connecting
+        startForeground(1, notification(message))
         val connectivity = getSystemService(ConnectivityManager::class.java)
         connectivity.registerDefaultNetworkCallback(callback)
         val job = CoroutineScope(Dispatchers.IO).launch {
@@ -103,8 +105,12 @@ class MeshTernVpnService : VpnService() {
                     if (desired != null && desired != applied) {
                         establish(desired)
                         applied = desired
-                        notifications.notify(1, notification(R.string.connected))
                         NativeBridge.refresh()
+                    }
+                    val nextLabel = NativeBridge.status.value?.connectionLabel ?: break
+                    if (message != nextLabel) {
+                        message = nextLabel
+                        notifications.notify(1, notification(message))
                     }
                     val pollMs = 100L.takeIf { applied == null && SystemClock.elapsedRealtime() < fastUntil } ?: 1_000L
                     if (withTimeoutOrNull(pollMs) { changes.receive() } != null) {

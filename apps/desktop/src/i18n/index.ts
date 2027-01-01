@@ -25,6 +25,16 @@ export function describe(code: number) {
   }
 }
 
+export function connectionHint(error: string, locked: boolean) {
+  switch (error) {
+    case "device_revoked": return t(locked ? "protectedDeviceRevoked" : "deviceRevokedHint");
+    case "device_disabled": return t("deviceDisabledHint");
+    case "network_installation_failed": return t("networkFailed");
+    case "control_unavailable": return t("controlUnreachable");
+    default: return t("connectionFailedHint");
+  }
+}
+
 export function description(status: Diagnostic["status"]) {
   switch (status) {
     case "resource_unavailable": return t("pathReadyServiceUnreachable");

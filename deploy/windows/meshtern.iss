@@ -16,6 +16,7 @@ ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 MinVersion=10.0.17763
 WizardStyle=modern
+SetupIconFile={#Bundle}\desktop\nsh\icon.ico
 OutputDir=..\..
 OutputBaseFilename=MeshTern-{#Tag}-Windows-x64-Setup
 Compression=lzma2

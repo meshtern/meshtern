@@ -47,7 +47,7 @@ data class Service(
     val mandatory: Boolean,
     val ports: List<ServicePort>
 ) {
-    val identity get() = Triple(id, address, name)
+    val identity get() = Triple(id, address, name.takeIf { kind == "subnet" })
 }
 
 private const val uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -97,7 +97,6 @@ data class Status(
     val connected: Boolean,
     val online: Boolean,
     val lastError: String?,
-    val denied: Long,
     val locked: Boolean,
     val services: List<Service>,
     val exitControl: String,
@@ -130,6 +129,25 @@ data class Status(
     val canSelectExit get() = exitControl == "choose" && (exits.isNotEmpty() || selectedExit != null)
     val exitBlocked get() = managedUnavailable || exitStatus == "blocked" || exitStatus == "managed_unavailable"
 
+    val connectionLabel: Int get() {
+        if (!running) return R.string.disconnected
+        if (lastError == "control_unavailable") return R.string.reconnecting
+        if (lastError != null) return R.string.connection_failed
+        if (!connected) return R.string.connecting
+        if (!online) return R.string.reconnecting
+        return R.string.connected
+    }
+
+    val connectionHint: Int? get() {
+        if (!running || lastError == null) return null
+        if (lastError == "device_revoked" && locked) return R.string.protected_revoked
+        if (lastError == "device_revoked") return R.string.revoked
+        if (lastError == "device_disabled") return R.string.disabled_device
+        if (lastError == "network_installation_failed") return R.string.vpn_config
+        if (lastError == "control_unavailable") return R.string.control_unreachable
+        return R.string.connection_hint
+    }
+
     companion object {
         fun from(reply: JSONObject): Status = with(reply) {
             val state = getString("state")
@@ -155,7 +173,6 @@ data class Status(
                 connected = optBoolean("connected"),
                 online = optBoolean("control_online"),
                 lastError = optString("error").takeUnless { isNull("error") },
-                denied = optLong("denied"),
                 locked = optBoolean("sign_out_locked"),
                 services = objects("services").map { service ->
                     Service(

@@ -179,18 +179,6 @@ export function serviceLabel(port: Port) {
   return port.protocol.toUpperCase() + " " + portRange(port);
 }
 
-export function serviceSummary(ports: Port[]) {
-  const protocols = new Map<string, string[]>();
-  for (const port of ports.slice(0, 3)) {
-    const protocol = port.protocol.toUpperCase();
-    const ranges = protocols.get(protocol) ?? [];
-    ranges.push(portRange(port));
-    protocols.set(protocol, ranges);
-  }
-  const summary = Array.from(protocols, ([protocol, ranges]) => protocol + " " + ranges.join(", ")).join(" · ");
-  return ports.length > 3 ? summary + " +" + (ports.length - 3) : summary;
-}
-
 const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const canonicalName = new RegExp("^" + uuid + "\\." + uuid + "\\.mesh$", "i");
 
@@ -207,7 +195,7 @@ export function targets(services: Service[]) {
   for (const service of services) {
     if (service.kind !== "device" && service.kind !== "subnet") continue;
     const group = service.kind === "subnet" ? "subnetRoutes" : service.same_owner ? "myDevices" : "otherDevices";
-    const key = JSON.stringify([group, service.id, service.address, service.name]);
+    const key = JSON.stringify([group, service.id, service.address, service.kind === "subnet" ? service.name : ""]);
     const target = groups.get(key);
     if (!target) {
       groups.set(key, { group, grants: [service] });

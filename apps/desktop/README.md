@@ -1,5 +1,7 @@
 # MeshTern for Windows
 
+Home shows the current network, connection state, local IP and accessible devices. Open a device to see its addresses, route, protocol, ports and latency. A display name change follows the same device across refreshes. Diagnostics show session and packet counters, including historical denials.
+
 The NSH window and tray control a long-running MeshTern service. The service owns the identity, verified control connection and tunnel. Closing the window hides it. Signing out clears the displayed account and disconnects the service. An enforced exit or an existing guard whose policy is still unknown blocks sign-out until the service can verify that the administrator released the restriction.
 
 To change the management server, sign out and open **Server settings**. Enter the HTTPS origin or paste a `meshtern://connect` link from the console’s Devices page. Use **Advanced options** for a gRPC override or a self-signed server’s public CA in PEM format. **Save and connect** checks the organization and stores the discovered configuration in `remote.json` in the private service home. Subsequent service starts use this configuration before the installation defaults.
@@ -10,7 +12,7 @@ If a tunnel worker stops, use **Reconnect** to restart it with the selected prof
 
 ## Build and check
 
-Use NSH 0.12.0 on Windows. Run in `apps/desktop/` with `nsh` on PATH. [nsh.json](nsh.json) selects [src/app/App.tsx](src/app/App.tsx) as the entry. NSH searches for tests under the entry directory by default, so pass the test file explicitly. See the [desktop design](../../docs/design/desktop.md) for window and tray behavior.
+Use NSH 0.12.0 on Windows. Run in `apps/desktop/` with `nsh` on PATH. [nsh.json](nsh.json) selects [src/app/App.tsx](src/app/App.tsx) as the entry. Packaging embeds [the tray logo](src/ui/tern.svg) in the executable and produces `nsh/icon.ico` for Inno Setup. The Start menu and desktop shortcuts use the executable icon. Pass the test file explicitly because NSH looks under the entry directory by default. See the [desktop design](../../docs/design/desktop.md) for window and tray behavior.
 
 ```powershell
 nsh check
@@ -49,7 +51,9 @@ Use `-Agent`, `-Wintun` or `-Desktop` for custom source paths. The script suppor
 
 Home groups authorized destinations under **My devices**, **Other devices** and **Subnet routes**. Only personal devices confirmed to belong to your account appear in **My devices**. Search by name, domain, address or allowed service. Select a result to see its allowed ports and run diagnostics. Direct paths show LAN or public connectivity and the transport when known. A relayed path shows the first edge node and the protocol used to reach it when available.
 
-On Home, refresh latency and copy an IP address, subnet or internal domain. Diagnostics copies only status codes and counters. A Windows device with subnet routing enabled can proxy authorized TCP, UDP and DNS traffic over a physical route without enabling system-wide forwarding. Exit nodes remain Linux-only.
+Copy an IP address, subnet or internal domain on Home. Check latency in device details. A copied diagnostic report can include public endpoints, internal DNS names and target IP addresses. Review the report and redact these details before sharing it.
+
+A Windows device with subnet routing enabled can proxy authorized TCP, UDP and DNS traffic over a physical route without enabling system-wide forwarding. Exit nodes remain Linux-only.
 
 To inspect the same instance from the command line, run the following as the employee.
 

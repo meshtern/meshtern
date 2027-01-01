@@ -91,6 +91,54 @@ class StatusTest {
         assertEquals(listOf(0L, 15L, 24L), status.services.map { it.latency })
     }
 
+    @Test fun connectionTracksTheTunnelAndControlSessionWithoutTreatingDeniedPacketsAsAFault() {
+        val stopped = Status.from(decodeReply("""{
+            "state":"active","running":false,"connected":false,"control_online":false,
+            "denied":42,"error":"control_unavailable"
+        }"""))
+        assertEquals(R.string.disconnected, stopped.connectionLabel)
+        assertNull(stopped.connectionHint)
+        val starting = stopped.copy(running = true, lastError = null)
+        assertEquals(R.string.connecting, starting.connectionLabel)
+        assertNull(starting.connectionHint)
+        assertEquals(R.string.connecting, starting.copy(online = true).connectionLabel)
+        val online = starting.copy(connected = true, online = true)
+        assertEquals(R.string.connected, online.connectionLabel)
+        assertNull(online.connectionHint)
+        assertEquals(R.string.reconnecting, online.copy(online = false).connectionLabel)
+        val retry = starting.copy(lastError = "control_unavailable")
+        assertEquals(R.string.reconnecting, retry.connectionLabel)
+        assertEquals(R.string.control_unreachable, retry.connectionHint)
+        val failed = online.copy(lastError = "network_installation_failed")
+        assertEquals(R.string.connection_failed, failed.connectionLabel)
+        assertEquals(R.string.vpn_config, failed.connectionHint)
+        assertEquals(R.string.connection_hint, online.copy(lastError = "unexpected_code").connectionHint)
+        assertEquals(R.string.disabled_device, online.copy(lastError = "device_disabled").connectionHint)
+        val revoked = online.copy(lastError = "device_revoked")
+        assertEquals(R.string.revoked, revoked.connectionHint)
+        assertEquals(R.string.protected_revoked, revoked.copy(locked = true).connectionHint)
+    }
+
+    @Test fun deviceRenameKeepsTheResourceIdentityAndOriginalDnsName() {
+        val status = Status.from(decodeReply("""{
+            "state":"active","network_name":"Office","services":[
+                {"id":"a","kind":"device","name":"Lab","address":"10.2.0.1/32","active":true,
+                 "mandatory":false,"path":"direct","names":["lab.mesh"],"services":[{"protocol":"tcp","port":22}]}
+            ]
+        }"""))
+        val before = status.services.single()
+        val after = status.copy(services = listOf(before.copy(name = "研发工作站")))
+        val target = after.matchingTargets("工作站").values.single().single()
+        assertEquals(before.identity, target.primary.identity)
+        assertEquals("Office", after.network)
+        assertEquals("研发工作站", target.primary.name)
+        assertEquals(before.address, target.primary.address)
+        assertEquals(listOf("lab.mesh"), target.names)
+        assertEquals(before.ports, target.ports)
+        assertEquals(after.targetGroups, after.matchingTargets("lab.mesh"))
+        assertTrue(after.matchingTargets("研发工作站.mesh").isEmpty())
+    }
+
     @Test fun groupsGrantedTargetsWithoutInferringOwnershipOrRelayNames() {
         val status = Status.from(decodeReply("""{
             "state":"active","services":[

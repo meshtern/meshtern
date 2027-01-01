@@ -6,18 +6,21 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.json.JSONObject
@@ -37,7 +40,8 @@ private fun Panel(content: @Composable ColumnScope.() -> Unit) {
 private fun Detail(label: Int, value: String) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(stringResource(label), Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(value, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
+        Text(value, Modifier.weight(1f), fontFamily = FontFamily.Monospace,
+            style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.End)
     }
 }
 
@@ -97,18 +101,6 @@ private fun Copy(label: Int, value: String) {
 }
 
 @Composable
-private fun Reasons(online: Boolean, error: String?, denied: Long) {
-    val reason = when {
-        error == "device_revoked" -> R.string.revoked
-        error == "network_installation_failed" -> R.string.vpn_config
-        !online || error == "control_unavailable" -> R.string.control_unreachable
-        else -> null
-    }
-    reason?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
-    if (denied > 0) Text(pluralStringResource(R.plurals.policy_denied, denied.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), denied))
-}
-
-@Composable
 private fun pathLabel(service: Service): String {
     val path = when (service.path) {
         "direct" -> stringResource(when (service.directKind) {
@@ -120,24 +112,47 @@ private fun pathLabel(service: Service): String {
             ?: stringResource(R.string.relay)
         else -> stringResource(R.string.unavailable)
     }
-    return listOfNotNull(path, service.transport?.uppercase()).joinToString(" · ")
+    val latency = service.latency?.let { stringResource(R.string.latency, it) }
+    return listOfNotNull(path, service.transport?.uppercase(), latency).joinToString(" · ")
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DetailSheet(title: String, onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.surface) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(title, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) }
+            }
+            content()
+        }
+    }
 }
 
 @Composable
-private fun Target(target: Destination) {
+private fun Target(target: Destination, model: MeshViewModel) {
     val service = target.primary
-    var expanded by remember { mutableStateOf(false) }
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(service.name, fontWeight = FontWeight.Medium)
+    val address = service.address.removeSuffix("/32").removeSuffix("/128")
+    var open by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
+        .clickable(role = Role.Button) { open = true }.padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(service.name, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(address, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Text(stringResource(R.string.details), style = MaterialTheme.typography.labelLarge)
+    }
+    if (!open) return
+    DetailSheet(service.name, onDismiss = { open = false }) {
+        var expanded by remember { mutableStateOf(false) }
         Text(service.address, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(pathLabel(service), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-            service.latency?.let {
-                Text(stringResource(R.string.latency, it), fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
+        val path = pathLabel(service)
+        Text(path, style = MaterialTheme.typography.bodyMedium)
         if (target.ports.isNotEmpty()) {
             Row(Modifier.fillMaxWidth()) {
                 val showAll = expanded && target.ports.size > 1
@@ -151,9 +166,8 @@ private fun Target(target: Destination) {
                         target.grants.forEach { grant ->
                             Text(grant.ports.joinToString("\n") { it.label }, fontFamily = FontFamily.Monospace,
                                 style = MaterialTheme.typography.bodySmall)
-                            if (pathLabel(grant) != pathLabel(service)) {
-                                Text(pathLabel(grant), style = MaterialTheme.typography.bodySmall)
-                            }
+                            val grantPath = pathLabel(grant)
+                            if (grantPath != path) Text(grantPath, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
@@ -164,7 +178,12 @@ private fun Target(target: Destination) {
                 }
             }
         }
-        Copy(R.string.copy_ip, service.address.removeSuffix("/32").removeSuffix("/128"))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Copy(R.string.copy_ip, address)
+            TextButton(onClick = model::refresh, enabled = !model.busy) {
+                Text(stringResource(R.string.refresh_latency))
+            }
+        }
         target.names.forEach { name ->
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
@@ -174,37 +193,43 @@ private fun Target(target: Destination) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun Diagnostics(data: JSONObject, empty: Boolean, onDismiss: () -> Unit) {
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.surface) {
-        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(bottom = 32.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(stringResource(R.string.diagnostics), style = MaterialTheme.typography.titleLarge)
-            Reasons(data.getBoolean("control_online"), data.optString("error").takeUnless { data.isNull("error") }, data.getLong("denied"))
-            if (empty && data.getBoolean("control_online")) Text(stringResource(R.string.no_targets))
-            Copy(R.string.copy_diagnostics, JSONObject(data, arrayOf(
-                "error", "control_online", "connected", "links", "session_count", "delivered", "denied",
-                "retired", "queue_drops", "dns_available", "transports"
-            )).toString(2))
-            Detail(R.string.links, data.getString("links"))
-            Detail(R.string.sessions, data.getString("session_count"))
-            Detail(R.string.delivered, data.getString("delivered"))
-            Detail(R.string.denied, data.getString("denied"))
-            Detail(R.string.queue_drops, data.getString("queue_drops"))
-            Detail(R.string.dns, stringResource(if (data.getBoolean("dns_available")) R.string.available else R.string.unavailable))
-            if (!data.isNull("error")) Detail(R.string.last_error, data.getString("error"))
-        }
+    DetailSheet(stringResource(R.string.diagnostics), onDismiss) {
+        val online = data.getBoolean("control_online")
+        Text(stringResource(when (online) {
+            true -> R.string.control_online
+            false -> R.string.control_offline
+        }))
+        if (empty && online) Text(stringResource(R.string.no_targets))
+        Copy(R.string.copy_diagnostics, JSONObject(data, arrayOf(
+            "error", "control_online", "connected", "links", "session_count", "delivered", "denied",
+            "retired", "queue_drops", "dns_available", "transports"
+        )).toString(2))
+        Detail(R.string.links, data.getString("links"))
+        Detail(R.string.sessions, data.getString("session_count"))
+        Detail(R.string.delivered, data.getString("delivered"))
+        Detail(R.string.denied, data.getString("denied"))
+        Detail(R.string.queue_drops, data.getString("queue_drops"))
+        Detail(R.string.dns, stringResource(when (data.getBoolean("dns_available")) {
+            true -> R.string.available
+            false -> R.string.unavailable
+        }))
+        if (!data.isNull("error")) Detail(R.string.last_error, data.getString("error"))
     }
 }
 
 @Composable
 fun Home(status: Status, model: MeshViewModel, toggle: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    Column {
+    Panel {
+        Text(stringResource(status.connectionLabel), style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics {
+                heading()
+                liveRegion = LiveRegionMode.Polite
+            })
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Text(status.network, Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.SemiBold)
+            Text(status.network, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
             if (status.canSwitchNetwork) {
                 var expanded by remember(status.networkId) { mutableStateOf(false) }
                 val enabled = !model.busy && (!status.running || status.online)
@@ -225,26 +250,15 @@ fun Home(status: Status, model: MeshViewModel, toggle: () -> Unit) {
                 }
             }
         }
-        Text(status.organization + " · " + status.login, color = colors.onSurfaceVariant)
-    }
-    Panel {
-        val connection = when {
-            status.connected -> R.string.connected
-            status.running -> R.string.connecting
-            else -> R.string.disconnected
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.virtual_ip), style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant)
+                Text(status.address.ifBlank { "—" }, fontFamily = FontFamily.Monospace)
+            }
+            if (status.address.isNotBlank()) Copy(R.string.copy_address, status.address)
         }
-        Text(stringResource(connection), style = MaterialTheme.typography.titleLarge)
-        Detail(R.string.virtual_ip, status.address)
-        if (status.address.isNotBlank()) Copy(R.string.copy_ip, status.address)
-        if (status.running) Reasons(status.online, status.lastError, status.denied)
-        Row(
-            Modifier.background(colors.surfaceVariant, corners).padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Box(Modifier.size(7.dp).background(if (status.online) Color(0xFF10B981) else colors.outline, CircleShape))
-            Text(stringResource(if (status.online) R.string.control_online else R.string.control_offline),
-                style = MaterialTheme.typography.labelMedium)
-        }
+        status.connectionHint?.let { Text(stringResource(it), color = colors.error) }
         PrimaryButton(stringResource(if (status.running) R.string.disconnect else R.string.connect),
             !model.busy && !status.locked, toggle)
         if (status.locked) Text(stringResource(R.string.managed), color = colors.onSurfaceVariant)
@@ -252,16 +266,12 @@ fun Home(status: Status, model: MeshViewModel, toggle: () -> Unit) {
     if (status.running && (status.exitControl == "locked" || status.canSelectExit || status.exitBlocked)) {
         ExitPicker(status, model)
     }
-    if (status.running) {
+    if (status.running && (status.targetGroups.isNotEmpty() || status.online && status.lastError == null)) {
         Panel {
             var search by remember(status.networkId, status.login) { mutableStateOf("") }
             val groups = status.matchingTargets(search)
             if (status.targetGroups.isEmpty()) {
-                Text(stringResource(if (status.online) R.string.no_targets else R.string.wait_control),
-                    color = colors.onSurfaceVariant)
-                TextButton(onClick = model::refresh, enabled = !model.busy) {
-                    Text(stringResource(R.string.refresh))
-                }
+                Text(stringResource(R.string.no_targets), color = colors.onSurfaceVariant)
             }
             if (status.targetGroups.isNotEmpty()) {
                 OutlinedTextField(value = search, onValueChange = { search = it },
@@ -270,22 +280,24 @@ fun Home(status: Status, model: MeshViewModel, toggle: () -> Unit) {
                 if (groups.isEmpty()) Text(stringResource(R.string.no_matches), color = colors.onSurfaceVariant)
             }
             groups.forEach { (group, targets) ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(group.title), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-                    if (group == groups.keys.first()) {
-                        TextButton(onClick = model::refresh, enabled = !model.busy) {
-                            Text(stringResource(R.string.refresh_latency))
-                        }
-                    }
-                }
+                Text(stringResource(group.title), Modifier.semantics { heading() }, fontWeight = FontWeight.SemiBold)
                 targets.forEachIndexed { index, target ->
                     if (index > 0) HorizontalDivider()
-                    key(status.networkId, group, target.primary.identity) { Target(target) }
+                    key(status.networkId, status.login, group, target.primary.identity) { Target(target, model) }
                 }
             }
         }
-        OutlinedButton(onClick = model::diagnose, shape = corners, modifier = Modifier.fillMaxWidth(), enabled = !model.busy) {
-            Text(stringResource(R.string.diagnostics))
+    }
+    if (status.running) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (status.targetGroups.isEmpty()) {
+                TextButton(onClick = model::refresh, enabled = !model.busy) {
+                    Text(stringResource(R.string.refresh))
+                }
+            }
+            OutlinedButton(onClick = model::diagnose, shape = corners, modifier = Modifier.weight(1f), enabled = !model.busy) {
+                Text(stringResource(R.string.diagnostics))
+            }
         }
     }
     model.diagnostics?.let { Diagnostics(it, status.targetGroups.isEmpty()) { model.diagnostics = null } }

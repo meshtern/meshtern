@@ -1,16 +1,30 @@
-import { description } from "../i18n";
+import { connectionHint, description } from "../i18n";
 import { computed, Scroll, signal, Text, View, type JSX } from "nsh";
 import { Application } from "nsh/desktop";
 import { changeLanguage, changeTheme, readPreference, savePreference, t, theme } from "../lib/language";
-import { pathName, Reasons } from "./Home";
 import {
   address, isInternalCanonicalName, report, serviceLabel, targets,
-  type Active, type Diagnostic, type DiagnosticCheck,
+  type Active, type Diagnostic, type DiagnosticCheck, type Service,
 } from "../lib/service";
 import type { Model } from "../lib/model";
 import { Action, compact, Pair, Title, Toggle } from "../ui/Controls";
 
 type Props = { model: Model; account: Active };
+type Path = Pick<Service, "path" | "relay_name" | "direct_kind" | "transport">;
+
+function route(service: Path) {
+  if (service.path === "relay") {
+    return service.relay_name ? t("viaEdge", { name: service.relay_name }) : t("relay");
+  }
+  if (service.direct_kind === "lan") return t("lanDirect");
+  if (service.direct_kind === "public") return t("publicDirect");
+  return t("direct");
+}
+
+function pathName(service: Path) {
+  if (service.path === "unavailable") return t("unavailable");
+  return service.transport ? route(service) + " · " + service.transport.toUpperCase() : route(service);
+}
 
 function timed(text: string, latency?: number | null) {
   return latency == null ? text : text + " · " + latency + " ms";
@@ -156,7 +170,12 @@ export function Details(props: Props) {
         <Title title={target()?.name ?? t("diagnostics")} onBack={() => {
           model.diagnostic.set(undefined);
           model.page.set("home");
-        }} />
+        }}>
+          <If when={target() && props.account.connected}>
+            <Action label={t("refreshLatency")} variant={compact() ? "icon" : "quiet"} icon="activity"
+              disabled={model.busy()} onPress={() => model.send({ action: "status" })} />
+          </If>
+        </Title>
         <If when={removed()}>
           <Text class="text-destructive text-sm">{t("targetRemoved")}</Text>
         </If>
@@ -186,7 +205,7 @@ export function Details(props: Props) {
                       </Each>
                     </View>
                     <If when={mixedPaths()}>
-                      <Text class="text-sm text-muted-foreground shrink">{pathName(grant())}</Text>
+                      <Text class="text-sm text-muted-foreground shrink">{timed(pathName(grant()), grant().latency_ms)}</Text>
                     </If>
                   </View>
                 )}
@@ -194,6 +213,9 @@ export function Details(props: Props) {
             </View></If>
             <If when={!mixedPaths()}>
               <Pair label={t("path")} value={props.account.connected ? pathName(item()) : t("notConnected")} />
+              <If when={props.account.connected && item().reachable && item().latency_ms != null}>
+                <Pair label={t("latency")} value={item().latency_ms + " ms"} />
+              </If>
             </If>
             <Action label={t("copyIp")} variant="quiet" icon="copy" onPress={() => model.copy(address(item()))} />
           </View>
@@ -203,7 +225,12 @@ export function Details(props: Props) {
             onPress={() => model.send({ action: "diagnose", resource: target()?.id })} />
           <If when={model.diagnostic()}>{result => (
             <View>
-              <Reasons status={result()} hideCounters />
+              <If when={result().error}>{error => (
+                <View>
+                  <Text class="text-sm text-destructive py-1">{connectionHint(error(), props.account.sign_out_locked)}</Text>
+                  <Pair label={t("lastError")} value={error()} />
+                </View>
+              )}</If>
               <If when={result().control_online && !props.account.services.some(item => item.kind === "device" || item.kind === "subnet")}>
                 <Text class="text-sm text-muted-foreground">{t("noTargets")}</Text>
               </If>
@@ -249,6 +276,9 @@ export function Settings(props: Props) {
     <Scroll class="flex-1">
       <View class="gap-3 p-6">
         <Title title={t("settings")} onBack={() => model.page.set("home")} />
+        <If when={props.account.update_available === true ? props.account.server_version : null}>
+          {version => <Text class="text-sm text-muted-foreground">{t("updateAvailable", { version: version() })}</Text>}
+        </If>
         <View>
           <Pair label={t("account")} value={props.account.login} />
           <Pair label={t("organization")} value={props.account.organization} />
