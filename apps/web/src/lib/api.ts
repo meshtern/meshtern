@@ -152,15 +152,18 @@ export interface MetricsConfig {
   token?: string;
 }
 
+export type RouterServiceId = "http" | "https" | "ping" | `${"tcp" | "udp"}:${number}`;
+
 export interface RouterInput {
   state: "disabled" | "ready" | "applied" | "blocked" | "no_lan" | "failed" | "manual";
-  services: ("http" | "https" | "ping")[];
+  policy_managed?: boolean;
+  services: RouterServiceId[];
   lan_addresses: string[];
 }
 
 export interface RouterGrant {
   source: string;
-  service: RouterInput["services"][number];
+  service: RouterServiceId;
   state: "applied" | "no_lan" | "manual" | "blocked";
   lan_addresses: string[];
 }
@@ -175,6 +178,8 @@ export interface Device extends Bandwidth {
   subnet_router: boolean;
   id: string;
   name: string;
+  hostname?: string;
+  can_rename?: boolean;
   owner: string;
   version: string;
   client_version?: string | null;
@@ -459,6 +464,10 @@ export interface Inventory {
   delegations?: {
     id: string; operator: string; scopes: string[]; expires: number; revoked: number;
   }[];
+}
+
+export function deviceHostname(device: Pick<Device, "name" | "hostname">) {
+  return device.hostname ?? device.name;
 }
 
 export function deviceLabel(device: Pick<Device, "name" | "memberships">, network?: string) {

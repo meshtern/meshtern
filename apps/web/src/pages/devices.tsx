@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import { enrollmentUrls, isWireGuard, protocols, type Device, type DeviceDiagnostics, type Network, type Progress } from "@/lib/api";
 import { Action, ActionForm, ActionSwitch, Alert, dateTime, errorText, Modal, type NodeTarget, Segments, useBandwidth, useBoard, useText, value } from "@/components/shared/ui";
-import { CertificateExpiry, DeviceActions, DevicePosture, IdentityTags, Pending, VirtualAddresses } from "@/components/shared/device-actions";
+import { CertificateExpiry, DeviceActions, DeviceName, DevicePosture, IdentityTags, Pending, VirtualAddresses } from "@/components/shared/device-actions";
 import { CopyValue } from "@/components/shared/auth";
 import { Qr } from "@/components/shared/qr";
 import { ProvisionWireGuard, WireGuardDetails } from "@/components/shared/wireguard";
@@ -128,6 +128,7 @@ function DevicePanel({ device, close }: { device: Device; close: () => void }) {
   const bandwidth = useBandwidth(device, !writable);
   const account = (id: string | null) => data.accounts.find(user => user.id === id)?.login ?? id ?? "—";
   const overview = <div className={layout.fields}>
+    <DeviceName device={device} />
     <CopyValue text={device.id} />
     <dl className={layout.properties}>
       <dt>{device.tags.some(tag => tag.startsWith("tag:")) ? t("registrant") : t("account")}</dt><dd>{account(device.owner)}</dd>
@@ -321,7 +322,7 @@ function DeviceTable({ initialId = "", clearTarget, add }: NodeTarget & { add: R
             actions={manage ? ["enable", "disable", "revoke"] : []} />;
         },
       }}
-      search={device => [device.name, device.os, device.id, owners.get(device.owner), ...device.tags,
+      search={device => [device.name, device.hostname, device.os, device.id, owners.get(device.owner), ...device.tags,
         ...device.memberships.flatMap(member => [member.address, ...(aliases.get(device.id)?.get(member.network) ?? [])])].join(" ")}
       headers={[t("device"), t("virtualAddress"), t("tagsAndProtocols"), t("versionAndOs"), t("actions")]}
       filters={[

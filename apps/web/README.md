@@ -22,6 +22,8 @@ For a smaller control-only binary, add `--no-default-features` to the build. For
 
 ## Configure a network
 
+Open a device or edge node and edit **Device display name**. Choose **Use original hostname** and save to remove the custom name. Renaming preserves the original hostname, MagicDNS, IP and access rules. Operators need write access to every group and network the device belongs to. The console shows automatic enrollment records as **Account sign-in** with the account name. You can still disable those keys.
+
 1. In **Networks**, create a network and an address pool. **Deny by default** starts with zero rules. Administrators with global network and policy write permissions can start with **My devices** or **Same network**. Both create an ordinary, editable rule.
 2. In **Team → Member groups**, set permitted networks, approval mode, limits and sign-in requirements. Use the **Members**, **Role** and **Token profiles** tabs to manage accounts and permissions. Issue enrollment keys from **Setup keys** in the sidebar.
 3. On the **Devices** home page, open **Pending approval** to review requests. Select a virtual IP to copy it. Open a device to set protocols, bandwidth and identity tags without leaving the drawer. A global device administrator can assign `tag:nas` to make a device independent of its registrant. Selecting neither UDP nor TCP blocks data tunnels (after confirmation) while preserving policy delivery.

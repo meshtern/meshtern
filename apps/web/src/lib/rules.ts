@@ -1,5 +1,5 @@
 import { en } from "@/i18n/en-US";
-import { isWireGuard, lifetimes, type Change, type Device, type DeviceTarget, type RouterGrant, type RouterInput, type Rule, type Service } from "./api";
+import { isWireGuard, lifetimes, serviceText, type Change, type Device, type DeviceTarget, type RouterGrant, type RouterServiceId, type Rule, type Service } from "./api";
 
 export const allTraffic: Service[] = [
   { protocol: "tcp", port: 1, last: 65535 },
@@ -8,15 +8,61 @@ export const allTraffic: Service[] = [
   { protocol: "icmpv6", port: 0, last: 255 },
 ];
 
+const routerServiceLimit = 64;
+type RouterService = { id: RouterServiceId; label: string; service: Service };
+
 export const routerServices = [
   { id: "http", label: "HTTP", service: { protocol: "tcp", port: 80, last: null } },
   { id: "https", label: "HTTPS", service: { protocol: "tcp", port: 443, last: null } },
   { id: "ping", label: "Ping", service: { protocol: "icmp", port: 8, last: null } },
-] as const satisfies readonly { id: RouterInput["services"][number]; label: string; service: Service }[];
+] as const satisfies readonly RouterService[];
 
-export function routerService(item: Service) {
+function routerPreset(item: Service) {
   return routerServices.find(({ service }) =>
     item.protocol === service.protocol && item.port === service.port && item.last === null);
+}
+
+export function routerService(item: Service): RouterService | undefined {
+  const preset = routerPreset(item);
+  if (preset) return preset;
+  if ((item.protocol === "tcp" || item.protocol === "udp") && item.last === null &&
+    Number.isInteger(item.port) && item.port >= 1 && item.port <= 65535)
+    return { id: `${item.protocol}:${item.port}`, label: serviceText(item), service: item };
+}
+
+export function routerServiceLabel(id: RouterServiceId) {
+  return routerServices.find(item => item.id === id)?.label ?? id.replace(":", " ").toUpperCase();
+}
+
+export function routerServiceFields(services: Service[], includePorts = true) {
+  const selected = new Set(services.map(item => routerPreset(item)?.id));
+  const ports = (protocol: "tcp" | "udp") => includePorts ? services
+    .filter(item => item.protocol === protocol && item.last === null && !routerPreset(item))
+    .map(item => item.port).join(", ") : "";
+  return {
+    presets: routerServices.filter(item => selected.has(item.id)).map(item => item.service),
+    tcp: ports("tcp"), udp: ports("udp"),
+  };
+}
+
+export function parseRouterServices(fields: ReturnType<typeof routerServiceFields>) {
+  const services: Service[] = [...fields.presets];
+  for (const protocol of ["tcp", "udp"] as const) {
+    for (const port of fields[protocol].split(/[\s,，]+/).filter(Boolean)) {
+      if (!/^[1-9]\d{0,4}$/.test(port)) return [];
+      services.push({ protocol, port: Number(port), last: null });
+    }
+  }
+  return services;
+}
+
+export function routerServiceError(services: Service[]): RuleError | undefined {
+  if (!services.length || services.length > routerServiceLimit) return "jsonErrorRouterServices";
+  if (services.some(item => Object.keys(item).some(key => !["protocol", "port", "last"].includes(key))))
+    return "jsonErrorRouterServices";
+  const ids = new Set(services.map(item => routerService(item)?.id));
+  if (ids.has(undefined)) return "jsonErrorRouterServices";
+  if (ids.size !== services.length) return "jsonErrorRouterDuplicate";
 }
 
 type RouterNode = Pick<Device, "id" | "os" | "wireguard" | "status" | "memberships">;
@@ -34,21 +80,29 @@ export function routerTargetMember(devices: RouterNode[], target: DeviceTarget, 
 
 export function routerEndpoints(member: Device["memberships"][number], rule: Rule, grants: RouterGrant[]) {
   const input = member.router_input;
-  if (!input || ["disabled", "ready", "failed"].includes(input.state) ||
-    rule.target.kind !== "device" || !rule.target.router_access) return [];
+  if (!input || ["disabled", "ready", "failed"].includes(input.state) || rule.disabled ||
+    rule.target.kind !== "device" || !rule.target.router_access ||
+    member.network !== rule.network || rule.target.network !== rule.network) return [];
   const lan = rule.target.router_access === "virtual_and_lan";
-  const selected = new Set(rule.services.map(item => routerService(item)?.id));
-  return routerServices.flatMap(({ id }) => {
-    if (!input.services.includes(id) || !selected.has(id)) return [];
-    const grant = grants.find(item => item.service === id && rule.subjects.devices.includes(item.source));
-    if (!grant || grant.state === "blocked") return [];
-    const ips = new Set([member.address, ...(lan && grant.state !== "no_lan" ? grant.lan_addresses : [])].filter(address => {
+  return rule.services.flatMap(item => {
+    const service = routerService(item);
+    if (!service || !input.policy_managed && !input.services.includes(service.id)) return [];
+    const matching = grants.filter(grant => grant.service === service.id && grant.state !== "blocked" &&
+      rule.subjects.devices.includes(grant.source));
+    if (!matching.length) return [];
+    const addresses = lan ? matching.flatMap(grant => grant.state === "no_lan" ? [] : grant.lan_addresses) : [];
+    const ips = new Set([member.address, ...addresses].filter(address => {
       const parts = address.split(".");
       return parts.length === 4 && parts.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
     }));
     return Array.from(ips, ip => {
-      const value = id === "ping" ? ip : `${id}://${ip}`;
-      return { label: id === "ping" ? "Ping " + ip : value, value };
+      if (service.id === "ping") return { label: "Ping " + ip, value: ip };
+      if (service.id === "http" || service.id === "https") {
+        const value = `${service.id}://${ip}`;
+        return { label: value, value };
+      }
+      const value = `${ip}:${item.port}`;
+      return { label: item.protocol.toUpperCase() + " " + value, value };
     });
   });
 }
@@ -97,7 +151,8 @@ export function routerRuleError(rule: Rule, devices?: RouterNode[], existing?: R
     subjects.users.length || subjects.all_groups.length || subjects.any_groups.length || subjects.tags.length ||
     subjects.systems.length || subjects.minimum_version !== null || subjects.compliant)
     return "jsonErrorRouterSources";
-  if (!rule.services.length || !rule.services.every(routerService)) return "jsonErrorRouterServices";
+  const serviceError = routerServiceError(rule.services);
+  if (serviceError) return serviceError;
   if (rule.grade !== "critical" || rule.grace_seconds !== 0 ||
     rule.lease_seconds !== null && (rule.lease_seconds < 1 || rule.lease_seconds > lifetimes.critical))
     return "jsonErrorRouterLease";

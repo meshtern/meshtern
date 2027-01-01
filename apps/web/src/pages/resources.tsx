@@ -9,7 +9,7 @@ import { Select } from "@/components/ui/select";
 import { useState } from "react";
 import { ChevronDown, Copy, Globe2, Plus, Router, Trash2 } from "lucide-react";
 import { BatchActions, ListTable } from "@/components/shared/list-table";
-import { isWireGuard, type Change, type Device, type Inventory, type Resource, type Satellite } from "@/lib/api";
+import { deviceHostname, isWireGuard, type Change, type Device, type Inventory, type Resource, type Satellite } from "@/lib/api";
 import { allTraffic } from "@/lib/rules";
 import { Tabs } from "@/components/ui/tabs";
 import { useCopy } from "@/components/shared/auth";
@@ -41,10 +41,9 @@ function ServiceEditor({ item, kind, node, close }: {
   const dns = kind === "dns";
   const allow = !item && !dns && can("policies:write") && can("policies:deploy") &&
     !delegated && !data.actor.resource_scopes.groups.length && !data.actor.resource_scopes.satellites.length;
-  const candidates = [
-    ...data.satellites.filter(node => canExecute(node, kind)).map(node => ({ ...node, badge: t("satellites") })),
-    ...data.devices.filter(node => canExecute(node, kind)).map(node => ({ ...node, badge: t("device") })),
-  ].filter(node => node.status === "active" && node.memberships.some(member => member.network === network));
+  const candidates = [...data.satellites, ...data.devices]
+    .filter(node => node.status === "active" && canExecute(node, kind) && node.memberships.some(member => member.network === network))
+    .map(node => ({ id: node.id, name: dns ? deviceHostname(node) : node.name, badge: t("capabilities" in node ? "satellites" : "device") }));
   async function save(form: FormData) {
     const backend = value(form, "backend");
     const resource: Resource = {
@@ -251,11 +250,12 @@ export function deviceAliases(data: Inventory) {
   return data.devices.filter(device => device.status === "active").flatMap(device =>
     device.memberships.map(member => {
       const key = device.id + ":" + member.network;
+      const hostname = deviceHostname(device);
       const names = new Set<string>();
-      if (shortLabel.test(device.name)) names.add(device.name.toLowerCase() + ".mesh");
+      if (shortLabel.test(hostname)) names.add(hostname.toLowerCase() + ".mesh");
       for (const name of aliases.get(key) ?? []) names.add(name);
       return {
-        id: member.id, device: device.id, name: device.name, platform: isWireGuard(device) ? "WireGuard" : device.os,
+        id: member.id, device: device.id, name: hostname, platform: isWireGuard(device) ? "WireGuard" : device.os,
         network: member.network, address: member.address, names: Array.from(names),
       };
     }));
@@ -270,7 +270,7 @@ export function Dns() {
   const removable = writable && can("resources:admin");
   const upstreams = data.resources.filter(item => item.kind === "dns");
   const networks = new Map(data.networks.map(net => [net.id, net.name]));
-  const devices = new Map([...data.devices, ...data.satellites].map(node => [node.id, node.name]));
+  const devices = new Map([...data.devices, ...data.satellites].map(node => [node.id, deviceHostname(node)]));
   const aliases = deviceAliases(data);
   const readable = can("resources:read");
   const deviceCount = new Set(aliases.map(item => item.device)).size;

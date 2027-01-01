@@ -77,7 +77,7 @@ export function Admission() {
           return <article className={layout.record} key={item.id}>
             <span className={layout.iconTile}><KeyRound /></span>
             <div className={layout.grow}>{data.accounts.find(user => user.id === item.owner)?.login}
-              <small>{statusText(t, item.kind)} · {item.id.slice(0, 10)}</small></div>
+              <small>{statusText(t, item.kind)}{item.kind !== "employee" && " · " + item.id.slice(0, 10)}</small></div>
             <span className={layout.grow}>{networkNames(item.networks)}</span>
             <div className={layout.grow}>{usable ? t("remainingUses") + item.remaining : t("inactive")}
               <small>{dateTime(item.expires)}</small></div>

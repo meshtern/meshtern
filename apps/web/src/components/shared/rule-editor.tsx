@@ -4,9 +4,12 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
-import { allTraffic, routerMembership, routerRuleError, routerService, routerServices, routerTargetMember } from "@/lib/rules";
+import {
+  allTraffic, parseRouterServices, routerMembership, routerRuleError, routerService, routerServiceError,
+  routerServiceFields, routerServices, routerTargetMember,
+} from "@/lib/rules";
 import { version } from "../../../package.json";
 import {
   deviceLabel, deviceTargets, Failure, lifetimes, serviceText, type DeviceTarget, type Rule, type Service, type Target,
@@ -18,10 +21,9 @@ import {
 
 const bytesPerGiB = 2 ** 30;
 
-interface RouterDraft {
+interface RouterDraft extends ReturnType<typeof routerServiceFields> {
   access: NonNullable<DeviceTarget["router_access"]>;
   devices: string[];
-  services: Service[];
 }
 
 function nextRuleName(rules: Rule[], prefix: string) {
@@ -62,12 +64,19 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
   const member = target?.kind === "device" ? routerTargetMember(data.devices, target, network) : undefined;
   const initialAccess = initial?.kind === "device" ? initial.router_access : undefined;
   const [router, setRouter] = useState<RouterDraft | undefined>(() => initialAccess && existing
-    ? { access: initialAccess, devices: existing.subjects.devices, services: existing.services } : undefined);
+    ? { access: initialAccess, devices: existing.subjects.devices, ...routerServiceFields(existing.services) } : undefined);
   const lan = router?.access === "virtual_and_lan";
   const [services, setServices] = useState(() => serviceRows(
     existing?.services ?? [{ protocol: "tcp", port: 443, last: null }]));
-  const selectedServices = new Set((router?.services ?? services).map(item => routerService(item)?.id));
-  const permitted = member?.router_input?.services;
+  const managed = router && parseRouterServices(router);
+  const portsHint = useId();
+  const serviceError = managed && routerServiceError(managed);
+  const input = member?.router_input;
+  const denied = input && !input.policy_managed && !["disabled", "failed"].includes(input.state) && !serviceError
+    ? managed?.flatMap(item => {
+      const service = routerService(item);
+      return service && !input.services.includes(service.id) ? [service.label] : [];
+    }) : undefined;
   const presets: [string, Service[]][] = [
     [t("allTraffic"), allTraffic],
     ["Ping", [{ protocol: "icmp", port: 8, last: null }, { protocol: "icmpv6", port: 128, last: null }]],
@@ -109,11 +118,11 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
       existing?.subjects.devices.includes(item.id);
   });
   function toggleRouter() {
-    if (router) {
+    if (router && managed) {
       if (!existing || initialAccess) {
         setSource("devices");
         setSelectedDevices(router.devices);
-        setServices(serviceRows(router.services));
+        setServices(serviceRows(managed));
         setGrade("critical");
       }
       return setRouter(undefined);
@@ -122,7 +131,7 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
     setRouter({
       access: "virtual",
       devices: source === "devices" && !hasConditions ? devices.filter(id => eligible.has(id)) : [],
-      services: routerServices.filter(({ id }) => selectedServices.has(id)).map(item => item.service),
+      ...routerServiceFields(services, !!initialAccess),
     });
   }
   const destinations = [
@@ -145,7 +154,7 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
   const selected = target?.kind === "device" ? `device:${target.network}:${target.device_id}`
     : target && "id" in target ? target.kind + ":" + target.id : target?.kind;
   const destination = targets.find(item => item.id === selected)?.name.split(" · ")[0] ?? t("newPolicy");
-  const service = (router?.services ?? services)[0];
+  const service = (managed ?? services)[0];
   const suggested = Array.from(destination).slice(0, 22).join("") + (service ? " · " + service.protocol.toUpperCase() + " " + service.port : "");
   const subnet = target?.kind === "subnet" && data.resources.find(item => item.id === target.id);
   if (target && selected && !targets.some(item => item.id === selected)) {
@@ -195,7 +204,7 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
         minimum_version: value(form, "minimum") || null,
         compliant: form.has("compliant"),
       },
-      services: router?.services ?? services.map(item => ({
+      services: managed ?? services.map(item => ({
         protocol: value(form, "protocol" + item.key) as Service["protocol"],
         port: Number(form.get("port" + item.key)), last: number(form, "last" + item.key),
       })),
@@ -225,7 +234,7 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
   }
   const card = "grid min-w-0 grid-cols-[100%] gap-3 rounded-lg border bg-muted/25 p-4";
   return <Modal title={title} close={close} wide>
-    <ActionForm run={save} cancel={close} disabled={readOnly || !target || !service}
+    <ActionForm run={save} cancel={close} disabled={readOnly || !target || !service || !!serviceError}
       label={readOnly ? t("readOnly") : saveDraft ? t("saveDraft") : t("saveAndApply")}>
       <fieldset className={layout.fields} disabled={readOnly}>
         <div className={layout.split}>
@@ -346,15 +355,22 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
           <h3>③ {t("servicesStep")}</h3>
           {router && <div data-edit className="flex flex-wrap gap-x-5 gap-y-1 tabular-nums">
             {routerServices.map(({ id, label, service }) => <Label key={id} className="min-h-7.5">
-              <Checkbox checked={selectedServices.has(id)} onCheckedChange={on => {
-                const services = on ? [...router.services, service] : router.services.filter(item => routerService(item)?.id !== id);
-                setRouter({ ...router, services });
+              <Checkbox checked={router.presets.includes(service)} onCheckedChange={on => {
+                const presets = on ? [...router.presets, service] : router.presets.filter(item => item !== service);
+                setRouter({ ...router, presets });
               }} />
               {label} · {serviceText(service)}
             </Label>)}
-            {!router.services.length && <small role="alert" className="w-full text-danger-text">{t("jsonErrorRouterServices")}</small>}
-            {permitted && routerServices.some(({ id }) => selectedServices.has(id) && !permitted.includes(id)) &&
-              <small className="w-full">{t("routerServiceDenied")}</small>}
+            <div className={layout.split + " mt-2 w-full"}>
+              {(["tcp", "udp"] as const).map(protocol => <Label key={protocol}>
+                {t("routerPorts", { protocol: protocol.toUpperCase() })}
+                <Input name={protocol} placeholder={protocol === "tcp" ? "22, 8443" : "53, 51820"} aria-describedby={portsHint}
+                  value={router[protocol]} onChange={event => setRouter({ ...router, [protocol]: event.currentTarget.value })} />
+              </Label>)}
+            </div>
+            {serviceError ? <small id={portsHint} role="alert" className="w-full text-danger-text">{t(serviceError)}</small>
+              : <small id={portsHint} className="w-full">{t("routerPortsHint")}</small>}
+            {!!denied?.length && <small className="w-full">{denied.join(", ")} · {t("routerServiceDenied")}</small>}
           </div>}
           {!router && !readOnly && target?.kind !== "dns" && <div className="flex flex-wrap gap-2 tabular-nums">
             {presets.map(([label, items]) => <Button key={label} data-edit variant="outline" size="sm"

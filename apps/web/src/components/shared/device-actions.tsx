@@ -5,11 +5,11 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Check, Copy, X } from "lucide-react";
 import { useCopy } from "./auth";
 import { statusText } from "@/i18n";
-import { Failure, isWireGuard, protocols, type Device, type Progress, type Satellite } from "@/lib/api";
+import { deviceHostname, Failure, isWireGuard, protocols, type Device, type Progress, type Satellite } from "@/lib/api";
 import { Action, ActionForm, Empty, changedProtocols, dateTime, list, Modal, useBoard, useText, value, type Text } from "./ui";
 
 const identityPattern = /^tag:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -40,6 +40,39 @@ export function VirtualAddresses({ device, aliases }: {
       </Action>
     </div>;
   }) : "—";
+}
+
+export function DeviceName({ device }: { device: Device | Satellite }) {
+  const { request, refresh, notify } = useBoard();
+  const t = useText();
+  const id = useId();
+  const [draft, setDraft] = useState<string>();
+  const hostname = deviceHostname(device);
+  const original = device.name !== hostname && <small>{t("originalHostname")} · <span translate="no">{hostname}</span></small>;
+  if (device.can_rename !== true) return original;
+  const name = (draft ?? device.name).trim();
+  const invalid = !/^[^\p{Cc}]{1,120}$/u.test(name);
+  return <div className="grid min-w-0 gap-1.5">
+    <ActionForm inline label={t("saveName")} disabled={invalid || name === device.name} run={async () => {
+      await request(`/devices/${device.id}`, { method: "PUT", body: { name } });
+      await refresh();
+      setDraft(undefined);
+      notify(t("deviceUpdated"));
+    }}>
+      <div className="grid gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-1">
+          <Label htmlFor={id}>{t("deviceDisplayName")}</Label>
+          {device.name !== hostname && <Button variant="link" size="sm" className="h-auto p-0" disabled={name === hostname}
+            onClick={() => setDraft(hostname)}>{t("useHostname")}</Button>}
+        </div>
+        <Input id={id} name="name" required value={draft ?? device.name}
+          aria-invalid={invalid} aria-describedby={invalid ? id + "-error" : undefined}
+          onChange={event => setDraft(event.currentTarget.value)} />
+      </div>
+    </ActionForm>
+    {invalid && <small id={id + "-error"} role="alert" className="text-danger-text">{t("deviceNameLimit")}</small>}
+    {original}
+  </div>;
 }
 
 export function IdentityTags({ device }: { device: Device | Satellite }) {

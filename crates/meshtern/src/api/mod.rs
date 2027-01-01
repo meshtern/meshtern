@@ -106,7 +106,7 @@ fn console(directory: Option<&std::path::Path>) -> anyhow::Result<Router> {
             }
         };
     }
-    for (paths, content_type, data) in [
+    let mut assets = vec![
         (
             &["/", "/oidc/callback"][..],
             "text/html; charset=utf-8",
@@ -124,7 +124,15 @@ fn console(directory: Option<&std::path::Path>) -> anyhow::Result<Router> {
         ),
         (&["/team.png"][..], "image/png", asset!("team.png")),
         (&["/tern.svg"][..], "image/svg+xml", asset!("tern.svg")),
-    ] {
+    ];
+    if directory.is_none_or(|dir| dir.join("apple-touch-icon.png").is_file()) {
+        assets.push((
+            &["/apple-touch-icon.png"],
+            "image/png",
+            asset!("apple-touch-icon.png"),
+        ));
+    }
+    for (paths, content_type, data) in assets {
         let handler = get(move || async move {
             (
                 [

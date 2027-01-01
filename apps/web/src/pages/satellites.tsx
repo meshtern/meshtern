@@ -7,9 +7,9 @@ import { useState, type ReactNode } from "react";
 import {
   ArrowLeftRight, Ellipsis, Globe, Plus, Router, Server, Waypoints,
 } from "lucide-react";
-import { enrollmentUrls, protocols, type DeployPlan, type Device, type Satellite } from "@/lib/api";
+import { deviceHostname, enrollmentUrls, protocols, type DeployPlan, type Device, type Satellite } from "@/lib/api";
 import { NodeServices } from "./resources";
-import { CertificateExpiry, DeviceActions, IdentityTags, VirtualAddresses } from "@/components/shared/device-actions";
+import { CertificateExpiry, DeviceActions, DeviceName, IdentityTags, VirtualAddresses } from "@/components/shared/device-actions";
 import { CopyValue } from "@/components/shared/auth";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -124,7 +124,7 @@ export function DeploySatellite({ node, close }: { node?: Satellite; close: () =
     </Empty> : <ActionForm label={t("generateDeploymentCommands")} cancel={close} run={generate}>
       <Label>{t("network")}<Select name="network" defaultValue={node?.memberships[0]?.network} options={data.networks} /></Label>
       <div className={layout.split}>
-        <Label>{t("nodeName")}<Input name="name" required defaultValue={node?.name} /></Label>
+        <Label>{t("nodeName")}<Input name="name" required defaultValue={node && deviceHostname(node)} /></Label>
         <Label>{t("region")}<Input name="region" defaultValue={node?.region} /></Label>
         <Label>{t("managementUrl")}<Input type="url" required name="server" defaultValue={urls.server} /></Label>
         <Label>{t("controlUrl")}<Input type="url" name="grpc" required defaultValue={urls.grpc} /></Label>
@@ -199,6 +199,7 @@ function EdgePanel({ node, close }: { node: Satellite; close: () => void }) {
         onCheckedChange={compliant => setDraft({ ...draft, compliant })} /></Label>
   </>;
   const operations = <div className={layout.fields}>
+    <DeviceName device={node} />
     <CopyValue text={node.id} />
     {!node.online && <p>{t("heartbeatMissing")}</p>}
     {canDeploy && <Button onClick={() => open("deploy")}>{t("generateDeploymentCommands")}</Button>}
@@ -278,7 +279,7 @@ export function EdgeNodes({ initialId = "", clearTarget }: NodeTarget) {
       {counters.map(([label, count]) => <span key={label}>{label} <strong>{count}</strong></span>)}
     </div>
     <ListTable items={nodes} empty={t("addSatelliteHint")} searchLabel={t("searchNodesRegionsOrAddresses")}
-      search={node => [node.name, node.region, node.endpoint, ...node.memberships.map(m => m.address)].join(" ")}
+      search={node => [node.name, node.hostname, node.region, node.endpoint, ...node.memberships.map(m => m.address)].join(" ")}
       headers={[t("nodeRegion"), t("capabilities"), t("protocol"), t("publicEndpoint"),
         t("virtualAddress"), t("status"), t("actions")]}
       filters={[

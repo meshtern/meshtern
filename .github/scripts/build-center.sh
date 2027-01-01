@@ -4,7 +4,7 @@ target=$1
 rustup target add "$target"
 npm ci --prefix apps/web
 npm run build --prefix apps/web
-for asset in index.html console.js console.css team.png tern.svg; do
+for asset in index.html console.js console.css team.png tern.svg apple-touch-icon.png; do
     test -s "apps/web/dist/$asset"
 done
 

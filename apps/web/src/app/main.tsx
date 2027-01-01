@@ -325,7 +325,7 @@ function Console({ data, request, refresh, language, signOut }: {
         ...data.devices.filter(device => can("devices:read") && !device.satellite),
         ...(can("satellites:read") ? data.satellites : []),
       ].map(node => ({
-        id: node.id, label: deviceLabel(node), keywords: [node.os, ...node.tags],
+        id: node.id, label: deviceLabel(node), keywords: [node.os, node.hostname ?? "", ...node.tags],
         icon: "capabilities" in node ? Server : Laptop, run: () => show("capabilities" in node ? "edges" : "devices", node.id),
       })) },
       { heading: t("networks"), items: visible.networks ? data.networks.map(network => ({

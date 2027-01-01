@@ -1,6 +1,6 @@
 import { test, expect, chooseOption } from "./center";
-import { Failure, type Inventory } from "@/lib/api";
-import { errorText, translator } from "@/i18n";
+import { deviceHostname, Failure, type Inventory } from "@/lib/api";
+import { errorText, statusText, translator } from "@/i18n";
 
 test("T34 a tenant can restrict support to one network and end a live session", async ({ center, page }) => {
   await center.seed();
@@ -75,6 +75,110 @@ test("live node diagnostics refresh separately from static policy checks and rul
   expect((await response).ok()).toBe(true);
   await expect(live.getByRole("listitem")).toHaveCount(5);
   await expect(policy.getByRole("status")).toContainText("代码托管 · 无到期时间");
+});
+
+test("renaming and restoring a device updates the open sheet and preserves DNS, IP and rules", async ({ center, page }) => {
+  await center.seed();
+  const before = await center.inventory();
+  const git = before.devices.find(device => device.name === "GitLab")!;
+  await center.signIn(page);
+  await page.getByRole("row").filter({ hasText: "GitLab" }).click();
+  const sheet = page.getByRole("dialog");
+  const input = sheet.getByLabel("设备显示名");
+  const save = sheet.getByRole("button", { name: "保存名称" });
+  await expect(input).toHaveValue("GitLab");
+  await expect(save).toBeDisabled();
+  for (const name of ["  ", "A\u007fB", "名".repeat(121)]) {
+    await input.fill(name);
+    await expect(save).toBeDisabled();
+    await expect(sheet.getByRole("alert")).toContainText("1–120");
+  }
+  await input.fill("🛰".repeat(120));
+  await expect(save).toBeEnabled();
+  await input.fill("  研发主机  ");
+  const saved = page.waitForResponse(response => response.url().endsWith("/devices/" + git.id) && response.request().method() === "PUT");
+  await input.press("Enter");
+  const response = await saved;
+  expect(response.status()).toBe(200);
+  expect(response.request().postDataJSON()).toEqual({ name: "研发主机" });
+  expect(await response.json()).toEqual({ id: git.id, name: "研发主机", hostname: "GitLab" });
+  await expect(sheet).toHaveAccessibleName("研发主机");
+  await expect(input).toHaveValue("研发主机");
+  await expect(sheet).toContainText("原主机名 · GitLab");
+  await expect(save).toBeDisabled();
+  const after = await center.inventory();
+  expect(after.devices.find(device => device.id === git.id)).toMatchObject({
+    name: "研发主机", hostname: "GitLab", memberships: git.memberships, binding: git.binding, owner: git.owner,
+  });
+  expect(after.rules).toEqual(before.rules);
+  await page.keyboard.press("Escape");
+  const row = page.getByRole("row").filter({ hasText: "研发主机" });
+  await expect(row).toContainText("gitlab.mesh");
+  await expect(row).toContainText("app1.mesh");
+  const nav = page.getByRole("navigation");
+  await nav.getByText("DNS", { exact: true }).click();
+  await page.getByRole("tab", { name: /内网域名/ }).click();
+  const dns = page.getByRole("row").filter({ hasText: "GitLab" });
+  await expect(dns.getByRole("button", { name: "复制 gitlab.mesh" })).toBeVisible();
+  await nav.getByText("审计日志").click();
+  await expect(page.getByRole("button", { name: "修改设备显示名" })).toBeVisible();
+  await page.keyboard.press("Control+k");
+  await sheet.getByRole("combobox").fill("研发主机");
+  await sheet.getByRole("option", { name: /研发主机/ }).click();
+  await sheet.getByRole("button", { name: "使用原主机名" }).click();
+  await expect(input).toHaveValue("GitLab");
+  await save.click();
+  await expect(sheet).toHaveAccessibleName("GitLab");
+  await expect(sheet.getByRole("button", { name: "使用原主机名" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(row).toHaveCount(0);
+});
+
+test("a scoped writer can rename only active devices wholly inside their network", async ({ center, page }) => {
+  await center.seed();
+  const inventory = await center.inventory();
+  const hidden = await center.scoped<{ id: string }>("POST", "/networks", {
+    name: "内部网络", pool: { cidr: "100.78.10.0/24" },
+  });
+  const shared = inventory.devices.find(device => device.name === "GitLab")!;
+  const inactive = inventory.devices.find(device => device.name === "笔记本")!;
+  await center.scoped("PUT", `/networks/${hidden.id}/members/${shared.id}`, { address: null });
+  await center.scoped("PUT", `/devices/${inactive.id}/status`, { status: "disabled" });
+  const role = await center.scoped<{ id: string }>("POST", "/roles", {
+    name: "研发设备管理", permissions: ["devices:read", "devices:write"], resource_scopes: { networks: [center.network] },
+  });
+  await center.scoped("POST", "/accounts", { login: "设备管理员", password: center.password, role_id: role.id });
+  await center.signIn(page, "设备管理员");
+  for (const name of ["GitLab", "笔记本", "北京 NAS"]) {
+    await page.getByRole("row").filter({ hasText: name }).click();
+    const panel = page.getByRole("dialog", { name, exact: true });
+    await expect(panel).toBeVisible();
+    await expect(panel.getByLabel("设备显示名")).toHaveCount(name === "北京 NAS" ? 1 : 0);
+    await page.keyboard.press("Escape");
+  }
+});
+
+test("account sign-in records hide their digest and retain the account and disable action", async ({ center, page }) => {
+  await center.seed();
+  const member = (await center.inventory()).accounts.find(account => account.login === "测试员工")!;
+  const key = { owner: member.id, networks: [center.network], uses: 1 };
+  await center.send("POST", `/tenants/${center.tenant}/enrollment-keys`, { ...key, kind: "employee" }, await center.token(member.login));
+  await center.scoped("POST", "/enrollment-keys", { ...key, kind: "one_time", expires: Date.now() + 180000 });
+  const credentials = (await center.inventory()).credentials!;
+  const automatic = credentials.find(item => item.kind === "employee")!;
+  const manual = credentials.find(item => item.kind === "one_time")!;
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("入网密钥", { exact: true }).click();
+  const records = page.getByRole("article");
+  const record = records.filter({ hasText: "账号登录" });
+  await expect(record).toContainText("测试员工");
+  await expect(record).not.toContainText("员工自助");
+  await expect(record).not.toContainText(automatic.id.slice(0, 10));
+  await expect(records.filter({ hasText: "单次注册" })).toContainText(manual.id.slice(0, 10));
+  await record.getByRole("button", { name: "停用" }).click();
+  await expect(record).toContainText("已失效");
+  await expect(record.getByRole("button", { name: "停用" })).toHaveCount(0);
+  await expect(records.filter({ hasText: "单次注册" }).getByRole("button", { name: "停用" })).toBeEnabled();
 });
 
 test("bandwidth edits preserve untouched directions and clear device overrides", async ({ center, page }) => {
@@ -194,6 +298,11 @@ test("a rejected OIDC code returns to sign-in and allows a fresh SSO attempt", a
   await expect(page.getByText("授权已取消或登录状态无效")).toHaveCount(0);
 });
 
+test("device hostnames stay independent of display names and support older inventories", () => {
+  expect(deviceHostname({ name: "Display", hostname: "Host" })).toBe("Host");
+  expect(deviceHostname({ name: "Legacy" })).toBe("Legacy");
+});
+
 test("device errors and account, device and network audit events have both translations", () => {
   for (const chinese of [true, false]) {
     const t = translator(chinese);
@@ -201,7 +310,8 @@ test("device errors and account, device and network audit events have both trans
     const messages = errors.map(code => errorText(t, new Failure(400, code)));
     expect(messages).not.toContain(t("unknownError"));
     const events = ["account.password_changed", "account.mfa_enabled", "account.mfa_disabled",
-      "account.sessions_revoked", "device.rotate_requested", "network.created", "network.renamed"] as const;
+      "account.sessions_revoked", "device.rotate_requested", "device.renamed", "network.created", "network.renamed"] as const;
+    expect(statusText(t, "employee")).toBe(chinese ? "账号登录" : "Account sign-in");
     for (const message of [...messages, ...events.map(event => t(`auditV2.event.${event}`))]) {
       expect(message).toMatch(chinese ? /[\u4e00-\u9fff]/ : /^[A-Z]/);
     }
@@ -516,7 +626,7 @@ test("network templates create explicit editable rules and default to deny", asy
   await expect(dialog.getByLabel("端口或类型")).toHaveCount(4);
 });
 
-test("editing identity tags preserves edge node capabilities", async ({ center, page }) => {
+test("edge node edits preserve capabilities and the deployment hostname", async ({ center, page }) => {
   await center.seed();
   const node = await center.enroll(center.principal, "独立中继");
   await center.scoped("PUT", `/devices/${node.device}/posture`, { tags: ["relay", "p2p"] });
@@ -542,6 +652,14 @@ test("editing identity tags preserves edge node capabilities", async ({ center, 
     expect(edge.tags.sort()).toEqual((tag ? ["relay", "p2p", tag] : ["relay", "p2p"]).sort());
     expect(edge.capabilities).toMatchObject({ relay: true, p2p: true });
   }
+  await page.getByRole("row").filter({ hasText: "独立中继" }).click();
+  const sheet = page.getByRole("dialog");
+  await sheet.getByRole("tab", { name: "部署与运维" }).click();
+  await sheet.getByLabel("设备显示名").fill("研发中继");
+  await sheet.getByRole("button", { name: "保存名称" }).click();
+  await expect(sheet).toHaveAccessibleName("研发中继");
+  await sheet.getByRole("button", { name: "生成部署命令" }).click();
+  await expect(page.getByLabel("节点名称")).toHaveValue("独立中继");
 });
 
 test("DNS displays upstream addresses and copyable automatic names without a device rule", async ({ center, page }) => {
@@ -549,6 +667,7 @@ test("DNS displays upstream addresses and copyable automatic names without a dev
   await center.change((await center.inventory()).rules.map(rule => ({ action: "remove_rule", rule_id: rule.id })));
   const gateway = await center.enroll(center.principal, "PC-COMPILE");
   await center.scoped("PUT", `/devices/${gateway.device}/posture`, { subnet_router: true });
+  await center.scoped("PUT", `/devices/${gateway.device}`, { name: "新版显示名" });
   await center.signIn(page);
   await page.getByRole("navigation").getByText("DNS", { exact: true }).click();
   await page.getByRole("button", { name: "添加域名服务器" }).click();
