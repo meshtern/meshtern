@@ -8,17 +8,52 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   preflight:
     runs-on: ubuntu-latest
+    outputs:
+      scope: ${{ steps.select.outputs.scope }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 2
           persist-credentials: false
       - name: Check licenses, repository structure, translations and Markdown links
         run: python3 tools/preflight.py
+      - name: Select regression suites
+        id: select
+        shell: bash
+        run: |
+          scope=full
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Compare the PR merge against its base, including both sides of renames.
+            git diff --no-renames --name-only -z HEAD^1 HEAD > "$RUNNER_TEMP/changed-paths"
+            scope=docs
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                docs/*.md|.trellis/*.md|README*.md|AGENTS.md|DESIGN.md) continue ;;
+                apps/web/*) suite=browser ;;
+                apps/openwrt/*|tests/lab/router_input.py) suite=router ;;
+                apps/desktop/*|apps/android/*|tests/lab/employee.py) suite=client ;;
+                *) scope=full; break ;;
+              esac
+              if [[ "$scope" != docs && "$scope" != "$suite" ]]; then
+                scope=full
+                break
+              fi
+              scope=$suite
+            done < "$RUNNER_TEMP/changed-paths"
+          fi
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "Selected CI scope for $GITHUB_SHA: **$scope**" >> "$GITHUB_STEP_SUMMARY"
 
   web:
+    needs: preflight
+    if: needs.preflight.outputs.scope != 'docs'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,6 +66,8 @@ jobs:
       - run: npm run check --prefix apps/web
 
   rust:
+    needs: preflight
+    if: needs.preflight.outputs.scope != 'docs'
     runs-on: ubuntu-latest
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
@@ -51,3 +88,31 @@ jobs:
       - run: bash tools/cargo.sh fmt --all -- --check
       - run: bash tools/cargo.sh clippy --locked --features console,lab --all-targets -- -D warnings
       - run: bash tools/cargo.sh test --locked --features console,lab --tests
+      - name: Build the shared regression binary
+        run: bash tools/cargo.sh build --locked --bin meshtern --features console,lab
+      - name: Install isolated network test dependencies
+        if: needs.preflight.outputs.scope != 'browser'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends iproute2 iptables iputils-ping nftables
+      - name: Exercise router access, revocation and recovery
+        if: needs.preflight.outputs.scope == 'full' || needs.preflight.outputs.scope == 'router'
+        timeout-minutes: 8
+        env:
+          MESHTERN_SECONDS: 60
+        run: unshare -Urn -- python3 tests/lab/router_input.py target/debug/meshtern
+      - name: Exercise client sign-in, IPC and reconnect
+        if: needs.preflight.outputs.scope == 'full' || needs.preflight.outputs.scope == 'client'
+        timeout-minutes: 5
+        run: unshare -Urn -- python3 tests/lab/employee.py target/debug/meshtern
+      - name: Exercise the Web console
+        if: needs.preflight.outputs.scope == 'full' || needs.preflight.outputs.scope == 'browser'
+        working-directory: apps/web
+        run: |
+          ./node_modules/.bin/playwright install --with-deps chromium
+          npm test
+      - name: Exercise embedded Web assets
+        if: needs.preflight.outputs.scope == 'full'
+        env:
+          MESHTERN_EMBEDDED: '1'
+        run: npm test --prefix apps/web
