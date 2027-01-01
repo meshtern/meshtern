@@ -262,7 +262,8 @@ fn status(node: &Node, nets: &Networks, at: Time) -> Value {
                 "relay_name":relay_name(target,&choice),
                 "healthy_executors":healthy,
                 "names":target.names,"address":g.destination,"services":g.services,"reachable":choice.is_some(),
-                "path":path,"direct_kind":direct_kind,"transport":transport,"latency_ms":latency,"active":node.exit_active(live,target),"mandatory":target.mandatory}));
+                "path":path,"direct_kind":direct_kind,"address_family":link.filter(|_|path=="direct").map(|l|l.address_family()),
+                "transport":transport,"latency_ms":latency,"active":node.exit_active(live,target),"mandatory":target.mandatory}));
         }
     }
     let online = networks.iter().any(|v| v["online"] == true);
@@ -320,7 +321,7 @@ fn target_probe(
         _ if summary["control_online"] == false => "control_offline",
         _ => "not_authorized",
     };
-    summary["target_probe"] = json!({"name":"","address":"","path":"unavailable","direct_kind":null,
+    summary["target_probe"] = json!({"name":"","address":"","path":"unavailable","direct_kind":null,"address_family":null,
         "relay_name":null,"transport":null,"tunnel_rtt_ms":null,"tcp_probe":null,
         "local_transports":summary["netcheck"]["local_transports"],"peer_transports":[],"reason":reason});
     for live in live_views(nets) {
@@ -353,6 +354,7 @@ fn target_probe(
             summary["status"] = json!(status);
             summary["target_probe"] = json!({"name":target.name,"address":addr,"path":path,
                 "direct_kind":link.filter(|_|path=="direct").map(|l|l.direct_kind),
+                "address_family":link.filter(|_|path=="direct").map(|l|l.address_family()),
                 "relay_name":relay_name(target,&choice),
                 "transport":link.map(|l|l.protocol),"tunnel_rtt_ms":latency(node,g,&choice),
                 "local_transports":live.view.local.transports,"peer_transports":g.peer.transports,
@@ -402,8 +404,24 @@ fn diagnostics(shared: &Shared, resource: Option<&str>, at: Time) -> Diagnostics
     let mut observed = None;
     let mut relays = BTreeMap::new();
     let mut query = None;
+    let mut reachability = super::Reachability::default();
     for live in live_views(nets) {
         let local = &live.view.local;
+        if let Some(state) = node.reachability.get(&local.network)
+            && live.online(at)
+        {
+            reachability.public_v6 |= state.public_v6;
+            reachability.mapped |= node
+                .mapping
+                .as_ref()
+                .and_then(|m| m.endpoint(live, at))
+                .is_some();
+            if reachability.mapping == super::stun::Mapping::Unknown
+                || state.mapping == super::stun::Mapping::Variable
+            {
+                reachability.mapping = state.mapping;
+            }
+        }
         addresses.insert(local.address);
         local_transports.extend(local.transports.iter().copied());
         observed = observed
@@ -452,6 +470,7 @@ fn diagnostics(shared: &Shared, resource: Option<&str>, at: Time) -> Diagnostics
         "session_count":node.flows.outgoing.len()+node.flows.replies.len(),
         "dns_available":node.dns_available,"error":node.last_error,"status":"no_target",
         "netcheck":{"addresses":addresses,"local_transports":local_transports,"observed_endpoint":observed,
+            "ipv4_mapping":reachability.mapping,"public_ipv6":reachability.public_v6,"port_mapped":reachability.mapped,
             "relays":relays.into_values().collect::<Vec<_>>()}});
     #[cfg(all(feature = "lab", debug_assertions))]
     {

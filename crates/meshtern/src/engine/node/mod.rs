@@ -2,7 +2,7 @@ mod links;
 mod packets;
 
 use super::{
-    ExitPref,
+    ExitPref, Reachability,
     flows::Flows,
     packet::Flow,
     relay::{BandwidthLimiter, EndToEnd, Meter},
@@ -126,7 +126,9 @@ pub struct Node {
     pub peers: HashMap<String, Peer>,
     pub ambiguous: HashSet<std::net::SocketAddr>,
     pub(super) dials: HashMap<String, links::Dial>,
-    pub(super) symmetric: HashSet<String>,
+    pub(super) lan_subnets: Vec<ipnet::IpNet>,
+    pub(super) reachability: HashMap<String, Reachability>,
+    pub(super) mapping: Option<super::PortMapping>,
     pub links: HashMap<String, Link>,
     pub relay: HashMap<String, EndToEnd>,
     pub(super) selected_relays: HashMap<String, RelayChoice>,
@@ -302,6 +304,9 @@ impl Node {
     }
 
     pub fn reconcile(&mut self, nets: &Networks, at: Time) -> Result<()> {
+        if let Some(mapping) = &self.mapping {
+            mapping.reconcile(nets, self.connected, at);
+        }
         self.session = nets.session;
         #[cfg(feature = "wireguard")]
         if let Some(ingress) = &mut self.wireguard {
@@ -450,7 +455,7 @@ impl Node {
             self.peers.clear();
             self.ambiguous.clear();
             self.dials.clear();
-            self.symmetric.clear();
+            self.reachability.clear();
             self.reports.clear();
             self.requests.clear();
             self.local
@@ -527,6 +532,14 @@ impl Node {
                     .insert(g.destination, local.ip(g.destination.addr().is_ipv6()));
             }
         }
+        self.reachability.retain(|network, _| {
+            nets.by_id
+                .get(network)
+                .and_then(|n| n.current.as_ref())
+                .is_some_and(|live| {
+                    live.view.local.transports.contains(&Transport::Udp) && !live.suspended
+                })
+        });
         self.update_peers(peers);
         self.requests.retain(|_, pending| {
             !pending.answer.is_closed() && permits.contains(&pending.generation)

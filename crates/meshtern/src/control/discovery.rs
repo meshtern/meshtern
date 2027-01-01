@@ -70,15 +70,43 @@ impl Candidates {
     }
 }
 
+#[derive(Clone, Copy)]
+struct UdpObservation {
+    port: u16,
+    expires: Instant,
+    session: u64,
+}
+
 struct Candidate {
     binding: u64,
     session: u64,
     source: Option<IpAddr>,
     connected: bool,
-    udp: Option<(u16, Instant)>,
+    udp: Option<UdpObservation>,
     reports: HashMap<String, Report>,
     pending: HashMap<String, Report>,
     next_report: Instant,
+}
+
+impl Candidate {
+    fn active(&self, scope: &Scope) -> bool {
+        self.connected && self.session == scope.session_epoch && self.binding == scope.binding_ver
+    }
+
+    fn own_observation(&self, scope: &Scope, now: Instant) -> Option<ObservedEndpoint> {
+        let source = self.source?;
+        let sample = self.udp?;
+        // A previous session's short-lived hint may still help a neighbor
+        // reconnect, but cannot describe the new socket's NAT mapping.
+        (self.active(scope)
+            && sample.session == scope.session_epoch
+            && now < sample.expires
+            && candidate_ip(source, true))
+        .then_some(ObservedEndpoint {
+            source,
+            udp_port: Some(sample.port),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -93,9 +121,7 @@ impl Entries {
         self.tenants
             .get_mut(&scope.tenant_id)?
             .get_mut(&scope.device_id)
-            .filter(|c| {
-                c.connected && c.session == scope.session_epoch && c.binding == scope.binding_ver
-            })
+            .filter(|c| c.active(scope))
     }
 }
 
@@ -233,14 +259,12 @@ impl Directory {
             return;
         }
         let scope = entries.pending.remove(token).unwrap().scope;
-        if let Some(candidate) = entries
-            .tenants
-            .get_mut(&scope.tenant_id)
-            .and_then(|devices| devices.get_mut(&scope.device_id))
-            && candidate.connected
-            && candidate.session == scope.session_epoch
-        {
-            candidate.udp = Some((address.port(), now + Duration::from_secs(36)));
+        if let Some(candidate) = entries.active(&scope) {
+            candidate.udp = Some(UdpObservation {
+                port: address.port(),
+                expires: now + Duration::from_secs(36),
+                session: scope.session_epoch,
+            });
         }
     }
 
@@ -258,17 +282,24 @@ impl Directory {
             return result;
         };
         let now = Instant::now();
+        if view.local.transports.contains(&Transport::Udp)
+            && let Some(own) = devices
+                .get(&scope.device_id)
+                .and_then(|c| c.own_observation(scope, now))
+        {
+            result.observed.insert(scope.device_id.clone(), own);
+        }
         result.assistants = compiled.assistant_addresses(&view.local, |id, binding, endpoint| {
             let candidate = devices.get(id)?;
-            let (port, expires) = candidate.udp?;
+            let sample = candidate.udp?;
             let ip = candidate.source?;
             if candidate.binding != binding
-                || now >= expires
+                || now >= sample.expires
                 || endpoint.is_some() && remote.is_some_and(|addr| addr.ip().to_canonical() == ip)
             {
                 return None;
             }
-            Some(SocketAddr::new(ip, port))
+            Some(SocketAddr::new(ip, sample.port))
         });
         for (peer, _) in view.neighbors() {
             let Some(candidate) = devices.get(&peer.device) else {
@@ -294,8 +325,8 @@ impl Directory {
             }
             let udp_port = candidate
                 .udp
-                .filter(|(_, expires)| now < *expires && shared(Transport::Udp))
-                .map(|(port, _)| port);
+                .filter(|sample| now < sample.expires && shared(Transport::Udp))
+                .map(|sample| sample.port);
             let endpoint = ObservedEndpoint { source, udp_port };
             // A NAT client can initiate a stream to a public listener even when
             // it cannot reach the UDP reflector. Never infer a TCP listen port.
@@ -335,7 +366,7 @@ impl Directory {
                     let mut entries = self.0.lock();
                     entries.pending.retain(|_, c| now < c.expires);
                     entries.tenants.retain(|_, devices| {
-                        devices.retain(|_, c| c.connected || c.udp.is_some_and(|(_, expires)| now < expires));
+                        devices.retain(|_, c| c.connected || c.udp.is_some_and(|sample| now < sample.expires));
                         !devices.is_empty()
                     });
                 }
@@ -406,6 +437,22 @@ mod tests {
         );
         directory.observe(&token, addr);
         directory.observe(&token, other);
+        {
+            let entries = directory.0.lock();
+            let device = &entries.tenants["team"]["workstation"];
+            assert_eq!(
+                device
+                    .own_observation(&scope, Instant::now())
+                    .unwrap()
+                    .udp(),
+                Some(addr)
+            );
+            assert!(
+                device
+                    .own_observation(&scope, device.udp.unwrap().expires)
+                    .is_none()
+            );
+        }
         let expired = directory.issue(&scope, addr.ip()).unwrap();
         directory
             .0
@@ -419,13 +466,12 @@ mod tests {
         scope.session_epoch += 1;
         directory.resume(&scope, Some(addr.ip()));
         directory.observe(&stale, other);
-        assert_eq!(
-            directory.0.lock().tenants["team"]["workstation"]
-                .udp
-                .unwrap()
-                .0,
-            addr.port()
-        );
+        {
+            let entries = directory.0.lock();
+            let device = &entries.tenants["team"]["workstation"];
+            assert_eq!(device.udp.unwrap().port, addr.port());
+            assert!(device.own_observation(&scope, Instant::now()).is_none());
+        }
         directory.resume(&scope, None);
         assert!(
             directory.0.lock().tenants["team"]["workstation"]

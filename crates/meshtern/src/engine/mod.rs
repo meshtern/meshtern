@@ -12,6 +12,7 @@ mod lab;
 pub mod mobile;
 mod node;
 mod packet;
+mod port_mapping;
 #[cfg(any(windows, test))]
 mod proxy;
 mod relay;
@@ -48,14 +49,14 @@ use packet::Packet;
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     path::Path,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use tokio::{
     net::{UdpSocket, lookup_host},
-    sync::mpsc,
+    sync::{mpsc, watch},
     task::JoinSet,
     time::{MissedTickBehavior, interval, sleep},
 };
@@ -100,16 +101,259 @@ impl ControlHost {
 
 #[derive(Default)]
 struct Endpoints {
-    local: Vec<String>,
+    local: Vec<SocketAddr>,
     reflected: BTreeMap<SocketAddr, SocketAddr>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Reachability {
+    mapping: stun::Mapping,
+    public_v6: bool,
+    mapped: bool,
+}
+
+struct PortMapping {
+    local: Option<SocketAddrV4>,
+    requested: watch::Sender<Option<SocketAddrV4>>,
+    published: watch::Receiver<Option<(SocketAddrV4, SocketAddrV4)>>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl PortMapping {
+    fn start() -> Self {
+        let (requested, local) = watch::channel(None);
+        let (mapped, published) = watch::channel(None);
+        Self {
+            local: None,
+            requested,
+            published,
+            worker: tokio::spawn(port_mapping::run(local, mapped)),
+        }
+    }
+
+    fn local_endpoint(
+        uplink: SocketAddr,
+        interfaces: &BTreeMap<SocketAddr, String>,
+    ) -> Option<SocketAddrV4> {
+        let physical = interfaces.get(&uplink)?;
+        interfaces.iter().find_map(|(addr, name)| match addr {
+            SocketAddr::V4(v4)
+                if transport::is_lan_address(*addr)
+                    && name == physical
+                    && (uplink.is_ipv6() || *addr == uplink) =>
+            {
+                Some(*v4)
+            }
+            _ => None,
+        })
+    }
+
+    fn allowed(live: &crate::lease::Live, at: Time) -> bool {
+        let view = &live.view;
+        live.online(at)
+            && view.local.transports.contains(&Transport::Udp)
+            && view
+                .transport_grants()
+                .chain(view.incoming.iter().map(|i| &i.grant))
+                .any(|g| {
+                    g.allows_route(None)
+                        && !g.peer.wireguard
+                        && g.peer.transports.contains(&Transport::Udp)
+                        && live.valid(&g.limit, at)
+                })
+    }
+
+    fn reconcile(&self, nets: &crate::lease::Networks, connected: bool, at: Time) {
+        let next = self
+            .local
+            .filter(|_| connected && node::live_views(nets).any(|live| Self::allowed(live, at)));
+        self.requested.send_if_modified(|current| {
+            if *current == next {
+                return false;
+            }
+            *current = next;
+            true
+        });
+    }
+
+    fn endpoint(&self, live: &crate::lease::Live, at: Time) -> Option<SocketAddr> {
+        let (local, mapped) = (*self.published.borrow())?;
+        (Some(local) == self.local
+            && Some(local) == *self.requested.borrow()
+            && !self.requested.is_closed()
+            && Self::allowed(live, at))
+        .then_some(SocketAddr::V4(mapped))
+    }
+
+    async fn shutdown(mut self) {
+        drop(self.requested);
+        if tokio::time::timeout(Duration::from_secs(1), &mut self.worker)
+            .await
+            .is_err()
+        {
+            self.worker.abort();
+        }
+    }
+}
+
+#[test]
+fn mapping_uses_only_the_ipv4_address_on_the_selected_physical_uplink() {
+    let wifi = "192.168.8.9:31123".parse().unwrap();
+    let wifi6 = "[2001:db8:8::9]:31123".parse().unwrap();
+    let wired = "10.1.0.2:31123".parse().unwrap();
+    let public = "203.0.113.6:31123".parse().unwrap();
+    let mut interfaces = BTreeMap::from([
+        (wired, "wired".into()),
+        (wifi, "wifi".into()),
+        (wifi6, "wifi".into()),
+        (public, "wifi".into()),
+    ]);
+    let select = |addr, interfaces: &BTreeMap<_, _>| {
+        PortMapping::local_endpoint(addr, interfaces).map(SocketAddr::V4)
+    };
+    assert_eq!(select(wifi, &interfaces), Some(wifi));
+    assert_eq!(select(wifi6, &interfaces), Some(wifi));
+    assert_eq!(select(public, &interfaces), None);
+    interfaces.remove(&wifi);
+    assert_eq!(select(wifi6, &interfaces), None);
+    assert_eq!(select(wifi, &interfaces), None);
+}
+
+fn public_v6(addr: &SocketAddr) -> bool {
+    matches!(addr.ip().to_canonical(), IpAddr::V6(v6) if v6.segments()[0] & 0xe000 == 0x2000)
+}
+
+fn local_interfaces(
+    tun: &routes::Interface,
+    address: SocketAddr,
+    supported: impl Fn(IpAddr) -> bool,
+) -> (BTreeMap<SocketAddr, String>, Vec<ipnet::IpNet>) {
+    let applied = tun.applied();
+    let mut interfaces = BTreeMap::new();
+    let mut lan_subnets = Vec::new();
+    let mut add = |ip: IpAddr, mask: Option<IpAddr>, name, point_to_point: bool| {
+        let ip = ip.to_canonical();
+        let addr = SocketAddr::new(ip, address.port());
+        if !supported(ip)
+            || !candidate_ip(ip, false)
+            || !address.ip().is_unspecified() && address.ip() != ip
+            || applied.addresses.contains(&ip)
+            || point_to_point && !public_v6(&addr)
+        {
+            return;
+        }
+        if transport::is_lan_address(addr)
+            && let Some(mask) = mask
+            && let Ok(subnet) = ipnet::IpNet::with_netmask(ip, mask)
+        {
+            lan_subnets.push(subnet);
+        }
+        interfaces.insert(addr, name);
+    };
+    match &tun.vpn_network {
+        Some(network) => {
+            // Android can keep the previous Wi-Fi and cellular interfaces up together.
+            for subnet in &network.subnets {
+                add(
+                    subnet.addr(),
+                    Some(subnet.netmask()),
+                    tun.adapter.name.clone(),
+                    false,
+                );
+            }
+        }
+        None => {
+            for iface in tun.adapter.physical_interfaces().into_iter().flatten() {
+                if let Some(ip) = iface.address.ip_addr() {
+                    add(
+                        ip,
+                        iface.address.netmask(),
+                        iface.name,
+                        iface
+                            .flags
+                            .contains(getifaddrs::InterfaceFlags::POINTTOPOINT),
+                    );
+                }
+            }
+        }
+    }
+    (interfaces, lan_subnets)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn mobile_discovery_follows_only_the_current_physical_network() -> Result<()> {
+    let mut tun = routes::Interface::vpn_service(routes::PhysicalNetwork {
+        subnets: vec!["192.168.5.46/24".parse()?, "fe80::1/64".parse()?],
+        dns: vec![],
+    });
+    let listen = "[::]:31000".parse()?;
+    let (wifi, lan) = local_interfaces(&tun, listen, |_| true);
+    assert_eq!(
+        wifi.into_keys().collect::<Vec<_>>(),
+        ["192.168.5.46:31000".parse::<SocketAddr>()?]
+    );
+    assert_eq!(lan, ["192.168.5.46/24".parse::<ipnet::IpNet>()?]);
+    tun.vpn_network = Some(routes::PhysicalNetwork {
+        subnets: vec!["2001:db8:1::7/64".parse()?],
+        dns: vec![],
+    });
+    let (cellular, lan) = local_interfaces(&tun, listen, |_| true);
+    assert_eq!(
+        cellular.into_keys().collect::<Vec<_>>(),
+        ["[2001:db8:1::7]:31000".parse::<SocketAddr>()?]
+    );
+    assert!(lan.is_empty());
+    tun.vpn_network = Some(Default::default());
+    assert!(local_interfaces(&tun, listen, |_| true).0.is_empty());
+    Ok(())
+}
+
+impl Endpoints {
+    fn report(
+        &self,
+        live: &crate::lease::Live,
+        center: SocketAddr,
+        mapped: Option<SocketAddr>,
+        probe: &mut crate::wire::Probe,
+    ) -> Reachability {
+        let reflected = live
+            .view
+            .p2p_assistants
+            .iter()
+            .filter(|addr| **addr != center)
+            .filter_map(|addr| self.reflected.get(addr).copied());
+        let observed = live
+            .observed_endpoints
+            .get(&live.view.local.device)
+            .and_then(|ep| ep.udp());
+        let mapping = stun::classify(reflected.clone().chain(observed));
+        probe.nat_symmetric = mapping == stun::Mapping::Variable;
+        probe.local_endpoints = self.local.iter().map(ToString::to_string).collect();
+        let mut seen = BTreeSet::new();
+        probe.reflected_endpoints = mapped
+            .into_iter()
+            .chain(reflected)
+            .filter(|addr| seen.insert(*addr))
+            .take(MAX_REFLECTED_ENDPOINTS)
+            .map(|addr| addr.to_string())
+            .collect();
+        Reachability {
+            mapping,
+            public_v6: self.local.iter().any(public_v6),
+            mapped: mapped.is_some(),
+        }
+    }
 }
 
 async fn discover(
     shared: &Shared,
     socket: &Socket,
     address: SocketAddr,
+    uplink: routes::Uplink,
     reports: &Mutex<Endpoints>,
 ) {
+    let mapping_enabled = shared.node.lock().mapping.is_some();
     let mut tick = interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut previous = BTreeSet::new();
@@ -133,31 +377,29 @@ async fn discover(
             continue;
         }
         refresh = at.tick + 12_000;
+        // A new default route need not end the existing control connection.
+        let selected = match mapping_enabled {
+            true => uplink.local_endpoint(address).await.ok(),
+            false => None,
+        };
         let local = {
-            let node = shared.node.lock();
-            let tun = &node.tun;
-            let applied = tun.applied();
-            tun.adapter
-                .physical_interfaces()
+            let mut node = shared.node.lock();
+            let (interfaces, lan_subnets) = local_interfaces(&node.tun, address, supported);
+            node.lan_subnets = lan_subnets;
+            if let Some(mapping) = &mut node.mapping {
+                mapping.local =
+                    selected.and_then(|addr| PortMapping::local_endpoint(addr, &interfaces));
+            }
+            // Reserve one slot before truncation on hosts with many IPv4 adapters.
+            let first_v6 = interfaces.keys().copied().find(public_v6);
+            first_v6
                 .into_iter()
-                .flatten()
-                .filter(|iface| {
-                    !iface
-                        .flags
-                        .contains(getifaddrs::InterfaceFlags::POINTTOPOINT)
-                })
-                .filter_map(|iface| iface.address.ip_addr())
-                .map(|ip| ip.to_canonical())
-                .filter(|ip| {
-                    supported(*ip)
-                        && candidate_ip(*ip, false)
-                        && (address.ip().is_unspecified() || address.ip() == *ip)
-                        && !applied.addresses.contains(ip)
-                })
-                .collect::<BTreeSet<_>>()
-                .into_iter()
+                .chain(
+                    interfaces
+                        .into_keys()
+                        .filter(|addr| Some(*addr) != first_v6),
+                )
                 .take(MAX_LOCAL_ENDPOINTS)
-                .map(|ip| SocketAddr::new(ip, address.port()).to_string())
                 .collect()
         };
         reports.lock().local = local;
@@ -260,27 +502,20 @@ async fn control(
             uplink.pin(&socket.udp, pin_v6)?;
             {
                 let mut node = shared.node.lock();
+                // Winsock tracks IPv4 and IPv6 outgoing interfaces independently.
+                #[cfg(windows)]
+                if socket.dual_stack {
+                    uplink.pin_other_family(&socket.udp)?;
+                    uplink.pin_other_family(&node.local.streams.listener)?;
+                }
                 if node.local.streams.update_uplink(uplink, pin_v6)? {
-                    node.links.clear();
-                    node.dials.clear();
+                    node.uplink_changed(Time::sample());
                 }
             }
             let endpoint = match (advertise, profile.intent.endpoint) {
                 (Some(a), _) => Some(a),
                 (None, Some(_)) => None,
-                (None, None) if !address.ip().is_unspecified() => Some(address),
-                (None, None) => {
-                    let bind = match grpc {
-                        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                        SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-                    };
-                    let probe = UdpSocket::bind(SocketAddr::new(bind, 0)).await?;
-                    #[cfg(windows)]
-                    crate::client::configure_udp(&probe)?;
-                    uplink.pin(&probe, grpc.is_ipv6())?;
-                    probe.connect(grpc).await?;
-                    Some(SocketAddr::new(probe.local_addr()?.ip(), address.port()))
-                }
+                (None, None) => Some(uplink.local_endpoint(address).await?),
             };
 
             let rpc = routes::channel(profile, Some(uplink)).await?;
@@ -313,25 +548,14 @@ async fn control(
                 discovery,
                 router,
                 |live, at, probe| {
-                    probe.telemetry = Some(shared.node.lock().telemetry(live, at));
+                    let mut node = shared.node.lock();
+                    probe.telemetry = Some(node.telemetry(live, at));
                     if !live.view.local.transports.contains(&Transport::Udp) {
                         return;
                     }
-                    let reports = reports.lock();
-                    probe.local_endpoints.clone_from(&reports.local);
-                    let (reflected, symmetric) = stun::classify(
-                        live.view
-                            .p2p_assistants
-                            .iter()
-                            .filter_map(|addr| reports.reflected.get(addr).copied())
-                            .take(MAX_REFLECTED_ENDPOINTS),
-                    );
-                    probe.reflected_endpoints = reflected.iter().map(ToString::to_string).collect();
-                    probe.nat_symmetric = symmetric;
-                    shared
-                        .node
-                        .lock()
-                        .set_symmetric(&live.view.local.network, symmetric);
+                    let mapped = node.mapping.as_ref().and_then(|m| m.endpoint(live, at));
+                    let reachability = reports.lock().report(live, grpc, mapped, probe);
+                    node.update_reachability(live, reachability);
                 },
                 |nets, certificate| {
                     let mut node = shared.node.lock();
@@ -365,7 +589,7 @@ async fn control(
                         tokio::time::sleep_until(*retry).await;
                         requested.wait_for(|due| *due).await.map(|_| ())
                     } => result.map_err(Into::into),
-                    _ = discover(&shared, &socket, address, &reports) => unreachable!(),
+                    _ = discover(&shared, &socket, address, uplink, &reports) => unreachable!(),
                 }
             };
             #[cfg(windows)]
@@ -391,10 +615,9 @@ async fn control(
             _ = shared.reconnect.notified() => {
                 announced = None;
                 refresh = true;
-                shared.state.write().disconnect(Time::sample());
-                let mut node = shared.node.lock();
-                node.links.clear();
-                node.dials.clear();
+                let at = Time::sample();
+                shared.state.write().disconnect(at);
+                shared.node.lock().uplink_changed(at);
                 continue;
             }
         };
@@ -463,6 +686,10 @@ impl Instance {
     }
 
     async fn shutdown_routes(&self) -> Result<()> {
+        let mapping = self.shared.node.lock().mapping.take();
+        if let Some(mapping) = mapping {
+            mapping.shutdown().await;
+        }
         let shutdown = self.shared.node.lock().tun.shutdown();
         shutdown.await
     }
@@ -561,10 +788,35 @@ async fn replace_binding(shared: &Shared, profile: &Profile, address: SocketAddr
     }
 }
 
+async fn bind_listeners(
+    listen: SocketAddr,
+    dual_stack: bool,
+    profile: &Profile,
+) -> Result<(UdpSocket, streams::Streams)> {
+    let udp = match dual_stack {
+        true => {
+            let udp = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)?;
+            udp.set_only_v6(false)?;
+            udp.set_nonblocking(true)?;
+            udp.bind(&SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), listen.port()).into())?;
+            UdpSocket::from_std(udp.into())?
+        }
+        false => UdpSocket::bind(listen).await?,
+    };
+    let streams = streams::Streams::bind(
+        udp.local_addr()?,
+        dual_stack,
+        &profile.remote.ca,
+        &profile.keys.public,
+    )
+    .await?;
+    Ok((udp, streams))
+}
+
 async fn start(
     home: &Path,
     open: impl FnOnce() -> Result<routes::Interface> + Send + 'static,
-    mut listen: SocketAddr,
+    listen: SocketAddr,
     advertise: Option<SocketAddr>,
     connected: bool,
     #[cfg(feature = "wireguard")] wg_listen: Option<SocketAddr>,
@@ -602,20 +854,19 @@ async fn start(
         }
         false => None,
     };
-    // DNS may recover after the listeners have started. Keep both families available until then.
-    let dual_stack = auto && first_peer.is_none();
-    if dual_stack || first_peer.is_some_and(|addr| addr.is_ipv6()) {
-        listen.set_ip(Ipv6Addr::UNSPECIFIED.into());
-    }
-    let udp = match dual_stack {
-        true => {
-            let udp = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)?;
-            udp.set_only_v6(false)?;
-            udp.set_nonblocking(true)?;
-            udp.bind(&listen.into())?;
-            UdpSocket::from_std(udp.into())?
+    // A v4 control connection can distribute v6 peer addresses and vice versa.
+    let ((udp, streams), dual_stack) = match bind_listeners(listen, auto, &profile).await {
+        Ok(pair) => (pair, auto),
+        Err(error) if auto && error.is::<std::io::Error>() => {
+            let fallback = match first_peer {
+                Some(SocketAddr::V6(_)) => {
+                    SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), listen.port())
+                }
+                _ => listen,
+            };
+            (bind_listeners(fallback, false, &profile).await?, false)
         }
-        false => UdpSocket::bind(listen).await?,
+        Err(error) => return Err(error),
     };
     #[cfg(windows)]
     crate::client::configure_udp(&udp)?;
@@ -649,13 +900,7 @@ async fn start(
         binding: profile.registration.binding,
         private: URL_SAFE_NO_PAD.decode(&profile.keys.data)?,
         udp_hint: transport::udp_hint(&profile.keys.public),
-        streams: streams::Streams::bind(
-            address,
-            dual_stack,
-            &profile.remote.ca,
-            &profile.keys.public,
-        )
-        .await?,
+        streams,
         layer: UdpSessionLayer::new(socket.clone()),
         socket: socket.clone(),
         state: state.clone(),
@@ -699,7 +944,14 @@ async fn start(
         peers: Default::default(),
         ambiguous: Default::default(),
         dials: Default::default(),
-        symmetric: Default::default(),
+        lan_subnets: Vec::new(),
+        reachability: Default::default(),
+        mapping: (!vpn_service
+            && advertise.is_none()
+            && profile.intent.endpoint.is_none()
+            && (address.is_ipv4() || dual_stack)
+            && std::env::var("MESHTERN_PORT_MAPPING").as_deref() == Ok("1"))
+        .then(PortMapping::start),
         links: Default::default(),
         relay: Default::default(),
         selected_relays: Default::default(),

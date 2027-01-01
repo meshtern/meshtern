@@ -90,21 +90,31 @@ pub(super) fn encode_response(txid: TxId, mapped: SocketAddr) -> Vec<u8> {
     packet
 }
 
-pub(super) fn classify(
-    reflections: impl IntoIterator<Item = SocketAddr>,
-) -> (Vec<SocketAddr>, bool) {
-    let mut candidates = Vec::new();
-    let mut symmetric = false;
-    for addr in reflections {
-        if candidates.contains(&addr) {
-            continue;
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Mapping {
+    #[default]
+    Unknown,
+    Consistent,
+    Variable,
+}
+
+// Compare observations from independent destinations before deduplicating
+// addresses. This describes the mapping only, not the NAT's filtering policy.
+pub(super) fn classify(observations: impl IntoIterator<Item = SocketAddr>) -> Mapping {
+    let mut v4 = observations.into_iter().filter(SocketAddr::is_ipv4);
+    let first = match v4.next() {
+        Some(first) => first,
+        None => return Mapping::Unknown,
+    };
+    let mut mapping = Mapping::Unknown;
+    for addr in v4 {
+        if addr != first {
+            return Mapping::Variable;
         }
-        symmetric |= candidates
-            .iter()
-            .any(|other| other.is_ipv4() == addr.is_ipv4() && other.port() != addr.port());
-        candidates.push(addr);
+        mapping = Mapping::Consistent;
     }
-    (candidates, symmetric)
+    mapping
 }
 
 pub(super) struct Binding {
@@ -280,7 +290,7 @@ mod tests {
                 client.probe(west.local_addr().unwrap())
             );
             assert_eq!((a, b), (Some(local), Some(local)));
-            assert_eq!(classify([a.unwrap(), b.unwrap()]), (vec![local], false));
+            assert_eq!(classify([a.unwrap(), b.unwrap()]), Mapping::Consistent);
             assert!(client.stun.pending.lock().is_empty());
             client
                 .send_to(b"tunnel", east.local_addr().unwrap())
@@ -325,11 +335,15 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_mapping_port_across_responders_signals_symmetric_nat() {
+    fn mapping_needs_two_ipv4_destinations_and_compares_address_and_port() {
         let first = "192.0.2.1:41234".parse().unwrap();
         let second = "192.0.2.1:41235".parse().unwrap();
-        assert_eq!(classify([first]), (vec![first], false));
-        assert_eq!(classify([first, first]), (vec![first], false));
-        assert_eq!(classify([first, second]), (vec![first, second], true));
+        let other = "192.0.2.2:41234".parse().unwrap();
+        let v6 = "[2001:db8::1]:31000".parse().unwrap();
+        assert_eq!(classify([]), Mapping::Unknown);
+        assert_eq!(classify([first, v6]), Mapping::Unknown);
+        assert_eq!(classify([first, first]), Mapping::Consistent);
+        assert_eq!(classify([first, second]), Mapping::Variable);
+        assert_eq!(classify([first, other, first]), Mapping::Variable);
     }
 }

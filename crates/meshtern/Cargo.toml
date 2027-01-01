@@ -29,7 +29,8 @@ center = [
 ]
 engine = [
     "dep:async-trait", "dep:easytier-core", "dep:etherparse", "dep:futures", "dep:getifaddrs",
-    "dep:hickory-proto", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:libc", "dep:socket2", "dep:smoltcp",
+    "dep:hickory-proto", "dep:http-body-util", "dep:httparse", "dep:hyper", "dep:hyper-util", "dep:libc",
+    "dep:route_manager", "dep:roxmltree", "dep:socket2", "dep:smoltcp",
     "dep:rustls-pemfile", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:tower", "dep:tun-rs",
 ]
 
@@ -52,6 +53,7 @@ getifaddrs = { version = "0.6", optional = true }
 hickory-proto = { version = "0.25", default-features = false, features = ["std"], optional = true }
 hmac = { version = "0.12", optional = true }
 http-body-util = { version = "0.1", optional = true }
+httparse = { version = "1", optional = true }
 hyper = { version = "1", features = ["http1", "server"], optional = true }
 ipnet = { version = "2", features = ["serde"] }
 jsonwebtoken = { version = "9", optional = true }
@@ -61,6 +63,7 @@ rand = "0.8"
 rcgen = { version = "0.13", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots"] }
 ring = "0.17"
+roxmltree = { version = "0.21", default-features = false, features = ["std"], optional = true }
 rusqlite = { version = "0.37", features = ["bundled", "backup"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std","ring","tls12"] }
 rustls-pemfile = { version = "2", optional = true }
@@ -101,6 +104,7 @@ rcgen = "0.13"
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
 
 [target.'cfg(windows)'.dependencies]
+route_manager = { version = "0.2.18", optional = true }
 smoltcp = { optional = true, version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
 windows-service = { version = "0.8.1", optional = true }
 windows-sys = { version = "0.61", features = [

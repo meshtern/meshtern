@@ -262,11 +262,10 @@ fn direct_kind(addr: SocketAddr) -> &'static str {
 fn dial_candidates(
     candidates: &[(SocketAddr, CandidateKind)],
     protocol: Transport,
-    public: bool,
 ) -> impl Iterator<Item = SocketAddr> {
     candidates.iter().filter_map(move |&(addr, kind)| {
         let allowed = match protocol {
-            Transport::Udp => public || kind == CandidateKind::Lan || is_lan_address(addr),
+            Transport::Udp => true,
             Transport::Tcp | Transport::Wss => {
                 matches!(kind, CandidateKind::Endpoint | CandidateKind::Lan)
             }
@@ -284,6 +283,7 @@ pub struct Link {
     pub latency: Arc<AtomicI64>,
     pub protocol: Transport,
     pub direct_kind: &'static str,
+    pub ipv6: bool,
     task: JoinHandle<()>,
 }
 
@@ -307,6 +307,7 @@ impl Link {
         let latency = Arc::new(AtomicI64::new(0));
         let protocol = ready.protocol;
         let direct_kind = direct_kind(ready.addr);
+        let ipv6 = ready.addr.ip().to_canonical().is_ipv6();
         let worker = Worker {
             local,
             peer: peer.clone(),
@@ -332,7 +333,15 @@ impl Link {
             latency,
             protocol,
             direct_kind,
+            ipv6,
             task,
+        }
+    }
+
+    pub fn address_family(&self) -> &'static str {
+        match self.ipv6 {
+            true => "ipv6",
+            false => "ipv4",
         }
     }
 
@@ -529,10 +538,9 @@ impl Local {
         peer: &Peer,
         candidates: &[(SocketAddr, CandidateKind)],
         upgrade: bool,
-        public: bool,
     ) -> Result<Established> {
         if peer.transports.contains(&Transport::Udp) {
-            for addr in dial_candidates(candidates, Transport::Udp, public) {
+            for addr in dial_candidates(candidates, Transport::Udp) {
                 let _ = self.socket.send_to(b"MeshTern", addr).await;
             }
         }
@@ -546,7 +554,7 @@ impl Local {
                 continue;
             }
             let mut attempts = FuturesUnordered::new();
-            for (index, addr) in dial_candidates(candidates, protocol, public).enumerate() {
+            for (index, addr) in dial_candidates(candidates, protocol).enumerate() {
                 attempts.push(async move {
                     // Stagger starts in candidate order within a single transport budget.
                     if index > 0 {
@@ -784,15 +792,12 @@ fn streams_use_only_listeners_and_locality_follows_the_connected_address() {
         ("203.0.113.1:4".parse().unwrap(), CandidateKind::Observed),
     ];
     for protocol in [Transport::Tcp, Transport::Wss] {
-        let addresses = dial_candidates(&candidates, protocol, true).collect::<Vec<_>>();
+        let addresses = dial_candidates(&candidates, protocol).collect::<Vec<_>>();
         assert_eq!(addresses, [candidates[0].0, candidates[1].0]);
         assert_eq!(direct_kind(addresses[0]), "public");
         assert_eq!(direct_kind(addresses[1]), "lan");
     }
-    assert_eq!(
-        dial_candidates(&candidates, Transport::Udp, true).count(),
-        4
-    );
+    assert_eq!(dial_candidates(&candidates, Transport::Udp).count(), 4);
     for local in [
         "100.64.1.1:1",
         "169.254.1.1:1",

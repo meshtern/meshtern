@@ -48,14 +48,20 @@ pub fn physical_interface(destination: SocketAddr, tunnel: u32) -> io::Result<u3
     let mut index = 0;
     unsafe {
         check(GetBestInterfaceEx(addr.as_ptr().cast(), &mut index))?;
-        if index != tunnel {
-            return Ok(index);
-        }
-        // MeshTern's split default routes can outrank the real default on reconnect.
-        let family = match destination {
-            SocketAddr::V4(_) => AF_INET,
-            SocketAddr::V6(_) => AF_INET6,
-        };
+    }
+    if index != tunnel {
+        return Ok(index);
+    }
+    // MeshTern's split default routes can outrank the real default on reconnect.
+    default_interface(destination.is_ipv6(), tunnel)
+}
+
+pub fn default_interface(v6: bool, tunnel: u32) -> io::Result<u32> {
+    let family = match v6 {
+        true => AF_INET6,
+        false => AF_INET,
+    };
+    unsafe {
         let mut table = null_mut();
         check(GetIpForwardTable2(family, &mut table))?;
         let routes =

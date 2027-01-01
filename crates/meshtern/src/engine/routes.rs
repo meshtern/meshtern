@@ -847,9 +847,27 @@ pub struct Uplink {
     vpn_service: bool,
     #[cfg(windows)]
     index: u32,
+    #[cfg(windows)]
+    other_index: u32,
 }
 
 impl Uplink {
+    pub(super) async fn local_endpoint(self, listen: SocketAddr) -> std::io::Result<SocketAddr> {
+        if !listen.ip().is_unspecified() {
+            return Ok(listen);
+        }
+        let bind = match self.addr {
+            SocketAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            SocketAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        };
+        let probe = tokio::net::UdpSocket::bind(SocketAddr::new(bind, 0)).await?;
+        #[cfg(windows)]
+        crate::client::configure_udp(&probe)?;
+        self.pin(&probe, self.addr.is_ipv6())?;
+        probe.connect(self.addr).await?;
+        Ok(SocketAddr::new(probe.local_addr()?.ip(), listen.port()))
+    }
+
     pub fn new(addr: SocketAddr, _tun: &Interface) -> Result<Self> {
         Ok(Self {
             addr,
@@ -857,6 +875,9 @@ impl Uplink {
             vpn_service: _tun.vpn_network.is_some(),
             #[cfg(windows)]
             index: super::windows::physical_interface(addr, _tun.adapter.index)?,
+            #[cfg(windows)]
+            other_index: super::windows::default_interface(!addr.is_ipv6(), _tun.adapter.index)
+                .unwrap_or_default(),
         })
     }
 
@@ -875,7 +896,20 @@ impl Uplink {
         socket: &impl std::os::windows::io::AsRawSocket,
         v6: bool,
     ) -> std::io::Result<()> {
-        super::windows::pin(socket, self.index, v6)
+        let index = match v6 == self.addr.is_ipv6() {
+            true => self.index,
+            false => self.other_index,
+        };
+        super::windows::pin(socket, index, v6)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn pin_other_family(
+        self,
+        socket: &impl std::os::windows::io::AsRawSocket,
+    ) -> std::io::Result<()> {
+        // Index zero releases the previous pin when this family loses its default route.
+        self.pin(socket, !self.addr.is_ipv6())
     }
 }
 

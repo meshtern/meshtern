@@ -36,7 +36,7 @@ use tokio_tungstenite::{
 };
 
 pub(super) struct Streams {
-    listener: TcpListener,
+    pub(super) listener: TcpListener,
     uplink: RwLock<Option<Uplink>>,
     connector: TlsConnector,
     acceptor: RwLock<Option<TlsAcceptor>>,
@@ -340,7 +340,9 @@ pub(super) mod tests {
             requests: Default::default(),
             ambiguous: Default::default(),
             dials: Default::default(),
-            symmetric: Default::default(),
+            lan_subnets: Vec::new(),
+            reachability: Default::default(),
+            mapping: None,
             links: Default::default(),
             relay: Default::default(),
             selected_relays: Default::default(),
@@ -638,7 +640,7 @@ pub(super) mod tests {
         let handshake = async |client: &Local| {
             tokio::select! {
                 accepted = accept() => accepted,
-                _ = client.dial(&target, &candidates, false, true) => bail!("Dial ended before server accepted"),
+                _ = client.dial(&target, &candidates, false) => bail!("Dial ended before server accepted"),
             }
         };
         let (peer, ready) = timeout(Duration::from_secs(2), handshake(&client)).await??;
@@ -696,10 +698,12 @@ pub(super) mod tests {
             server.clone(),
         ));
         let dial = || {
-            local
-                .node
-                .lock()
-                .dial_peers(&local, Time::sample(), &Default::default())
+            local.node.lock().dial_peers(
+                &local,
+                Time::sample(),
+                &local.state.read(),
+                &Default::default(),
+            )
         };
         let connected = async |protocol| {
             loop {
@@ -727,6 +731,9 @@ pub(super) mod tests {
         assert_eq!(local.node.lock().links["server"].serial, serial);
         dial();
         timeout(Duration::from_secs(2), connected(Transport::Udp)).await?;
+        let serial = local.node.lock().links["server"].serial;
+        local.node.lock().uplink_changed(Time::sample());
+        assert_eq!(local.node.lock().links["server"].serial, serial);
         assert_eq!(local.node.lock().links["server"].direct_kind, "lan");
         assert_eq!(remote.node.lock().links["client"].protocol, Transport::Udp);
         Ok(())
