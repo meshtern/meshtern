@@ -154,11 +154,22 @@ meshtern agent --tun mt0 --listen 0.0.0.0:31000
 
 ### Discovery and fixed endpoints
 
-The agent listens on the same port for UDP and TCP. Allow UDP for datagrams and TCP for both TCP and secure WebSocket (WSS) tunnels from approved peers.
+Start with automatic discovery and leave both port-opening options off. The agent uses the same port number for UDP, TCP and secure WebSocket (WSS) tunnels. A public IPv4 address on each device is optional.
 
-- **Automatic discovery.** Expose UDP on the center's gRPC port alongside TCP. The agent probes the center from its tunnel socket. Only authorized neighbors receive the observed address. Direct connections across two NATs can work when each NAT reuses the same mapping for the center and the peer.
-- **Fixed endpoint.** Add `--endpoint 192.0.2.10:31000` to `meshtern enroll` or `--advertise 192.0.2.10:31000` to `meshtern agent`. Either disables automatic discovery for that device. Use an address peers can reach.
-- **Blocked UDP or destination-dependent mappings.** Provide a reachable stream listener or an authorized relay. If both clients are behind NAT and UDP is blocked, give the relay a reachable TCP listener and allow TCP or WSS on each hop.
+- **Automatic discovery.** Make the center's gRPC port reachable over UDP as well as TCP. Agents use their tunnel socket to contact the center and assigned edge nodes. Authorized peers send outbound UDP to each other, trying LAN addresses first, then public IPv6 before public IPv4. The default wildcard listener supports both families even when the center uses IPv4.
+- **Restricted networks.** If UDP is blocked or the NAT assigns a different port for each destination, provide a reachable TCP/WSS listener or an authorized relay. Peers keep using the working path while retrying direct UDP at coordinated intervals. A required relay stays in use. Some carrier networks still require a relay.
+- **Fixed endpoint.** Add `--endpoint 192.0.2.10:31000` to `meshtern enroll` or `--advertise 192.0.2.10:31000` to `meshtern agent`. Use an address peers can reach. For a fixed IPv6 endpoint, also set `--listen '[::]:31000'` on the agent. A fixed endpoint disables the center's UDP port discovery and automatic gateway mapping for this device.
+
+### Optional UDP port access
+
+Both options are disabled by default. Neither changes MeshTern access policy.
+
+- **Gateway mapping.** On a trusted network, set `MESHTERN_PORT_MAPPING=1` for the Linux or Windows agent process or enable `port_mapping` in OpenWrt. With an eligible direct UDP peer, the agent requests a 120-second lease for its UDP tunnel socket on the local IPv4 gateway. It tries NAT-PMP first, then UPnP. A second NAT upstream may still prevent a direct path. Android uses automatic discovery and never requests a gateway mapping.
+- **OpenWrt WAN input.** Enable `allow_p2p_wan` separately if this router should accept incoming UDP tunnel traffic from the WAN. The setting is independent of router management access. Leave it off to rely on outbound traffic and any existing firewall rules. If the agent started before fw4 created the WAN input chain, restart the agent once fw4 is ready to retry installation.
+
+During discovery the agent rechecks the route to the center to select the uplink. If a host route sends control traffic through a different gateway from peer traffic, the mapping can stay on the control uplink. Leave mapping off in this configuration.
+
+On an uplink change, disconnect, loss of authorization or shutdown, the agent requests removal when it can still verify the original gateway and port. A lease can remain until expiry if the old default route disappears, the gateway becomes unreachable, or the IGDv2 reply containing a newly assigned port is lost.
 
 ### Transport policy
 
@@ -177,6 +188,8 @@ Open a second shell with access to the same device home. Set `export MESHTERN_HO
 | `meshtern disconnect` / `meshtern connect` | Disconnect or reconnect the local agent |
 | `meshtern exit RESOURCE_ID` | Select an authorized personal exit |
 | `meshtern exit` | Clear the personal choice. Enforced exit policy takes precedence |
+
+For a direct path, `address_family` identifies the actual tunnel connection (`ipv4` or `ipv6`). Diagnostics report a public IPv6 candidate in `netcheck.public_ipv6` and an active gateway lease in `netcheck.port_mapped`. The `ipv4_mapping` value is `unknown` with fewer than two observations, `consistent` for identical addresses and ports, or `variable` when they differ. Only a working direct path confirms reachability.
 
 `no_common_transport` means adjacent nodes share no allowed protocol. `endpoint_conflict` means multiple peers announced the same address and port.
 
