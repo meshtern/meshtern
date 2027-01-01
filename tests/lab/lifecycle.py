@@ -83,8 +83,10 @@ def main():
         enrollment = call("enroll", "--tenant", t, "--name", "client", "--endpoint", "127.0.0.1:31000", home=client)
         assert enrollment["status"] == "active"
         old = (client / "device.json").read_bytes()
-        rotation = call("rotate", home=client)
-        assert rotation["binding"] == 2 and rotation["memberships"] == enrollment["memberships"]
+        # The CLI does not start a control stream. A second rotation retires the original slot.
+        for binding in (2, 3):
+            rotation = call("rotate", home=client)
+            assert rotation["binding"] == binding and rotation["memberships"] == enrollment["memberships"]
         previous = root / "old"
         previous.mkdir()
         (previous / "device.json").write_bytes(old)
