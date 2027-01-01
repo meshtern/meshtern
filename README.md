@@ -3,7 +3,7 @@
   <h1>MeshTern</h1>
   <p>A self-hosted Zero Trust mesh VPN with per-service access enforced at the destination.</p>
   <p>
-    <a href="https://github.com/meshtern/meshtern/releases"><img src="https://img.shields.io/badge/beta-v0.1.1--beta.3-0d9488" alt="Beta v0.1.1-beta.3" /></a>
+    <a href="https://github.com/meshtern/meshtern/releases"><img src="https://img.shields.io/badge/RC-v0.1.1--rc.1-0d9488" alt="RC v0.1.1-rc.1" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0_%2F_LGPL--3.0-526471" alt="License AGPL-3.0 / LGPL-3.0" /></a>
     <a href="#start-a-local-center"><img src="https://img.shields.io/badge/built_with-Rust_%2B_TypeScript-2672a5" alt="Built with Rust + TypeScript" /></a>
     <a href="#container-deployment"><img src="https://img.shields.io/badge/Docker-amd64_%2F_arm64-167891" alt="Docker amd64 / arm64" /></a>
@@ -21,9 +21,9 @@
   </p>
 </div>
 
-**Beta `v0.1.1-beta.3`** · Start in Devices. Grant access to a specific device, your own devices, network members or tagged nodes. Review the [policy model](docs/beta1-policy.md), edit visually or in JSON, and preview destructive changes before applying them. New networks deny access by default. On OpenWrt, you can [grant access to the router itself](apps/openwrt/README.md#services-on-the-router) on its virtual IP and LAN address.
+**Release candidate `v0.1.1-rc.1`** · Start in Devices. Grant access to a specific device, your own devices, network members or tagged nodes. Review the [policy model](docs/beta1-policy.md), edit visually or in JSON, and preview destructive changes before applying them. New networks deny access by default. On OpenWrt, you can [grant access to the router itself](apps/openwrt/README.md#services-on-the-router) on its virtual IP and LAN address.
 
-The [beta.4 source](docs/roadmap.md) adds device display names, a simpler Windows and Android home screen, and three OpenWrt firewall modes with custom TCP and UDP ports. The download instructions below still refer to beta.3.
+This [release candidate](docs/roadmap.md) adds device display names, simpler home screens on Windows and Android, and three OpenWrt firewall modes with custom TCP and UDP ports. [Back up the center](docs/deployment.md#backup-and-recovery) before upgrading to database schema v14.
 
 ## Screenshots
 
@@ -93,7 +93,7 @@ Device gRPC trusts only the deployment CA. Application traffic flows directly or
 
 <a name="verification"></a>
 
-`v0.1.1-beta.3` is the current beta release. The [P1–P4 validation report](docs/p1-p4-validation.md) covers development tests and [remaining qualification](docs/p1-p4-validation.md#remaining-qualification).
+`v0.1.1-rc.1` is a release candidate. The [P1–P4 validation report](docs/p1-p4-validation.md) covers development tests and [remaining qualification](docs/p1-p4-validation.md#remaining-qualification).
 
 | Platform | Components | Verification |
 | --- | --- | --- |
@@ -112,7 +112,7 @@ For an ARM64 source build, set `OPENWRT_ARM_ARCH` to the architecture reported b
 
 ### Releases
 
-Check [GitHub Releases](https://github.com/meshtern/meshtern/releases) for `v0.1.1-beta.3`. Download the Linux amd64, Linux arm64 or Windows x64 bundle and `SHA256SUMS.txt` from the same release. If the bundles are not yet available, [build from source](#start-a-local-center).
+Check [GitHub Releases](https://github.com/meshtern/meshtern/releases) for `v0.1.1-rc.1`. Download the Linux amd64, Linux arm64 or Windows x64 bundle and `SHA256SUMS.txt` from the same release. If the bundles are not yet available, [build from source](#start-a-local-center).
 
 The Linux bundles include a static musl executable with the embedded console, a Dockerfile for Alpine 3.21 and a Compose file. The [Windows installer and ZIP](apps/desktop/README.md#install-on-a-new-machine) include the desktop app, service and Wintun. Both platforms ship license notices. Download the source archive for documentation and build tools.
 
@@ -121,7 +121,7 @@ On Linux, verify and extract the bundle in a new directory. Use `arch=arm64` for
 ```sh
 arch=amd64
 sha256sum -c --ignore-missing SHA256SUMS.txt &&
-  tar -xzf "MeshTern-v0.1.1-beta.3-Linux-$arch.tar.gz"
+  tar -xzf "MeshTern-v0.1.1-rc.1-Linux-$arch.tar.gz"
 ```
 
 To start a local center, run the binary below or skip to [Docker Compose](#container-deployment). Initialize each home or volume **once**. To [connect remote devices](docs/deployment.md#remote-access), configure the bind address and include the server's public name in `--hosts` before initialization.
@@ -140,7 +140,7 @@ Trust `ca.pem` from the center home and open [https://localhost:3001/](https://l
 
 <a name="build-locally"></a>
 
-The [Compose file](deploy/compose.yaml) uses [`ghcr.io/meshtern/meshtern:0.1.1-beta.3`](https://github.com/orgs/meshtern/packages/container/package/meshtern) for `linux/amd64` and `linux/arm64`. [Sign in to GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry) with `read:packages` access to pull this private image.
+The [Compose file](deploy/compose.yaml) uses [`ghcr.io/meshtern/meshtern:0.1.1-rc.1`](https://github.com/orgs/meshtern/packages/container/package/meshtern) for `linux/amd64` and `linux/arm64`. [Sign in to GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry) with `read:packages` access to pull this private image.
 
 Run these commands from the repository root or the extracted Linux bundle. Compose binds to loopback by default. For remote access, set `MESHTERN_LISTEN` and adjust `--hosts` before initialization.
 

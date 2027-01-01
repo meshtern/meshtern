@@ -1,7 +1,7 @@
 {
   "name": "MeshTern",
   "id": "org.meshtern.employee",
-  "version": "0.1.1-beta.4",
+  "version": "0.1.1-rc.1",
   "icon": "src/ui/tern.svg",
   "build": 1,
   "entry": "src/app/App.tsx",

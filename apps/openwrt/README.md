@@ -102,7 +102,7 @@ Expand the rule to see the firewall result for each source and service. If only 
 
 MeshTern preserves manual rules. An applied rule confirms installation. Check the listening service, earlier firewall rules and any conflict warnings before retiring a manual exception. For HTTP only, use `http://` explicitly.
 
-When a required relay and an ordinary device rule cover the same virtual IP, upgrade both the connecting client and the router to beta.4. The client selects the managed relay only for services the router has accepted. For example, if the router manages TCP 8443, UDP 8443 can still use a separate device grant and a manual firewall rule. A manual firewall rule alone does not grant MeshTern access.
+When a required relay and an ordinary device rule cover the same virtual IP, upgrade both the connecting client and the router to v0.1.1-rc.1. The client selects the managed relay only for services the router has accepted. For example, if the router manages TCP 8443, UDP 8443 can still use a separate device grant and a manual firewall rule. A manual firewall rule alone does not grant MeshTern access.
 
 To select HTTPS, TCP 8443 and UDP 53 from an SSH session, run the following on the router.
 

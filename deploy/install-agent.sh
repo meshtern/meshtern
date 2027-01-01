@@ -116,7 +116,7 @@ fi
 [[ -z $binary || -z $bundle ]] || die 'Choose either --binary or --bundle'
 if [[ -z $binary && -z $bundle ]]; then
     [[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]] ||
-        die 'Supply a release --version such as v0.1.1-beta.3, or use --binary or --bundle'
+        die 'Supply a release --version such as v0.1.1-rc.1, or use --binary or --bundle'
 fi
 [[ -z $ca_sha256 || $ca_sha256 =~ ^[[:xdigit:]]{64}$ ]] || die 'Invalid --ca-sha256'
 if [[ -n $ca_url ]]; then
