@@ -84,6 +84,30 @@ struct Desktop {
 }
 
 impl Config {
+    fn record_failure(&self, worker: &'static str, error: Option<&anyhow::Error>) {
+        let join = error.and_then(|e| e.downcast_ref::<tokio::task::JoinError>());
+        let io = error.and_then(|e| e.downcast_ref::<std::io::Error>());
+        let code = match join {
+            Some(e) if e.is_panic() => "panic",
+            Some(_) => "cancelled",
+            None if io.is_some() => "io",
+            None if error.is_some() => "error",
+            None => "returned",
+        };
+        // Only fixed stage labels and OS classifications may leave the private service.
+        let stage = error
+            .and_then(|e| e.downcast_ref::<&'static str>().copied())
+            .filter(|s| matches!(*s, "udp_listener" | "stream_listener" | "tun_read"));
+        let record = json!({
+            "at_ms": now(), "worker": worker, "stage": stage, "code": code,
+            "io_kind": io.map(|e| format!("{:?}", e.kind())),
+            "os_code": io.and_then(std::io::Error::raw_os_error),
+        });
+        if write_file(&self.ipc.join("last-failure.json"), record.to_string()).is_err() {
+            eprintln!("Cannot save desktop failure record");
+        }
+    }
+
     fn configured_remote(&self) -> Option<&Remote> {
         self.remote
             .as_ref()
@@ -201,12 +225,18 @@ impl Desktop {
         };
         if self.agent.is_none() && matches!(action, Action::Connect) {
             self.agent = Some(self.start(selected, true).await.map_err(|error| {
-                eprintln!("Cannot restart agent: {error:#}");
+                self.config.record_failure("restart", Some(&error));
                 StatusCode::SERVICE_UNAVAILABLE
             })?);
         }
         let agent = self.agent.as_mut().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        if agent.workers.try_join_next().is_some() {
+        if let Some(done) = agent.workers.try_join_next_with_id() {
+            let (id, result) = match done {
+                Ok(completed) => completed,
+                Err(error) => (error.id(), Err(error.into())),
+            };
+            self.config
+                .record_failure(agent.worker_names[&id], result.err().as_ref());
             let _ = agent.shutdown().await;
             self.agent = None;
             return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -466,7 +496,7 @@ pub async fn serve(
         if let Some(selection) = selected {
             match desktop.start(&selection, selection.auto_connect).await {
                 Ok(agent) => desktop.agent = Some(agent),
-                Err(error) => eprintln!("Cannot resume desktop agent: {error:#}"),
+                Err(error) => desktop.config.record_failure("startup", Some(&error)),
             }
             desktop.selected = Some(selection);
         }

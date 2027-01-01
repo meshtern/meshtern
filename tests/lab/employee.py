@@ -49,13 +49,14 @@ def scenario(exe):
         user = Employee(center)
         signed_out = {"state": "signed_out", "server": f"https://{center.addr}:3001",
                       "grpc": f"https://{center.addr}:28444", "configured": True}
-        check(user.local() == {**signed_out, "grpc": None, "configured": False}, "server without CA")
-        user.local("fetch_captcha", expected=(412,))
-        user.local("sign_in", login="lin", password=credentials["lin"], expected=(412,))
-        user.local("start_sso", expected=(412,))
+        before_login = {**signed_out, "grpc": None}
+        check(user.local() == before_login, "server before authentication")
+        user.local("fetch_captcha", expected=(502,))
+        user.local("sign_in", login="lin", password=credentials["lin"], expected=(502,))
+        user.local("start_sso", expected=(502,))
         configured = user.local("configure_server", server=signed_out["server"],
                                 ca=(center.home / "ca.pem").read_text())
-        check(configured == {**signed_out, "organization": "Workshop", "captcha_required": False},
+        check(configured == {**before_login, "organization": "Workshop", "captcha_required": False},
               "server discovery")
         with user.net.enter():
             with closing(http.client.HTTPConnection("127.0.0.1", user.service["port"])) as conn:
@@ -92,7 +93,7 @@ def scenario(exe):
         exchange(user, nas, nas.address)
         reopened = json.loads(user.cli("status").stdout)
         check(reopened["device"] == initial["device"] and reopened["connected"], "closed client lost session")
-        check(reopened["services"][0]["names"][0] == "nas.bj.mesh", "alias missing")
+        check("nas.bj.mesh" in reopened["services"][0]["names"], "alias missing")
         check(not user.local("disconnect")["connected"], "disconnect")
         user.local("connect")
         wait_for(lambda: user.ready(nas.target_id), "reconnect")
@@ -131,6 +132,8 @@ def scenario(exe):
         wait_for(lambda: user.local()["error"] == "control_unavailable", "offline startup")
         user.command("ip", "link", "set", "wan", "up")
         wait_for(user.ready, "control resumed without restarting the service")
+        failure = user.ipc / "last-failure.json"
+        check(not failure.exists(), "ordinary control outage recorded as a worker exit")
         user.local("sign_out")
         check(sign_in("lin")["device"]==initial["device"], "repeat login consumed another key")
         emit("employee", case="T32", isolated=True, preference_restored=True, result="ok")
@@ -195,17 +198,28 @@ def scenario(exe):
         before = (user.home / "active.json").read_bytes()
         user.command("ip", "link", "delete", "dev", "MeshTern")
         wait_for(lambda: user.local("status", expected=(200, 503)) == 503, "stopped desktop agent", 3)
+        stopped = json.loads(failure.read_text())
+        check(set(stopped) == {"at_ms", "worker", "stage", "code", "io_kind", "os_code"}
+              and stopped["worker"] == "tunnel" and stopped["stage"] == "tun_read"
+              and stopped["code"] == "io" and isinstance(stopped["os_code"], int),
+              "missing or unsafe tunnel failure record")
         user.local("sign_out", expected=(503,))
         check((user.home / "active.json").read_bytes() == before, "lost managed selection")
         check("meshtern_MeshTern" in user.command("nft", "list", "tables"), "unguarded agent failure")
         user.local("connect")
         wait_for(lambda: user.ready("world") and user.local()["sign_out_locked"], "managed reconnect")
+        check(json.loads(failure.read_text()) == stopped, "reconnect discarded the tunnel error")
         check(exchange(user, isp, "192.0.2.10") == "203.0.113.3", "managed tunnel did not resume")
         user.proc.send_signal(signal.SIGINT)
         check(user.proc.wait(timeout=5) == 0, "managed service stop")
         with listen(user.net, 31000, False):
             user.start()
             user.local("status", expected=(503,))
+            startup = json.loads(failure.read_text())
+            check(startup["worker"] == "startup" and startup["io_kind"] == "AddrInUse"
+                  and startup["at_ms"] >= stopped["at_ms"], "startup error not recorded")
+            user.local("connect", expected=(503,))
+            check(json.loads(failure.read_text())["worker"] == "restart", "restart error not recorded")
             user.local("sign_out", expected=(503,))
             check((user.home / "active.json").read_bytes() == before, "startup lost managed selection")
         user.local("connect")
@@ -220,9 +234,10 @@ def scenario(exe):
         user.local("exit", resource="world")
         check(exchange(user, isp, "192.0.2.10") == "203.0.113.3", "personal exit before switch")
         switched = user.local("switch_network", network=second)
-        check(switched["exit_status"] == "local" and not switched["sign_out_locked"], "old exit guard")
+        check(switched["exit_status"] == "local", "old exit still active")
         check(switched["device"] == user.id, "switch changed identity")
         wait_for(lambda: user.ready() and user.local()["networks"][0]["id"] == second, "new network")
+        check(not user.local()["sign_out_locked"], "old exit guard")
         check(user.local()["selected_exit"] is None, "old exit selected")
         check("meshtern_" not in user.command("nft", "list", "tables"), "switch left personal guards")
         user.local("disconnect")

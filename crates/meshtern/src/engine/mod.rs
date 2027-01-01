@@ -442,9 +442,21 @@ async fn control(
 struct Instance {
     shared: Shared,
     workers: JoinSet<Result<()>>,
+    #[cfg(feature = "center")]
+    worker_names: BTreeMap<tokio::task::Id, &'static str>,
 }
 
 impl Instance {
+    fn spawn(
+        &mut self,
+        _name: &'static str,
+        task: impl Future<Output = Result<()>> + Send + 'static,
+    ) {
+        let _id = self.workers.spawn(task).id();
+        #[cfg(feature = "center")]
+        self.worker_names.insert(_id, _name);
+    }
+
     async fn shutdown(&mut self) -> Result<()> {
         self.workers.shutdown().await;
         self.shutdown_routes().await
@@ -717,19 +729,27 @@ async fn start(
         node: node.clone(),
         reconnect: Default::default(),
     };
-    let mut workers = JoinSet::new();
+    let mut agent = Instance {
+        shared: shared.clone(),
+        workers: JoinSet::new(),
+        #[cfg(feature = "center")]
+        worker_names: BTreeMap::new(),
+    };
     #[cfg(feature = "wireguard")]
     if let Some(gateway) = gateway {
-        workers.spawn(gateway.run(shared.clone()));
+        agent.spawn("wireguard", gateway.run(shared.clone()));
     }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if !vpn_service {
-        workers.spawn(gateway::monitor(shared.clone(), name.clone()));
+        agent.spawn(
+            "gateway_monitor",
+            gateway::monitor(shared.clone(), name.clone()),
+        );
     }
     #[cfg(windows)]
     {
         let router = shared.clone();
-        workers.spawn(async move {
+        agent.spawn("proxy_replies", async move {
             while let Some((source, packet)) = replies.recv().await {
                 let nets = router.state.read();
                 let mut node = router.node.lock();
@@ -741,12 +761,12 @@ async fn start(
             Ok(())
         });
     }
-    workers.spawn(dns::forwarder(shared.clone(), upstream));
+    agent.spawn("dns_forwarder", dns::forwarder(shared.clone(), upstream));
     if let Some(dns) = dns {
-        workers.spawn(dns.serve(shared.clone()));
+        agent.spawn("dns_listener", dns.serve(shared.clone()));
     }
     let controller = shared.clone();
-    workers.spawn(async move {
+    agent.spawn("controller", async move {
         let mut profile = profile;
         let mut host = host;
         let mut first_peer = first_peer;
@@ -763,16 +783,16 @@ async fn start(
                 &mut retry,
             );
             profile = tokio::select! {
-                result = transport::serve(controller.clone(), local.clone()) => return result,
-                result = streams::serve(controller.clone(), local) => return result,
+                result = transport::serve(controller.clone(), local.clone()) => return result.context("udp_listener"),
+                result = streams::serve(controller.clone(), local) => return result.context("stream_listener"),
                 next = session => next?,
             };
             replace_binding(&controller, &profile, address).await?;
         }
     });
     eprintln!("MeshTern agent {name} UDP/TCP/WSS {address}");
-    let resolver = shared.clone();
-    workers.spawn(async move {
+    let resolver = shared;
+    agent.spawn("tunnel", async move {
         let mut tick = interval(Duration::from_millis(200));
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut dev = devices.borrow_and_update().clone();
@@ -817,7 +837,7 @@ async fn start(
                         None => std::future::pending().await,
                     }
                 } => {
-                    let Some(packet) = Packet::parse(buf[..size?].to_vec()) else {
+                    let Some(packet) = Packet::parse(buf[..size.context("tun_read")?].to_vec()) else {
                         node.lock().stats.denied += 1;
                         continue;
                     };
@@ -836,7 +856,7 @@ async fn start(
             }
         }
     });
-    Ok(Instance { shared, workers })
+    Ok(agent)
 }
 
 pub async fn run(

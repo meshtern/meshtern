@@ -535,6 +535,7 @@ pub(super) mod tests {
         let agent = crate::engine::Instance {
             shared: shared_node(Arc::new(local), peer, tun),
             workers: JoinSet::new(),
+            worker_names: Default::default(),
         };
         assert!(agent.uplink().is_none());
         agent
