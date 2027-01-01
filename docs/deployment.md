@@ -264,15 +264,15 @@ For an OpenWrt router, use a matching musl target such as `--target aarch64-unkn
 
 For the Android ARM64 CLI, use the Android NDK toolchain and `--target aarch64-linux-android`. Enrollment and key rotation run from a shell with a writable device home. Running the tunnel directly requires network administration privileges, access to `/dev/tun`, iproute2 and nftables. A regular Android app needs a separate `VpnService` integration.
 
-## Upgrading to v0.1.1-beta.3
+## Upgrading to v0.1.1-beta.4
 
-Android devices on beta.3 can install the signed beta.4 APK over the existing app and keep using a beta.3 center, relay and gateway. The client overlaps endpoint registration with control setup and keeps probing a stalled stream briefly. The three-second online check and existing authorization deadlines still apply. An expired critical grant requires fresh confirmation before traffic resumes.
+Use a beta.4 APK with the same signing certificate as the existing Android app. A local debug build cannot replace a release-signed installation. The beta.3 center, relay and gateway can still serve older clients. Device display names and custom router services require a beta.4 center. A beta.3 gateway can apply the HTTP, HTTPS and Ping presets. The console reports unsupported services separately.
 
 ### Upgrading older infrastructure
 
-Back up the center before upgrading. On first start, the center upgrades SQLite losslessly in a transaction (`v8 → v9 → v10 → v11 → v12 → v13`), backfilling certificate expiry timestamps and adding dual-slot rotation, webhook subscriptions, Prometheus metrics token hash, client version tracking, standard WireGuard peer metadata and per-operation router delivery records. Existing IP mappings, aliases, certificates, and logical subnet, DNS, and exit services remain in place. A failed migration leaves the transaction uncommitted. Do not run an older center against the upgraded database.
+Back up the center before upgrading. On first start, the center upgrades SQLite in a transaction (`v8 → v9 → v10 → v11 → v12 → v13 → v14`). Version 14 adds an optional display name and keeps the original hostname for DNS and enrollment. Existing IP mappings, aliases, certificates, and logical subnet, DNS, and exit services remain in place. A failed migration leaves the transaction uncommitted. To roll back, use the [pre-upgrade backup](#backup-and-recovery) with the matching binary. Do not run an older center against the upgraded database.
 
-Upgrade the center before the OpenWrt agent and LuCI package. [Router service management](../apps/openwrt/README.md#services-on-the-router) stays off by default. Select the allowed services in LuCI, then grant access to specific devices in **Access control**. To include the LAN address of the gateway, keep the original subnet policy and enable the LAN address on the device rule. Existing manual firewall rules remain in place.
+Upgrade the center before the OpenWrt agent and LuCI package. [Router service management](../apps/openwrt/README.md#services-on-the-router) defaults to **Off** on new installations. An enabled beta.3 switch becomes **Custom** with the same allowed services. **Allow all** follows explicit grants in **Access control**. To include the LAN address of the gateway, keep the original subnet policy and enable the LAN address on the device rule. Existing manual firewall rules remain in place.
 
 A replacement device has its own ID even if its name is unchanged. For personal devices, use a self rule to cover new enrollments under the same account. For infrastructure, assign an administrator-managed tag and grant access to that tag. Check the resulting changes in **Access control**.
 
