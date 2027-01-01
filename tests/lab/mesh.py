@@ -443,8 +443,11 @@ def smoke(exe, hops=0, nat=False, recovery=False, gap=False, remap=False):
         check(receiver.recv(1) == b"a", "missing retained baseline")
         seq = a.local()["networks"][0]["sequence"]
         a.freeze()
+        # Online status expires after 3 s. The control stream keeps probing for up to 6 s.
+        wait_for(lambda: not a.local()["networks"][0]["online"], "missing control probes", 4)
+        check(exchange(a, b, b.address) == a.address, "ordinary lease interrupted during probe grace")
         wait_for(lambda: a.local()["networks"][0]["disconnected_for_ms"] is not None,
-                 "stream closed after control deadline", 5)
+                 "stream closed after control deadline", 4)
         check(exchange(a, b, b.address) == a.address, "ordinary lease interrupted")
         start = ms()
         a.freeze(False)

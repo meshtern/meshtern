@@ -109,6 +109,10 @@ jobs:
         run: |
           sudo -n bash tests/lab/openwrt_firewall.sh
           sudo -n --preserve-env=MESHTERN_SECONDS unshare -Urn --wd "$MESHTERN_LAB" -- /usr/bin/python3 -B tests/lab/router_input.py target/debug/meshtern
+      - name: Exercise dual NAT, relay recovery and IPv6 preference
+        if: needs.preflight.outputs.scope == 'full'
+        timeout-minutes: 4
+        run: sudo -n unshare -Urn --wd "$MESHTERN_LAB" -- /usr/bin/python3 -B tests/lab/p2p.py target/debug/meshtern
       - name: Exercise client sign-in, IPC and reconnect
         if: needs.preflight.outputs.scope == 'full' || needs.preflight.outputs.scope == 'client'
         timeout-minutes: 5
