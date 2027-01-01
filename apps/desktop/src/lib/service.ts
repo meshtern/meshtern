@@ -151,6 +151,10 @@ export async function call(command: Command) {
   return post(command, JSON.parse(descriptor));
 }
 
+function validNetworkId(value: unknown) {
+  return typeof value === "string" && /^\S+$/.test(value);
+}
+
 export async function post(command: Command, endpoint: { port: number; token: string }): Promise<Reply> {
   const response = await fetch(`http://127.0.0.1:${endpoint.port}/local/v1`, {
     method: "POST",
@@ -164,7 +168,14 @@ export async function post(command: Command, endpoint: { port: number; token: st
     body: JSON.stringify(command),
   });
   if (!response.ok) throw new Rejection(response.status);
-  return (await response.json()) as Reply;
+  const reply = (await response.json()) as Reply;
+  if ("state" in reply && reply.state === "active") {
+    reply.available_networks = validNetworkId(reply.network_id) && Array.isArray(reply.available_networks)
+      ? reply.available_networks.filter(network => validNetworkId(network?.id) &&
+          typeof network.name === "string" && network.name.trim())
+      : [];
+  }
+  return reply;
 }
 
 export const sections = ["myDevices", "otherDevices", "subnetRoutes"] as const;
@@ -233,15 +244,12 @@ export function report(value: Diagnostic) {
     control_online: value.control_online,
     connected: value.connected,
     dns_available: value.dns_available,
-    checks: value.checks,
-    netcheck: value.netcheck,
-    dns_probe: value.dns_probe,
-    target_probe: value.target_probe,
+    checks: value.checks?.map(check => ({ id: check.id, status: check.status, code: check.code })),
     links: value.links,
     sessions: value.session_count,
     delivered: value.delivered,
     denied: value.denied,
     retired: value.retired,
     queue_drops: value.queue_drops,
-  }, (_, field) => typeof field === "string" && isInternalCanonicalName(field) ? null : field, 2);
+  }, null, 2);
 }

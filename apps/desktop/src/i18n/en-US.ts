@@ -91,6 +91,8 @@ export const en: Record<MessageKey, string> = {
   lanDirect: "LAN direct",
   publicDirect: "Public direct",
   switchNetwork: "Switch network",
+  noOtherNetworks: "No other networks available.",
+  networkListUnavailable: "Network list unavailable. Try again later.",
   approvalRequired: "Ask your administrator to approve access to this network.",
   disconnect: "Disconnect",
   disconnected: "Disconnected",

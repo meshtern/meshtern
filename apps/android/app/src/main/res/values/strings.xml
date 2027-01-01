@@ -68,6 +68,11 @@
     <string name="lan_direct">LAN direct</string>
     <string name="public_direct">Public direct</string>
     <string name="switch_network">Switch network</string>
+    <string name="no_other_networks">No other networks are available.</string>
+    <string name="connect_to_list_networks">Connect to load the network list.</string>
+    <string name="network_list_unavailable">Network list unavailable. Try again shortly.</string>
+    <string name="network_list_changed">Network options changed. Choose a network again.</string>
+    <string name="switch_when_online">You can switch networks when the control server is back online.</string>
     <string name="approval_required">Ask your administrator to approve access to this network.</string>
     <string name="relay">Relay</string>
     <string name="via_edge">Via edge node %1$s</string>

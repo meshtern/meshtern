@@ -2,6 +2,8 @@
 
 Home shows the current network, connection state, local IP and accessible devices. Open a device to see its addresses, route, protocol, ports and latency. A display name change follows the same device across refreshes. Diagnostics show session and packet counters, including historical denials.
 
+Select the network name on Home to switch to another assigned network. Switching requires a connection to the center and is disabled while managed exit protection locks the account. **Copy diagnostics** includes status codes and counts. Endpoint addresses, DNS queries and target details stay on the local diagnostics screen.
+
 The NSH window and tray control a long-running MeshTern service. The service owns the identity, verified control connection and tunnel. Closing the window hides it. Signing out clears the displayed account and disconnects the service. An enforced exit or an existing guard whose policy is still unknown blocks sign-out until the service can verify that the administrator released the restriction.
 
 To change the management server, sign out and open **Server settings**. Enter the HTTPS origin or paste a `meshtern://connect` link from the console’s Devices page. Use **Advanced options** for a gRPC override or a self-signed server’s public CA in PEM format. **Save and connect** checks the organization and stores the discovered configuration in `remote.json` in the private service home. Subsequent service starts use this configuration before the installation defaults.

@@ -13,6 +13,14 @@ export function createModel(request: (command: Command) => Promise<Reply>) {
     const value = status();
     return value?.state === "active" ? value : undefined;
   });
+  const networkSwitch = computed(() => {
+    const account = active();
+    if (account?.sign_out_locked) return { blocked: t("managed"), targets: [] };
+    if (!account?.control_online || account.error === "device_revoked" || account.error === "device_disabled") {
+      return { blocked: t("offline"), targets: [] };
+    }
+    return { targets: account.available_networks.filter(network => network.id !== account.network_id) };
+  });
   const choosing = computed(() => {
     const value = status();
     return value?.state === "choose" ? value : undefined;
@@ -28,6 +36,7 @@ export function createModel(request: (command: Command) => Promise<Reply>) {
   const diagnostic = signal<Diagnostic>();
   const message = signal("");
   const page = signal<"home" | "settings" | "resource" | "diagnostic">("home");
+  const networkPickerOpen = signal(false);
   const selected = signal("");
   const search = signal("");
   const feedback = computed(() => fault() ? describe(fault()) : message());
@@ -39,6 +48,7 @@ export function createModel(request: (command: Command) => Promise<Reply>) {
     diagnostic.set(undefined);
     pending.set("");
     page.set("home");
+    networkPickerOpen.set(false);
     selected.set("");
     search.set("");
     sso.set(false);
@@ -48,11 +58,13 @@ export function createModel(request: (command: Command) => Promise<Reply>) {
   }
 
   function update(value: Status) {
-    if (value.state !== status()?.state || (value.state === "active" &&
-        (value.device !== active()?.device || value.network_id !== active()?.network_id))) {
-      reset();
-    }
+    const account = active();
+    const identityChanged = account && value.state === "active" &&
+      (value.tenant !== account.tenant || value.owner !== account.owner ||
+       value.device !== account.device || value.network_id !== account.network_id);
+    if (value.state !== status()?.state || identityChanged) reset();
     status.set(value);
+    if (networkSwitch().blocked) networkPickerOpen.set(false);
     offline.set(false);
   }
 
@@ -77,9 +89,11 @@ export function createModel(request: (command: Command) => Promise<Reply>) {
   async function send(command: Command) {
     const refresh = command.action === "status";
     if (busy() || (refresh && polling)) return;
+    if (command.action === "switch_network" && !networkSwitch().targets.some(target => target.id === command.network)) return;
     const ticket = ++serial;
     if (refresh) polling = true;
     if (!refresh) {
+      networkPickerOpen.set(false);
       action.set(command.action);
       fault.set(0);
       message.set("");
@@ -169,8 +183,8 @@ export function createModel(request: (command: Command) => Promise<Reply>) {
       ca: ca.trim() || undefined });
   }
 
-  return { status, signedOut, configureServer, active, choosing, action, busy, feedback, offline, sso, mfa, captcha, pending,
-    diagnostic, fault, page, selected, search, send, copy,
+  return { status, signedOut, configureServer, active, networkSwitch, choosing, action, busy, feedback, offline,
+    sso, mfa, captcha, pending, diagnostic, fault, page, networkPickerOpen, selected, search, send, copy,
     dispose() { serial++; clearTimeout(toast); },
   };
 }

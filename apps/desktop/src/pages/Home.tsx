@@ -4,7 +4,7 @@ import { connectionHint } from "../i18n";
 import { t } from "../lib/language";
 import type { Model } from "../lib/model";
 import { address, host, matchesTarget, sections, targets, type Active, type Service } from "../lib/service";
-import { Action, compact, interactive } from "../ui/Controls";
+import { Action, compact, interactive, NetworkPicker } from "../ui/Controls";
 import { Icon, type SymbolName } from "../ui/Icon";
 
 function symbol(item: Service): SymbolName {
@@ -38,7 +38,6 @@ function Connection(props: Props) {
     if (props.account.managed_unavailable) return t("limitedAccess");
     if (!props.account.dns_available) return t("localDnsUnavailable");
   };
-  const canSwitch = () => props.account.available_networks.length > 1 && !props.account.sign_out_locked;
   return (
     <View>
       <View class={compact() ? "flex-row items-center gap-2 border-b border-border" : "flex-row items-center gap-4 py-5 border-b border-border"}>
@@ -46,32 +45,16 @@ function Connection(props: Props) {
           <Icon name={ready() ? "shield" : "idle"} size={42} color={ready() ? "primary" : "muted-foreground"} />
         </View></If>
         <View class={compact() ? "flex-1" : "gap-1 flex-1"}>
-          <Text role="header" class={compact() ? "text-lg text-foreground font-semibold" : "text-[26px] text-foreground font-semibold"}>{t(state())}</Text>
-          <If when={canSwitch()}>
-            <View class="flex-row items-center gap-1">
-              <Select
-                items={props.account.available_networks.map(network => ({ value: network.id, title: network.name }))}
-                value={props.account.network_id}
-                accessibilityLabel={t("switchNetwork")}
-                disabled={model.busy() || !props.account.control_online}
-                class="h-9 max-w-full rounded-(--radius) hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                popupClass="p-1 bg-background border border-border rounded-(--radius) shadow-md min-w-48"
-                itemClass="px-3 h-9 text-foreground text-[15px] hover:bg-accent rounded-(--radius)"
-                trigger={<View class="flex-row items-center gap-1 px-1 h-9">
-                  <Text class="text-[15px] text-foreground font-medium truncate shrink">{props.account.network_name}</Text>
-                  <If when={props.account.control_online && !model.busy()}><Icon name="down" size={16} /></If>
-                </View>}
-                onChange={event => {
-                  if (event.value && event.value !== props.account.network_id) {
-                    model.send({ action: "switch_network", network: event.value });
-                  }
-                }}
-              />
-            </View>
-          </If>
-          <If when={!canSwitch()}>
-            <Text class="text-[15px] text-muted-foreground truncate">{props.account.network_name}</Text>
-          </If>
+          <Text role="header" class={compact() ? "text-lg leading-6 text-foreground font-semibold" : "text-[26px] text-foreground font-semibold"}>{t(state())}</Text>
+          <NetworkPicker
+            open={model.networkPickerOpen}
+            name={props.account.network_name || t("switchNetwork")}
+            items={model.networkSwitch().targets.map(network => ({ value: network.id, title: network.name }))}
+            blocked={model.networkSwitch().blocked}
+            busy={model.busy()}
+            empty={t(props.account.available_networks.length ? "noOtherNetworks" : "networkListUnavailable")}
+            onChange={network => model.send({ action: "switch_network", network })}
+          />
         </View>
         <If when={props.account.error !== "device_revoked"}>
           <Action busy={model.busy()}

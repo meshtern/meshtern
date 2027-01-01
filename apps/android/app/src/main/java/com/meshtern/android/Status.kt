@@ -80,6 +80,17 @@ private fun JSONObject.objects(key: String): List<JSONObject> {
     return List(items.length()) { items.getJSONObject(it) }
 }
 
+private fun JSONObject.networkChoices(key: String): List<NetworkChoice> {
+    val entries = optJSONArray(key) ?: return emptyList()
+    return List(entries.length()) { index ->
+        val entry = entries.optJSONObject(index) ?: return emptyList()
+        val id = entry.opt("id") as? String ?: return emptyList()
+        val name = entry.opt("name") as? String ?: return emptyList()
+        if (id.isBlank() || name.isBlank()) return emptyList()
+        NetworkChoice(id, name)
+    }.distinctBy { it.id }
+}
+
 data class Status(
     val state: String,
     val server: String,
@@ -125,7 +136,24 @@ data class Status(
     }
 
     val exits get() = services.filter { it.kind == "exit" && !it.mandatory }.distinctBy { it.id }
-    val canSwitchNetwork get() = availableNetworks.size > 1 && !locked
+    val canOpenNetworks = state == "active" && !locked && (!running || online)
+    private val hasNetworkList = networkId.isNotBlank() && availableNetworks.isNotEmpty()
+    val canSwitchNetwork = canOpenNetworks && hasNetworkList && availableNetworks.any { it.id != networkId }
+
+    val networkMenuHint: Int? get() {
+        if (!canOpenNetworks || canSwitchNetwork) return null
+        if (hasNetworkList) return R.string.no_other_networks
+        if (!running) return R.string.connect_to_list_networks
+        return R.string.network_list_unavailable
+    }
+
+    fun canSwitchTo(id: String, shown: Status): Boolean {
+        if (!canSwitchNetwork || !shown.canSwitchNetwork) return false
+        if (login != shown.login || organization != shown.organization || running != shown.running) return false
+        if (networkId != shown.networkId || id == networkId || availableNetworks != shown.availableNetworks) return false
+        return availableNetworks.any { it.id == id }
+    }
+
     val canSelectExit get() = exitControl == "choose" && (exits.isNotEmpty() || selectedExit != null)
     val exitBlocked get() = managedUnavailable || exitStatus == "blocked" || exitStatus == "managed_unavailable"
 
@@ -158,15 +186,13 @@ data class Status(
                 captchaRequired = optBoolean("captcha_required"),
                 oidcEnabled = optBoolean("oidc_enabled"),
                 networks = when (state) {
-                    "choose" -> objects("networks").map { NetworkChoice(it.getString("id"), it.getString("name")) }
+                    "choose" -> networkChoices("networks")
                     else -> emptyList()
                 },
                 pending = optString("pending").takeUnless { isNull("pending") },
-                network = optString("network_name"),
-                networkId = optString("network_id"),
-                availableNetworks = objects("available_networks").map {
-                    NetworkChoice(it.getString("id"), it.getString("name"))
-                },
+                network = (opt("network_name") as? String).orEmpty(),
+                networkId = (opt("network_id") as? String).orEmpty(),
+                availableNetworks = networkChoices("available_networks"),
                 login = optString("login"),
                 address = optString("address"),
                 running = optBoolean("running"),

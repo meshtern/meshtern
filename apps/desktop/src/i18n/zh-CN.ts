@@ -89,6 +89,8 @@ export const zh = {
   lanDirect: "局域网直连",
   publicDirect: "公网直连",
   switchNetwork: "切换网络",
+  noOtherNetworks: "暂无其他可切换的网络。",
+  networkListUnavailable: "暂时无法获取网络列表，请稍后再试。",
   approvalRequired: "请联系管理员审批加入此网络。",
   disconnect: "断开连接",
   disconnected: "未连接",

@@ -70,6 +70,11 @@
     <string name="relay">中继</string>
     <string name="via_edge">经边缘节点 %1$s</string>
     <string name="switch_network">切换网络</string>
+    <string name="no_other_networks">暂无其他可切换的网络。</string>
+    <string name="connect_to_list_networks">连接后可获取网络列表。</string>
+    <string name="network_list_unavailable">暂时无法获取网络列表，请稍后重试。</string>
+    <string name="network_list_changed">网络选项已更新，请重新选择。</string>
+    <string name="switch_when_online">连接到控制服务器后即可切换网络。</string>
     <string name="approval_required">请联系管理员审批加入此网络。</string>
     <string name="unavailable">不可用</string>
     <string name="latency">%1$d ms</string>

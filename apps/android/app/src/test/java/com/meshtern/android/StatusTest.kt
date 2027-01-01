@@ -91,6 +91,69 @@ class StatusTest {
         assertEquals(listOf(0L, 15L, 24L), status.services.map { it.latency })
     }
 
+    @Test fun networkMenuDistinguishesAnUnavailableListFromOnlyTheCurrentNetwork() {
+        val restored = Status.from(decodeReply("""{
+            "state":"active","network_id":"a","network_name":"Lab","running":false,"available_networks":[]
+        }"""))
+        assertTrue(restored.canOpenNetworks)
+        assertFalse(restored.canSwitchNetwork)
+        assertEquals(R.string.connect_to_list_networks, restored.networkMenuHint)
+        val waiting = restored.copy(running = true, online = true)
+        assertEquals(R.string.network_list_unavailable, waiting.networkMenuHint)
+        val single = Status.from(decodeReply("""{
+            "state":"active","network_id":"a","network_name":"研发网络",
+            "available_networks":[{"id":"a","name":"研发网络"}]
+        }"""))
+        assertEquals("研发网络", single.availableNetworks.single().name)
+        assertTrue(single.canOpenNetworks)
+        assertEquals(R.string.no_other_networks, single.networkMenuHint)
+        assertFalse(single.canSwitchTo("a", single))
+        val reassigned = single.copy(availableNetworks = listOf(NetworkChoice("b", "Office")))
+        assertNull(reassigned.networkMenuHint)
+        assertTrue(reassigned.canSwitchTo("b", reassigned))
+    }
+
+    @Test fun networkSwitchRequiresTheSameAccountAndANewAuthorizedTargetAtDispatch() {
+        val shown = Status.from(decodeReply("""{
+            "state":"active","network_id":"a","organization":"Acme","login":"member",
+            "available_networks":[{"id":"a","name":"Lab"},{"id":"b","name":"Office"},{"id":"c","name":"Other"}]
+        }"""))
+        assertTrue(shown.canSwitchTo("b", shown))
+        assertFalse(shown.canSwitchTo("a", shown))
+        assertFalse(shown.canSwitchTo("", shown))
+        assertFalse(shown.canSwitchTo("unknown", shown))
+        for (latest in listOf(
+            shown.copy(state = "signed_out"), shown.copy(login = "another"), shown.copy(organization = "Other"),
+            shown.copy(networkId = "c"), shown.copy(networkId = ""), shown.copy(locked = true),
+            shown.copy(availableNetworks = shown.availableNetworks.filterNot { it.id == "b" })
+        )) assertFalse(latest.canSwitchTo("b", shown))
+        val online = shown.copy(running = true, online = true)
+        assertTrue(online.copy(address = "10.0.0.1").canSwitchTo("b", online))
+        assertFalse(online.canSwitchTo("b", shown))
+        val offline = online.copy(online = false)
+        assertFalse(offline.canOpenNetworks)
+        assertFalse(offline.canSwitchTo("b", online))
+        assertFalse(online.canSwitchTo("b", offline))
+        assertFalse(online.copy(locked = true).canOpenNetworks)
+    }
+
+    @Test fun invalidNetworkIdsNeverBecomeSwitchTargets() {
+        val repeated = Status.from(decodeReply("""{
+            "state":"active","network_id":"a",
+            "available_networks":[{"id":"a","name":"Lab"},{"id":"a","name":"Old name"}]
+        }"""))
+        assertEquals("Lab", repeated.availableNetworks.single().name)
+        assertEquals(R.string.no_other_networks, repeated.networkMenuHint)
+        for (invalid in listOf("null", "42", "{}", """{"id":" ","name":"Bad"}""", """{"id":null,"name":"Bad"}""")) {
+            val status = Status.from(decodeReply("""{
+                "state":"active","network_id":"a","running":true,"control_online":true,
+                "available_networks":[{"id":"a","name":"Lab"},$invalid]
+            }"""))
+            assertEquals(R.string.network_list_unavailable, status.networkMenuHint)
+            assertFalse(status.canSwitchNetwork)
+        }
+    }
+
     @Test fun connectionTracksTheTunnelAndControlSessionWithoutTreatingDeniedPacketsAsAFault() {
         val stopped = Status.from(decodeReply("""{
             "state":"active","running":false,"connected":false,"control_online":false,

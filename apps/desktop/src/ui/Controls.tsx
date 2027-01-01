@@ -1,5 +1,5 @@
 import { fontScale, Text, View, windowSize, type JSX, type Signal } from "nsh";
-import { Button, Input, Switch } from "nsh/base";
+import { Button, Input, Select, Switch, type SelectItem } from "nsh/base";
 import { Icon, type SymbolName } from "./Icon";
 import { t } from "../lib/language";
 
@@ -44,6 +44,42 @@ export function Action(props: {
         </Text>
       </If>
     </Button>
+  );
+}
+
+export function NetworkPicker(props: {
+  open: Signal<boolean>;
+  name: string;
+  items: SelectItem[];
+  blocked?: string;
+  busy: boolean;
+  empty: string;
+  onChange: (network: string) => void;
+}) {
+  const disabled = () => !!props.blocked || props.busy;
+  return (
+    <View class="flex-row items-center gap-1">
+      <Select
+        open={props.open()}
+        onOpenChange={event => props.open.set(event.open)}
+        items={props.items}
+        value={null}
+        placeholder={props.name}
+        accessibilityLabel={t("switchNetwork")}
+        disabled={disabled()}
+        class={(compact() ? "h-6" : "h-9") + " max-w-full shrink rounded-(--radius) hover:bg-muted active:bg-accent focus-visible:ring-2 focus-visible:ring-ring"}
+        popupClass="p-1 bg-background border border-border rounded-(--radius) shadow-md min-w-48 max-w-64"
+        itemClass="px-3 h-9 flex-row items-center hover:bg-accent focus:bg-accent rounded-(--radius)"
+        renderItem={item => <Text class="flex-1 text-foreground text-[15px] truncate">{item.title}</Text>}
+        empty={<Text class="px-3 py-2 max-w-64 text-sm text-muted-foreground">{props.empty}</Text>}
+        trigger={<View class="flex-row items-center gap-1 px-1 h-full" hitSlop={compact() ? { top: 12 } : undefined}>
+          <Text class={"text-[15px] font-medium truncate shrink " + (disabled() ? "text-muted-foreground" : "text-foreground")}>{props.name}</Text>
+          <Icon name="down" size={16} color={disabled() ? "muted-foreground" : "foreground"} />
+        </View>}
+        onChange={event => { if (event.value) props.onChange(event.value); }}
+      />
+      <If when={props.blocked}>{reason => <Text class="text-sm text-muted-foreground">{reason()}</Text>}</If>
+    </View>
   );
 }
 

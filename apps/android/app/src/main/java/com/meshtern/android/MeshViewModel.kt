@@ -182,8 +182,8 @@ class MeshViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun enroll(id: String) = request { NativeBridge.enroll(id) }
-    fun switchNetwork(id: String) = request {
-        NativeBridge.switchNetwork(id)
+    fun switchNetwork(id: String, shown: Status) = request {
+        NativeBridge.switchNetwork(id, shown)
         diagnostics = null
     }
     fun selectExit(resource: String?) = request { NativeBridge.selectExit(resource) }

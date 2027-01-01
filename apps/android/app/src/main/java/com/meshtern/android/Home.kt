@@ -8,6 +8,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -17,6 +19,8 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -46,8 +50,60 @@ private fun Detail(label: Int, value: String) {
 }
 
 @Composable
+private fun rememberPickerExpanded(status: Status, enabled: Boolean) =
+    remember(status.organization, status.login, status.networkId, status.running, enabled) { mutableStateOf(false) }
+
+@Composable
+private fun NetworkPicker(status: Status, model: MeshViewModel) {
+    val colors = MaterialTheme.colorScheme
+    val enabled = status.canOpenNetworks && !model.busy
+    var expanded by rememberPickerExpanded(status, enabled)
+    val label = stringResource(R.string.switch_network)
+    Box {
+        OutlinedButton(
+            onClick = { expanded = true },
+            enabled = enabled,
+            shape = corners,
+            colors = ButtonDefaults.outlinedButtonColors(disabledContentColor = colors.onSurfaceVariant),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).semantics { onClick(label = label, action = null) }
+        ) {
+            Text(status.network.ifBlank { stringResource(R.string.unavailable) }, Modifier.weight(1f),
+                style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Icon(Icons.Default.ArrowDropDown, contentDescription = null)
+        }
+        DropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false },
+            containerColor = colors.surface, shape = corners) {
+            status.availableNetworks.forEach { network ->
+                key(network.id) {
+                    val current = network.id == status.networkId
+                    DropdownMenuItem(
+                        text = { Text(network.name) },
+                        enabled = enabled && status.canSwitchNetwork && !current,
+                        colors = MenuDefaults.itemColors(disabledTextColor = colors.onSurfaceVariant),
+                        modifier = Modifier.heightIn(min = 48.dp).semantics { selected = current },
+                        onClick = {
+                            expanded = false
+                            model.switchNetwork(network.id, status)
+                        }
+                    )
+                }
+            }
+            status.networkMenuHint?.let {
+                Text(stringResource(it), Modifier.widthIn(max = 280.dp).padding(horizontal = 16.dp, vertical = 12.dp),
+                    color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+    }
+    if (status.running && !status.online && !status.locked && status.connectionHint == null) {
+        Text(stringResource(R.string.switch_when_online), color = colors.onSurfaceVariant)
+    }
+}
+
+@Composable
 private fun ExitPicker(status: Status, model: MeshViewModel) {
-    var expanded by remember { mutableStateOf(false) }
+    val enabled = status.canSelectExit && status.online && !model.busy
+    var expanded by rememberPickerExpanded(status, enabled)
     val exits = status.exits
     val local = stringResource(R.string.local_exit)
     val current = exits.find { it.id == status.selectedExit } ?: exits.find { it.active }
@@ -57,25 +113,27 @@ private fun ExitPicker(status: Status, model: MeshViewModel) {
             Box {
                 OutlinedButton(
                     onClick = { expanded = true }, shape = corners, modifier = Modifier.fillMaxWidth(),
-                    enabled = status.online && !model.busy
+                    enabled = enabled
                 ) {
                     Text(current?.name ?: local)
                 }
                 DropdownMenu(
-                    expanded = expanded,
+                    expanded = expanded && enabled,
                     onDismissRequest = { expanded = false },
                     containerColor = MaterialTheme.colorScheme.surface,
                     shape = corners
                 ) {
-                    DropdownMenuItem(text = { Text(local) }, onClick = {
+                    DropdownMenuItem(text = { Text(local) }, enabled = enabled, onClick = {
                         expanded = false
                         model.selectExit(null)
                     })
                     exits.forEach { exit ->
-                        DropdownMenuItem(text = { Text(exit.name) }, onClick = {
-                            expanded = false
-                            model.selectExit(exit.id)
-                        })
+                        key(exit.id) {
+                            DropdownMenuItem(text = { Text(exit.name) }, enabled = enabled, onClick = {
+                                expanded = false
+                                model.selectExit(exit.id)
+                            })
+                        }
                     }
                 }
             }
@@ -228,28 +286,7 @@ fun Home(status: Status, model: MeshViewModel, toggle: () -> Unit) {
                 heading()
                 liveRegion = LiveRegionMode.Polite
             })
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Text(status.network, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            if (status.canSwitchNetwork) {
-                var expanded by remember(status.networkId) { mutableStateOf(false) }
-                val enabled = !model.busy && (!status.running || status.online)
-                Box {
-                    TextButton(onClick = { expanded = true }, enabled = enabled) {
-                        Text(stringResource(R.string.switch_network))
-                    }
-                    DropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false },
-                        containerColor = colors.surface, shape = corners) {
-                        status.availableNetworks.forEach { network ->
-                            DropdownMenuItem(text = { Text(network.name) }, enabled = network.id != status.networkId,
-                                onClick = {
-                                    expanded = false
-                                    model.switchNetwork(network.id)
-                                })
-                        }
-                    }
-                }
-            }
-        }
+        NetworkPicker(status, model)
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.virtual_ip), style = MaterialTheme.typography.bodySmall,

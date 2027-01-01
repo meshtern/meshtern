@@ -57,17 +57,26 @@ impl NetworkCache {
         uplink: Option<Uplink>,
         status: &mut Value,
     ) {
-        if let Some(Ok(Ok(entries))) = self.refresh.try_join_next() {
-            self.entries = entries;
+        if let Some(result) = self.refresh.try_join_next() {
+            self.entries = match result {
+                Ok(Ok(entries)) => entries,
+                _ => Vec::new(),
+            };
         }
         // A signed view can arrive even when the switch reply was lost.
-        let network = match status["networks"].as_array().map(Vec::as_slice) {
-            Some([live]) => self.entries.iter().find(|entry| live["id"] == entry.id),
+        let id = match status["networks"].as_array().map(Vec::as_slice) {
+            Some([live]) => live["id"].as_str(),
             _ => None,
         }
-        .unwrap_or(&selection.network);
-        status["network_id"] = json!(network.id);
-        status["network_name"] = json!(network.name);
+        .unwrap_or(&selection.network.id);
+        let name = self
+            .entries
+            .iter()
+            .chain([&selection.network])
+            .find(|entry| entry.id == id)
+            .map_or("", |entry| &entry.name);
+        status["network_id"] = json!(id);
+        status["network_name"] = json!(name);
         status["available_networks"] = json!(self.entries);
         if status["control_online"] != true
             || !self.refresh.is_empty()
@@ -87,6 +96,39 @@ impl NetworkCache {
                 .collect())
         });
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_refresh_keeps_the_signed_membership_but_no_stale_choices() {
+    let selection = Selection {
+        tenant: "tenant".into(),
+        organization: "organization".into(),
+        owner: "owner".into(),
+        login: "member".into(),
+        network: Network {
+            id: "old".into(),
+            name: "Old".into(),
+        },
+        profile_network: None,
+        auto_connect: true,
+    };
+    let remote = Remote {
+        https: String::new(),
+        grpc: String::new(),
+        ca: String::new(),
+    };
+    let mut cache = NetworkCache::default();
+    cache.entries.push(selection.network.clone());
+    cache
+        .refresh
+        .spawn(async { anyhow::bail!("directory unavailable") });
+    tokio::task::yield_now().await;
+    let mut status = json!({"networks":[{"id":"new"}],"control_online":false});
+    cache.update_status(&selection, Path::new("."), &remote, None, &mut status);
+    assert_eq!(status["network_id"], "new");
+    assert_eq!(status["network_name"], "");
+    assert_eq!(status["available_networks"], json!([]));
 }
 
 #[derive(Deserialize)]

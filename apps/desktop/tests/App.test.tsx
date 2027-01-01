@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { createModel } from "../src/lib/model";
 import type { Active, Command, Diagnostic, Service, SignedOut, Status } from "../src/lib/service";
 
 const items = [
@@ -265,6 +266,79 @@ test("employee login, connection, filtering and account isolation", async () => 
   expect(app.texts()).not.toContain("林晨");
 });
 
+test("the network picker explains a single network and a missing list without sending a command", async () => {
+  for (const language of ["zh", "en"]) {
+    const english = language === "en";
+    const picker = english ? "label:Switch network" : "label:切换网络";
+    const single = english ? "No other networks available." : "暂无其他可切换的网络。";
+    const unavailable = english ? "Network list unavailable. Try again later." : "暂时无法获取网络列表，请稍后再试。";
+    let state = active;
+    const app = await open("./Client.tsx", {
+      ...screen, clock: {}, storage: { language }, uiScale: english ? 2 : 1, colorScheme: english ? "dark" : "light",
+      network: { [endpoint]: () => ({ body: state }) },
+    });
+    await app.waitFor(picker);
+    expect(app.accessibility(picker)?.value).toBe(active.network_name);
+    expect(app.texts()).not.toContain(single);
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+    await app.waitFor(single);
+    await app.keyboard.press("escape");
+    expect(app.texts()).not.toContain(single);
+    state = { ...active, network_name: "", available_networks: [] };
+    await app.clock!.fastForward(2500);
+    expect(app.accessibility(picker)?.value).toBe(english ? "Switch network" : "切换网络");
+    await app.press(picker);
+    await app.waitFor(unavailable);
+    expect(app.texts()).not.toContain(single);
+    expect(app.requests().every(request => JSON.parse(request.body!).action === "status")).toBe(true);
+    app.dispose();
+  }
+});
+
+test("an open picker cannot carry a choice across an account change", async () => {
+  let state = { ...active, available_networks: [...active.available_networks, { id: "office", name: "Office" }] };
+  const app = await open("./Client.tsx", {
+    ...screen, clock: {}, storage: { language: "en" },
+    network: { [endpoint]: () => ({ body: state }) },
+  });
+  await app.waitFor("Connected");
+  await app.type("id:search", "nas");
+  await app.press("label:Switch network");
+  await app.waitFor("Office");
+  state = { ...state, owner: "other", login: "Other account" };
+  await app.clock!.fastForward(2500);
+  await app.waitFor(state.login);
+  expect(app.accessibility("label:Switch network")?.expanded).toBe(false);
+  expect(app.texts()).not.toContain("Office");
+  expect(app.value("id:search")).toBe("");
+  expect(app.requests().every(request => JSON.parse(request.body!).action === "status")).toBe(true);
+  app.dispose();
+});
+
+test("a delayed network selection must still be authorized by the latest active account", async () => {
+  const office = { id: "office", name: "Office" };
+  const available = { ...active, available_networks: [...active.available_networks, office] };
+  const commands: Command[] = [];
+  const model = createModel(async command => {
+    commands.push(command);
+    return active;
+  });
+  const select = (network: string) => model.send({ action: "switch_network", network });
+  model.status.set(available);
+  for (const id of ["", active.network_id, "unknown"]) await select(id);
+  for (const status of [active, { ...available, sign_out_locked: true }, { ...available, control_online: false },
+      { ...available, error: "device_revoked" }, signedOut]) {
+    model.status.set(status);
+    await select(office.id);
+  }
+  expect(commands).toEqual([]);
+  model.status.set(available);
+  await select(office.id);
+  expect(commands).toEqual([{ action: "switch_network", network: office.id }]);
+  model.dispose();
+});
+
 test("switching networks keeps the account and clears the previous device search", async () => {
   const available_networks = [...active.available_networks, { id: "office", name: "办公网络" }];
   let state = { ...active, available_networks };
@@ -283,8 +357,12 @@ test("switching networks keeps the account and clears the previous device search
   for (const text of ["我的设备", "其他设备", "测试主机"]) expect(app.texts()).toContain(text);
   await app.type("id:search", "nas");
   await app.press("label:切换网络");
+  expect(app.count(active.network_name)).toBe(1);
   await app.press("办公网络");
   await app.waitFor("10.2.0.1");
+  expect(app.texts("label:切换网络")).toContain("办公网络");
+  expect(app.requests().map(request => JSON.parse(request.body!)).filter(command => command.action !== "status"))
+    .toEqual([{ action: "switch_network", network: "office" }]);
   expect(app.value("id:search")).toBe("");
   expect(app.texts()).toContain("代码仓库");
   expect(app.texts()).toContain(active.login);
@@ -497,10 +575,14 @@ test("layered diagnostics show measured paths, explain failures and accept older
   }
   await app.press("Copy diagnostics");
   const report = JSON.parse(app.clipboard()!);
-  expect(report.checks).toEqual(result.checks);
-  expect(report.netcheck).toEqual(result.netcheck);
-  expect(report.dns_probe).toEqual(result.dns_probe);
-  expect(report.target_probe).toEqual(result.target_probe);
+  expect(report.checks[1]).toEqual({ id: "tunnel", status: "ok", code: "connected" });
+  expect(report.delivered).toBe(3);
+  expect(report.netcheck).toBeUndefined();
+  expect(report.dns_probe).toBeUndefined();
+  expect(report.target_probe).toBeUndefined();
+  for (const privateDetail of ["203.0.113.4", "plc110.mesh", "Tokyo", devices[0].address]) {
+    expect(app.clipboard()).not.toContain(privateDetail);
+  }
   reply = {
     ...result, status: "no_common_transport",
     dns_probe: { ...result.dns_probe!, query: canonical },
@@ -626,19 +708,73 @@ test("settings show the update hint only for an available server version", async
   }
 });
 
-test("network selection is hidden for managed devices and disabled offline", async () => {
+test("management or lost connectivity closes the network picker and keeps the current name", async () => {
   for (const locked of [true, false]) {
+    let state = { ...active, available_networks: [...active.available_networks, { id: "office", name: "Office" }] };
     const app = await open("./Client.tsx", {
-      ...screen, storage: { language: "en" },
-      network: { [endpoint]: { body: { ...active, sign_out_locked: locked, control_online: locked,
-        available_networks: [...active.available_networks, { id: "office", name: "Office" }] } } },
+      ...screen, clock: {}, storage: { language: "en" },
+      network: { [endpoint]: () => ({ body: state }) },
     });
-    await app.waitFor("My devices");
-    expect(app.count("label:Switch network")).toBe(locked ? 0 : 1);
-    if (!locked) expect(app.enabled("label:Switch network")).toBe(false);
+    await app.waitFor("Connected");
+    await app.press("label:Switch network");
+    await app.waitFor("Office");
+    state = { ...state, sign_out_locked: locked, control_online: locked };
+    await app.clock!.fastForward(2500);
+    await app.waitFor(locked ? "Managed" : "Offline");
+    expect(app.enabled("label:Switch network")).toBe(false);
+    expect(app.accessibility("label:Switch network")?.expanded).toBe(false);
+    expect(app.texts()).toContain(active.network_name);
     expect(app.texts()).not.toContain("Office");
+    if (locked) {
+      await app.press("Settings");
+      await app.waitFor("Sign-out is unavailable while network protection is active.");
+      expect(app.count("label:Sign out")).toBe(0);
+      await app.press("label:Back");
+    }
+    state = { ...state, sign_out_locked: false, control_online: true };
+    await app.clock!.fastForward(2500);
+    await app.waitUntil(() => app.enabled("label:Switch network"));
+    expect(app.accessibility("label:Switch network")?.expanded).toBe(false);
+    expect(app.requests().every(request => JSON.parse(request.body!).action === "status")).toBe(true);
     app.dispose();
   }
+});
+
+test("the network picker drops stale choices and stays disabled during a switch", async () => {
+  const office = { id: "office", name: "Office operations network with a very long name" };
+  let state = { ...active, available_networks: [...active.available_networks, office] };
+  const app = await open("./Client.tsx", {
+    ...screen, width: 360, height: 330, clock: {}, storage: { language: "en" },
+    network: { [endpoint](request) {
+      const command: Command = JSON.parse(request.body!);
+      if (command.action !== "switch_network") return { body: state };
+      state = { ...state, network_id: command.network, network_name: office.name };
+      return { body: state, delay: 1000 };
+    } },
+  });
+  await app.waitFor("Connected");
+  await app.press("label:Switch network");
+  await app.waitFor(office.name);
+  const item = app.layout(office.name)!;
+  expect(item.x + item.width).toBeLessThanOrEqual(360);
+  state = { ...active, available_networks: [...active.available_networks, { id: " ", name: "Invalid" }] };
+  await app.clock!.fastForward(2500);
+  await app.waitFor("No other networks available.");
+  expect(app.texts()).not.toContain(office.name);
+  expect(app.texts()).not.toContain("Invalid");
+  await app.keyboard.press("escape");
+  state = { ...active, available_networks: [office] };
+  await app.clock!.fastForward(2500);
+  await app.press("label:Switch network");
+  await app.keyboard.press("down");
+  await app.keyboard.press("enter");
+  expect(app.enabled("label:Switch network")).toBe(false);
+  await app.clock!.fastForward(1000);
+  await app.waitFor(office.name);
+  expect(app.enabled("label:Switch network")).toBe(true);
+  expect(app.requests().map(request => JSON.parse(request.body!)).filter(command => command.action !== "status"))
+    .toEqual([{ action: "switch_network", network: "office" }]);
+  app.dispose();
 });
 
 test("locked exits cannot be changed and hidden controls are absent", async () => {
