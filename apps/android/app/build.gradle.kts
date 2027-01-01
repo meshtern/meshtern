@@ -14,8 +14,8 @@ android {
         applicationId = "com.meshtern.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 18
-        versionName = "0.1.1-rc.1"
+        versionCode = 19
+        versionName = "0.1.2-rc.1"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64").filter {
                 nativeLibs.resolve("$it/libmeshtern_android.so").isFile

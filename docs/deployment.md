@@ -116,16 +116,16 @@ For `--ca-sha256`, copy the root CA's 64-digit X.509 DER SHA-256 fingerprint fro
 read -rp 'CA X.509 DER SHA-256: ' pin
 read -rsp 'Enrollment key: ' key
 echo
-curl -fsSL https://raw.githubusercontent.com/meshtern/meshtern/v0.1.1-rc.1/deploy/install-agent.sh -o install-agent.sh && MESHTERN_ENROLLMENT_KEY="$key" bash install-agent.sh --version v0.1.1-rc.1 --server https://vpn.example.org:3001 --grpc https://vpn.example.org:28444 --ca-url https://files.example.org/ca.pem --ca-sha256 "$pin"
+curl -fsSL https://raw.githubusercontent.com/meshtern/meshtern/v0.1.2-rc.1/deploy/install-agent.sh -o install-agent.sh && MESHTERN_ENROLLMENT_KEY="$key" bash install-agent.sh --version v0.1.2-rc.1 --server https://vpn.example.org:3001 --grpc https://vpn.example.org:28444 --ca-url https://files.example.org/ca.pem --ca-sha256 "$pin"
 unset key
 ```
 
 The installer checks the release archive against `SHA256SUMS.txt`. If `/etc/meshtern/ca.pem` exists, it skips the CA download. A supplied pin must match even for an existing or local CA.
 
-For an offline or private release, copy the script, CA and a verified Linux archive to the device. Use the same prompts above, then run the following command. To use a trusted executable, replace `--bundle ./MeshTern-v0.1.1-rc.1-Linux-amd64.tar.gz` with `--binary ./meshtern`. First enrollment still needs access to the center.
+For an offline or private release, copy the script, CA and a verified Linux archive to the device. Use the same prompts above, then run the following command. To use a trusted executable, replace `--bundle ./MeshTern-v0.1.2-rc.1-Linux-amd64.tar.gz` with `--binary ./meshtern`. First enrollment still needs access to the center.
 
 ```bash
-MESHTERN_ENROLLMENT_KEY="$key" bash install-agent.sh --bundle ./MeshTern-v0.1.1-rc.1-Linux-amd64.tar.gz --ca ./ca.pem --ca-sha256 "$pin" --server https://vpn.example.org:3001 --grpc https://vpn.example.org:28444
+MESHTERN_ENROLLMENT_KEY="$key" bash install-agent.sh --bundle ./MeshTern-v0.1.2-rc.1-Linux-amd64.tar.gz --ca ./ca.pem --ca-sha256 "$pin" --server https://vpn.example.org:3001 --grpc https://vpn.example.org:28444
 unset key
 ```
 
@@ -277,11 +277,15 @@ For an OpenWrt router, use a matching musl target such as `--target aarch64-unkn
 
 For the Android ARM64 CLI, use the Android NDK toolchain and `--target aarch64-linux-android`. Enrollment and key rotation run from a shell with a writable device home. Running the tunnel directly requires network administration privileges, access to `/dev/tun`, iproute2 and nftables. A regular Android app needs a separate `VpnService` integration.
 
-## Upgrading to v0.1.1-rc.1
+## Upgrading to v0.1.2-rc.1
 
-Use an rc.1 APK with the same signing certificate as the existing Android app. A local debug build cannot replace a release-signed installation. The beta.3 center, relay and gateway can still serve older clients. Device display names and custom router services require an rc.1 center. A beta.3 gateway can apply the HTTP, HTTPS and Ping presets. The console reports unsupported services separately.
+Back up the center, then upgrade the center, edge nodes, gateways and both peers in that order. Use the signed Android APK (version code 19) to update an existing release installation. A local debug build cannot replace a release-signed installation.
+
+For [automatic peer discovery](#discovery-and-fixed-endpoints), keep both optional port settings off at first. Verify a direct connection or an authorized relay before changing the firewall. Some networks still require a relay. Gateway mapping and OpenWrt WAN access are independent of router management permissions.
 
 ### Upgrading older infrastructure
+
+Device display names and custom router services require a center running v0.1.1-rc.1 or later. A v0.1.1-beta.3 gateway can apply the HTTP, HTTPS and Ping presets. The console reports unsupported services separately.
 
 Back up the center before upgrading. On first start, the center upgrades SQLite in a transaction (`v8 → v9 → v10 → v11 → v12 → v13 → v14`). Version 14 adds an optional display name and keeps the original hostname for DNS and enrollment. Existing IP mappings, aliases, certificates, and logical subnet, DNS, and exit services remain in place. A failed migration leaves the transaction uncommitted. To roll back, use the [pre-upgrade backup](#backup-and-recovery) with the matching binary. Do not run an older center against the upgraded database.
 

@@ -1,6 +1,6 @@
 [package]
 name = "meshtern"
-version = "0.1.1-rc.1"
+version = "0.1.2-rc.1"
 edition = "2024"
 repository = "https://github.com/meshtern/meshtern"
 publish = false
