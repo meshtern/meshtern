@@ -1,7 +1,10 @@
 include $(TOPDIR)/rules.mk
 
-PKG_VERSION:=0.1.2-rc.1
+PKG_VERSION:=0.1.2
 PKG_RELEASE:=1
+ifeq ($(CONFIG_USE_APK)$(findstring -,$(PKG_VERSION)),)
+  PKG_VERSION:=$(PKG_VERSION)-stable
+endif
 PKG_LICENSE:=AGPL-3.0-only
 LUCI_TITLE:=LuCI support for MeshTern
 LUCI_DEPENDS:=+meshtern-agent +luci-base +rpcd +jsonfilter +openssl-util

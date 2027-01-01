@@ -1,8 +1,11 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=meshtern-agent
-PKG_VERSION:=0.1.2-rc.1
+PKG_VERSION:=0.1.2
 PKG_RELEASE:=1
+ifeq ($(CONFIG_USE_APK)$(findstring -,$(PKG_VERSION)),)
+  PKG_VERSION:=$(PKG_VERSION)-stable
+endif
 PKG_LICENSE:=AGPL-3.0-only LGPL-3.0-only
 
 include $(INCLUDE_DIR)/package.mk

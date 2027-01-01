@@ -1977,7 +1977,7 @@ dependencies = [
 
 [[package]]
 name = "meshtern"
-version = "0.1.2-rc.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "meshtern-android"
-version = "0.1.2-rc.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "axum",

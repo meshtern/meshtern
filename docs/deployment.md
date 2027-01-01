@@ -116,16 +116,16 @@ For `--ca-sha256`, copy the root CA's 64-digit X.509 DER SHA-256 fingerprint fro
 read -rp 'CA X.509 DER SHA-256: ' pin
 read -rsp 'Enrollment key: ' key
 echo
-curl -fsSL https://raw.githubusercontent.com/meshtern/meshtern/v0.1.2-rc.1/deploy/install-agent.sh -o install-agent.sh && MESHTERN_ENROLLMENT_KEY="$key" bash install-agent.sh --version v0.1.2-rc.1 --server https://vpn.example.org:3001 --grpc https://vpn.example.org:28444 --ca-url https://files.example.org/ca.pem --ca-sha256 "$pin"
+curl -fsSL https://raw.githubusercontent.com/meshtern/meshtern/v0.1.2/deploy/install-agent.sh -o install-agent.sh && MESHTERN_ENROLLMENT_KEY="$key" bash install-agent.sh --version v0.1.2 --server https://vpn.example.org:3001 --grpc https://vpn.example.org:28444 --ca-url https://files.example.org/ca.pem --ca-sha256 "$pin"
 unset key
 ```
 
 The installer checks the release archive against `SHA256SUMS.txt`. If `/etc/meshtern/ca.pem` exists, it skips the CA download. A supplied pin must match even for an existing or local CA.
 
-For an offline or private release, copy the script, CA and a verified Linux archive to the device. Use the same prompts above, then run the following command. To use a trusted executable, replace `--bundle ./MeshTern-v0.1.2-rc.1-Linux-amd64.tar.gz` with `--binary ./meshtern`. First enrollment still needs access to the center.
+For an offline or private release, copy the script, CA and a verified Linux archive to the device. Use the same prompts above, then run the following command. To use a trusted executable, replace `--bundle ./MeshTern-v0.1.2-Linux-amd64.tar.gz` with `--binary ./meshtern`. First enrollment still needs access to the center.
 
 ```bash
-MESHTERN_ENROLLMENT_KEY="$key" bash install-agent.sh --bundle ./MeshTern-v0.1.2-rc.1-Linux-amd64.tar.gz --ca ./ca.pem --ca-sha256 "$pin" --server https://vpn.example.org:3001 --grpc https://vpn.example.org:28444
+MESHTERN_ENROLLMENT_KEY="$key" bash install-agent.sh --bundle ./MeshTern-v0.1.2-Linux-amd64.tar.gz --ca ./ca.pem --ca-sha256 "$pin" --server https://vpn.example.org:3001 --grpc https://vpn.example.org:28444
 unset key
 ```
 
@@ -277,11 +277,15 @@ For an OpenWrt router, use a matching musl target such as `--target aarch64-unkn
 
 For the Android ARM64 CLI, use the Android NDK toolchain and `--target aarch64-linux-android`. Enrollment and key rotation run from a shell with a writable device home. Running the tunnel directly requires network administration privileges, access to `/dev/tun`, iproute2 and nftables. A regular Android app needs a separate `VpnService` integration.
 
-## Upgrading to v0.1.2-rc.1
+## Upgrading to v0.1.2
 
-Back up the center, then upgrade the center, edge nodes, gateways and both peers in that order. Use the signed Android APK (version code 19) to update an existing release installation. A local debug build cannot replace a release-signed installation.
+Back up the center, then upgrade the center, edge nodes, gateways and both peers in that order. Use the signed Android APK (version code 20) to update an existing release installation. A local debug build cannot replace a release-signed installation.
 
 For [automatic peer discovery](#discovery-and-fixed-endpoints), keep both optional port settings off at first. Verify a direct connection or an authorized relay before changing the firewall. Some networks still require a relay. Gateway mapping and OpenWrt WAN access are independent of router management permissions.
+
+Upgrade both the center and OpenWrt packages before enabling gateway access on a subnet. In the console, new rules for an untranslated IPv4 subnet with a single Linux gateway on the source network include that gateway by default. Clear the option for forwarding only. Existing rules and API requests that omit `target.include_gateway` retain their previous behavior. A gateway that lacks support continues to forward the subnet and reports the local access request as unsupported.
+
+The gateway matches the current private IPv4 addresses on its configured LAN interfaces against the destination and source permissions. OpenWrt's **Router local access** mode further restricts TCP, UDP and IPv4 Ping. Local access stops when control confirmation expires. A device rule still governs the virtual address. Review the service selection before applying an all-ports subnet policy.
 
 ### Upgrading older infrastructure
 
@@ -289,7 +293,7 @@ Device display names and custom router services require a center running v0.1.1-
 
 Back up the center before upgrading. On first start, the center upgrades SQLite in a transaction (`v8 → v9 → v10 → v11 → v12 → v13 → v14`). Version 14 adds an optional display name and keeps the original hostname for DNS and enrollment. Existing IP mappings, aliases, certificates, and logical subnet, DNS, and exit services remain in place. A failed migration leaves the transaction uncommitted. To roll back, use the [pre-upgrade backup](#backup-and-recovery) with the matching binary. Do not run an older center against the upgraded database.
 
-Upgrade the center before the OpenWrt agent and LuCI package. [Router service management](../apps/openwrt/README.md#services-on-the-router) defaults to **Off** on new installations. An enabled beta.3 switch becomes **Custom** with the same allowed services. **Allow all** follows explicit grants in **Access control**. To include the LAN address of the gateway, keep the original subnet policy and enable the LAN address on the device rule. Existing manual firewall rules remain in place.
+Upgrade the center before the OpenWrt agent and LuCI package. [Router service management](../apps/openwrt/README.md#services-on-the-router) defaults to **Off** on new installations. An enabled beta.3 switch becomes **Custom** with the same allowed services. **Allow all** follows explicit grants in **Access control**. Existing device rules that also grant LAN access still require a matching subnet policy. Existing manual firewall rules remain in place.
 
 A replacement device has its own ID even if its name is unchanged. For personal devices, use a self rule to cover new enrollments under the same account. For infrastructure, assign an administrator-managed tag and grant access to that tag. Check the resulting changes in **Access control**.
 
