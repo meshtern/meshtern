@@ -112,7 +112,10 @@ return view.extend({
 		renderStatus(initial);
 		poll.add(function() { return status().then(renderStatus); }, 5);
 		return E('div', {}, [
-			E('h2', {}, _('MeshTern')), summary,
+			E('h2', {}, [
+				E('img', { src: L.resource('view/meshtern/tern.svg'), width: 32, height: 32, alt: '' }),
+				' ', _('MeshTern')
+			]), summary,
 			E('div', { 'class': 'cbi-page-actions' }, [diagnostics, ' ', toggle]),
 			E('h3', {}, _('Authorized destinations')), destinations
 		]);

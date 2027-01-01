@@ -1,11 +1,14 @@
 """After building with --features console, run on Linux with ip, nft, iptables and ping:
 
 MESHTERN_SECONDS=60 unshare -Urn -- python3 tests/lab/router_input.py target/debug/meshtern
+unshare -Urn -- python3 tests/lab/router_input.py target/debug/meshtern /path/to/beta.3/meshtern
 """
 
 from contextlib import ExitStack
 import os
 from pathlib import Path
+import secrets
+import socket
 import subprocess
 import sys
 import time
@@ -18,14 +21,18 @@ LAN = "192.168.5.0/24"
 ROUTER = "192.168.5.202"
 HOST = "192.168.5.10"
 SERVICES = [("tcp", 80), ("icmp", 8)]
+CUSTOM = [("tcp", 8443), ("udp", 8443)]
 
 
-def firewall(gateway, older):
+def firewall(gateway, older, presets_only=False):
     folder = gateway.home / "firewall"
     gateway.command("sh", "-ec", '. "$1"; rules=$2; tun=mt0; prepare_input', "test",
                     ROOT / "apps/openwrt/meshtern/files/meshtern.init", folder)
     hooks = (folder / "router-input.nft").read_text()
     sets = (folder / "router-sets.nft").read_text()
+    if presets_only:
+        hooks, sets = ("".join(line for line in data.splitlines(True) if "meshtern_input_udp" not in line)
+                       for data in (hooks, sets))
     reject = "\n jump handle_reject\n"
     rules = "table inet fw4\n" + sets + """
     table inet fw4 {
@@ -62,6 +69,36 @@ def ping(device, ip, allowed):
         check((result.returncode == 0) == allowed, "unexpected ping result " + ip)
 
 
+def datagram(device, gateway, ip, allowed):
+    with listen(gateway.net, 8443, False, ip) as server, device.net.socket(socket.SOCK_DGRAM) as sock:
+        server.settimeout(2 if allowed else 0.4)
+        sock.settimeout(2)
+        sock.sendto(b"router", (ip, 8443))
+        try:
+            payload, addr = server.recvfrom(64)
+        except TimeoutError:
+            check(not allowed, "missing UDP request to " + ip)
+            return
+        check(allowed and payload == b"router" and addr[0] == device.address, "unexpected UDP request")
+        server.sendto(b"ack", addr)
+        check(sock.recvfrom(64) == (b"ack", (ip, 8443)), "wrong UDP response address")
+
+
+def wildcard_udp(client, gateway):
+    for pair in ((ROUTER, gateway.address), (gateway.address, ROUTER)):
+        with listen(gateway.net, 8443, False) as server, client.net.socket(socket.SOCK_DGRAM) as sock:
+            server.settimeout(2)
+            sock.settimeout(2)
+            for ip in pair:
+                sock.sendto(ip.encode(), (ip, 8443))
+            requests = [server.recvfrom(64) for _ in pair]
+            check(all(addr[0] == client.address for _, addr in requests), "UDP source address")
+            for data, addr in reversed(requests):
+                server.sendto(data, addr)
+            replies = {sock.recvfrom(64) for _ in pair}
+            check(replies == {(ip.encode(), (ip, 8443)) for ip in pair}, "crossed wildcard UDP replies")
+
+
 def exercise(exe, seconds):
     with ExitStack() as stack:
         center = Center(stack, exe, 4)
@@ -86,7 +123,7 @@ def exercise(exe, seconds):
         start(gateway, "off")
         subnet = resource("lan", center.net, [gateway], kind="subnet", mapped=LAN, backend=LAN)
         behind = rule("behind", center.net, {"kind": "subnet", "id": "lan"}, [client, other],
-                      SERVICES + [("tcp", 22), ("tcp", 443)])
+                      SERVICES + CUSTOM + [("tcp", 22), ("tcp", 443)])
 
         def local(mode, ports=SERVICES):
             return rule("local", center.net, gateway.target(router_access=mode), [client], ports, grade="critical")
@@ -125,11 +162,61 @@ def exercise(exe, seconds):
         wait_for(lambda: client.ready(gateway.target_id), "manual route")
         http(client, gateway, gateway.address)
         failure(op, "ROUTER_DISABLED")
+        forced = rule("forced", center.net, gateway.target(router_access="virtual"), [client],
+                      [("tcp", 80)], [relay], grade="critical")
+        failure(center.policy(forced), "ROUTER_DISABLED")
+        http(client, gateway, gateway.address)
+        center.confirm(center.policy(remove("forced")))
         center.confirm(center.policy(remove("old")))
         stop(gateway.proc)
         gateway.command("nft", "delete", "table", "inet", "fw4")
+
+        def forced_rule(ports):
+            return rule("forced", center.net, gateway.target(router_access="virtual"), [client],
+                        ports, [relay], grade="critical")
+
+        def has_path(ports, path):
+            return any(s["id"] == gateway.target_id and s["path"] == path
+                       and {(p["protocol"], p["port"]) for p in s["services"]} == set(ports)
+                       for s in client.local()["services"])
+
+        for managed, independent in (("tcp", "udp"), ("udp", "tcp")):
+            firewall(gateway, True)
+            gateway.command("nft", "insert", "rule", "inet", "fw4", "input",
+                            f'iifname "mt0" ip saddr {client.address} ip daddr {gateway.address} '
+                            f'{independent} dport 8443 accept')
+            start(gateway, f"http ping {managed}:8443")
+            ordinary = rule("ordinary", center.net, gateway.target(), [client], CUSTOM)
+            center.confirm(center.policy(ordinary))
+            wait_for(lambda: has_path(CUSTOM, "direct"), "independent rule")
+            failure(center.policy(forced_rule(CUSTOM)), "ROUTER_SERVICE_DENIED")
+            wait_for(lambda: reported("forced", client, managed + ":8443", "applied", [])
+                     and reported("forced", client, independent + ":8443", "blocked", [])
+                     and has_path(CUSTOM, "relay"), "partially managed relay")
+            datagram(client, gateway, gateway.address, True)
+            check(exchange(client, gateway, gateway.address, 8443) == client.address, "mixed relay TCP")
+            center.confirm(center.policy(remove("ordinary")))
+            if independent == "udp":
+                datagram(client, gateway, gateway.address, False)
+            if independent == "tcp":
+                with listen(gateway.net, 8443):
+                    denied(client, gateway.address, 8443)
+            center.confirm(center.policy(ordinary))
+            wait_for(lambda: has_path(CUSTOM, "relay"), "restored device rule")
+            blocked = [(independent, 8443)]
+            center.policy(forced_rule(blocked))
+            wait_for(lambda: has_path(blocked, "unavailable"), "relay without managed services")
+            wait_for(lambda: has_path(CUSTOM, "direct"), "manual service after relay withdrawal")
+            if independent == "udp":
+                datagram(client, gateway, gateway.address, True)
+            if independent == "tcp":
+                check(exchange(client, gateway, gateway.address, 8443) == client.address, "manual TCP")
+            center.confirm(center.policy(remove("ordinary"), remove("forced")))
+            stop(gateway.proc)
+            gateway.command("nft", "delete", "table", "inet", "fw4")
+        emit("partial_relay", manual_tcp=True, manual_udp=True)
         firewall(gateway, True)
-        start(gateway, "http ping")
+        start(gateway, "http ping tcp:8443 udp:8443")
         center.confirm(op)
         wait_for(lambda: client.ready("lan") and client.ready(gateway.target_id), "router services")
         wait_for(lambda: gateway.local("diagnose")["links"] >= 2, "tunnels after gateway restart")
@@ -152,6 +239,25 @@ def exercise(exe, seconds):
         wait_for(lambda: not elements("192.168.5.203"), "remove local address")
         gateway.command("ip", "route", "del", "local", "192.168.5.204", "dev", "lan")
         emit("dual_address", client=client.address, gateway=gateway.address, lan=ROUTER)
+        for initial, hops, ports in (("direct", [], CUSTOM), ("relay", [relay], [("udp", 8443)])):
+            ordinary = rule("ordinary", center.net, gateway.target(), [client], ports, hops)
+            center.confirm(center.policy(ordinary, local("virtual_and_lan", SERVICES + CUSTOM)))
+            with listen(gateway.net, 8443, False) as server, client.net.socket(socket.SOCK_DGRAM) as sock:
+                server.settimeout(2)
+                sock.settimeout(2)
+                for stage, services, path in (("before", ports, initial), ("after", CUSTOM, "relay")):
+                    if stage == "after":
+                        center.confirm(center.policy(local("virtual_and_lan"), forced_rule(CUSTOM)))
+                    wait_for(lambda: has_path(services, path), "ordinary and managed " + path)
+                    sock.sendto(stage.encode(), (gateway.address, 8443))
+                    data, addr = server.recvfrom(64)
+                    server.sendto(data, addr)
+                    check(sock.recvfrom(64) == (stage.encode(), (gateway.address, 8443)), "UDP path change")
+            datagram(client, gateway, gateway.address, True)
+            check(exchange(client, gateway, gateway.address, 8443) == client.address, "required relay TCP")
+            http(client, gateway, gateway.address)
+            center.confirm(center.policy(remove("ordinary"), remove("forced")))
+        emit("required_relay", ordinary=True, tcp=True, udp=True)
         for path in ("direct", "relay"):
             if path == "relay":
                 cut(client, gateway)
@@ -159,6 +265,18 @@ def exercise(exe, seconds):
             def connected():
                 return all((client.ready(key) or {}).get("path") == path for key in ("lan", gateway.target_id))
             wait_for(connected, "path " + path, 25)
+            center.confirm(center.policy(local("virtual_and_lan", SERVICES + CUSTOM)))
+            wait_for(lambda: reported("local", client, "udp:8443", "applied", [ROUTER]), "UDP grant")
+            wildcard_udp(client, gateway)
+            for ip in (ROUTER, gateway.address):
+                datagram(client, gateway, ip, True)
+                check(exchange(client, gateway, ip, 8443) == client.address, "TCP and UDP on one port")
+            datagram(other, gateway, ROUTER, False)
+            center.confirm(center.policy(local("virtual_and_lan", SERVICES + [("tcp", 8443)])), 5)
+            for ip in (ROUTER, gateway.address):
+                datagram(client, gateway, ip, False)
+                check(exchange(client, gateway, ip, 8443) == client.address, "UDP removal interrupted TCP")
+            center.confirm(center.policy(local("virtual_and_lan")), 5)
             before = ms()
             count = 0
             while ms() - before < seconds * 1000:
@@ -247,6 +365,22 @@ def exercise(exe, seconds):
         check(not elements(ROUTER), "authorization for another LAN host enabled router input")
         check(exchange(client, site, HOST, 80) == ROUTER, "host-only subnet")
         center.confirm(center.policy(behind))
+        gateway.command("nft", "add", "chain", "inet", "fw4", "input_vpn")
+        gateway.command("nft", "insert", "rule", "inet", "fw4", "input",
+                        'iifname { "test0", "mt0" } jump input_vpn')
+        gateway.command("nft", "add", "rule", "inet", "fw4", "input_vpn",
+                        'tcp dport { 22, 443 } accept')
+        gateway.command("nft", "add", "rule", "inet", "fw4", "input_vpn",
+                        f'ip saddr {{ {other.address}, 192.0.2.10 }} tcp dport 80 accept')
+        center.confirm(center.policy(local("virtual_and_lan")))
+        wait_for(lambda: reported("local", client, "http", "applied", [ROUTER]), "unrelated manual rules")
+        gateway.command("nft", "add", "set", "inet", "fw4", "vpn_ports",
+                        "{ type inet_service; elements = { 80, 8080 }; }")
+        gateway.command("nft", "add", "rule", "inet", "fw4", "input_vpn",
+                        f'ip saddr {client.address} tcp dport @vpn_ports accept')
+        wait_for(lambda: status().get("state") == "manual", "named set in fw4 zone")
+        gateway.command("nft", "flush", "chain", "inet", "fw4", "input_vpn")
+        wait_for(lambda: status().get("state") == "applied", "manual conflict cleared")
         gateway.command("nft", "insert", "rule", "inet", "fw4", "input",
                         f'iifname "mt0" ip saddr 100.78.0.0/24 ip daddr {ROUTER} tcp dport 80-81 counter accept')
         wait_for(lambda: status().get("state") == "manual", "overlapping manual range")
@@ -277,8 +411,91 @@ def exercise(exe, seconds):
                 denied(client, ip, 80)
         center.confirm(center.policy(remove("local")))
         check(not elements(ROUTER) and not elements(gateway.address), "remove")
+        stop(gateway.proc)
+        start(gateway, "policy")
+        wait_for(lambda: status().get("policy_managed"), "policy mode")
+        check(not elements(ROUTER), "policy mode needs an explicit rule")
+        center.confirm(center.policy(local("virtual_and_lan", CUSTOM)))
+        wait_for(lambda: client.ready("lan") and client.ready(gateway.target_id), "policy mode services")
+        for ip in (ROUTER, gateway.address):
+            datagram(client, gateway, ip, True)
+            check(exchange(client, gateway, ip, 8443) == client.address, "policy mode TCP")
+            with listen(gateway.net, 80):
+                denied(client, ip, 80)
+        datagram(other, gateway, ROUTER, False)
+        center.confirm(center.policy(remove("local")), 5)
+        datagram(client, gateway, ROUTER, False)
+        check(exchange(client, site, HOST, 80) == ROUTER, "subnet after managed withdrawal")
         emit("router_input", result="ok", revoke=True, expiry=True, restart=True, reload=True)
 
 
+def upgrade(current, previous):
+    with ExitStack() as stack:
+        center = Center(stack, previous)
+        gateway, client = center.enroll(1), center.enroll(2)
+        center.api("PUT", f"devices/{gateway.id}/posture", {"tags": ["gateway"], "compliant": True})
+        client.start()
+        firewall(gateway, False)
+        gateway.cmd[0] = current
+        start(gateway, "policy")
+
+        def access(services):
+            return rule("manage", center.net, gateway.target(router_access="virtual"),
+                        [client], services, grade="critical")
+
+        def status():
+            device = next(d for d in center.api("GET", "inventory")["devices"] if d["id"] == gateway.id)
+            return device["memberships"][0].get("router_input", {})
+
+        def connected():
+            return gateway.local("diagnose")["links"] and client.ready(gateway.target_id)
+
+        center.confirm(center.policy(access(SERVICES)))
+        wait_for(lambda: connected() and status().get("state") == "applied", "old center")
+        http(client, gateway, gateway.address)
+        stop(gateway.proc)
+        stop(center.server)
+        backup = center.root / "before-upgrade.sqlite"
+        subprocess.run([*center.cmd, "backup", backup], check=True)
+        center.cmd[0] = current
+        center.start()
+        gateway.command("nft", "delete", "table", "inet", "fw4")
+        firewall(gateway, False, presets_only=True)
+        gateway.cmd[0] = previous
+        start(gateway, "http ping")
+        wait_for(lambda: connected() and status().get("state") == "applied", "old agent")
+        op = center.policy(access(SERVICES + CUSTOM))
+        wait_for(lambda: any(t["reason"] == "ROUTER_UNSUPPORTED" for t in
+                             center.api("GET", "operations/" + op["operation_id"])["targets"]), "old port support")
+        http(client, gateway, gateway.address)
+        datagram(client, gateway, gateway.address, False)
+        stop(gateway.proc)
+        gateway.command("nft", "delete", "table", "inet", "fw4")
+        firewall(gateway, False)
+        gateway.cmd[0] = current
+        start(gateway, "policy")
+        center.confirm(op)
+        wait_for(lambda: connected() and status().get("policy_managed"), "both upgraded")
+        datagram(client, gateway, gateway.address, True)
+        stop(center.server)
+        center.cmd[0] = previous
+        subprocess.run([*center.cmd, "recover", backup], check=True, stdout=subprocess.DEVNULL)
+        password = secrets.token_urlsafe(24)
+        subprocess.run([*center.cmd, "recover-admin", "owner"], check=True, stdout=subprocess.DEVNULL,
+                       env={**os.environ, "MESHTERN_PASSWORD": password})
+        center.start()
+        center.token = center.login("owner", password)
+        inventory = center.api("GET", "inventory")
+        check(not inventory["rules"] and all(d["status"] == "revoked" for d in inventory["devices"]),
+              "recovery revived a rule or an old device")
+        wait_for(lambda: "8443" not in gateway.command("nft", "-nn", "list", "set", "inet", "fw4",
+                                                     "meshtern_input_udp"), "recovery cleanup", 5)
+        check(center.enroll(3).id not in (gateway.id, client.id), "recovery reused an old device")
+        emit("router_upgrade", result="ok", old_center=True, old_agent=True, backup_restored=True)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3:
+        upgrade(*sys.argv[1:])
+        sys.exit(0)
     exercise(sys.argv[1], int(os.environ.get("MESHTERN_SECONDS", 60)))

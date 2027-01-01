@@ -63,7 +63,7 @@
 |---|---|---|
 | 仅命中工作流列出的 Markdown 文档 | `docs` | 仅预检，其他项记为跳过 |
 | Web | `browser` | Playwright 使用独立 Web 目录 |
-| OpenWrt 或路由器用例 | `router` | `router_input.py` 直连和中继各 60 秒，检查双地址、拒绝与撤权 |
+| OpenWrt 或路由器用例 | `router` | `openwrt_firewall.sh` 检查配置、重载与清理，`router_input.py` 直连和中继各 60 秒，检查双地址、拒绝与撤权 |
 | 桌面、Android 或客户端用例 | `client` | `employee.py` 验证共享客户端登录、IPC 和重连，平台特有行为仍需单独验收 |
 | 共享代码、未知路径或跨模块 | `full` | 上述回归加内嵌 Web 模式。此范围仅指 CI 已接入的用例 |
 

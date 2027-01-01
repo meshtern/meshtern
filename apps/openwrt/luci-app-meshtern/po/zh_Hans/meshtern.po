@@ -1,6 +1,6 @@
 msgid ""
 msgstr ""
-"Project-Id-Version: MeshTern 0.1.1-beta.3\n"
+"Project-Id-Version: MeshTern 0.1.1-beta.4\n"
 "PO-Revision-Date: 2026-12-27 00:00+0000\n"
 "Last-Translator: MeshTern\n"
 "Language-Team: MeshTern\n"
@@ -12,6 +12,9 @@ msgstr ""
 msgid "Active links"
 msgstr "活跃链路"
 
+msgid "Additional ports"
+msgstr "其他端口"
+
 msgid "Address"
 msgstr "地址"
 
@@ -21,8 +24,11 @@ msgstr "通告地址"
 msgid "Agent unavailable"
 msgstr "无法连接代理服务"
 
-msgid "Allow MeshTern to manage services on this router"
-msgstr "允许 MeshTern 管理本机服务"
+msgid "Allow all permits only devices and services authorized in the console. Custom further limits the services. Off removes only managed input rules."
+msgstr "全开只放行控制台明确授权的来源设备和本机服务。自定义进一步限制服务。不开仅撤回托管的本机放行规则。"
+
+msgid "Allow all"
+msgstr "全开"
 
 msgid "Authorized destinations"
 msgstr "已授权目标"
@@ -66,6 +72,9 @@ msgstr "已连接"
 msgid "Control plane"
 msgstr "控制面"
 
+msgid "Custom"
+msgstr "自定义"
+
 msgid "Delivered packets"
 msgstr "已送达的数据包"
 
@@ -101,6 +110,9 @@ msgstr "入网密钥"
 
 msgid "Enrollment required"
 msgstr "等待入网"
+
+msgid "Enter a single TCP or UDP port from 1 to 65535, such as tcp:8443 or udp:53."
+msgstr "请输入 1 到 65535 之间的单个 TCP 或 UDP 端口，如 tcp:8443 或 udp:53。"
 
 msgid "Enter an HTTPS origin with an optional port"
 msgstr "请输入 HTTPS 地址，可附带端口"
@@ -153,6 +165,9 @@ msgstr "MeshTern"
 msgid "No authorized destinations"
 msgstr "暂无已授权目标"
 
+msgid "Off"
+msgstr "不开"
+
 msgid "Offline"
 msgstr "离线"
 
@@ -174,14 +189,20 @@ msgstr "中继"
 msgid "Destination"
 msgstr "目标"
 
+msgid "Router firewall"
+msgstr "本机防火墙"
+
 msgid "Running"
 msgstr "运行中"
 
 msgid "Save and apply the connection settings first. The key is used once and is never saved in UCI."
 msgstr "请先保存并应用连接设置。入网密钥仅用于本次请求，不会写入 UCI。"
 
-msgid "Selected services also require a matching MeshTern access rule."
-msgstr "所选服务还需在 MeshTern 访问控制中授权。"
+msgid "Select 1 to 64 services without duplicates."
+msgstr "请选择 1 到 64 项服务，不可重复。"
+
+msgid "Separate ports with spaces. Select up to 64 services in total."
+msgstr "端口之间用空格分隔。总计最多选择 64 项服务。"
 
 msgid "Server URL"
 msgstr "服务器地址"

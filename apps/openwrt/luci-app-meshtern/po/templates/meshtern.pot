@@ -1,6 +1,6 @@
 msgid ""
 msgstr ""
-"Project-Id-Version: MeshTern 0.1.1-beta.3\n"
+"Project-Id-Version: MeshTern 0.1.1-beta.4\n"
 "PO-Revision-Date: 2026-12-27 00:00+0000\n"
 "Last-Translator: MeshTern\n"
 "Language-Team: MeshTern\n"
@@ -12,6 +12,9 @@ msgstr ""
 msgid "Active links"
 msgstr ""
 
+msgid "Additional ports"
+msgstr ""
+
 msgid "Address"
 msgstr ""
 
@@ -21,7 +24,10 @@ msgstr ""
 msgid "Agent unavailable"
 msgstr ""
 
-msgid "Allow MeshTern to manage services on this router"
+msgid "Allow all permits only devices and services authorized in the console. Custom further limits the services. Off removes only managed input rules."
+msgstr ""
+
+msgid "Allow all"
 msgstr ""
 
 msgid "Authorized destinations"
@@ -66,6 +72,9 @@ msgstr ""
 msgid "Control plane"
 msgstr ""
 
+msgid "Custom"
+msgstr ""
+
 msgid "Delivered packets"
 msgstr ""
 
@@ -100,6 +109,9 @@ msgid "Enrollment key"
 msgstr ""
 
 msgid "Enrollment required"
+msgstr ""
+
+msgid "Enter a single TCP or UDP port from 1 to 65535, such as tcp:8443 or udp:53."
 msgstr ""
 
 msgid "Enter an HTTPS origin with an optional port"
@@ -153,6 +165,9 @@ msgstr ""
 msgid "No authorized destinations"
 msgstr ""
 
+msgid "Off"
+msgstr ""
+
 msgid "Offline"
 msgstr ""
 
@@ -174,13 +189,19 @@ msgstr ""
 msgid "Destination"
 msgstr ""
 
+msgid "Router firewall"
+msgstr ""
+
 msgid "Running"
 msgstr ""
 
 msgid "Save and apply the connection settings first. The key is used once and is never saved in UCI."
 msgstr ""
 
-msgid "Selected services also require a matching MeshTern access rule."
+msgid "Select 1 to 64 services without duplicates."
+msgstr ""
+
+msgid "Separate ports with spaces. Select up to 64 services in total."
 msgstr ""
 
 msgid "Server URL"

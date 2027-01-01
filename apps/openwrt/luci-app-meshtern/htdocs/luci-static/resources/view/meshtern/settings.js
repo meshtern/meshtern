@@ -22,9 +22,57 @@ function validateUrl(section, value) {
 	return _('Enter an HTTPS origin with an optional port');
 }
 
+function routerFirewall(section) {
+	const mode = section.option(form.ListValue, 'manage_services', _('Router firewall'),
+		_('Allow all permits only devices and services authorized in the console. Custom further limits the services. Off removes only managed input rules.'));
+	mode.widget = 'radio';
+	mode.default = '0';
+	mode.rmempty = false;
+	mode.value('policy', _('Allow all'));
+	mode.value('1', _('Custom'));
+	mode.value('0', _('Off'));
+
+	const presets = [
+		['service_http', _('HTTP (TCP 80)'), 'tcp:80'],
+		['service_https', _('HTTPS (TCP 443)'), 'tcp:443'],
+		['service_ping', _('IPv4 Ping'), 'ping']
+	].map(function([name, label, value]) {
+		const flag = section.option(form.Flag, name, label);
+		flag.depends('manage_services', '1');
+		flag.retain = true;
+		flag.rmempty = false;
+		return { flag, value };
+	});
+	const ports = section.option(form.Value, 'service_ports', _('Additional ports'),
+		_('Separate ports with spaces. Select up to 64 services in total.'));
+	ports.placeholder = 'tcp:8443 udp:53';
+	ports.depends('manage_services', '1');
+	ports.retain = true;
+	ports.validate = function(id, value) {
+		for (const service of value.split(/ +/).filter(Boolean)) {
+			const port = /^(tcp|udp):([1-9][0-9]{0,4})$/.exec(service);
+			if (!port || Number(port[2]) > 65535)
+				return _('Enter a single TCP or UDP port from 1 to 65535, such as tcp:8443 or udp:53.');
+		}
+		return true;
+	};
+	ports.parse = function(id) {
+		if (this.isActive(id)) {
+			const selected = presets.filter(preset => preset.flag.formvalue(id) === '1').map(preset => preset.value);
+			const services = selected.concat(this.formvalue(id).split(/ +/).filter(Boolean));
+			if (!services.length || services.length > 64 || new Set(services).size !== services.length)
+				return Promise.reject(new TypeError(_('Select 1 to 64 services without duplicates.')));
+		}
+		return form.Value.prototype.parse.call(this, id);
+	};
+}
+
 return view.extend({
 	render: function() {
-		const map = new form.Map('meshtern', _('MeshTern'));
+		const map = new form.Map('meshtern', [
+			E('img', { src: L.resource('view/meshtern/tern.svg'), width: 32, height: 32, alt: '' }),
+			' ', _('MeshTern')
+		]);
 		const section = map.section(form.NamedSection, 'main', 'meshtern');
 		const enabled = section.option(form.Flag, 'enabled', _('Enable MeshTern'));
 		enabled.rmempty = false;
@@ -88,19 +136,7 @@ return view.extend({
 		zone.validate = function(section, value) {
 			return (/^\w+$/.test(value) && !/^wan6?$/.test(value)) || _('Choose a LAN zone');
 		};
-		const manage = section.option(form.Flag, 'manage_services', _('Allow MeshTern to manage services on this router'),
-			_('Selected services also require a matching MeshTern access rule.'));
-		manage.rmempty = false;
-		for (const [name, label] of [
-			['service_http', _('HTTP (TCP 80)')],
-			['service_https', _('HTTPS (TCP 443)')],
-			['service_ping', _('IPv4 Ping')]
-		]) {
-			const service = section.option(form.Flag, name, label);
-			service.depends('manage_services', '1');
-			service.retain = true;
-			service.rmempty = false;
-		}
+		routerFirewall(section);
 
 		const key = section.option(form.DummyValue, '_key', _('Enrollment key'),
 			_('Save and apply the connection settings first. The key is used once and is never saved in UCI.'));

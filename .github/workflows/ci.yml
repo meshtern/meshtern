@@ -37,7 +37,7 @@ jobs:
               case "$path" in
                 docs/*.md|.trellis/*.md|README*.md|AGENTS.md|DESIGN.md) continue ;;
                 apps/web/*) suite=browser ;;
-                apps/openwrt/*|tests/lab/router_input.py) suite=router ;;
+                apps/openwrt/*|tests/lab/router_input.py|tests/lab/openwrt_firewall.sh) suite=router ;;
                 apps/desktop/*|apps/android/*|tests/lab/employee.py) suite=client ;;
                 *) scope=full; break ;;
               esac
@@ -100,7 +100,9 @@ jobs:
         timeout-minutes: 8
         env:
           MESHTERN_SECONDS: 60
-        run: unshare -Urn -- python3 tests/lab/router_input.py target/debug/meshtern
+        run: |
+          bash tests/lab/openwrt_firewall.sh
+          unshare -Urn -- python3 tests/lab/router_input.py target/debug/meshtern
       - name: Exercise client sign-in, IPC and reconnect
         if: needs.preflight.outputs.scope == 'full' || needs.preflight.outputs.scope == 'client'
         timeout-minutes: 5

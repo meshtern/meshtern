@@ -36,3 +36,36 @@ meshtern_load() {
 	done
 	return 0
 }
+
+meshtern_router_services() {
+	local mode service port ports selected='' count=0
+	mode=$(uci -q get meshtern.main.manage_services) || mode=0
+	case "$mode" in
+		0) echo off; return ;;
+		policy) echo policy; return ;;
+		1) ;; # The original local opt-in always means a restricted list.
+		*) return 1 ;;
+	esac
+	for service in http https ping; do
+		case "$(uci -q get "meshtern.main.service_$service")" in
+			1) selected="${selected:+$selected }$service"; count=$((count + 1)) ;;
+			0|'') ;;
+			*) return 1 ;;
+		esac
+	done
+	ports=$(uci -q get meshtern.main.service_ports) || ports=
+	case "$ports" in *[!tcpud0-9:\ ]*) return 1 ;; esac
+	for service in $ports; do
+		case "$service" in tcp:*|udp:*) ;; *) return 1 ;; esac
+		port=${service#*:}
+		case "$port" in ''|0*|*[!0-9]*|??????*) return 1 ;; esac
+		[ "$port" -le 65535 ] || return 1
+		case "$service" in tcp:80) service=http ;; tcp:443) service=https ;; esac
+		case " $selected " in *" $service "*) return 1 ;; esac
+		[ "$count" -lt 64 ] || return 1
+		selected="${selected:+$selected }$service"
+		count=$((count + 1))
+	done
+	[ -n "$selected" ] || return 1
+	printf '%s\n' "$selected"
+}
