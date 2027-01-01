@@ -68,7 +68,8 @@ jobs:
   rust:
     needs: preflight
     if: needs.preflight.outputs.scope != 'docs'
-    runs-on: ubuntu-latest
+    # Match the network lab's Python 3.12 and nftables versions.
+    runs-on: ubuntu-24.04
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
     steps:
@@ -101,12 +102,12 @@ jobs:
         env:
           MESHTERN_SECONDS: 60
         run: |
-          bash tests/lab/openwrt_firewall.sh
-          unshare -Urn -- python3 tests/lab/router_input.py target/debug/meshtern
+          sudo -n bash tests/lab/openwrt_firewall.sh
+          sudo -n --preserve-env=MESHTERN_SECONDS unshare -Urn -- /usr/bin/python3 -B tests/lab/router_input.py target/debug/meshtern
       - name: Exercise client sign-in, IPC and reconnect
         if: needs.preflight.outputs.scope == 'full' || needs.preflight.outputs.scope == 'client'
         timeout-minutes: 5
-        run: unshare -Urn -- python3 tests/lab/employee.py target/debug/meshtern
+        run: sudo -n unshare -Urn -- /usr/bin/python3 -B tests/lab/employee.py target/debug/meshtern
       - name: Exercise the Web console
         if: needs.preflight.outputs.scope == 'full' || needs.preflight.outputs.scope == 'browser'
         working-directory: apps/web
