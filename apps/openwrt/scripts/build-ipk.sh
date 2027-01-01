@@ -42,7 +42,8 @@ verify_apk() {
     local stage=$1 apk_file=$2 name=$3 apk_arch=$4 depends=$5
     local verify_root=$stage/verify path
     local expected=(usr/bin/meshtern-agent etc/config/meshtern
-        usr/share/nftables.d/ruleset-pre/meshtern.nft usr/share/nftables.d/chain-post/input/meshtern.nft)
+        usr/share/nftables.d/ruleset-pre/meshtern.nft usr/share/nftables.d/chain-post/input/meshtern.nft
+        usr/share/nftables.d/chain-post/input_wan/meshtern.nft)
     if [[ $name == luci-app-meshtern ]]; then
         expected=(usr/lib/lua/luci/i18n/meshtern.zh-cn.lmo)
     fi
@@ -142,6 +143,7 @@ package_agent() {
     done
     install -Dm644 "$files/meshtern-sets.nft" "$data/usr/share/nftables.d/ruleset-pre/meshtern.nft"
     install -Dm644 "$files/meshtern-input.nft" "$data/usr/share/nftables.d/chain-post/input/meshtern.nft"
+    install -Dm644 "$files/meshtern-wan.nft" "$data/usr/share/nftables.d/chain-post/input_wan/meshtern.nft"
     bash tools/edge-licenses.sh "$data/usr/share/licenses/meshtern"
     mkdir -p "$stage/control"
     echo /etc/config/meshtern > "$stage/control/conffiles"
@@ -172,7 +174,7 @@ if [ "${PKG_UPGRADE:-}" != 1 ]; then
 fi
 SH
     chmod 755 "$stage/control/preinst" "$stage/control/postinst" "$stage/control/prerm"
-    package meshtern-agent "$arch" 'kmod-tun, ca-bundle, ip-full, nftables-json, firewall4' 'MeshTern edge agent'
+    package meshtern-agent "$arch" 'kmod-tun, ca-bundle, ip-full, ss, kmod-inet-diag, nftables-json, firewall4' 'MeshTern edge agent'
 }
 
 for cpu in x86_64 aarch64; do

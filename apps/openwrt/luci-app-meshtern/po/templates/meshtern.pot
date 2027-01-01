@@ -24,16 +24,28 @@ msgstr ""
 msgid "Agent unavailable"
 msgstr ""
 
-msgid "Allow all permits only devices and services authorized in the console. Custom further limits the services. Off removes only managed input rules."
+msgid "Allow all permits only devices and services authorized in the console. Custom further limits the services. Off removes only MeshTern rules for router services."
 msgstr ""
 
 msgid "Allow all"
+msgstr ""
+
+msgid "Allow direct connections from WAN"
+msgstr ""
+
+msgid "Allow incoming UDP traffic only on the MeshTern tunnel listener."
+msgstr ""
+
+msgid "Ask the upstream gateway to map the tunnel UDP port during automatic discovery. The local firewall stays unchanged."
 msgstr ""
 
 msgid "Authorized destinations"
 msgstr ""
 
 msgid "Automatic"
+msgstr ""
+
+msgid "Automatic port mapping"
 msgstr ""
 
 msgid "Available"

@@ -24,7 +24,7 @@ function validateUrl(section, value) {
 
 function routerFirewall(section) {
 	const mode = section.option(form.ListValue, 'manage_services', _('Router firewall'),
-		_('Allow all permits only devices and services authorized in the console. Custom further limits the services. Off removes only managed input rules.'));
+		_('Allow all permits only devices and services authorized in the console. Custom further limits the services. Off removes only MeshTern rules for router services.'));
 	mode.widget = 'radio';
 	mode.default = '0';
 	mode.rmempty = false;
@@ -127,6 +127,14 @@ return view.extend({
 		const advertise = section.option(form.Value, 'advertise', _('Advertised endpoint'));
 		advertise.placeholder = _('Automatic');
 		advertise.datatype = 'or(hostport,ipaddrport(1))';
+		const wan = section.option(form.Flag, 'allow_p2p_wan', _('Allow direct connections from WAN'),
+			_('Allow incoming UDP traffic only on the MeshTern tunnel listener.'));
+		wan.default = '0';
+		wan.rmempty = false;
+		const mapping = section.option(form.Flag, 'port_mapping', _('Automatic port mapping'),
+			_('Ask the upstream gateway to map the tunnel UDP port during automatic discovery. The local firewall stays unchanged.'));
+		mapping.default = '0';
+		mapping.rmempty = false;
 		const router = section.option(form.Flag, 'subnet_router', _('LAN subnet router'));
 		router.rmempty = false;
 		const zone = section.option(form.Value, 'lan_zone', _('LAN firewall zone'));

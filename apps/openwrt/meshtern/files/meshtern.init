@@ -33,6 +33,7 @@ remove_rules() {
 	local chain="$1" wanted="$2"
 	nft -s -a list chain inet fw4 "$chain" 2>/dev/null | awk -v chain="$chain" -v rules="$wanted" '
 		BEGIN {
+			lan = chain == "forward" || chain == "srcnat"
 			n = split(rules, lines, "\n")
 			for (i = 1; i <= n; i++) owned[lines[i]] = 1
 		}
@@ -41,9 +42,9 @@ remove_rules() {
 			sub(/^[[:space:]]+/, "")
 			sub(/ # handle [0-9]+$/, "")
 			rule = $0
-			tagged = chain != "input" && sub(/ comment "MeshTern LAN"$/, "")
+			tagged = lan && sub(/ comment "MeshTern LAN"$/, "")
 			if (!tagged && !(rule in owned)) next
-			if (chain != "input" && !/^[io]ifname "[a-zA-Z0-9-]+" drop$/ &&
+			if (lan && !/^[io]ifname "[a-zA-Z0-9-]+" drop$/ &&
 			    !/^iifname "[a-zA-Z0-9_.-]+" oifname "[a-zA-Z0-9_.-]+" ip6? [ds]addr [0-9a-f:.]+\/[0-9]+ (ct state established,related )?(accept|masquerade)$/) next
 			handles[rule] = handle
 			seen[rule]++
@@ -91,6 +92,12 @@ clear_firewall() {
 	local chain file wanted legacy='' result=0
 	{
 		flock -x 9 || return 1
+		file="$rules/p2p-wan"
+		if [ -f "$file" ] || [ -f "$file.nft" ]; then
+			wanted=$(cat "$file" 2>/dev/null || cat "$file.nft") || return 1
+			rm -f "$file.nft" || return 1
+			remove_rules input_wan "$wanted" && rm -f "$file" || result=1
+		fi
 		clear_input || result=1
 		file="$rules/lan-forward.nft"
 		if [ -s "$file" ] && [ -s "$rules/lan-srcnat.nft" ]; then
@@ -180,17 +187,74 @@ install_input() {
 	} | nft -f -
 }
 
+wan_rule() {
+	# The agent can switch from 0.0.0.0 to IPv6 or a dual-stack socket at startup.
+	ss -HlnOupe "sport = :$2" 2>/dev/null | awk -v pid="$1" -v port="$2" '
+		$1 == "UNCONN" && $4 ~ (":" port "$") && index($6, ",pid=" pid ",fd=") && $7 ~ /^ino:[0-9]+$/ {
+			host = $4
+			sub(/:[0-9]+$/, "", host)
+			if (host ~ /^127\./ || host == "[::1]") next
+			inode = substr($7, 5)
+			count++
+			if (host == "0.0.0.0") { scope = "meta nfproto ipv4 "; next }
+			if (host == "[::]") { scope = "meta nfproto ipv6 "; next }
+			if (host == "*" && / v6only:0( |$)/) next
+			if (host ~ /^[0-9.]+$/) { scope = "ip daddr " host " "; next }
+			if (host ~ /^\[[a-f0-9:]+\]$/) { scope = "ip6 daddr " substr(host, 2, length(host)-2) " "; next }
+			bad = 1
+		}
+		END {
+			if (bad || count != 1) exit 1
+			printf "%sudp dport %d counter accept comment \"MeshTern WAN %s:%s\"\n", scope, port, pid, inode
+		}'
+}
+
+install_wan() {
+	local pid="$1" port="$2" ready="$3" previous="$4" current rule handle file="$rules/p2p-wan"
+	local command="add rule inet fw4 input_wan"
+	# IPC atomically replaces service.json only after all listeners have bound.
+	while [ -e "/proc/$pid/fd/8" ]; do
+		current=$(ls -i "$ready" 2>/dev/null) || current=''
+		[ -z "$current" ] || [ "$current" = "$previous" ] || break
+		sleep 1
+	done
+	[ -e "/proc/$pid/fd/8" ] || return 0
+	{
+		flock -x 9 || return 1
+		handle=$(nft -a list chain inet fw4 input_wan | awk '
+			/^[[:space:]]*jump (log_)?(accept|reject|drop)_from_wan # handle [0-9]+$/ { h=$NF }
+			END { print h }')
+		rule=$(wan_rule "$pid" "$port") || return 1
+		mkdir -p "$rules" || return 1
+		# Publish a complete include while retaining the exact rule for orphan cleanup.
+		printf '%s\n' "$rule" > "$file" && ln "$file" "$file.nft" || return 1
+		# Match fw4 chain-post: keep user rules ahead of this exception.
+		[ -z "$handle" ] || command="insert rule inet fw4 input_wan position $handle"
+		printf '%s %s\n' "$command" "$rule" | nft -f - && return 0
+		rm -f "$file.nft" "$file"
+		return 1
+	} 9>"$fw4_lock"
+}
+
 run_agent() {
-	local tun="$1" subnet_router="$2" routes="$3"
-	shift 3
+	local tun="$1" subnet_router="$2" routes="$3" wan_port="$4" pid rest ready previous
+	shift 4
 	exec 8>"$agent_lock"
 	flock -x 8 || return 1
 	clear_firewall || return 1
-	case "$subnet_router:$MESHTERN_ROUTER_SERVICES" in 0:off|0:failed) exec "$@" ;; esac
+	case "$subnet_router:$MESHTERN_ROUTER_SERVICES:$wan_port" in 0:off:|0:failed:) exec "$@" ;; esac
 	[ ! -e "/sys/class/net/$tun" ] || { logger -t meshtern "TUN name already in use"; return 1; }
+	if [ -n "$wan_port" ]; then
+		read -r pid rest < /proc/self/stat
+		ready="$3/service.json"
+		previous=$(ls -i "$ready" 2>/dev/null) || previous=''
+	fi
 	# exec keeps the procd PID and lock. Even SIGKILL releases it for cleanup.
 	(
 		exec 8>&-
+		if [ -n "$wan_port" ]; then
+			install_wan "$pid" "$wan_port" "$ready" "$previous" || logger -t meshtern "Cannot allow WAN access to the tunnel listener"
+		fi
 		service_stopped || logger -t meshtern "Cannot remove managed firewall rules"
 	) &
 	{
@@ -228,10 +292,20 @@ start_service() {
 		lan_devices=$(printf '%s\n' "$routes" | awk 'NF && !seen[$1]++ {printf "%s%s", sep, $1; sep=" "}')
 		[ -n "$routes" ] || logger -t meshtern "Waiting for a connected LAN subnet in the configured zone"
 	fi
+	register_agent
+}
+
+register_agent() {
+	local wan_port=''
+	if [ "$(uci -q get meshtern.main.allow_p2p_wan)" = 1 ]; then
+		# ss accepts octal port numbers. The agent always parses decimal.
+		wan_port=$(printf '%s\n' "${listen##*:}" | sed 's/^0*//')
+	fi
 	procd_open_instance
-	procd_set_param command /bin/sh -c '. /etc/init.d/meshtern; run_agent "$@"' meshtern "$tun" "$subnet_router" "$routes" \
+	procd_set_param command /bin/sh -c '. /etc/init.d/meshtern; run_agent "$@"' meshtern "$tun" "$subnet_router" "$routes" "$wan_port" \
 		/usr/bin/meshtern-agent --home "$home" agent --tun "$tun" --listen "$listen"
 	procd_set_param env "MESHTERN_ROUTER_SERVICES=$router_services" "MESHTERN_ROUTER_LAN=$lan_devices"
+	[ "$(uci -q get meshtern.main.port_mapping)" != 1 ] || procd_append_param env MESHTERN_PORT_MAPPING=1
 	[ -z "$advertise" ] || procd_append_param command --advertise "$advertise"
 	procd_set_param respawn 3600 5 5
 	procd_set_param stderr 1

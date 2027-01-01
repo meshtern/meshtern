@@ -24,17 +24,29 @@ msgstr "通告地址"
 msgid "Agent unavailable"
 msgstr "无法连接代理服务"
 
-msgid "Allow all permits only devices and services authorized in the console. Custom further limits the services. Off removes only managed input rules."
-msgstr "全开只放行控制台明确授权的来源设备和本机服务。自定义进一步限制服务。不开仅撤回托管的本机放行规则。"
+msgid "Allow all permits only devices and services authorized in the console. Custom further limits the services. Off removes only MeshTern rules for router services."
+msgstr "全开只放行控制台明确授权的来源设备和本机服务。自定义进一步限制服务。不开仅撤回 MeshTern 为本机服务添加的规则。"
 
 msgid "Allow all"
 msgstr "全开"
+
+msgid "Allow direct connections from WAN"
+msgstr "允许从 WAN 直连"
+
+msgid "Allow incoming UDP traffic only on the MeshTern tunnel listener."
+msgstr "仅放行发往 MeshTern 隧道监听端口的 UDP 流量。"
+
+msgid "Ask the upstream gateway to map the tunnel UDP port during automatic discovery. The local firewall stays unchanged."
+msgstr "仅在自动发现时向上级网关申请隧道 UDP 端口映射。本机防火墙保持不变。"
 
 msgid "Authorized destinations"
 msgstr "已授权目标"
 
 msgid "Automatic"
 msgstr "自动"
+
+msgid "Automatic port mapping"
+msgstr "自动端口映射"
 
 msgid "Available"
 msgstr "可用"

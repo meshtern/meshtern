@@ -15,7 +15,7 @@ define Package/meshtern-agent
   SECTION:=net
   CATEGORY:=Network
   TITLE:=MeshTern edge agent
-  DEPENDS:=@(x86_64||aarch64) +kmod-tun +ca-bundle +ip-full +nftables-json +firewall4
+  DEPENDS:=@(x86_64||aarch64) +kmod-tun +ca-bundle +ip-full +ss +kmod-inet-diag +nftables-json +firewall4
 endef
 
 define Package/meshtern-agent/conffiles
@@ -46,9 +46,10 @@ define Package/meshtern-agent/install
 	$(foreach chain,forward srcnat,\
 		$(INSTALL_DIR) $(1)/usr/share/nftables.d/chain-pre/$(chain); \
 		$(INSTALL_DATA) ./files/meshtern-$(chain).nft $(1)/usr/share/nftables.d/chain-pre/$(chain)/meshtern.nft;)
-	$(INSTALL_DIR) $(1)/usr/share/nftables.d/ruleset-pre $(1)/usr/share/nftables.d/chain-post/input
+	$(INSTALL_DIR) $(1)/usr/share/nftables.d/ruleset-pre $(1)/usr/share/nftables.d/chain-post/input $(1)/usr/share/nftables.d/chain-post/input_wan
 	$(INSTALL_DATA) ./files/meshtern-sets.nft $(1)/usr/share/nftables.d/ruleset-pre/meshtern.nft
 	$(INSTALL_DATA) ./files/meshtern-input.nft $(1)/usr/share/nftables.d/chain-post/input/meshtern.nft
+	$(INSTALL_DATA) ./files/meshtern-wan.nft $(1)/usr/share/nftables.d/chain-post/input_wan/meshtern.nft
 endef
 
 $(eval $(call BuildPackage,meshtern-agent))

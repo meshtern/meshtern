@@ -28,13 +28,13 @@ apk add --allow-untrusted /tmp/meshtern-agent_*.apk /tmp/luci-app-meshtern_*.apk
 /etc/init.d/meshtern enable
 ```
 
-Both formats depend on `kmod-tun`, `ca-bundle`, `ip-full`, `nftables-json` and `firewall4`. Use the kernel module from the router's own firmware feed.
+Both formats depend on `kmod-tun`, `ca-bundle`, `ip-full`, `ss`, `kmod-inet-diag`, `nftables-json` and `firewall4`. Use the kernel modules from the router's own firmware feed.
 
 ## Enroll in LuCI
 
 1. Refresh LuCI and open **Services → MeshTern → Settings**. Enter the **Server URL**, for example `https://vpn.example.org`. Leave **gRPC URL** empty to use the endpoint returned after enrollment key validation. If none is configured, the agent uses the server host on port 28444. Enter an explicit HTTPS origin to override it.
 2. Leave **CA PEM path** empty for public HTTPS. For a self-signed server, import its CA as a single PEM certificate up to 16 KiB. The upload replaces `/etc/meshtern/ca.pem`. You can also select an existing PEM path under `/etc/meshtern/` or `/etc/ssl/certs/`.
-3. Leave the TUN name at `mt0` and the listener at `0.0.0.0:31000` unless they conflict with another service. Leave the advertised endpoint empty for automatic discovery. For a fixed endpoint, enter a reachable host and port. The package leaves WAN input policy unchanged. See [discovery and fixed endpoints](../../docs/deployment.md#discovery-and-fixed-endpoints).
+3. Leave the TUN name at `mt0` and the listener at `0.0.0.0:31000` unless they conflict with another service. Leave the advertised endpoint empty for [automatic discovery](../../docs/deployment.md#discovery-and-fixed-endpoints). For a fixed endpoint, enter a reachable host and port. [WAN access and port mapping](#wan-access-and-port-mapping) are optional.
 4. Check **Enable MeshTern** and choose **Save & Apply**. Paste the enrollment key and choose **Enroll**. The form clears the key immediately. If approval is pending, wait for approval and submit the same key again without changing the device name or home.
 5. Open **Status**. Check the virtual IP and control connection. Each authorized destination shows its path, transport and latency when available. Direct paths distinguish LAN from public connections. Relayed paths identify the first edge node when known. **Disconnect** pauses the tunnel while the agent keeps running. Clear **Enable MeshTern** and apply to stop the service.
 
@@ -66,6 +66,19 @@ meshtern-agent --home /etc/meshtern diagnose
 logread -e meshtern
 ```
 
+## WAN access and port mapping
+
+Both switches in **Settings** default to off, including after an upgrade from a version without them. Each requires an explicit `1` and works independently of **Router firewall** and **LAN subnet router**.
+
+| Setting | UCI option under `meshtern.main` | Effect |
+| --- | --- | --- |
+| **Allow direct connections from WAN** | `allow_p2p_wan` | Accept UDP on the agent's tunnel listener from the fw4 `wan` zone. The default port is `31000`. |
+| **Automatic port mapping** | `port_mapping` | Pass `MESHTERN_PORT_MAPPING=1` to the agent to request a temporary UDP mapping from the upstream gateway during automatic discovery. A fixed endpoint disables mapping. The local firewall stays unchanged. |
+
+For WAN access, set **Listen address** to a local address and a fixed port from 1 to 65535. The init script checks the running agent's socket, including its address family and binding. It adds no exception for a failed start, a loopback listener or port `0`. The advertised endpoint does not select the firewall port.
+
+Choose **Save & Apply**. Check `nft list chain inet fw4 input_wan` for the `MeshTern WAN` rule. Earlier firewall rules still apply. The rule survives a firewall reload and is removed when you turn off WAN access or the agent exits. No TCP port, management service or LAN forwarding is enabled by either switch. A gateway may decline the mapping, and neither option guarantees a direct connection.
+
 ## Route an authorized LAN subnet
 
 Choose a dedicated LAN firewall zone, for example `lan` with `br-lan` on `192.168.31.0/24`. Run `fw4 zone lan` to check zone membership. Enable **LAN subnet router** in Settings or run the following.
@@ -91,7 +104,7 @@ Traffic to the router itself uses the firewall's `input` chain. In **Services �
 | --- | --- | --- |
 | **Allow all** (全开) | `policy` | Follow the console's grants. Without a grant, no service opens. |
 | **Custom** (自定义) | `1` | Restrict console grants to the selected services. |
-| **Off** (不开) | `0` or missing | Default. Remove managed input rules while keeping LAN forwarding and manual rules. |
+| **Off** (不开) | `0` or missing | Default. Remove managed router service rules while keeping WAN settings, LAN forwarding and manual rules. |
 
 Upgrades preserve the old switch and service selections. A previously enabled switch selects **Custom**. Only this mode shows **HTTP (TCP 80)**, **HTTPS (TCP 443)**, **IPv4 Ping** and **Additional ports**. Separate entries such as `tcp:8443 udp:53` with spaces. Select 1 to 64 distinct services including the checkboxes. Each port must be a single decimal number from 1 to 65535. TCP 80 and 443 count as HTTP and HTTPS. Ping allows IPv4 echo requests. Empty or invalid custom selections, duplicates, ranges and wildcards disable managed input. Switching modes retains the custom selection.
 
@@ -119,7 +132,7 @@ nft list set inet fw4 meshtern_input_udp
 nft list set inet fw4 meshtern_input_ping
 ```
 
-The package installs TUN-only input rules and three empty timeout sets. The agent refreshes exact source and destination IPv4 pairs, including the destination port for TCP and UDP. Entries expire within three seconds without refresh. A firewall reload clears all three sets and the agent restores active grants. The package leaves WAN policy and the services' listening addresses unchanged.
+Router service management installs TUN-only input rules and three empty timeout sets. The agent refreshes exact source and destination IPv4 pairs, including the destination port for TCP and UDP. Entries expire within three seconds without refresh. A firewall reload clears all three sets and the agent restores active grants. These modes leave WAN policy and the services' listening addresses unchanged.
 
 The init script passes `MESHTERN_ROUTER_SERVICES` to the agent as `policy`, a space-separated custom selection such as `https tcp:8443 udp:53`, `off` or `failed`. The built-in service names are `http`, `https` and `ping`. `MESHTERN_ROUTER_LAN` lists the resolved LAN interfaces and stays empty until a private subnet is available. Older agents support only the three built-in services.
 
@@ -127,7 +140,7 @@ Stopping the agent or killing its process removes the managed input and forwardi
 
 ## Build packages
 
-Run `bash tests/lab/openwrt_firewall.sh` from the repository root on Linux or WSL2 with `ip`, `nft` and unprivileged user namespaces. It checks the UCI conversion, firewall reload and cleanup in a private network namespace.
+Run `bash tests/lab/openwrt_firewall.sh` from the repository root on Linux or WSL2 with Python 3, `ip`, `ss`, `nft`, `nsenter` and unprivileged user namespaces. It checks UCI and procd settings, WAN traffic, firewall reload and cleanup in isolated network namespaces.
 
 Run [build-ipk.sh](scripts/build-ipk.sh) from a Linux or WSL2 checkout with Rust, GNU tar, binutils, the two musl toolchains and LuCI's `po2lmo`. The [Cargo wrapper](../../tools/cargo.sh) supplies the pinned Cargo and protoc. The license step uses Debian/Ubuntu's `/usr/share/common-licenses/GPL-3`. Set the SDK directories below to your extracted OpenWrt SDKs with their toolchains installed.
 
