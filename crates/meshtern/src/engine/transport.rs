@@ -32,6 +32,10 @@ use tokio::{
     task::{JoinHandle, JoinSet},
     time::{interval, sleep, timeout},
 };
+#[cfg(windows)]
+use windows_sys::Win32::Networking::WinSock::{
+    WSAEHOSTDOWN, WSAEHOSTUNREACH, WSAENETRESET, WSAENETUNREACH, WSAETIMEDOUT,
+};
 
 #[cfg(any(windows, feature = "wireguard", test))]
 pub(super) const MAX_IP_PACKET: usize = 3800;
@@ -67,9 +71,39 @@ pub struct Socket {
     pub(super) stun: super::stun::Binding,
     pub dual_stack: bool,
     pub(super) admission: Admission,
+    pub(super) recv_failure: parking_lot::Mutex<Option<io::Error>>,
 }
 
 impl Socket {
+    async fn recv_result<T>(&self, result: io::Result<T>) -> io::Result<Option<T>> {
+        let error = match crate::client::listener_result(result).await {
+            Ok(item) => return Ok(item),
+            Err(error) => error,
+        };
+        // Winsock can report a previous datagram's path failure on the shared listener.
+        #[cfg(windows)]
+        if matches!(
+            error.raw_os_error(),
+            Some(WSAENETRESET | WSAENETUNREACH | WSAEHOSTUNREACH | WSAEHOSTDOWN | WSAETIMEDOUT)
+        ) {
+            sleep(Duration::from_millis(10)).await;
+            return Ok(None);
+        }
+        // EasyTier closes its accept queue on receive failure and returns only EOF.
+        *self.recv_failure.lock() = Some(match error.raw_os_error() {
+            Some(code) => io::Error::from_raw_os_error(code),
+            None => error.kind().into(),
+        });
+        Err(error)
+    }
+
+    fn accept_error(&self, error: io::Error) -> io::Error {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            return self.recv_failure.lock().take().unwrap_or(error);
+        }
+        error
+    }
+
     pub(super) fn destination(&self, addr: SocketAddr) -> SocketAddr {
         match addr {
             SocketAddr::V4(v4) if self.dual_stack => {
@@ -93,10 +127,9 @@ impl VirtualUdpSocket for Socket {
     }
     async fn recv_from(&self, bytes: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         loop {
-            let Some((count, mut addr)) =
-                crate::client::listener_result(self.udp.recv_from(bytes).await).await?
-            else {
-                continue;
+            let (count, mut addr) = match self.recv_result(self.udp.recv_from(bytes).await).await? {
+                Some(packet) => packet,
+                None => continue,
             };
             addr.set_ip(addr.ip().to_canonical());
             let packet = &bytes[..count];
@@ -569,7 +602,7 @@ pub(super) async fn serve(shared: super::Shared, local: Arc<Local>) -> Result<()
     loop {
         tokio::select! {
             session = local.layer.accept() => {
-                let session = session?;
+                let session = session.map_err(|error| local.socket.accept_error(error))?;
                 if pending.len() >= 128 {
                     continue;
                 }
@@ -662,6 +695,43 @@ impl Worker {
             .await??;
         }
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn udp_path_errors_keep_the_listener_and_fatal_errors_survive_eof() -> io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{WSAEACCES, WSAENOTSOCK};
+
+    let socket = Socket {
+        udp: UdpSocket::bind("127.0.0.1:0").await?,
+        dual_stack: false,
+        stun: Default::default(),
+        admission: Default::default(),
+        recv_failure: Default::default(),
+    };
+    for code in [
+        WSAENETRESET,
+        WSAENETUNREACH,
+        WSAEHOSTUNREACH,
+        WSAEHOSTDOWN,
+        WSAETIMEDOUT,
+    ] {
+        let error = io::Error::from_raw_os_error(code);
+        assert!(socket.recv_result::<()>(Err(error)).await?.is_none());
+    }
+    assert!(socket.recv_failure.lock().is_none());
+    socket.send_to(b"ok", socket.local_addr()?).await?;
+    let mut buf = [0; 16];
+    let (len, _) = timeout(Duration::from_secs(1), socket.recv_from(&mut buf)).await??;
+    assert_eq!(&buf[..len], b"ok");
+    for code in [WSAEACCES, WSAENOTSOCK] {
+        let error = io::Error::from_raw_os_error(code);
+        assert!(socket.recv_result::<()>(Err(error)).await.is_err());
+        let cause = socket.accept_error(io::ErrorKind::UnexpectedEof.into());
+        assert_eq!(cause.raw_os_error(), Some(code));
+        assert!(socket.recv_failure.lock().is_none());
+    }
+    Ok(())
 }
 
 #[test]

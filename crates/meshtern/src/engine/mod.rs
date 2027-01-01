@@ -627,6 +627,7 @@ async fn start(
         stun: Default::default(),
         dual_stack,
         admission: Default::default(),
+        recv_failure: Default::default(),
     });
     let state = State::default();
     #[cfg(feature = "wireguard")]

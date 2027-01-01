@@ -290,6 +290,7 @@ pub(super) mod tests {
             udp: UdpSocket::bind(address).await?,
             dual_stack: false,
             admission: Default::default(),
+            recv_failure: Default::default(),
             stun: Default::default(),
         });
         let local = Local {

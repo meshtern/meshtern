@@ -261,6 +261,7 @@ mod tests {
             udp: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
             dual_stack: false,
             admission: Default::default(),
+            recv_failure: Default::default(),
             stun: Binding::default(),
         };
         socket.stun.enabled.store(enabled, Ordering::Relaxed);
