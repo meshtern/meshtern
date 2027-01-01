@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="apps/web/public/tern.svg" width="72" height="72" alt="MeshTern" />
+  <a href="docs/brand/README.md"><img src="apps/web/public/tern.svg" width="72" height="72" alt="MeshTern" /></a>
   <h1>MeshTern</h1>
   <p>可自托管的零信任组网 VPN，由目标端按服务和端口执行访问策略。</p>
   <p>
@@ -22,6 +22,8 @@
 </div>
 
 **测试版 `v0.1.1-beta.3`**　从「设备」进入控制台。在「访问控制」中直接选择指定设备、本人设备、同网设备或标签节点，支持可视化与 JSON 策略双向编辑，高危变更支持预览确认。新网络默认拒绝访问。OpenWrt 支持按设备授权访问[路由器本机服务](apps/openwrt/README.md#services-on-the-router)，可同时使用虚拟 IP 和 LAN 地址。详见[策略契约](docs/beta1-policy.md)。
+
+[beta.4 源码](docs/roadmap.md)新增设备改名、精简的 Windows 和 Android 首页，以及 OpenWrt 防火墙三模式和自定义 TCP、UDP 端口。下方下载说明仍指向 beta.3。
 
 ## 产品截图
 

@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="apps/web/public/tern.svg" width="72" height="72" alt="MeshTern" />
+  <a href="docs/brand/README.md"><img src="apps/web/public/tern.svg" width="72" height="72" alt="MeshTern" /></a>
   <h1>MeshTern</h1>
   <p>A self-hosted Zero Trust mesh VPN with per-service access enforced at the destination.</p>
   <p>
@@ -22,6 +22,8 @@
 </div>
 
 **Beta `v0.1.1-beta.3`** · Start in Devices. Grant access to a specific device, your own devices, network members or tagged nodes. Review the [policy model](docs/beta1-policy.md), edit visually or in JSON, and preview destructive changes before applying them. New networks deny access by default. On OpenWrt, you can [grant access to the router itself](apps/openwrt/README.md#services-on-the-router) on its virtual IP and LAN address.
+
+The [beta.4 source](docs/roadmap.md) adds device display names, a simpler Windows and Android home screen, and three OpenWrt firewall modes with custom TCP and UDP ports. The download instructions below still refer to beta.3.
 
 ## Screenshots
 
