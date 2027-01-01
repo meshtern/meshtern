@@ -9,8 +9,9 @@ import { Select } from "@/components/ui/select";
 import { useState } from "react";
 import { ChevronDown, Copy, Globe2, Plus, Router, Trash2 } from "lucide-react";
 import { BatchActions, ListTable } from "@/components/shared/list-table";
+import { GatewayAccess } from "@/components/shared/router-access";
 import { deviceHostname, isWireGuard, type Change, type Device, type Inventory, type Resource, type Satellite } from "@/lib/api";
-import { allTraffic } from "@/lib/rules";
+import { allTraffic, subnetGateway } from "@/lib/rules";
 import { Tabs } from "@/components/ui/tabs";
 import { useCopy } from "@/components/shared/auth";
 import {
@@ -39,8 +40,17 @@ function ServiceEditor({ item, kind, node, close }: {
   const [executors, setExecutors] = useState(item?.executors ?? (node ? [node.id] : []));
   const subnets = data.resources.filter(r => r.kind === "subnet" && r.network === network && r.id !== id);
   const dns = kind === "dns";
-  const allow = !item && !dns && can("policies:write") && can("policies:deploy") &&
+  const writable = can("resources:write") && can("resources:deploy");
+  const allow = writable && !item && !dns && can("policies:write") && can("policies:deploy") &&
     !delegated && !data.actor.resource_scopes.groups.length && !data.actor.resource_scopes.satellites.length;
+  const [access, setAccess] = useState("none");
+  const [prefix, setPrefix] = useState(item?.backend ?? "");
+  const [mapped, setMapped] = useState(item?.mapped ?? "");
+  const [includeGateway, setIncludeGateway] = useState(true);
+  const sameNetwork = allow && access === "network";
+  const gateway = sameNetwork && kind === "subnet" ? subnetGateway(data, {
+    kind, network, executors, backend: prefix.trim(), mapped: mapped.trim(),
+  }, network) : undefined;
   const candidates = [...data.satellites, ...data.devices]
     .filter(node => node.status === "active" && canExecute(node, kind) && node.memberships.some(member => member.network === network))
     .map(node => ({ id: node.id, name: dns ? deviceHostname(node) : node.name, badge: t("capabilities" in node ? "satellites" : "device") }));
@@ -60,10 +70,10 @@ function ServiceEditor({ item, kind, node, close }: {
       mandatory: form.has("mandatory"),
     };
     const changes: Change[] = [{ action: "put_resource", resource }];
-    if (allow && value(form, "allow") === "network") {
+    if (sameNetwork) {
       changes.push({ action: "put_rule", rule: {
         id: Array.from(resource.name).slice(0, 24).join("") + " · " + id.slice(0, 8),
-        network, target: { kind, id }, services: allTraffic,
+        network, target: { kind, id, ...(gateway && { include_gateway: includeGateway }) }, services: allTraffic,
         subjects: { users: [], devices: [], all_groups: [], any_groups: [], tags: [], systems: [], minimum_version: null, compliant: false },
         disabled: false, bidirectional: false, host: null, grade: "ordinary", lease_seconds: null, grace_seconds: 0,
         starts: null, expires: null, schedule: null, via: null,
@@ -74,7 +84,7 @@ function ServiceEditor({ item, kind, node, close }: {
   }
   const title = dns ? t(item ? "editDns" : "addDns") : t(item ? "editResource" : "newResource");
   return <Modal title={title} close={close}>
-    <ActionForm run={save} cancel={close} label={t("saveAndApply")}>
+    <ActionForm run={save} cancel={close} disabled={!writable} label={t("saveAndApply")}>
       <Label>{t(dns ? "nameserverName" : "routeName")}<Input name="name" defaultValue={item?.name} required /></Label>
       <Label>{t("policyNetwork")}
         <Select name="network" value={network} options={networks}
@@ -91,19 +101,21 @@ function ServiceEditor({ item, kind, node, close }: {
       {!dns && <Label>{t("destinationPrefix")}
         {kind === "exit"
           ? <Input required name="mapped" defaultValue={item?.mapped ?? ""} placeholder="0.0.0.0/0" />
-          : <Input required name="backend" defaultValue={item?.backend ?? ""} placeholder="192.168.5.0/24" />}
+          : <Input required name="backend" value={prefix} onChange={event => setPrefix(event.target.value)} placeholder="192.168.5.0/24" />}
       </Label>}
       <OrderedDevices members={candidates} selected={executors} select={setExecutors}
         title={t("forwardingNodes")} placeholder={kind === "exit" ? t("selectLinuxSatellite") : t("selectGateway")} />
       {allow && <Label>{t("allowImmediately")}
-        <Select name="allow" defaultValue="none" options={[
+        <Select name="allow" value={access} onValueChange={setAccess} options={[
           { id: "none", name: t("noAutomaticRule") }, { id: "network", name: t("sameNetworkDevices") },
         ]} />
       </Label>}
+      {gateway && <GatewayAccess member={gateway} checked={includeGateway} change={setIncludeGateway} />}
+      {sameNetwork && kind === "subnet" && !gateway && <small>{t("gatewayMappingHint")}</small>}
       <details className={layout.details}>
         <summary className={layout.summary}>{t(dns ? "advancedDns" : "advancedRoutes")}</summary>
         {kind !== "exit" && <Label>{t(dns ? "automaticMapping" : "natMapping")}
-          <Input name="mapped" defaultValue={item?.mapped ?? ""} placeholder={t("automaticIfLeftBlank")} />
+          <Input name="mapped" value={mapped} onChange={event => setMapped(event.target.value)} placeholder={t("automaticIfLeftBlank")} />
         </Label>}
         {dns && <Label>{t("priorityLowestFirst")}
           <Input type="number" name="priority" min="0" max="65535" defaultValue={item?.dns_priority ?? 0} />

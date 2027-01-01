@@ -520,6 +520,21 @@ test("onboarding opens a guarded editor and publishes Ping and SSH rules directl
   await expect(start).toHaveCount(0);
 });
 
+test("an edit cannot overwrite another change to the same policy after refresh", async ({ center, page }) => {
+  await center.seed();
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("访问控制").click();
+  await page.locator("[data-slot=policy][data-state=expanded]").getByRole("button", { name: "编辑策略" }).click();
+  const modal = page.getByRole("dialog");
+  await modal.getByLabel("端口或类型").fill("8443");
+  const rule = (await center.inventory()).rules.find(item => item.id === "研发文件共享")!;
+  await center.change([{ action: "put_rule", rule: { ...rule, disabled: true } }]);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(modal.getByRole("alert")).toContainText("策略已更新");
+  await expect(modal.getByRole("button", { name: "保存并生效" })).toBeDisabled();
+  await expect(modal.getByLabel("端口或类型")).toHaveValue("8443");
+});
+
 test("a newer inventory revision preserves the policy editor for retry", async ({ center, page }) => {
   await center.seed();
   await center.signIn(page);
@@ -709,6 +724,25 @@ test("new subnet and same-network access use one atomic changes request", async 
   await modal.getByRole("combobox", { name: "转发节点" }).click();
   await modal.getByRole("option", { name: /ponwrt/ }).click();
   await chooseOption(modal, "立即放行给", "同网全部设备");
+  const include = modal.getByRole("checkbox", { name: "允许访问网关本机" });
+  await expect(include).toHaveCount(0);
+  await modal.getByText("高级路由设置", { exact: true }).click();
+  const mapped = modal.getByLabel("映射网段（NAT 映射）");
+  await mapped.fill("10.1.2.0/24");
+  await expect(include).toHaveCount(0);
+  await mapped.fill("192.168.5.0/24");
+  const linux = (await center.inventory()).devices.find(device => device.id === gateway.device)?.os === "linux";
+  if (linux) {
+    await expect(include).toBeChecked();
+    await expect(modal).toContainText("网关未上报本机服务状态");
+    await include.uncheck();
+    await chooseOption(modal, "立即放行给", "暂不自动建规则");
+    await expect(include).toHaveCount(0);
+    await chooseOption(modal, "立即放行给", "同网全部设备");
+    await expect(include).not.toBeChecked();
+    await include.check();
+  }
+  if (!linux) await expect(include).toHaveCount(0);
   const submit = page.waitForRequest("**/policy/changes");
   await modal.getByRole("button", { name: "保存并生效" }).click();
   await expect(modal).toHaveCount(0);
@@ -718,7 +752,9 @@ test("new subnet and same-network access use one atomic changes request", async 
     { action: "put_rule", rule: { network: center.network, target: { kind: "subnet", id: changes[0].resource.id },
       subjects: { devices: [], any_groups: [], all_groups: [] } } },
   ]);
-  expect((await center.inventory()).rules.some(rule => rule.id === changes[1].rule.id)).toBe(true);
+  const target = { kind: "subnet", id: changes[0].resource.id, ...(linux && { include_gateway: true }) };
+  expect(changes[1].rule.target).toStrictEqual(target);
+  expect((await center.inventory()).rules.find(rule => rule.id === changes[1].rule.id)?.target).toStrictEqual(target);
 });
 
 test("network name saves independently of pools and refreshes the open panel", async ({ center, page }) => {

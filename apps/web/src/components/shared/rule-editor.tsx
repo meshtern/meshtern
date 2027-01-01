@@ -8,15 +8,15 @@ import { useId, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import {
   allTraffic, parseRouterServices, routerMembership, routerRuleError, routerService, routerServiceError,
-  routerServiceFields, routerServices, routerTargetMember,
+  routerServiceFields, routerServices, routerTargetMember, sameRule, subnetGateway,
 } from "@/lib/rules";
 import { version } from "../../../package.json";
 import {
   deviceLabel, deviceTargets, Failure, lifetimes, serviceText, type DeviceTarget, type Rule, type Service, type Target,
 } from "@/lib/api";
-import { RouterStatus } from "./router-access";
+import { GatewayAccess, RouterStatus } from "./router-access";
 import {
-  ActionForm, bytesPerMbps, Checks, Empty, list, localDate, Modal, number, OrderedDevices, Segments, time, useBoard, useText, value,
+  ActionForm, Alert, bytesPerMbps, Checks, Empty, list, localDate, Modal, number, OrderedDevices, Segments, time, useBoard, useText, value,
 } from "./ui";
 
 const bytesPerGiB = 2 ** 30;
@@ -52,9 +52,10 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
   rules?: Rule[]; saveDraft?: (rule: Rule) => void;
   existing?: Rule; close: () => void; readOnly: boolean;
 }) {
-  const { data, applyChanges, show, delegated, can } = useBoard();
+  const { data, applyChanges, show, delegated, can, canPublishPolicies } = useBoard();
   const t = useText();
   const admin = !delegated && !data.actor.resource_scopes.groups.length;
+  const stale = !!existing && !saveDraft && !data.rules.some(rule => rule.id === existing.id && sameRule(existing, rule));
   const [name, setName] = useState(existing?.id);
   const match = existing?.subjects;
   const initial = existing?.target;
@@ -156,7 +157,12 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
   const destination = targets.find(item => item.id === selected)?.name.split(" · ")[0] ?? t("newPolicy");
   const service = (managed ?? services)[0];
   const suggested = Array.from(destination).slice(0, 22).join("") + (service ? " · " + service.protocol.toUpperCase() + " " + service.port : "");
-  const subnet = target?.kind === "subnet" && data.resources.find(item => item.id === target.id);
+  const subnet = target?.kind === "subnet" ? data.resources.find(item => item.id === target.id) : undefined;
+  const gateway = subnet && subnetGateway(data, subnet, network);
+  const savedGateway = initial?.kind === "subnet" && target?.kind === "subnet" && initial.id === target.id &&
+    existing?.network === network ? initial.include_gateway : undefined;
+  const includeGateway = (gateway || savedGateway) && admin && target?.kind === "subnet"
+    ? target.include_gateway ?? savedGateway ?? (existing ? undefined : true) : savedGateway;
   if (target && selected && !targets.some(item => item.id === selected)) {
     targets.push({ id: selected, name: selected, target });
   }
@@ -190,6 +196,8 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
           kind: target.kind, device_id: target.device_id, network: target.network, name: target.name,
           names: list(form, "aliases").map(name => name.toLowerCase()), mapped: value(form, "mapped") || null,
           ...(router && { router_access: router.access }),
+        } : target.kind === "subnet" ? {
+          kind: target.kind, id: target.id, ...(includeGateway !== undefined && { include_gateway: includeGateway }),
         } : target,
       bidirectional: form.has("bidirectional"),
       host: value(form, "host") || null,
@@ -234,9 +242,10 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
   }
   const card = "grid min-w-0 grid-cols-[100%] gap-3 rounded-lg border bg-muted/25 p-4";
   return <Modal title={title} close={close} wide>
-    <ActionForm run={save} cancel={close} disabled={readOnly || !target || !service || !!serviceError}
+    <ActionForm run={save} cancel={close} disabled={readOnly || stale || !canPublishPolicies || !target || !service || !!serviceError}
       label={readOnly ? t("readOnly") : saveDraft ? t("saveDraft") : t("saveAndApply")}>
-      <fieldset className={layout.fields} disabled={readOnly}>
+      {stale && <Alert message={t("ruleOutdated")} />}
+      <fieldset className={layout.fields} disabled={readOnly || stale || !canPublishPolicies}>
         <div className={layout.split}>
           <Label>{t("policyName")}
             <Input name="id" required readOnly={!!existing} value={name ?? nextRuleName(rules ?? data.rules, suggested)} maxLength={120}
@@ -350,6 +359,9 @@ export function RuleEditor({ existing, close, readOnly, rules, saveDraft }: {
             <Input key={selected} name="host" defaultValue={initial?.kind === "subnet" && initial.id === subnet.id ? existing?.host ?? "" : ""}
               placeholder={t("entireSubnet", { name: subnet.backend! })} />
           </Label>}
+          {target?.kind === "subnet" && (gateway && admin || includeGateway) &&
+            <GatewayAccess member={gateway} checked={!!includeGateway} disabled={readOnly || !admin || !gateway}
+              change={include_gateway => setTarget({ ...target, include_gateway })} />}
         </section>
         <section className={card}>
           <h3>③ {t("servicesStep")}</h3>

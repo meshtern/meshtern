@@ -91,7 +91,7 @@ function Console({ data, request, refresh, language, signOut }: {
     return () => compact.removeEventListener("change", adapt);
   }, []);
   const [panel, open] = useState("");
-  const [deletion, setDeletion] = useState<{ changes: Change[]; applied?: () => void }>();
+  const [deletion, setDeletion] = useState<{ changes: Change[]; applied?: () => void; revision: number }>();
   const [progress, setProgress] = useState<Progress>();
   const t = useText();
   const actor = data.actor;
@@ -203,19 +203,21 @@ function Console({ data, request, refresh, language, signOut }: {
     } : undefined);
   }
   const canPublishPolicies = delegated || can("policies:write") && can("policies:deploy");
-  async function submit(changes: Change[], applied?: () => void) {
+  async function submit(changes: Change[], applied?: () => void, revision = data.policy_rev) {
     try {
       const { base_policy_rev, conflicts } = await request<Preview>("/policy/preview", { body: { changes } });
       if (conflicts.length) {
         const nodes = new Map([...data.devices, ...data.satellites].map(node => [node.id, node.name]));
         throw new Failure(409, "CONFLICTING_EXITS", conflicts.map(id => nodes.get(id) ?? id).join(", "));
       }
-      if (base_policy_rev !== data.policy_rev) throw new Failure(409, "STALE_PREVIEW");
+      if (base_policy_rev !== revision) throw new Failure(409, "STALE_PREVIEW");
       const operation = await request<Progress>("/policy/changes", {
         key: crypto.randomUUID(), revision: base_policy_rev, body: { base_policy_rev, changes },
       });
       applied?.();
-      await track(operation, changes.every(item => item.action.endsWith("rule")) ? t("policySaved") : t("servicesSaved"));
+      const gateway = changes.some(item => item.action === "put_rule" &&
+        item.rule.target.kind === "subnet" && item.rule.target.include_gateway);
+      await track(operation, t(gateway ? "gatewaySaved" : changes.every(item => item.action.endsWith("rule")) ? "policySaved" : "servicesSaved"));
     } catch (error) {
       if (error instanceof Failure && error.message === "STALE_PREVIEW") await refresh();
       throw error;
@@ -226,7 +228,7 @@ function Console({ data, request, refresh, language, signOut }: {
     deploy: () => open("deploy"), enroll: () => open("enroll"), newPolicy: () => open("policy"),
     applyChanges: async (changes, applied) => {
       if (changes.some(change => change.action.startsWith("remove_"))) {
-        setDeletion({ changes, applied });
+        setDeletion({ changes, applied, revision: data.policy_rev });
         return;
       }
       await submit(changes, applied);
@@ -351,7 +353,7 @@ function Console({ data, request, refresh, language, signOut }: {
     {panel === "enroll" && <IssueKey close={close} />}
     {panel === "policy" && canPublishPolicies && <RuleEditor close={close} readOnly={false} />}
     {deletion && <DeleteChanges changes={deletion.changes} close={() => setDeletion(undefined)}
-      confirm={() => submit(deletion.changes, deletion.applied)} />}
+      confirm={() => submit(deletion.changes, deletion.applied, deletion.revision)} />}
     {progress && <Operation key={progress.operation_id} initial={progress} close={() => setProgress(undefined)} />}
   </Workspace.Provider>;
 }

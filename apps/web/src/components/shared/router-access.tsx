@@ -1,10 +1,48 @@
 import { Copy } from "lucide-react";
-import type { Device, RouterGrant, Rule } from "@/lib/api";
+import { useId } from "react";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Label } from "@/components/ui/label";
+import type { Device, RouterGrant, RouterInput, Rule } from "@/lib/api";
 import { routerEndpoints, routerService, routerServiceLabel } from "@/lib/rules";
 import { useCopy } from "./auth";
 import { Action, useText } from "./ui";
 
 type Membership = Device["memberships"][number];
+
+function LocalServices({ input }: { input: RouterInput }) {
+  const t = useText();
+  return <small>{input.policy_managed ? t("routerPolicyManaged")
+    : <>{t("routerAllowed")} · {input.services.map(routerServiceLabel).join(", ") || t("none")}</>}</small>;
+}
+
+export function GatewayStatus({ member }: { member?: Membership }) {
+  const t = useText();
+  const input = member?.router_input;
+  if (!input) return <small>{t("gatewayUnknown")}</small>;
+  if (input.state === "disabled") return <small>{t("gatewayDisabled")}</small>;
+  return <div className="grid gap-1 tabular-nums wrap-anywhere">
+    {input.state !== "applied" && <small>{t("routerFirewall")} · {t(`routerState.${input.state}`)}</small>}
+    {input.state !== "failed" && <LocalServices input={input} />}
+  </div>;
+}
+
+export function GatewayAccess({ member, checked, change, disabled }: {
+  member?: Membership; checked: boolean; change: (checked: boolean) => void; disabled?: boolean;
+}) {
+  const t = useText();
+  const hint = useId();
+  return <div className="grid min-w-0 gap-1">
+    <Label data-edit className="min-h-7.5">
+      <Checkbox checked={checked} disabled={disabled} aria-describedby={hint}
+        onCheckedChange={on => change(on === true)} />
+      {t("includeGateway")}
+    </Label>
+    <div id={hint} className="grid gap-1">
+      <small>{t("includeGatewayHint")}</small>
+      {checked && <GatewayStatus member={member} />}
+    </div>
+  </div>;
+}
 
 export function RouterStatus({ member, activeRule, devices, grants = [] }: {
   member?: Membership;
@@ -20,8 +58,7 @@ export function RouterStatus({ member, activeRule, devices, grants = [] }: {
   const showSources = activeRule && managed && input.state !== "ready";
   return <div className="grid min-w-0 gap-1 tabular-nums wrap-anywhere">
     {!showSources && <small>{t("routerFirewall")} · {input ? t(`routerState.${input.state}`) : t("routerUnknown")}</small>}
-    {managed && <small>{input.policy_managed ? t("routerPolicyManaged")
-      : <>{t("routerAllowed")} · {input.services.map(routerServiceLabel).join(", ") || t("none")}</>}</small>}
+    {managed && <LocalServices input={input} />}
     {showSources && member && activeRule.subjects.devices.map(source => {
       const services = grants.filter(item => item.source === source);
       const endpoints = routerEndpoints(member, activeRule, services);

@@ -117,6 +117,44 @@ test("router modes round-trip without converting ordinary device rules", () => {
   expect(ruleChanges([rule], result.rules.slice(0, 1))).toEqual([]);
 });
 
+test("subnet JSON preserves missing, false and true gateway access with ordinary ranges and paths", () => {
+  const target = { kind: "subnet", id: "lan" } as const;
+  const prefix = "192.168.32.0/23";
+  const route = { ...target, network, executors: ["router"], backend: prefix, mapped: prefix };
+  const context = { resources: [route], satellites: [], canGrant: true };
+  const legacy = { ...rule, target, via, grade: "ordinary", lease_seconds: 120, grace_seconds: 1,
+    services: [{ protocol: "tcp", port: 8000, last: 8099 }, { protocol: "udp", port: 53, last: null }] } satisfies Rule;
+  const disabled = { ...legacy, id: "off", target: { ...target, include_gateway: false } };
+  const enabled = { ...legacy, id: "on", target: { ...target, include_gateway: true } };
+  const rules = [legacy, disabled, enabled];
+  const result = diagnoseRules(JSON.stringify({ rules }), devices, rules, context);
+  if (!result.ok) throw new Error(result.detail);
+  expect(result.rules).toStrictEqual(rules);
+  expect(ruleChanges(rules, result.rules)).toEqual([]);
+  const text = JSON.stringify({ rules: [enabled] });
+  expect(diagnoseRules(text, devices, [], context).ok).toBe(true);
+  expect(diagnoseRules(text, [], [], { ...context, satellites: devices }).ok).toBe(true);
+  expect(diagnoseRules(text, [], rules, { ...context, canGrant: false }).ok).toBe(true);
+  expect(diagnoseRules(text, [{ ...devices[0], status: "disabled" }], [], context)).toMatchObject({ code: "jsonErrorGatewayTarget" });
+  expect(diagnoseRules(text, devices, [], { ...context, canGrant: false })).toMatchObject({ code: "jsonErrorGatewayScope" });
+  for (const change of [
+    { network: "work" }, { mapped: null }, { mapped: "10.7.0.0/23" },
+    ...["fd00::/64", "300.1.1.0/24", "192.168.33.0/23", "0.0.0.0/0"].map(backend => ({ backend, mapped: backend })),
+    ...[[], ["router", "laptop"], ["other"], ["laptop"], ["peer"], ["missing"]].map(executors => ({ executors })),
+  ]) {
+    const inventory = { ...context, resources: [{ ...route, ...change }] };
+    expect(diagnoseRules(text, devices, [], inventory), JSON.stringify(change)).toMatchObject({ code: "jsonErrorGatewayTarget" });
+  }
+  const loop = JSON.stringify({ rules: [{ ...enabled, subjects: { devices: ["router"] } }] });
+  expect(diagnoseRules(loop, devices, [], context)).toMatchObject({ code: "jsonErrorGatewaySource" });
+  for (const change of [
+    { include_gateway: true }, { target: { ...rule.target, include_gateway: false } },
+    { target: { ...enabled.target, gateway_ip: "192.168.32.1" } },
+    ...["exit", "dns", "mesh"].map(kind => ({ target: { kind, id: "lan", include_gateway: true } })),
+    ...[null, 1, "false", {}].map(include_gateway => ({ target: { ...target, include_gateway } })),
+  ]) expect(diagnose({ ...legacy, ...change }).ok, JSON.stringify(change)).toBe(false);
+});
+
 test("router port fields and JSON accept the same exact services and enforce the combined limit", () => {
   const services: Service[] = [...rule.services,
     { protocol: "tcp", port: 1, last: null }, { protocol: "tcp", port: 65535, last: null },

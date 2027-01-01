@@ -13,7 +13,8 @@ import { Action, Segments, useBoard, useText } from "./ui";
 const filename = "meshtern-policy.json";
 const fields = [
   ["id", "jsonFieldId"], ["network", "jsonFieldNetwork"], ["subjects", "jsonFieldSubjects"],
-  ["target", "jsonFieldTarget"], ["target.router_access", "jsonFieldRouterAccess"],
+  ["target", "jsonFieldTarget"], ["target.include_gateway", "jsonFieldIncludeGateway"],
+  ["target.router_access", "jsonFieldRouterAccess"],
   ["services", "jsonFieldServices"], ["disabled", "jsonFieldDisabled"],
   ["bidirectional", "jsonFieldBidirectional"], ["grade", "jsonFieldGrade"], ["lease_seconds", "jsonFieldLease"],
   ["via", "jsonFieldVia"], ["schedule", "jsonFieldSchedule"],

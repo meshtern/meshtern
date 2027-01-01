@@ -15,11 +15,11 @@ import {
   Globe2, Layers3, List, Pause, Play, Plus, Router, Server, SquareTerminal, Trash2, UsersRound, Waypoints,
 } from "lucide-react";
 import { deviceLabel, deviceTargets, lifetimes, serviceText, type Device, type Inventory, type Rule, type Target } from "@/lib/api";
-import { diagnoseRules, routerTargetMember, ruleChanges, type RuleDiagnosis } from "@/lib/rules";
+import { diagnoseRules, routerTargetMember, ruleChanges, subnetGateway, type RuleDiagnosis } from "@/lib/rules";
 import { Action, ActionForm, ActionSwitch, Alert, dateTime, Empty, value, Query, Segments, useBoard, useText, type Text } from "@/components/shared/ui";
 import { AccessPath } from "@/components/shared/illustration";
 import { formatMinute, RuleEditor } from "@/components/shared/rule-editor";
-import { RouterStatus } from "@/components/shared/router-access";
+import { GatewayStatus, RouterStatus } from "@/components/shared/router-access";
 
 function sourcePills(rule: Rule, data: Inventory, t: Text) {
   const match = rule.subjects;
@@ -42,7 +42,10 @@ function describeTarget(target: Target, data: Inventory, t: Text) {
   const kind = target.kind;
   if ("id" in target) {
     const resource = data.resources.find(item => item.id === target.id);
-    return { kind, id: kind + ":" + target.id, name: resource?.name ?? target.id, address: resource?.mapped ?? resource?.backend };
+    const gateway = target.kind === "subnet" && target.include_gateway;
+    const name = resource?.name ?? target.id;
+    return { kind, resource, id: kind + ":" + target.id + (gateway ? ":gateway" : ""),
+      name: gateway ? name + " · " + t("gatewayIncluded") : name, address: resource?.mapped ?? resource?.backend };
   }
   if (target.kind === "device") {
     const device = data.devices.find(item => item.id === target.device_id);
@@ -188,8 +191,10 @@ export function Policies({ target }: { target?: { id: string; sequence: number }
   const [draft, setDraft] = useState<{ text: string; base: Rule[]; rev: number }>();
   const [saving, setSaving] = useState(false);
   const text = draft?.text ?? JSON.stringify({ rules: data.rules }, null, 2);
-  const diagnosis = useMemo<RuleDiagnosis>(() => draft ? diagnoseRules(draft.text, data.devices, draft.base) : { ok: true, rules: data.rules },
-    [draft, data.rules, data.devices]);
+  const canGrant = !delegated && !data.actor.resource_scopes.groups.length;
+  const diagnosis = useMemo<RuleDiagnosis>(() => draft ? diagnoseRules(draft.text, data.devices, draft.base, {
+    satellites: data.satellites, resources: data.resources, canGrant,
+  }) : { ok: true, rules: data.rules }, [draft, data, canGrant]);
   const rules = diagnosis.ok ? diagnosis.rules : undefined;
   const changes = useMemo(() => draft && rules ? ruleChanges(draft.base, rules) : [], [draft, rules]);
   const dirty = !rules || changes.length > 0;
@@ -204,8 +209,10 @@ export function Policies({ target }: { target?: { id: string; sequence: number }
     };
   }, [dirty, setDraftDirty]);
   const modified = new Set(changes.flatMap(change => change.action === "put_rule" ? [change.rule.id] : []));
-  const deletes = changes.filter(change => change.action === "remove_rule").length;
-  const canSubmit = writable && (!deletes || delegated || can("policies:admin"));
+  const deleted = new Set(changes.flatMap(change => change.action === "remove_rule" ? [change.rule_id] : []));
+  const readOnlyGateway = !canGrant && draft?.base.some(rule => rule.target.kind === "subnet" &&
+    rule.target.include_gateway && (deleted.has(rule.id) || modified.has(rule.id)));
+  const canSubmit = writable && !readOnlyGateway && (!deleted.size || delegated || can("policies:admin"));
   function edit(text: string) {
     setDraft({ text, base: draft?.base ?? data.rules, rev: draft?.rev ?? data.policy_rev });
   }
@@ -214,11 +221,12 @@ export function Policies({ target }: { target?: { id: string; sequence: number }
   }
   const actions = draft && <>
     <Button variant="outline" size="sm" onClick={() => setDraft(undefined)}>{t("discardDraft")}</Button>
-    {canSubmit ? <Action size="sm" variant="default" disabled={!changes.length} run={() => {
+    {canSubmit ? <Action size="sm" variant="default" disabled={!changes.length || draft.rev !== data.policy_rev} run={() => {
       setSaving(true);
       return applyChanges(changes, () => setDraft(undefined))
         .finally(() => setSaving(false));
     }}>{t("saveAndApply")}</Action> : <Alert message={t("errorDenied")} />}
+    {draft.rev !== data.policy_rev && <Alert message={t("draftOutdated")} />}
   </>;
   const json = <PolicyJsonWorkbench text={text} edit={edit} diagnosis={diagnosis} writable={writable}
     draft={draft} modified={modified} actions={actions} describe={rule => ({
@@ -231,10 +239,9 @@ export function Policies({ target }: { target?: { id: string; sequence: number }
       initialTab={rules ? "visual" : "json"} items={[
       { id: "visual", label: t("visualRules"), content: <>
         {draft && <div className={layout.row + " mb-4"}>
-          {rules ? <span className={layout.grow}>{t("draftSummary", { writes: changes.length - deletes, deletes })}</span>
+          {rules ? <span className={layout.grow}>{t("draftSummary", { writes: changes.length - deleted.size, deletes: deleted.size })}</span>
             : <Alert message={t("invalidJson")} />}
           {actions}
-          {draft.rev !== data.policy_rev && <Alert message={t("draftOutdated")} />}
         </div>}
         {rules && <VisualRules initialRule={target?.id} rules={rules} save={save} drafting={!!draft} modified={modified} />}
       </> },
@@ -271,6 +278,7 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
     const dynamic = !("id" in rule.target) && rule.target.kind !== "device";
     const inScope = (!actor.resource_scopes.satellites.length || rule.subjects.devices.length > 0) &&
       (can("policies:write", true) || !dynamic && !rule.bidirectional) && (!scoped || groups.length > 0 &&
+      !(rule.target.kind === "subnet" && rule.target.include_gateway) &&
       groups.every(group => data.groups.some(item => item.name === group) && !actor.groups.includes(group)) &&
       !rule.subjects.users.length && !rule.subjects.devices.length && !rule.via);
     const sources = sourcePills(rule, data, t);
@@ -461,6 +469,9 @@ function VisualRules({ rules, save, drafting, modified, initialRule }: {
               {rule.via && <><dt>{t("relayPath")}</dt>
                 <dd><Badge className={layout.tag}>{rule.via.hops.length} {t("hopS")}</Badge></dd></>}
             </dl>
+            {rule.target.kind === "subnet" && rule.target.include_gateway && <div className="col-span-full mt-3 border-t pt-3">
+              <GatewayStatus member={target.resource && subnetGateway(data, target.resource, rule.network)} />
+            </div>}
             {rule.target.kind === "device" && rule.target.router_access && <div className="col-span-full mt-3 border-t pt-3">
               <RouterStatus member={routerTargetMember(data.devices, rule.target, rule.network)} activeRule={row.active ? rule : undefined}
                 devices={data.devices} grants={data.router_grants && Object.hasOwn(data.router_grants, rule.id)

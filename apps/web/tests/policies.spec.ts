@@ -471,6 +471,26 @@ test("direct apply keeps relay limits in Mbps and GiB through apply and reopen",
   await expect(dialog.getByLabel("流量配额 (GiB)")).toHaveValue("1.25");
 });
 
+test("a refreshed policy revision cannot silently rebase the current JSON draft", async ({ center, page }) => {
+  await center.seed();
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("访问控制").click();
+  await page.getByRole("tab", { name: "JSON 策略" }).click();
+  const json = page.getByRole("textbox", { name: "JSON 策略" });
+  const draft: { rules: Rule[] } = JSON.parse(await json.inputValue());
+  const rule = draft.rules.find(item => item.id === "研发文件共享")!;
+  rule.disabled = !rule.disabled;
+  await json.fill(JSON.stringify(draft));
+  const save = page.getByRole("button", { name: "保存并生效" });
+  await expect(save).toBeEnabled();
+  await center.change([{ action: "remove_rule", rule_id: rule.id }]);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(save).toBeDisabled();
+  await expect(json).toHaveValue(JSON.stringify(draft));
+  await page.getByRole("button", { name: "放弃草稿" }).click();
+  expect(JSON.parse(await json.inputValue()).rules.map((item: Rule) => item.id)).not.toContain(rule.id);
+});
+
 test("a stale silent preview stops and requires fresh consent", async ({ center, page }) => {
   await center.seed();
   await center.signIn(page);
@@ -518,8 +538,9 @@ test("device sources exclude a target or its sole gateway and cannot silently wi
   await center.scoped("PUT", `/devices/${gateway.device}/posture`, { subnet_router: true });
   await center.change([{ action: "put_resource", resource: {
     id: "home", name: "家里内网", kind: "subnet", network: center.network,
-    executors: [gateway.device], backend: "192.168.5.0/24",
+    executors: [gateway.device], backend: "192.168.5.0/24", mapped: "192.168.5.0/24",
   } }]);
+  const linux = (await center.inventory()).devices.find(device => device.id === gateway.device)?.os === "linux";
   await center.signIn(page);
   await page.getByRole("navigation").getByText("访问控制").click();
   await page.getByRole("button", { name: "新建策略" }).click();
@@ -536,20 +557,75 @@ test("device sources exclude a target or its sole gateway and cannot silently wi
   await expect(editor.getByText("已自动排除目标节点 GitLab")).toBeVisible();
   await editor.getByRole("combobox", { name: "目标", exact: true }).click();
   await editor.getByRole("option", { name: /家里内网/ }).click();
+  const include = editor.getByRole("checkbox", { name: "允许访问网关本机" });
+  if (linux) await expect(include).toBeChecked();
+  if (!linux) await expect(include).toHaveCount(0);
   await expect(source("ponwrt")).toHaveCount(0);
   await expect(source("GitLab")).not.toBeChecked();
   await expect(editor.getByText("已自动排除目标节点 ponwrt")).toBeVisible();
   await editor.getByRole("button", { name: "保存并生效" }).click();
   await expect(editor.getByRole("alert")).toContainText("至少选择一台来源设备");
   await source("GitLab").check();
+  await editor.getByLabel("范围终点").fill("445");
   await editor.getByRole("button", { name: "保存并生效" }).click();
   await expect(editor).toHaveCount(0);
   const data = await center.inventory();
-  expect(data.rules.find(rule => rule.id === "定向访问")?.subjects.devices)
-    .toEqual([data.devices.find(device => device.name === "GitLab")!.id]);
-  await page.locator("[data-slot=policy]").filter({ hasText: "定向访问" }).getByRole("button", { name: "编辑策略" }).click();
+  const saved = data.rules.find(rule => rule.id === "定向访问")!;
+  expect(saved.subjects.devices).toEqual([data.devices.find(device => device.name === "GitLab")!.id]);
+  expect(saved.services).toEqual([{ protocol: "tcp", port: 443, last: 445 }]);
+  expect(saved.target).toStrictEqual({ kind: "subnet", id: "home", ...(linux && { include_gateway: true }) });
+  const row = page.locator("[data-slot=policy]").filter({ hasText: "定向访问" });
+  if (linux) await expect(row).toContainText("含网关本机 LAN 地址");
+  await row.getByRole("button", { name: "编辑策略" }).click();
   await expect(editor.getByRole("button", { name: "指定设备" })).toHaveAttribute("aria-pressed", "true");
   await expect(source("GitLab")).toBeChecked();
+  if (!linux) return;
+  await expect(include).toBeChecked();
+  await include.press("Space");
+  const update = page.waitForRequest("**/policy/changes");
+  await editor.getByRole("button", { name: "保存并生效" }).click();
+  await expect(editor).toHaveCount(0);
+  expect((await update).postDataJSON().changes[0].rule.target).toStrictEqual({ kind: "subnet", id: "home", include_gateway: false });
+  await expect(row).not.toContainText("含网关本机 LAN 地址");
+});
+
+test("editing a legacy subnet preserves its missing flag until explicit opt-in", async ({ center, page }) => {
+  await center.seed();
+  const router = (await center.inventory()).devices.find(device => device.name === "北京 NAS")!;
+  await center.scoped("PUT", `/devices/${router.id}/posture`, { subnet_router: true });
+  const target = { kind: "subnet", id: "legacy-lan" };
+  const prefix = "172.21.9.0/24";
+  await center.change([
+    { action: "put_resource", resource: { ...target, name: "旧子网", network: center.network,
+      executors: [router.id], backend: prefix, mapped: prefix } },
+    { action: "put_rule", rule: { id: "旧规则", target, network: center.network,
+      subjects: { any_groups: ["研发组"] }, services: [{ protocol: "tcp", port: 80 }] } },
+  ]);
+  await center.signIn(page);
+  await page.getByRole("navigation").getByText("访问控制").click();
+  const row = page.locator("[data-slot=policy]").filter({ hasText: "旧规则" });
+  const editor = page.getByRole("dialog");
+  await row.getByRole("button", { name: "编辑策略" }).click();
+  const include = editor.getByRole("checkbox", { name: "允许访问网关本机" });
+  if (router.os === "linux") await expect(include).not.toBeChecked();
+  await editor.getByLabel("端口或类型").fill("8080");
+  const update = page.waitForRequest("**/policy/changes");
+  await editor.getByRole("button", { name: "保存并生效" }).click();
+  await expect(editor).toHaveCount(0);
+  expect((await update).postDataJSON().changes[0].rule.target).toStrictEqual(target);
+  if (router.os !== "linux") return;
+  await page.getByRole("tab", { name: "JSON 策略" }).click();
+  const json = page.getByRole("textbox", { name: "JSON 策略" });
+  const draft: { rules: Rule[] } = JSON.parse(await json.inputValue());
+  expect(draft.rules.find(rule => rule.id === "旧规则")?.target).toStrictEqual(target);
+  await json.fill(JSON.stringify(draft));
+  await page.getByRole("tab", { name: "可视化规则" }).click();
+  await row.getByRole("button", { name: "编辑策略" }).click();
+  await include.check();
+  await editor.getByRole("button", { name: "保存到草稿" }).click();
+  await page.getByRole("tab", { name: "JSON 策略" }).click();
+  const after: { rules: Rule[] } = JSON.parse(await json.inputValue());
+  expect(after.rules.find(rule => rule.id === "旧规则")?.target).toStrictEqual({ ...target, include_gateway: true });
 });
 
 test("JSON changes stop on conflict and save directly after correction", async ({ center, page }) => {

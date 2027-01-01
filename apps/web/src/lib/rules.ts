@@ -1,5 +1,8 @@
 import { en } from "@/i18n/en-US";
-import { isWireGuard, lifetimes, serviceText, type Change, type Device, type DeviceTarget, type RouterGrant, type RouterServiceId, type Rule, type Service } from "./api";
+import {
+  isWireGuard, lifetimes, serviceText, type Change, type Device, type DeviceTarget, type Resource,
+  type RouterGrant, type RouterServiceId, type Rule, type Service,
+} from "./api";
 
 export const allTraffic: Service[] = [
   { protocol: "tcp", port: 1, last: 65535 },
@@ -78,6 +81,26 @@ export function routerTargetMember(devices: RouterNode[], target: DeviceTarget, 
   if (device?.os === "linux") return routerMembership(device, network);
 }
 
+type Route = Pick<Resource, "kind" | "network" | "executors" | "backend" | "mapped">;
+type GatewayInventory = { devices: RouterNode[]; satellites: RouterNode[] };
+
+function ipv4(address: string) {
+  const parts = address.split(".");
+  return parts.length === 4 && parts.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+}
+
+export function subnetGateway(data: GatewayInventory, route: Route, network: string) {
+  if (route.kind !== "subnet" || route.network !== network || route.executors.length !== 1 ||
+    !route.backend || route.mapped !== route.backend) return;
+  const prefix = /^([\d.]+)\/([1-9]|[12]\d|3[0-2])$/.exec(route.backend);
+  if (!prefix || !ipv4(prefix[1])) return;
+  const address = prefix[1].split(".").reduce((value, part) => value * 256 + Number(part), 0);
+  if (address % 2 ** (32 - Number(prefix[2]))) return;
+  const id = route.executors[0];
+  const node = data.devices.find(item => item.id === id) ?? data.satellites.find(item => item.id === id);
+  if (node?.os === "linux") return routerMembership(node, network);
+}
+
 export function routerEndpoints(member: Device["memberships"][number], rule: Rule, grants: RouterGrant[]) {
   const input = member.router_input;
   if (!input || ["disabled", "ready", "failed"].includes(input.state) || rule.disabled ||
@@ -91,10 +114,7 @@ export function routerEndpoints(member: Device["memberships"][number], rule: Rul
       rule.subjects.devices.includes(grant.source));
     if (!matching.length) return [];
     const addresses = lan ? matching.flatMap(grant => grant.state === "no_lan" ? [] : grant.lan_addresses) : [];
-    const ips = new Set([member.address, ...addresses].filter(address => {
-      const parts = address.split(".");
-      return parts.length === 4 && parts.every(part => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
-    }));
+    const ips = new Set([member.address, ...addresses].filter(ipv4));
     return Array.from(ips, ip => {
       if (service.id === "ping") return { label: "Ping " + ip, value: ip };
       if (service.id === "http" || service.id === "https") {
@@ -161,6 +181,11 @@ export function routerRuleError(rule: Rule, devices?: RouterNode[], existing?: R
 
 function ruleError(rule: Rule, devices?: RouterNode[], existing?: Rule): RuleError | undefined {
   const { subjects, target, services, schedule, via } = rule;
+  if ("include_gateway" in rule || "include_gateway" in target &&
+    (target.kind !== "subnet" || typeof target.include_gateway !== "boolean" || !target.id.trim()))
+    return "jsonErrorIncludeGateway";
+  if (target.kind === "subnet" && Object.keys(target).some(key => !["kind", "id", "include_gateway"].includes(key)))
+    return "jsonErrorTarget";
   if (typeof rule.disabled !== "boolean") return "jsonErrorDisabled";
   if (typeof rule.bidirectional !== "boolean") return "jsonErrorDirection";
   if (rule.bidirectional && "id" in target) return "jsonErrorResourceDirection";
@@ -226,7 +251,9 @@ function syntaxPosition(text: string, message: string) {
     return position(text, start + token);
 }
 
-export function diagnoseRules(text: string, devices?: RouterNode[], saved: Rule[] = []): RuleDiagnosis {
+type GatewayContext = { satellites: RouterNode[]; resources: (Route & { id: string })[]; canGrant: boolean };
+
+export function diagnoseRules(text: string, devices?: RouterNode[], saved: Rule[] = [], gateways?: GatewayContext): RuleDiagnosis {
   let document: unknown;
   try {
     document = JSON.parse(text);
@@ -269,9 +296,18 @@ export function diagnoseRules(text: string, devices?: RouterNode[], saved: Rule[
       via: input.via === undefined || input.via === null ? null : { required: false, ...input.via },
     };
     const existing = base.get(rule.id);
-    const unchanged = "router_access" in rule.target && existing && canonical(existing) === canonical(rule);
+    const target = rule.target;
+    const includesGateway = target.kind === "subnet" && target.include_gateway;
+    const unchanged = ("router_access" in target || includesGateway) && existing && sameRule(existing, rule);
     const issue = ruleError(rule, unchanged ? undefined : devices, existing);
     if (issue) return fail(issue);
+    if (includesGateway && gateways && !unchanged) {
+      if (!gateways.canGrant) return fail("jsonErrorGatewayScope");
+      const route = gateways.resources.find(item => item.id === target.id);
+      if (!route || !subnetGateway({ devices: devices ?? [], satellites: gateways.satellites }, route, rule.network))
+        return fail("jsonErrorGatewayTarget");
+      if (rule.subjects.devices.includes(route.executors[0])) return fail("jsonErrorGatewaySource");
+    }
     ids.add(rule.id);
     rules.push(rule);
   }
@@ -285,12 +321,16 @@ function canonical(rule: Rule) {
   });
 }
 
+export function sameRule(previous: Rule, current: Rule) {
+  return canonical(previous) === canonical(current);
+}
+
 export function ruleChanges(base: Rule[], rules: Rule[]) {
   const previous = new Map(base.map(rule => [rule.id, rule]));
   const changes: Change[] = [];
   for (const rule of rules) {
     const before = previous.get(rule.id);
-    if (!before || canonical(before) !== canonical(rule)) changes.push({ action: "put_rule", rule });
+    if (!before || !sameRule(before, rule)) changes.push({ action: "put_rule", rule });
     previous.delete(rule.id);
   }
   for (const rule_id of previous.keys()) changes.push({ action: "remove_rule", rule_id });

@@ -298,7 +298,8 @@ export type Target =
   | { kind: "self" | "mesh" }
   | { kind: "tag"; tag: string }
   | DeviceTarget
-  | { kind: Resource["kind"]; id: string };
+  | { kind: "subnet"; id: string; include_gateway?: boolean }
+  | { kind: "dns" | "exit"; id: string };
 
 export interface Rule {
   id: string;
