@@ -27,8 +27,14 @@ Managed by Trellis. Edits outside this block are preserved; edits inside may be 
 ### 任务与版本
 
 - 问答、只读检查和小改动直接处理并按影响范围验证，跳过 Trellis 建任务、规划、归档和日志流程。
-- 多文件或架构大改先读相关实现和规范，列出目标、文件、预计行数和验证方法。确认一次后再建 Trellis 任务、记录方案并实施。续接时仅在范围实质变化后重新确认。
+- 多文件或架构大改先读相关实现和规范，简述目标、文件、预计行数和验证方法。确认一次后再建 Trellis 任务并实施。范围内的技术选型、拆分、修复和复验由总控负责，续接和换执行者沿用原决定。
 - 新问题和需求由总控按主题排入合适的里程碑，同步维护[路线图](docs/roadmap.md)。每版聚焦一个主题，按功能拆分交付。界面改动先读[设计契约](DESIGN.md)。
+
+### 决策与沟通
+
+- 用户决定产品取舍、重大架构和权限边界。仅当范围或风险实质变化、缺少无法自行取得的关键信息或需要额外授权时提问。合并同一决策的选项，说明推荐方案和影响，继续不受阻的工作。
+- 默认三句话以内，结论先行。进度用一句话说明当前 Wave、结果和阻塞点。交付说明改动、验证结果和未覆盖项，细节按需展开。排期默认按版本号。
+- 用户暂停时同时停止派工和在途执行。讨论或调整排期不恢复开发。涉及生产、发布、破坏性或不可逆操作须有明确授权。
 
 ### 分工与并行
 
@@ -49,7 +55,7 @@ Managed by Trellis. Edits outside this block are preserved; edits inside may be 
 
 ### 构建与验证
 
-- 先运行 `python3 tools/preflight.py`，Windows 用 `python3.13`。开发阶段按场景覆盖 L1/L2 静态检查、单元测试、仿真和构建冒烟。里程碑全部合流后统一交付一次 L3 真机验收清单，不逐项打扰用户实测。
+- 默认先运行 `python3 tools/preflight.py`，Windows 用 `python3.13`。局部开发只跑相关检查，合流后统一执行完整 L1/L2，里程碑交付一次 L3 真机清单。用户明确跳过验证时将限制传给所有执行者，标明未验证，不据此放行。
 - 非大版本默认做 **1 分钟短测**，千会话压测显式设置 `MESHTERN_SECONDS=60`。仅大版本验收或用户明确要求时安排长测，不沿用历史记录中的长测时长。
 - Rust 构建和检查使用 [huacnlee/cargo](https://github.com/huacnlee/cargo)，入口为 `bash tools/cargo.sh`。P0 阶段在 WSL2 运行 `bash docs/archive/p0/run.sh`，指定版本位于 `${MESHTERN_CACHE:-$HOME/.cache/meshtern-p0}/huacnlee/cargo`。
 
@@ -62,5 +68,5 @@ Managed by Trellis. Edits outside this block are preserved; edits inside may be 
 
 ### Git 与授权
 
-- 验证后报告结果。仅按用户明确要求提交、推送、归档或记录日志。方案获批、并行开发和测试通过均不授予这些权限。未授权提交时保留工作区改动。
+- 仅按用户明确要求提交、推送、归档或记录日志。方案获批、并行开发和测试通过均不授予这些权限。未授权提交时保留工作区改动。
 - 获准提交后由总控按功能保留独立提交，禁止压缩历史。标题和正文使用英文 Conventional Commits。标题采用 `type(scope): imperative summary`，范围清晰时可省略 scope。复杂改动在正文说明原因和验证结果。

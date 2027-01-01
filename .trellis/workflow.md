@@ -6,9 +6,9 @@
 
 1. **Plan before code** — figure out what to do before you start
 2. **Specs injected, not remembered** — guidelines are injected via hook/skill, not recalled from memory
-3. **Persist everything** — research, decisions, and lessons all go to files; conversations get compacted, files don't
-4. **Incremental development** — one task at a time
-5. **Capture learnings** — after each task, review and write new knowledge back to spec
+3. **Reuse decisions** — follow [project authority and reporting rules](../AGENTS.md). Carry the approved scope and explicit exclusions into every handoff.
+4. **Limit work in progress** — follow the [Wave guide](spec/guides/parallel-orchestration.md). Resolve blocked dependencies before expanding that work.
+5. **Capture learnings** — turn reproducible incidents into regression cases. At each milestone, use observed failures and interruptions to choose improvements.
 
 ---
 
@@ -222,7 +222,7 @@ Inline mode: skip jsonl curation; Phase 2 reads artifacts/specs via `trellis-bef
 
 ### Phase 2: Execute
 - 2.1 Implement `[required · repeatable]`
-- 2.2 Quality check `[required · repeatable]`
+- 2.2 Quality check `[required · repeatable]` within the user's authorized scope. Explicitly excluded checks stay unverified.
 - 2.3 Rollback `[on demand]`
 
 <!-- Per-turn guidance from activation through verification. -->
@@ -230,9 +230,10 @@ Inline mode: skip jsonl curation; Phase 2 reads artifacts/specs via `trellis-bef
 Only for explicitly requested sub-agent dispatch, the following protocol covers native Codex `SubagentStart` context injection with child-side pull fallback, class-2 Gemini/Qoder/Copilot/Reasonix/Trae/Grok/Kimi Code, hook-backed ZCode/Snow, and `trellis-research`: every dispatch prompt starts with `Active task: <task path from task.py current>` before role-specific instructions. On Grok Build, use `spawn_subagent` with `subagent_type` set to the Trellis agent name (e.g. `trellis-implement`). On Kimi Code, dispatch the built-in `coder` / `explore` sub-agent with the matching `.kimi-code/skills/trellis-<role>/SKILL.md` instructions.
 
 [workflow-state:in_progress]
+Respect the approved scope and exclusions in every dispatch. Follow AGENTS.md for serial edits, parallel work and concise Wave updates. If verification is explicitly excluded, skip checks and review and report unverified.
 Tools: `trellis-implement` / `trellis-research` are sub-agent types only (Task/Agent tool, NOT Skill; there is no skill by these names). `trellis-update-spec` is a skill. `trellis-check` exists as both; prefer the Agent form when verifying after code changes.
 Flow: `trellis-implement` -> `trellis-check` -> review lessons and report results. Commit, archive or journal only on explicit request.
-Main-session default: dispatch implement/check sub-agents. Sub-agent self-exemption: if already running as `trellis-implement`, do NOT spawn another `trellis-implement` or `trellis-check`; if already running as `trellis-check`, do NOT spawn another `trellis-check` or `trellis-implement`. Dispatch is main session only.
+Only the main session may dispatch work. Keep small edits and tightly coupled changes serial.
 Dispatch prompt starts with `Active task: <task path from task.py current>`. Read context: jsonl entries -> `prd.md` -> `design.md if present` -> `implement.md if present`.
 [/workflow-state:in_progress]
 
@@ -242,6 +243,7 @@ Dispatch prompt starts with `Active task: <task path from task.py current>`. Rea
      instead of dispatching sub-agents. -->
 
 [workflow-state:in_progress-inline]
+Reuse the approved scope. Report concise Wave updates. If verification is explicitly excluded, skip checks and review and report unverified.
 Flow: `trellis-before-dev` -> edit -> `trellis-check` -> validation -> review lessons and report results. Commit, archive or journal only on explicit request.
 Do not dispatch implement/check sub-agents in inline mode.
 Read context: `prd.md` -> `design.md if present` -> `implement.md if present`, plus relevant spec/research loaded by skills.
@@ -299,7 +301,7 @@ When a user request matches one of these intents inside an active task, route fi
 
 - The approved plan authorizes task creation and implementation. Check the artifacts against it, then run `task.py start` without a second prompt.
 - PRD-only is valid for lightweight tasks; complex tasks need `design.md` + `implement.md`.
-- Planning must be persisted to task artifacts; checks must run before reporting completion.
+- Record approved plans in task artifacts. Report only checks actually run against the delivered changes. A skipped check cannot count as a pass.
 
 ### Loading Step Detail
 
