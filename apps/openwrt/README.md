@@ -10,6 +10,8 @@ The release workflow builds agent packages for `x86_64`, `aarch64_generic` and `
 
 Check the architecture with `opkg print-architecture`. Choose the `all` LuCI package.
 
+The v0.1.2 IPK files use `0.1.2-stable-1` in their package metadata so `opkg` upgrades `0.1.2-rc.1-1` normally. The filename still uses `0.1.2-1`. Copy only the desired version to `/tmp/` before using the wildcards below.
+
 ```sh
 opkg update
 opkg install /tmp/meshtern-agent_*.ipk /tmp/luci-app-meshtern_*.ipk
@@ -68,7 +70,7 @@ logread -e meshtern
 
 ## WAN access and port mapping
 
-Both switches in **Settings** default to off, including after an upgrade from a version without them. Each requires an explicit `1` and works independently of **Router firewall** and **LAN subnet router**.
+Both switches in **Settings** default to off, including after an upgrade from a version without them. Each requires an explicit `1` and works independently of **Router local access** and **LAN subnet router**.
 
 | Setting | UCI option under `meshtern.main` | Effect |
 | --- | --- | --- |
@@ -98,7 +100,7 @@ The [init script](meshtern/files/meshtern.init) selects directly connected RFC 1
 
 ## Services on the router
 
-Traffic to the router itself uses the firewall's `input` chain. In **Services → MeshTern → Settings**, choose a **Router firewall** mode and **Save & Apply**. The console must explicitly authorize each source device, destination and service.
+Traffic to the router itself uses the firewall's `input` chain. In **Services → MeshTern → Settings**, choose a **Router local access** mode and **Save & Apply**. The console must authorize the source, destination and service.
 
 | Mode | `meshtern.main.manage_services` | Effect |
 | --- | --- | --- |
@@ -108,14 +110,15 @@ Traffic to the router itself uses the firewall's `input` chain. In **Services �
 
 Upgrades preserve the old switch and service selections. A previously enabled switch selects **Custom**. Only this mode shows **HTTP (TCP 80)**, **HTTPS (TCP 443)**, **IPv4 Ping** and **Additional ports**. Separate entries such as `tcp:8443 udp:53` with spaces. Select 1 to 64 distinct services including the checkboxes. Each port must be a single decimal number from 1 to 65535. TCP 80 and 443 count as HTTP and HTTPS. Ping allows IPv4 echo requests. Empty or invalid custom selections, duplicates, ranges and wildcards disable managed input. Switching modes retains the custom selection.
 
-1. In **Access control**, edit the device rule for the router. Select **Manage OpenWrt local services** (托管 OpenWrt 本机服务), the source devices on this network and the services they need. The editor sets **Critical** grade and zero grace. For the virtual address alone, leave **LAN subnet router** off.
-2. For the router's own LAN address, enable **LAN subnet router** and select **Also allow LAN addresses** (同时允许 LAN 地址) in the console. Keep the original [LAN subnet route](#route-an-authorized-lan-subnet) with this router as its sole gateway and no address translation. The same source must already have subnet access to this host and service. For example, `192.168.5.202` uses the existing `192.168.5.0/24` route. A separate device mapping for `192.168.5.202/32` would conflict with it. Other LAN hosts continue to use the forwarding rules.
+For the router's **LAN address**, enable [LAN subnet routing](#route-an-authorized-lan-subnet). New console rules for an untranslated IPv4 subnet with one Linux gateway in the same network select **Allow access to the gateway itself** by default. This covers only matching private addresses on the router's LAN interfaces, using the rule's sources, hosts, protocols and ports. The gateway follows LAN address changes. Clear the checkbox to keep only forwarding under that rule. Existing rules keep their permissions. API clients must set `target.include_gateway` to `true` to opt in.
+
+For the router's **virtual IP**, add a device rule in **Access control**. Select **Manage OpenWrt local services** (托管 OpenWrt 本机服务), the source devices on this network and the services they need. The editor sets **Critical** grade and zero grace. The existing **Also allow LAN addresses** option still requires a matching subnet grant for the same source and service. Removing one grant leaves other independent grants intact.
 
 Expand the rule to see the firewall result for each source and service. If only the virtual IP is authorized, only that address is available to copy. Clearing **Also allow LAN addresses** withdraws the LAN entry while keeping the virtual address available.
 
 MeshTern preserves manual rules. An applied rule confirms installation. Check the listening service, earlier firewall rules and any conflict warnings before retiring a manual exception. For HTTP only, use `http://` explicitly.
 
-When a required relay and an ordinary device rule cover the same virtual IP, upgrade both the connecting client and the router to v0.1.2-rc.1. The client selects the managed relay only for services the router has accepted. For example, if the router manages TCP 8443, UDP 8443 can still use a separate device grant and a manual firewall rule. A manual firewall rule alone does not grant MeshTern access.
+When a required relay and an ordinary device rule cover the same virtual IP, upgrade both the connecting client and the router to v0.1.2. The client selects the managed relay only for services the router has accepted. For example, if the router manages TCP 8443, UDP 8443 can still use a separate device grant and a manual firewall rule. A manual firewall rule alone does not grant MeshTern access.
 
 To select HTTPS, TCP 8443 and UDP 53 from an SSH session, run the following on the router.
 

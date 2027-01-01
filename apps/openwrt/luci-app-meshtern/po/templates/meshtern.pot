@@ -1,6 +1,6 @@
 msgid ""
 msgstr ""
-"Project-Id-Version: MeshTern 0.1.2-rc.1\n"
+"Project-Id-Version: MeshTern 0.1.2\n"
 "PO-Revision-Date: 2026-12-27 00:00+0000\n"
 "Last-Translator: MeshTern\n"
 "Language-Team: MeshTern\n"
@@ -24,7 +24,7 @@ msgstr ""
 msgid "Agent unavailable"
 msgstr ""
 
-msgid "Allow all permits only devices and services authorized in the console. Custom further limits the services. Off removes only MeshTern rules for router services."
+msgid "Allow all follows console permissions for this router. Custom limits services further. Off removes managed access rules. Subnet forwarding and WAN access are separate."
 msgstr ""
 
 msgid "Allow all"
@@ -201,7 +201,7 @@ msgstr ""
 msgid "Destination"
 msgstr ""
 
-msgid "Router firewall"
+msgid "Router local access"
 msgstr ""
 
 msgid "Running"

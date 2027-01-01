@@ -23,8 +23,8 @@ function validateUrl(section, value) {
 }
 
 function routerFirewall(section) {
-	const mode = section.option(form.ListValue, 'manage_services', _('Router firewall'),
-		_('Allow all permits only devices and services authorized in the console. Custom further limits the services. Off removes only MeshTern rules for router services.'));
+	const mode = section.option(form.ListValue, 'manage_services', _('Router local access'),
+		_('Allow all follows console permissions for this router. Custom limits services further. Off removes managed access rules. Subnet forwarding and WAN access are separate.'));
 	mode.widget = 'radio';
 	mode.default = '0';
 	mode.rmempty = false;

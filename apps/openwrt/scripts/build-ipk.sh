@@ -9,6 +9,11 @@ out=$PWD/out/openwrt
 pkg_version=$(sed -n 's/^PKG_VERSION:=//p' "$src/meshtern/Makefile")
 pkg_release=$(sed -n 's/^PKG_RELEASE:=//p' "$src/meshtern/Makefile")
 version=$pkg_version-$pkg_release
+# opkg sorts 0.1.2-rc.1-1 above 0.1.2-1. Keep the release filenames and APK versions unchanged.
+ipk_version=$version
+if [[ $pkg_version != *-* ]]; then
+    ipk_version=$pkg_version-stable-$pkg_release
+fi
 apk_version=$(printf '%s' "$pkg_version" | sed -E 's/-(alpha|beta|rc)\.([0-9]+)$/_\1\2/')-r$pkg_release
 mkdir -p "$out"
 work=$(mktemp -d)
@@ -108,7 +113,7 @@ package() {
     printf '2.0\n' > "$stage/debian-binary"
     cat > "$stage/control/control" <<EOF
 Package: $name
-Version: $version
+Version: $ipk_version
 Architecture: $arch
 Depends: $depends
 Section: net
@@ -121,7 +126,7 @@ EOF
     archive "$stage/data.tar.gz" -C "$stage/data" .
     archive "$ipk" -C "$stage" ./debian-binary ./control.tar.gz ./data.tar.gz
     tar -xOzf "$ipk" ./debian-binary | grep -qx '2.0'
-    tar -xOzf "$ipk" ./control.tar.gz | tar -xOzf - ./control | grep -Fx "Package: $name"
+    tar -xOzf "$ipk" ./control.tar.gz | tar -xOzf - ./control | cmp - "$stage/control/control"
     tar -xOzf "$ipk" ./data.tar.gz | tar -tzf - >/dev/null
     stat -c '%n %s bytes' "$ipk"
     if [[ -n $apk_bin ]]; then
