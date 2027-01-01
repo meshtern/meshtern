@@ -94,9 +94,15 @@ def scenario(exe):
         reopened = json.loads(user.cli("status").stdout)
         check(reopened["device"] == initial["device"] and reopened["connected"], "closed client lost session")
         check("nas.bj.mesh" in reopened["services"][0]["names"], "alias missing")
+        before = reopened["services"][0]
+        center.api("PUT", f"devices/{nas.id}", {"name": "家庭存储"})
+        wait_for(lambda: (user.ready(nas.target_id) or {}).get("name") == "家庭存储", "live display name")
+        center.api("PUT", f"devices/{user.id}", {"name": "测试电脑"})
         check(not user.local("disconnect")["connected"], "disconnect")
         user.local("connect")
-        wait_for(lambda: user.ready(nas.target_id), "reconnect")
+        after = wait_for(lambda: user.ready(nas.target_id), "reconnect")
+        check(after["name"] == "家庭存储" and all(after[key] == before[key] for key in ("id", "names", "address", "services")),
+              "rename changed the device destination, DNS or service grant")
         exchange(user, nas, nas.address)
         emit("employee", case="T30", backend="Linux", device_reused=True, traffic=True, result="ok")
         for permission in ("locked", "hidden"):
@@ -136,6 +142,8 @@ def scenario(exe):
         check(not failure.exists(), "ordinary control outage recorded as a worker exit")
         user.local("sign_out")
         check(sign_in("lin")["device"]==initial["device"], "repeat login consumed another key")
+        device = next(d for d in center.api("GET", "inventory")["devices"] if d["id"] == user.id)
+        check(device["name"] == "测试电脑" and device["hostname"] == "intern-laptop", "login lost the display name")
         emit("employee", case="T32", isolated=True, preference_restored=True, result="ok")
 
         center.confirm(center.api("POST", f"devices/{user.id}/revoke"))

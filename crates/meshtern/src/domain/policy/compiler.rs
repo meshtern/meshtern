@@ -406,7 +406,7 @@ impl Policy {
     fn short_names(&self, out: &mut Compiled) {
         let short_name = |peer: &Peer| {
             let label = self.members[&(peer.device.clone(), peer.network.clone())]
-                .name
+                .hostname
                 .to_ascii_lowercase();
             (!label.contains('.') && super::valid_domain(&label)).then(|| format!("{label}.mesh"))
         };

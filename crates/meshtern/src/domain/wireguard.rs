@@ -103,9 +103,9 @@ struct Metadata {
 
 fn metadata(db: &Connection, a: &Actor, device: &str) -> Result<Metadata> {
     let mut peer = db.query_row(
-        "SELECT d.name,coalesce(m.address,(SELECT r.address FROM reservation r
+        "SELECT coalesce(d.display_name,d.name),coalesce(m.address,(SELECT r.address FROM reservation r
             WHERE r.tenant=w.tenant AND r.network=w.network AND r.device=w.device
-            ORDER BY r.until_ms DESC LIMIT 1)),w.network,w.gateway,g.name,w.public_key,s.wireguard_endpoint,
+            ORDER BY r.until_ms DESC LIMIT 1)),w.network,w.gateway,coalesce(g.display_name,g.name),w.public_key,s.wireguard_endpoint,
          w.created_at,w.rotated_at,w.revoked_at FROM wireguard_peer w
          JOIN device d ON d.tenant=w.tenant AND d.id=w.device
          JOIN device g ON g.tenant=w.tenant AND g.id=w.gateway

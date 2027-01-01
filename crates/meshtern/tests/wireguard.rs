@@ -122,9 +122,22 @@ async fn wireguard_api_keys_inventory_scope_and_revocation() -> Result<()> {
         STANDARD.encode(PublicKey::from(&StaticSecret::from(bytes)).as_bytes()),
         result["public_key"]
     );
-    let meta: Value = get(&path).send().await?.error_for_status()?.json().await?;
+    let mut meta: Value = get(&path).send().await?.error_for_status()?.json().await?;
     assert!(meta.get("config").is_none() && !meta.to_string().contains(private));
     assert_eq!(meta["public_key"], result["public_key"]);
+    assert_eq!(meta["name"], "phone");
+    for (id, name) in [(device, "手机"), (gw.as_str(), "家里路由器")] {
+        http.put(format!("{base}/devices/{id}"))
+            .bearer_auth(&token)
+            .json(&json!({"name":name}))
+            .send()
+            .await?
+            .error_for_status()?;
+    }
+    let renamed: Value = get(&path).send().await?.error_for_status()?.json().await?;
+    meta["name"] = json!("手机");
+    meta["gateway_name"] = json!("家里路由器");
+    assert_eq!(renamed, meta);
     let custom = STANDARD.encode(PublicKey::from(&StaticSecret::from([32; 32])).as_bytes());
     let own = create(json!({"name":"tablet","public_key":custom,"tags":["tag:tablet"]}))
         .send()
@@ -427,7 +440,7 @@ async fn wireguard_api_keys_inventory_scope_and_revocation() -> Result<()> {
         operations
             .iter()
             .filter(
-                |o| o["summary"]["kind"] == "device" && o["summary"]["labels"] == json!(["phone"])
+                |o| o["summary"]["kind"] == "device" && o["summary"]["labels"] == json!(["手机"])
             )
             .count(),
         3

@@ -24,6 +24,7 @@ An error returned by the closure rolls back its writes. If commit fails after a 
 - The v6 migration adds missing `enrollment_key.satellite_plan` and `device.subnet_router` columns. It preserves existing transport choices while changing the default for new devices to UDP/TCP. The schema creates `mfa_challenge`, `settings` and the `tenant_settings` trigger. Backfill settings for existing non-deleted tenants in the same transaction.
 - v7 adds timezone, enrollment key lifetime and login rate settings. v8 adds device bandwidth limits, audit details, indexes and retention.
 - [v9](../../../crates/meshtern/src/infra/policy_v9.sql) resolves each rule's target inside its tenant before removing device resources. Preserve aliases, mapped addresses, network scope and one-way access. An unresolved reference must roll back the entire migration, including `user_version`. Exercise both paths in [policy_v9.rs](../../../crates/meshtern/tests/policy_v9.rs).
+- v14 keeps the enrolled hostname in `device.name`. Read `coalesce(display_name, name)` for presentation only. Use the hostname for MagicDNS and provisioning. A rename must preserve the binding, device and membership IDs, grant generations and addresses. Cover both scope checks and unchanged DNS in [rbac.rs](../../../crates/meshtern/tests/rbac.rs).
 
 ## Online backup and recovery
 

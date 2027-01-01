@@ -27,6 +27,7 @@ use std::{
 struct Member {
     peer: Peer,
     name: String,
+    hostname: String,
     bandwidth: BandwidthLimit,
     owner: Option<String>,
     groups: BTreeSet<String>,
@@ -226,7 +227,7 @@ impl Policy {
         let mut q = db.prepare_cached(&format!(
             "SELECT m.device,m.network,m.id,m.address,d.binding,d.data_key,d.endpoint,
             d.owner,a.groups_json,d.tags,d.compliant,d.os,d.version,a.expires,d.transports,d.subnet_router,
-            d.rx_bps,d.tx_bps,d.name,{infrastructure},w.gateway,w.public_key FROM member m
+            d.rx_bps,d.tx_bps,coalesce(d.display_name,d.name),{infrastructure},w.gateway,w.public_key,d.name FROM member m
             JOIN device d ON m.tenant=d.tenant AND m.device=d.id
             JOIN account a ON d.tenant=a.tenant AND d.owner=a.id
             LEFT JOIN wireguard_peer w ON w.tenant=d.tenant AND w.device=d.id
@@ -268,6 +269,7 @@ impl Policy {
                     Member {
                         peer,
                         name: r.get(18)?,
+                        hostname: r.get(22)?,
                         owner: personal.then(|| r.get(7)).transpose()?,
                         groups: match personal {
                             true => json_column(r, 8)?,

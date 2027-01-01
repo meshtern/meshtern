@@ -1198,7 +1198,7 @@ fn upgrading_v6_preserves_settings_and_adds_v8_defaults_once() -> Result<()> {
     drop(lab.store);
     for _ in 0..2 {
         Store::open(lab._dir.path())?.read(|db| {
-            assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?, 13);
+            assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?, 14);
             assert!(db.column_exists(None, "device", "rx_bps")?);
             assert!(db.column_exists(None, "device", "tx_bps")?);
             for column in ["result", "source_ip", "detail_json"] {
@@ -1246,7 +1246,7 @@ fn upgrading_v5_preserves_device_transport_choice_membership_and_login() -> Resu
         store.read(|db| {
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
-                13
+                14
             );
             assert!(db.table_exists(None, "mfa_challenge")?);
             let actor = auth::authenticate(db, &session.token, &lab.admin.tenant)?;

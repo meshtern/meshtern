@@ -39,7 +39,7 @@ pub(super) async fn certificates(State(c): State<Center>, Tenant(a): Tenant) -> 
             |r| r.get(0),
         )?;
         let mut query = db.prepare_cached(
-            "SELECT d.id,d.name,d.cert_not_after,d.rotate_requested,d.tags,s.device IS NOT NULL
+            "SELECT d.id,coalesce(d.display_name,d.name),d.cert_not_after,d.rotate_requested,d.tags,s.device IS NOT NULL
              FROM device d LEFT JOIN satellite_meta s ON s.tenant=d.tenant AND s.device=d.id
              WHERE d.tenant=? AND d.status='active' AND d.cert_not_after<?
              ORDER BY d.cert_not_after,d.id LIMIT 50",

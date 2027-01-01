@@ -317,6 +317,7 @@ pub fn router(c: Center) -> Router {
             put(devices::join).delete(devices::leave),
         )
         .route("/networks/{n}/migrate", post(devices::migrate))
+        .route("/devices/{d}", put(devices::rename_device))
         .route("/devices/{d}/posture", put(devices::posture))
         .route("/devices/{d}/diagnostics", get(devices::diagnostics))
         .route("/devices/{d}/status", put(devices::set_status))

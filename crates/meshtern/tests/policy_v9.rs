@@ -51,7 +51,7 @@ fn upgrade_preserves_device_bindings_and_logical_services_per_tenant() -> anyhow
     for _ in 0..2 {
         let store = Store::open(bindings[0].0.path())?;
         store.read(|db| {
-            assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?, 13);
+            assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?, 14);
             for (_, tenant, network, device) in &bindings {
                 let spec = db.query_row(
                     "SELECT spec FROM rule WHERE tenant=? AND id='device' AND generation='original'",

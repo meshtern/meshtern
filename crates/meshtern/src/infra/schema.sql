@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS device (
     id TEXT NOT NULL,
     owner TEXT NOT NULL,
     name TEXT NOT NULL,
+    display_name TEXT,
     os TEXT NOT NULL,
     version TEXT NOT NULL,
     compliant INTEGER NOT NULL DEFAULT 0,
@@ -312,4 +313,4 @@ CREATE TABLE IF NOT EXISTS webhook (
     last_sent_at INTEGER,
     PRIMARY KEY (tenant, id)
 );
-PRAGMA user_version = 13;
+PRAGMA user_version = 14;

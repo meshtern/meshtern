@@ -308,6 +308,84 @@ async fn rename_network_respects_scope_and_preserves_memberships_and_rules() -> 
 }
 
 #[tokio::test]
+async fn device_alias_keeps_the_original_hostname_and_grant() -> Result<()> {
+    let lab = Lab::new("100.64.0.0/24")?;
+    let admin = Console::start(&lab).await?;
+    let net = admin
+        .post(
+            "networks",
+            json!({
+                "name":"alias","pool":{"cidr":"10.0.2.0/24"},"initial_policy":"mesh"
+            }),
+        )
+        .await?;
+    let key = admin
+        .post(
+            "enrollment-keys",
+            json!({
+                "owner":lab.admin.id, "networks":[net["id"]], "kind":"setup","uses":2,
+                "expires":meshtern::store::now()+60_000
+            }),
+        )
+        .await?;
+    let register = |name| {
+        lab.register(
+            key["key"].as_str().unwrap(),
+            &meshtern::identity::Keys::generate()?,
+            name,
+        )
+    };
+    let source = register("laptop")?.device.unwrap();
+    let target = register("router")?.device.unwrap();
+    let outgoing = || {
+        lab.store.read(|db| {
+            let policy = meshtern::policy::Policy::load(db, &lab.admin.tenant)?;
+            let compiled = policy.compile(meshtern::store::now())?;
+            Ok(
+                compiled.views[&(source.clone(), net["id"].as_str().unwrap().to_string())].outgoing
+                    [0]
+                .clone(),
+            )
+        })
+    };
+    let original = outgoing()?;
+    let rename = |name: &str| {
+        admin
+            .request(Method::PUT, &format!("devices/{target}"))
+            .json(&json!({"name":name}))
+    };
+    for invalid in ["  ", "a\nb", &"路".repeat(121)] {
+        assert_eq!(rename(invalid).send().await?.status(), 400);
+    }
+    for name in ["  家里路由器 ", "家里路由器"] {
+        let reply = rename(name)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(
+            reply,
+            json!({"id":target, "name":"家里路由器","hostname":"router"})
+        );
+    }
+    let alias = outgoing()?;
+    assert_eq!(alias.name, "家里路由器");
+    assert!(alias.names.iter().any(|n| n == "router.mesh"));
+    assert_eq!(alias.names, original.names);
+    assert_eq!(alias.grant, original.grant);
+    let events = admin.get("audit?action=device.renamed").await?;
+    assert_eq!(events.as_array().unwrap().len(), 1);
+    assert_eq!(
+        events[0]["detail"],
+        json!({"from":"router","to":"家里路由器"})
+    );
+    rename("router").send().await?.error_for_status()?;
+    assert_eq!(outgoing()?.name, "router");
+    Ok(())
+}
+
+#[tokio::test]
 async fn account_and_role_scopes_limit_inventory_and_writes() -> Result<()> {
     let lab = Lab::new("100.64.0.0/24")?;
     let admin = Console::start(&lab).await?;
@@ -373,6 +451,16 @@ async fn account_and_role_scopes_limit_inventory_and_writes() -> Result<()> {
         );
     }
     let posture = format!("devices/{}/posture", devices[0]);
+    assert_eq!(data["devices"][0]["can_rename"], true);
+    assert_eq!(
+        scoped
+            .request(Method::PUT, &format!("devices/{}", devices[1]))
+            .json(&json!({"name":"outside scope"}))
+            .send()
+            .await?
+            .status(),
+        403
+    );
     for (body, status) in [
         (json!({"compliant":true}), 200),
         (json!({"tags":["tag:db"]}), 403),

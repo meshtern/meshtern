@@ -425,7 +425,7 @@ fn v9_backfills_expiry_without_changing_identity_or_membership() -> Result<()> {
     drop(lab.store);
     for _ in 0..2 {
         Store::open(lab._dir.path())?.read(|db|{
-            assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,u32>(0))?,13);
+            assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,u32>(0))?,14);
             let device=reg.device.as_deref().unwrap();
             db.query_row("SELECT cert,cert_not_after,rotate_requested,auto_rotate_certs,prev_fingerprint,prev_expires
                 FROM device JOIN settings USING(tenant) WHERE id=?",[device],|r|{
@@ -486,7 +486,7 @@ fn v10_preserves_devices_memberships_and_settings() -> Result<()> {
         Store::open(lab._dir.path())?.read(|db| {
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
-                13
+                14
             );
             assert!(db.table_exists(None, "webhook")?);
             let certificate: String = db.query_row(
@@ -516,6 +516,7 @@ fn v11_preserves_satellite_metadata_and_memberships() -> Result<()> {
         db.execute_batch(
             "DROP TABLE wireguard_peer;
             ALTER TABLE delivery DROP COLUMN router_changes;
+            ALTER TABLE device DROP COLUMN display_name;
             ALTER TABLE satellite_meta DROP COLUMN wireguard_endpoint;
             ALTER TABLE satellite_meta DROP COLUMN wireguard_public_key;
             PRAGMA user_version=11;",
@@ -529,8 +530,9 @@ fn v11_preserves_satellite_metadata_and_memberships() -> Result<()> {
     drop(lab.store);
     for _ in 0..2 {
         Store::open(lab._dir.path())?.read(|db|{
-            assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,u32>(0))?,13);
+            assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,u32>(0))?,14);
             assert!(db.column_exists(None, "delivery", "router_changes")?);
+            assert!(db.column_exists(None, "device", "display_name")?);
             assert!(db.table_exists(None,"wireguard_peer")?);
             let membership:String=db.query_row("SELECT m.id FROM satellite_meta s JOIN member m USING(tenant,device)
                 JOIN device d ON d.tenant=s.tenant AND d.id=s.device WHERE s.device=? AND s.region='West' AND s.note='keep'

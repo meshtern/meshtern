@@ -238,24 +238,43 @@ pub(super) async fn network(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RenameNetwork {
+pub(super) struct Rename {
     name: String,
+}
+
+impl Rename {
+    fn validated(&self) -> Result<&str> {
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+            return Err(invalid("INVALID_NAME"));
+        }
+        Ok(name)
+    }
+}
+
+pub(super) async fn rename_device(
+    State(c): State<Center>,
+    Tenant(a): Tenant,
+    Path((_, id)): Path<(String, String)>,
+    Json(input): Json<Rename>,
+) -> Reply {
+    a.require("devices:write")?;
+    let name = input.validated()?;
+    let hostname = c.store.change(|db| satellites::rename(db, &a, &id, name))?;
+    Ok(Json(json!({"id":id,"name":name,"hostname":hostname})))
 }
 
 pub(super) async fn rename_network(
     State(c): State<Center>,
     Tenant(a): Tenant,
     Path((_, n)): Path<(String, String)>,
-    Json(input): Json<RenameNetwork>,
+    Json(input): Json<Rename>,
 ) -> Reply {
     a.require("networks:write")?;
     if !a.can_network(&n) {
         return Err(DENIED);
     }
-    let name = input.name.trim();
-    if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
-        return Err(invalid("INVALID_NAME"));
-    }
+    let name = input.validated()?;
     c.store.change(|db| network::rename(db, &a, &n, name))?;
     Ok(Json(json!({"id":n,"name":name})))
 }

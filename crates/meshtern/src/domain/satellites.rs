@@ -119,6 +119,12 @@ pub(crate) fn hidden_devices(db: &Connection, a: &Actor) -> Result<BTreeSet<Stri
     Ok(hidden)
 }
 
+fn covers_scope(a: &Actor, groups: &[String], members: &[network::Membership]) -> bool {
+    (!a.group_scoped() || !groups.is_empty() && groups.iter().all(|g| a.can_group(g)))
+        && (!a.network_scoped()
+            || !members.is_empty() && members.iter().all(|m| a.can_network(&m.network)))
+}
+
 pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Inventory> {
     let t = &a.tenant;
     let mut result = Inventory {
@@ -129,7 +135,7 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
     if !a.can("devices:read") && !a.can("satellites:read") {
         return Ok(result);
     }
-    let devices=rows(db,t,"SELECT json_object('id',d.id,'name',d.name,'owner',owner,'version',version,'os',os,'status',status,
+    let devices=rows(db,t,"SELECT json_object('id',d.id,'name',coalesce(d.display_name,d.name),'hostname',d.name,'owner',owner,'version',version,'os',os,'status',status,
         'client_version',d.client_version,'cert_not_after',d.cert_not_after,'rotate_requested',json(iif(d.rotate_requested,'true','false')),
         'tags',json(tags),'compliant',compliant,'transports',json(transports),'endpoint',endpoint,
         'subnet_router',json(iif(d.subnet_router,'true','false')),'rx_bps',d.rx_bps,'tx_bps',d.tx_bps,
@@ -140,7 +146,7 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
         LEFT JOIN satellite_meta s ON s.tenant=d.tenant AND s.device=d.id
         LEFT JOIN wireguard_peer w ON w.tenant=d.tenant AND w.device=d.id
         LEFT JOIN audit log ON log.tenant=d.tenant AND log.action='enrollment.approved' AND log.object=d.id
-        WHERE d.tenant=? AND status!='deleted' ORDER BY d.name,d.id")?;
+        WHERE d.tenant=? AND status!='deleted' ORDER BY coalesce(d.display_name,d.name),d.id")?;
     for mut d in devices {
         d["outdated"] = json!(
             d["status"] == "active"
@@ -162,6 +168,10 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
             continue;
         }
         let mut members = network::memberships(db, t, id)?;
+        let can_rename = a.can("devices:write")
+            && (!satellite || a.can("satellites:write"))
+            && d["status"] == "active"
+            && covers_scope(a, &groups, &members);
         members.retain(|m| a.can_network(&m.network));
         if a.network_scoped() && members.is_empty() {
             continue;
@@ -187,6 +197,7 @@ pub(crate) fn inventory(db: &Connection, c: &Center, a: &Actor) -> Result<Invent
         d["online"] = json!(last.is_some_and(|time| time > now() - 3000));
         d["last_seen"] = json!(last);
         d["memberships"] = memberships;
+        d["can_rename"] = json!(can_rename);
         if satellite && a.can("satellites:read") {
             let mut sat = d.clone();
             for field in ["owner", "binding", "session", "approver"] {
@@ -300,18 +311,51 @@ pub(crate) fn device(db: &Connection, tenant: &str, id: &str) -> Result<(Device,
 
 pub(crate) fn target(db: &Connection, a: &Actor, id: &str) -> Result<Device> {
     let (device, groups) = device(db, &a.tenant, id)?;
-    if !visible(a, id, device.satellite, &groups, &device.tags)
-        || a.group_scoped() && (groups.is_empty() || groups.iter().any(|g| !a.can_group(g)))
-    {
+    if !visible(a, id, device.satellite, &groups, &device.tags) {
         return Err(DENIED);
     }
-    if a.network_scoped() {
-        let members = network::memberships(db, &a.tenant, id)?;
-        if members.is_empty() || members.iter().any(|m| !a.can_network(&m.network)) {
-            return Err(DENIED);
-        }
+    let members = match a.network_scoped() {
+        true => network::memberships(db, &a.tenant, id)?,
+        false => Vec::new(),
+    };
+    if !covers_scope(a, &groups, &members) {
+        return Err(DENIED);
     }
     Ok(device)
+}
+
+pub(crate) fn rename(db: &Connection, a: &Actor, id: &str, name: &str) -> Result<String> {
+    let device = target(db, a, id)?;
+    if device.satellite {
+        a.require("satellites:write")?;
+    }
+    if device.status != "active" {
+        return Err(conflict("DEVICE_NOT_ACTIVE"));
+    }
+    let (hostname, previous): (String, String) = db.query_row(
+        "SELECT name,coalesce(display_name,name) FROM device WHERE tenant=? AND id=?",
+        params![a.tenant, id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if previous == name {
+        return Ok(hostname);
+    }
+    db.execute(
+        "UPDATE device SET display_name=nullif(?,name) WHERE tenant=? AND id=?",
+        params![name, a.tenant, id],
+    )?;
+    advance(db, &a.tenant)?;
+    audit_event(
+        db,
+        &a.tenant,
+        &a.id,
+        "device.renamed",
+        id,
+        "ok",
+        &audit_source_ip(),
+        &json!({"from":previous,"to":name}),
+    )?;
+    Ok(hostname)
 }
 
 pub(crate) fn rate<'de, D: serde::Deserializer<'de>>(

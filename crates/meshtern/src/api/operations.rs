@@ -172,7 +172,7 @@ pub(super) async fn recent(State(c): State<Center>, Tenant(a): Tenant) -> Reply 
                     .iter().any(|m| a.can_network(&m.network)) {
                 return Ok(None);
             }
-            Ok(db.prepare_cached("SELECT name FROM device WHERE tenant=? AND id=?")?
+            Ok(db.prepare_cached("SELECT coalesce(display_name,name) FROM device WHERE tenant=? AND id=?")?
                 .query_row(params![a.tenant, device], |r| r.get(0)).optional()?)
         };
         let network_name = |network: &str| -> Result<Option<String>> {
