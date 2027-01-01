@@ -64,8 +64,9 @@ def paths(exe):
         wait_for(lambda: source.ready(target.target_id), "metered route")
         with listen(target.net, PORT, False) as server, source.net.socket(socket.SOCK_DGRAM) as client:
             server.settimeout(0.1)
+            payload = b"q" * 350
             for _ in range(30):
-                client.sendto(b"q" * 350, (target.address, PORT))
+                client.sendto(payload, (target.address, PORT))
             received = 0
             while True:
                 try:
@@ -77,7 +78,10 @@ def paths(exe):
             check(0 < received < 3500, "byte quota not enforced")
             wait_for(lambda: diag(relay)["relay_rejected"] > 0, "quota rejections")
             time.sleep(1.1)
-            client.sendto(b"x", (target.address, PORT))
+            # A smaller frame can still fit the remaining byte quota.
+            rejected = diag(relay)["relay_rejected"]
+            client.sendto(payload, (target.address, PORT))
+            wait_for(lambda: diag(relay)["relay_rejected"] > rejected, "quota rejection after rate window")
             try:
                 server.recvfrom(64)
                 raise AssertionError("quota reset at next rate window")
@@ -148,10 +152,13 @@ def paths(exe):
             peer.settimeout(0.65)
             client.sendall(b"old")
             check(peer.recv(8) == b"old", "pre-rotation flow")
+            revision = target.local()["networks"][0]["revision"]
+            retired = diag(target)["retired"]
             with source.net.enter():
                 binding = json.loads(subprocess.check_output([*source.cmd, "rotate"]))["binding"]
             check(binding == 2, "binding not advanced")
-            wait_for(lambda: diag(target)["retired"] > 0, "retire old sessions")
+            wait_for(lambda: target.local()["networks"][0]["revision"] > revision
+                     and diag(target)["retired"] > retired, "retire sessions for this rotation", 5)
             try:
                 client.sendall(b"stale")
             except OSError:
